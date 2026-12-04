@@ -1,4 +1,5 @@
 import {motionTime,retimeDance,createDanceControls} from './dance-controls.js';
+import {normalizeRenderMode} from './render-budget.js';
 import {createLightingEditor} from './lighting-editor.js';
 import {openSkinArchive,openStreamingSkinArchive} from './source/snowbreak/archive.js';
 import {createSnowbreakRenderer} from './source/snowbreak/renderer.js';
@@ -9,6 +10,8 @@ import {createTouchTracker} from './source/body/touch.js';
 import {FULL_FRAME,createPresentationEditor} from './presentation-editor.js';
 
 let aiControlledTouch=true,arModeEnabled=false,arHideRoom=true,proportionMode='normal',deferredFeedback=true,interactionDepth=0;
+function safeStorageGet(key){try{return localStorage.getItem(key);}catch{return null;}}
+function safeStorageSet(key,value){try{localStorage.setItem(key,value);}catch{}}
 const canvas=document.querySelector('#stage'), status=document.querySelector('#status'), editorHost=document.querySelector('#editor');
 let collection=null,lastPackageUrl=null,pausedScene=null,loading=Promise.resolve(),hardwareBudget={},originalLanguage='Chinese',universalMotions=null;
 let generation=0,nonce='',runtime,display,adapter,voices,editor,presentation,modelEditor,lighting,learned,last=0,paused=false,voiceEnabled=true;
@@ -70,7 +73,7 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
       getAudio:()=>null,snapshot:()=>({available:[]}),dispose(){}
     };
     if(ticket!==generation){nextDisplay.dispose();nextVoices.dispose();void opened.runtime.dispose();return;}
-    collection=opened.variants.length?opened:null;if(opened.selection)localStorage.setItem(opened.manifest.characterId.toLowerCase()+'-collection-selection',opened.selection.id);
+    collection=opened.variants.length?opened:null;if(opened.selection)safeStorageSet(opened.manifest.characterId.toLowerCase()+'-collection-selection',opened.selection.id);
     runtime=opened.runtime;display=nextDisplay;voices=nextVoices;display.setRenderBudget(hardwareBudget);
     voices.setLanguage?.(originalLanguage);
     syncBackground();
@@ -78,7 +81,7 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
     display.sceneInteractions.setDeferredFeedback?.(deferredFeedback);
     display.sceneInteractions.configure({beforeDrag:()=>{learned=null;display.embodiment.releaseHands();display.resetSenses();},interacting:setInteracting,scene:()=>adapter.snapshot().sceneId||display.editingScene,reaction:id=>{void adapter.playSceneReaction(id,{withVoice:voiceEnabled});},voice:id=>{if(voiceEnabled){const audio=voices.getAudio(id);if(audio){audio.currentTime=0;void audio.play().catch(()=>{});}}},event:emit});
     // The original body/face tracks, morph curves and scene transforms stay in the old renderer.
-    display.showFaceCandidate(true);const initial=display.sampleOptions().find(s=>s.id===display.sampleState().sampleId);const sceneKey='resting-scene:'+opened.manifest.characterId+':'+opened.selection?.mode;const remembered=localStorage.getItem(sceneKey);if(initial?.persistentState)adapter.enterScene(display.sampleOptions().some(s=>s.id===remembered&&s.persistentState)?remembered:initial.id);else adapter.enterStandby();display.sceneSelectionKey=sceneKey;display.faceViewer();if(proportionMode!=='normal')display.setProportionMode?.(proportionMode);if(arModeEnabled){display.setARMode?.(true,{hideRoom:arHideRoom});syncBackground();}last=performance.now();
+    display.showFaceCandidate(true);const initial=display.sampleOptions().find(s=>s.id===display.sampleState().sampleId);const sceneKey='resting-scene:'+opened.manifest.characterId+':'+opened.selection?.mode;const remembered=safeStorageGet(sceneKey);if(initial?.persistentState)adapter.enterScene(display.sampleOptions().some(s=>s.id===remembered&&s.persistentState)?remembered:initial.id);else adapter.enterStandby();display.sceneSelectionKey=sceneKey;display.faceViewer();if(proportionMode!=='normal')display.setProportionMode?.(proportionMode);if(arModeEnabled){display.setARMode?.(true,{hideRoom:arHideRoom});syncBackground();}last=performance.now();
     let editingScene=null;
     const placementEditing=editing=>{emit({type:'editing',active:editing});if(editing){const state=adapter.snapshot();editingScene=state.sceneId?{id:state.sceneId,time:state.sceneTime}:null;display.editingScene=editingScene?.id||null;display.sceneInteractions.cancel();adapter.stop('placement-edit');if(editingScene){display.selectSample(editingScene.id);display.seek(editingScene.time%display.duration);}closeEditor();}else if(!paused){if(editingScene)adapter.enterScene(editingScene.id,editingScene.time);else adapter.enterStandby();editingScene=null;display.editingScene=null;}};
     const setupModelEditor=()=>{modelEditor?.dispose();const prefix=opened.manifest.characterId==='Enya'?'':opened.manifest.characterId.toLowerCase()+':';modelEditor=createPresentationEditor({setFrame:display.setModelFrame,frameState:display.modelFrameState},canvas,'model-placement:'+prefix+opened.selection?.mode+':'+(adapter.snapshot().sceneId||'main'),{initialFrame:{...FULL_FRAME,depth:0},title:'仅移动角色',idPrefix:'model',allowDepth:true,allowStretch:false,verticalSign:-1,dragScale:display.modelDragScale,onEditing:placementEditing});};
@@ -104,7 +107,7 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
     const geometry=opened.manifest.resources.filter(r=>r.kind==='geometry').map(r=>r.assetId).join('-');
     const labelKey='surface:'+opened.manifest.skinId+':'+geometry;
     editor=mountSurfaceEditor(display,canvas,editorHost,{
-      load:()=>JSON.parse(localStorage.getItem(labelKey)||'{}'),save:value=>localStorage.setItem(labelKey,JSON.stringify(value)),
+      load:()=>{try{return JSON.parse(safeStorageGet(labelKey)||'{}');}catch{return {};}},save:value=>safeStorageSet(labelKey,JSON.stringify(value)),
       tracker:createTouchTracker({modelId:opened.manifest.skinId,source:'skinned-surface'}),enabled:()=>!paused,
       onInteracting:setInteracting,
       onEvent:async event=>{
@@ -127,12 +130,13 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
 
 async function command(value){
   if(value.type==='hardwareBudget'){
-    const prevMode=hardwareBudget.mode;
+    const prevMode=normalizeRenderMode(hardwareBudget.mode||display?.performanceState?.()?.mode||'adaptive');
+    const nextMode=value.mode?normalizeRenderMode(value.mode):prevMode;
     hardwareBudget={thermal:value.thermal,lowPower:value.lowPower,...(value.mode?{mode:value.mode}:{})};
-    if(value.mode){try{localStorage.setItem('snowRenderMode',value.mode);}catch{}}
+    if(value.mode)safeStorageSet('snowRenderMode',value.mode);
     display?.setRenderBudget(hardwareBudget);
-    // If texture tier changed between powersave and 4K mode while loaded, reload cleanly so new texture budget takes effect.
-    if(display&&value.reloadOnTierChange&&prevMode&&value.mode&&prevMode!==value.mode){
+    // If texture tier changed between powersave / balanced / 4K mode while loaded, reload cleanly so new texture budget takes effect.
+    if(display&&value.reloadOnTierChange&&value.mode&&prevMode!==nextMode){
       if(collection?.selection?.id)return load(null,nonce,collection.selection.id);
       if(lastPackageUrl)return load(lastPackageUrl,nonce);
     }
@@ -228,7 +232,7 @@ async function command(value){
   if(value.type==='voice'){voiceEnabled=!!value.enabled;if(!voiceEnabled){voices?.stop?.();const sceneId=adapter.snapshot().sceneId;adapter.stop('voice-disabled');if(sceneId)adapter.enterScene(sceneId);else adapter.enterStandby();}return;}
   if(value.type==='sample'&&display.sampleOptions().some(s=>s.id===value.id)){
     display.sceneInteractions.cancel();
-    if(/^show_0[2345]$/.test(value.id)||display.sampleOptions().find(s=>s.id===value.id)?.persistentState){learned=null;modelEditor.close();display.embodiment.reset();adapter.enterScene(value.id);if(display.sampleOptions().find(s=>s.id===value.id)?.persistentState)localStorage.setItem(display.sceneSelectionKey,value.id);display.setupModelEditor();emit({type:'selfState',state:inspect()});return;}
+    if(/^show_0[2345]$/.test(value.id)||display.sampleOptions().find(s=>s.id===value.id)?.persistentState){learned=null;modelEditor.close();display.embodiment.reset();adapter.enterScene(value.id);if(display.sampleOptions().find(s=>s.id===value.id)?.persistentState)safeStorageSet(display.sceneSelectionKey,value.id);display.setupModelEditor();emit({type:'selfState',state:inspect()});return;}
     if(adapter.snapshot().sceneId){const mapped=value.id==='head'?display.sceneInteractions.headReaction():null;await adapter.playSceneReaction(mapped||value.id,{withVoice:!!value.withVoice});return;}
     display.embodiment.releaseHands();
     learned=null;presentation.close();

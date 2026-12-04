@@ -207,8 +207,8 @@
   function action(id, motion, automatic = false) {
     if(id==='stop')return stage({type:'stop'});
     if(id==='procedural')return stage({type:'gesture',id,plan:motion,automatic});
-    if(id.startsWith('universal_'))return stage({type:'universal',id:id.slice(10),automatic});
-    if(id.startsWith('universal:'))return stage({type:'universal',id:id.slice(10),automatic});
+    if(id.startsWith('universal_'))return stage({type:'learned',id:id.slice(10),automatic});
+    if(id.startsWith('universal:'))return stage({type:'learned',id:id.slice(10),automatic});
     if(id.startsWith('snowbreak_'))return stage({type:'sample',id:id.slice(10),withVoice:automatic?false:state.preferences?.snowbreakVoice!==false,automatic});
     if(id.startsWith('enya_yuki_'))return stage({type:'learned',id:id.slice(5),automatic});
     const variant=/^(?:enya|fenny|snowbreak)_(mode|outfit)_(.+)$/.exec(id);
@@ -374,7 +374,7 @@
     if($('#source-voice'))$('#source-voice').onchange=e=>run(async()=>{await preference('snowbreakVoice',e.target.checked);stage({type:'voice',enabled:e.target.checked});});
     $('#show-background').onchange=e=>run(async()=>{await preference('showSceneBackground',e.target.checked);stage({type:snow?'scene':'background',visible:e.target.checked,name:prefs.sceneBackgroundName||'Morning_BG'});});
     if($('#background-name'))$('#background-name').onchange=e=>run(async()=>{await preference('sceneBackgroundName',e.target.value);stage({type:'background',visible:$('#show-background').checked,name:e.target.value});});
-    if($('#deferred-interaction'))$('#deferred-interaction').onchange=e=>run(async()=>{await preference('deferredInteraction',e.target.checked);stage({type:'deferredInteraction',enabled:e.target.checked});notice(e.target.checked?'已开启：拖动互动松手后再自然回应。':'已关闭延迟回应。');});
+    if($('#deferred-interaction'))$('#deferred-interaction').onchange=e=>run(async()=>{await preference('deferredInteraction',e.target.checked);stage({type:'deferredFeedback',enabled:e.target.checked});notice(e.target.checked?'已开启：拖动互动松手后再自然回应。':'已关闭延迟回应。');});
     if($('#desk-keep-awake'))$('#desk-keep-awake').onchange=e=>run(async()=>{await preference('deskPetKeepAwake',e.target.checked);notice(e.target.checked?'已开启常亮不息屏（桌宠模式）。':'已恢复系统自动息屏。');});
     if($('#perf-mode'))$('#perf-mode').onchange=e=>run(async()=>{const r=await call('renderQuality',{value:e.target.value});state.renderer=r.value||e.target.value;notice('已切换至：'+({performance:'性能模式（4K）',balanced:'普通模式（2K）',powersave:'省电模式（1K）'}[state.renderer]||state.renderer));});
   }
@@ -426,7 +426,7 @@
         await selectModel(target);
         notice('已切回 1:1 原比例：' + (CHARACTER_NAMES[target] || target));
       } else {
-        stage({ type: 'proportion', mode: 'normal' });
+        stage({ type: 'proportionMode', mode: 'normal' });
         notice('已切回 1:1 原比例。');
       }
       syncARUI();
@@ -443,7 +443,7 @@
     }
     const next = state.preferences?.proportionMode === 'chibi' ? 'normal' : 'chibi';
     await preference('proportionMode', next);
-    stage({ type: 'proportion', mode: next });
+    stage({ type: 'proportionMode', mode: next });
     syncARUI();
     notice(next === 'chibi' ? '已切换为程序化 Q 版比例（导入 HeimdallRush-Chibi-4K-v1.snowbreak 可解锁官方 Q 版小人）。' : '已恢复 1:1 原比例。');
   }
@@ -454,7 +454,7 @@
   async function photo(file){if(!file)return;if(file.size>20e6)throw Error('图片超过20MB。');const bitmap=await createImageBitmap(file),ratio=Math.min(1,1024/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*ratio));canvas.height=Math.max(1,Math.round(bitmap.height*ratio));canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();attachedImage={dataURL:canvas.toDataURL('image/jpeg',.78),source:'user'};close();showAttachment();}
   function mood(){const m=archive.moods?.[archive.personaSessionKey]||{emotion:'calm',intensity:.25,closeness:.25,reason:'初次见面，平静陪伴。'},name={calm:'平静',happy:'开心',shy:'害羞',affectionate:'亲近',curious:'好奇',sad:'低落',uncomfortable:'不自在'}[m.emotion]||'平静';panel('心情与行为状态',`<div class="section"><h3>${name}</h3><p>${escape(m.reason)}</p><label>心情强度 ${Math.round(m.intensity*100)}%<div class="mood-meter"><i style="width:${m.intensity*100}%"></i></div></label><label>亲近度 ${Math.round(m.closeness*100)}%<div class="mood-meter"><i style="width:${m.closeness*100}%"></i></div></label></div><p class="hint">心情由本轮对话决定，动作以播放器身体实况为准。每段对话分别保存状态。</p>`,'mood');}
   function bodyInspector(){stage({type:'bodyState'});panel('当前身体状态',`<pre id="body-inspector" class="preview-code">${escape(JSON.stringify(bodyState,null,2))}</pre>`,'body-state');}
-  function actions(){if(selected.startsWith('portrait:')){panel('官方2D表情与动作',`<div class="section"><p>播放素材自带的骨骼动画。</p>${(readyData?.animations||[]).map(id=>`<button data-action="${escape(id)}" class="full">${escape(id.replace(/^sp_girl\d+_/,''))}</button>`).join('')}${button('stop','恢复待机')}</div>`,'actions');return;}const r=readyData||{},items=(ids)=>ids.map(id=>`<button data-action="${escape(id)}" class="full">${escape(labels[id]||id)}</button>`).join(''),body=r.bodyActions||[],gestures=body.filter(id=>id.startsWith('gesture_'));const variantLabel=v=>v.label||((v.mode==='standing'?'看板娘（站立）':state.selectedModel==='Fenny'?'皮肤互动':'皮肤互动（坐姿）')+' · '+({normal:state.selectedModel==='Fenny'?'原婚纱':'正常服饰',nude:'果体版',underwear:'婚纱内衣版'}[v.outfit]||v.outfit));panel('动作',`<div class="section"><details><summary>身体控制</summary>${items(body.filter(id=>!id.startsWith('gesture_')))}</details><details><summary>更多肢体动作</summary>${items(gestures)}</details>${button('toggle-chibi',state.selectedModel==='HeimdallQ'?'切回 1:1 原比例':'切换海姆达尔 Q 版小人')}${button('body-state','查看当前身体状态')}${button('mood','心情与行为状态')}${button('hearing',voiceCall?'停止环境聆听':'环境声音反馈（本机）')}</div>${state.models.filter(m=>m.id!==state.selectedModel).map(m=>`<div class="section group"><button data-model="${escape(m.id)}">切换到${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</button></div>`).join('')}${(r.variants||[]).length?heading(state.selectedModel==='HeimdallQ'?'海姆达尔小人切换':'陪伴模式与服饰')+`<div class="section group">${r.variants.map(v=>`<button data-action="variant:${escape(v.id)}">${escape((r.selection?.mode===v.mode&&r.selection?.outfit===v.outfit?'✓ ':'')+variantLabel(v))}</button>`).join('')}</div>`:''}${universalActions.length?heading('通用 3D / AR 动作（全角色可用）')+`<div class="section group">${universalActions.map(a=>`<button data-action="universal:${escape(a.id)}">${escape(a.label||a.id)}</button>`).join('')}</div>`:''}<div class="section group">${(r.samples||[]).map(id=>`<button data-action="sample:${escape(id)}">${escape(r.sampleLabels?.[id]||labels[id]||id)}</button>`).join('')}${(r.learned||[]).map(id=>`<button data-action="learned:${escape(id)}">${escape(r.learnedLabels?.[id]||id.replace('yuki_',''))}</button>`).join('')}</div><div class="section group">${[['edit','精细触碰表面标注'],['officialTouchPoints','显示／隐藏原作触点'],['modelEdit','仅移动角色（场景不动）'],['frameEdit','整体场景与镜头编辑'],['lightingEdit','采光与材质'],['danceEdit','舞蹈幅度与节奏']].map(([id,t])=>button('stage-'+id,t)).join('')}${button('stage-stop','停止动作')}</div>`,'actions');}
+  function actions(){if(selected.startsWith('portrait:')){panel('官方2D表情与动作',`<div class="section"><p>播放素材自带的骨骼动画。</p>${(readyData?.animations||[]).map(id=>`<button data-action="${escape(id)}" class="full">${escape(id.replace(/^sp_girl\d+_/,''))}</button>`).join('')}${button('stop','恢复待机')}</div>`,'actions');return;}const r=readyData||{},items=(ids)=>ids.map(id=>`<button data-action="${escape(id)}" class="full">${escape(labels[id]||id)}</button>`).join(''),body=r.bodyActions||[],gestures=body.filter(id=>id.startsWith('gesture_'));const variantLabel=v=>v.label||((v.mode==='standing'?'看板娘（站立）':state.selectedModel==='Fenny'?'皮肤互动':'皮肤互动（坐姿）')+' · '+({normal:state.selectedModel==='Fenny'?'原婚纱':'正常服饰',nude:'果体版',underwear:'婚纱内衣版'}[v.outfit]||v.outfit));panel('动作',`<div class="section"><details><summary>身体控制</summary>${items(body.filter(id=>!id.startsWith('gesture_')))}</details><details><summary>更多肢体动作</summary>${items(gestures)}</details>${button('toggle-chibi',state.selectedModel==='HeimdallQ'?'切回 1:1 原比例':'切换海姆达尔 Q 版小人')}${button('body-state','查看当前身体状态')}${button('mood','心情与行为状态')}${button('hearing',voiceCall?'停止环境聆听':'环境声音反馈（本机）')}</div>${state.models.filter(m=>m.id!==state.selectedModel).map(m=>`<div class="section group"><button data-model="${escape(m.id)}">切换到${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</button></div>`).join('')}${(r.variants||[]).length?heading(state.selectedModel==='HeimdallQ'?'海姆达尔小人切换':'陪伴模式与服饰')+`<div class="section group">${r.variants.map(v=>`<button data-action="variant:${escape(v.id)}">${escape((r.selection?.mode===v.mode&&r.selection?.outfit===v.outfit?'✓ ':'')+variantLabel(v))}</button>`).join('')}</div>`:''}${universalActions.length?heading('通用 3D / AR 动作（全角色可用）')+`<div class="section group">${universalActions.map(a=>`<button data-action="universal:${escape(a.id)}">${escape(a.label||a.id)}</button>`).join('')}</div>`:''}<div class="section group">${(r.samples||[]).map(id=>`<button data-action="sample:${escape(id)}">${escape(r.sampleLabels?.[id]||labels[id]||id)}</button>`).join('')}${(r.learned||[]).filter(id=>!id.startsWith('mmd_')&&!id.startsWith('ar_')).map(id=>`<button data-action="learned:${escape(id)}">${escape(r.learnedLabels?.[id]||id.replace('yuki_',''))}</button>`).join('')}</div><div class="section group">${[['edit','精细触碰表面标注'],['officialTouchPoints','显示／隐藏原作触点'],['modelEdit','仅移动角色（场景不动）'],['frameEdit','整体场景与镜头编辑'],['lightingEdit','采光与材质'],['danceEdit','舞蹈幅度与节奏']].map(([id,t])=>button('stage-'+id,t)).join('')}${button('stage-stop','停止动作')}</div>`,'actions');}
   function assets() {
     panel('本地素材库', `<div class="section">${button('import', '导入素材包', 'primary')}<p class="muted">.snowbreak：4K 尘白角色、海姆达尔 Q 版小人、原作动作与录音（最高 1 GB）<br>.qmotion：通用 3D / AR 动作包（${state.hasUniversalMotions ? '已导入' : '待导入'}）<br>.qcards：原版牌桌视听包、尘白与自定义立绘<br>.qchat：完整通讯程序（${state.chatInstalled ? '已安装' : '待导入'}）<br>.qvoice：中文／日文离线克隆配音<br>.qbackup / JSON：恢复历史、人设与设置</p>${button('backup', '导出完整文字备份')}</div><div class="section">${button('chat', '打开完整通讯')}${button('game', '打开原版牌桌')}</div>`, 'assets');
   }
@@ -807,9 +807,9 @@
   function applyStagePreferences(){
     stage({type:'androidPreferences',preferences:state.preferences||{}});
     stage({type:'voice',enabled:state.preferences?.snowbreakVoice!==false});
-    stage({type:'deferredInteraction',enabled:state.preferences?.deferredInteraction!==false});
+    stage({type:'deferredFeedback',enabled:state.preferences?.deferredInteraction!==false});
     if(isSnowbreak(state?.selectedModel)){
-      stage({type:'proportion',mode:state.selectedModel==='HeimdallQ'?'normal':(state.preferences?.proportionMode||'normal')});
+      stage({type:'proportionMode',mode:state.selectedModel==='HeimdallQ'?'normal':(state.preferences?.proportionMode||'normal')});
     }
   }
   $('#input').onkeydown = e => {
@@ -846,6 +846,9 @@
     if (value.type === 'ready') {
       ready = true;
       readyData = value;
+      universalActions = (Array.isArray(value.learned) ? value.learned : [])
+        .filter(id => id.startsWith('mmd_') || id.startsWith('ar_'))
+        .map(id => ({ id, label: value.learnedLabels?.[id] || id }));
       applyTouchPolicy();
       applyStagePreferences();
       if (state?.universalMotions && selected.endsWith('.snowbreak')) {
@@ -867,7 +870,10 @@
       syncARUI();
     }
     if (value.type === 'universalReady') {
-      universalActions = Array.isArray(value.actions) ? value.actions : [];
+      const list = Array.isArray(value.learned) ? value.learned : [];
+      universalActions = list
+        .filter(id => id.startsWith('mmd_') || id.startsWith('ar_'))
+        .map(id => ({ id, label: value.learnedLabels?.[id] || id }));
     }
     if(value.type==='previewFrame'&&$('#preview-frame'))$('#preview-frame').textContent=value.frame+'/'+value.total;
     if (value.type === 'selfState'){bodyState=value.state;if($('#body-inspector'))$('#body-inspector').textContent=JSON.stringify(bodyState,null,2);}
@@ -957,11 +963,9 @@
           mode: event.mode,
           thermal: event.thermal,
           lowPower: event.lowPower,
-          maxTextureSize: event.maxTextureSize
+          maxTextureSize: event.maxTextureSize,
+          reloadOnTierChange: Boolean(event.reload)
         });
-        if (event.reload && ready && isSnowbreak(state?.selectedModel)) {
-          await queueModelChange(() => loadModel(modelFile(state.selectedModel)));
-        }
       }
       if (event.type === 'ttsState') {
         archive.settings.speech.enabled = event.enabled;

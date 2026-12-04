@@ -52,6 +52,8 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
     private volatile float warmth = 0.50f;
     private volatile boolean hasSensor = false;
     private volatile long lastEmitNs = 0;
+    private final java.util.concurrent.atomic.AtomicBoolean frameInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile long frameSentNs = 0;
 
     private final float[] rotMat = new float[16];
     private final float[] remappedRot = new float[16];
@@ -162,26 +164,36 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
         if (sensorManager != null) sensorManager.unregisterListener(this);
     }
 
+    void onConfigurationChanged() {
+        main.post(() -> {
+            TextureView tv = previewView;
+            if (tv != null && tv.getWidth() > 0 && tv.getHeight() > 0) {
+                applyAspectFillTransform(tv, tv.getWidth(), tv.getHeight());
+            }
+        });
+    }
+
     private void applyAspectFillTransform(TextureView tv, int viewW, int viewH) {
         if (viewW <= 0 || viewH <= 0 || previewW <= 0 || previewH <= 0) return;
         int rot = app.getWindowManager().getDefaultDisplay().getRotation();
-        boolean landscape = (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270);
-        float bufW = landscape ? previewW : previewH;
-        float bufH = landscape ? previewH : previewW;
-        float scaleX = viewW / bufW;
-        float scaleY = viewH / bufH;
-        float scale = Math.max(scaleX, scaleY);
-        float finalW = bufW * scale;
-        float finalH = bufH * scale;
         android.graphics.Matrix m = new android.graphics.Matrix();
-        m.setScale(finalW / viewW, finalH / viewH, viewW * 0.5f, viewH * 0.5f);
+        RectF viewRect = new RectF(0, 0, viewW, viewH);
+        RectF bufferRect = new RectF(0, 0, previewH, previewW);
+        float centerX = viewRect.centerX(), centerY = viewRect.centerY();
         if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
-            float cx = viewW * 0.5f, cy = viewH * 0.5f;
-            m.postRotate(90f * (rot == Surface.ROTATION_90 ? -1 : 1), cx, cy);
-            float ratio = Math.max((float) viewW / viewH, (float) viewH / viewW);
-            m.postScale(ratio, ratio, cx, cy);
-        } else if (rot == Surface.ROTATION_180) {
-            m.postRotate(180f, viewW * 0.5f, viewH * 0.5f);
+            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY());
+            m.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL);
+            float scale = Math.max((float) viewH / previewH, (float) viewW / previewW);
+            m.postScale(scale, scale, centerX, centerY);
+            m.postRotate(90f * (rot - 2), centerX, centerY);
+        } else {
+            // Portrait / reverse portrait: sensor buffer is rotated 90deg relative to display.
+            float bufW = previewH, bufH = previewW;
+            float scale = Math.max(viewW / bufW, viewH / bufH);
+            m.setScale((bufW * scale) / viewW, (bufH * scale) / viewH, centerX, centerY);
+            if (rot == Surface.ROTATION_180) {
+                m.postRotate(180f, centerX, centerY);
+            }
         }
         tv.setTransform(m);
     }
@@ -396,6 +408,7 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
     private void pushFrame() {
         long now = System.nanoTime();
         if (now - lastEmitNs < 14_000_000L) return;
+        if (frameInFlight.get() && now - frameSentNs < 250_000_000L) return;
         lastEmitNs = now;
         TextureView tv = previewView;
         if (tv == null || tv.getWidth() < 2 || tv.getHeight() < 2) return;
@@ -433,7 +446,9 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
         sb.append("],[");
         for (int i = 0; i < 16; i++) { if (i > 0) sb.append(','); sb.append(String.format(Locale.US, "%.5f", mvMat[i])); }
         sb.append("],").append(String.format(Locale.US, "%.4f,%.4f)", exposure, warmth));
-        app.script("home", sb.toString());
+        frameInFlight.set(true);
+        frameSentNs = now;
+        app.script("home", sb.toString(), () -> frameInFlight.set(false));
     }
 
     Sensors.Snapshot snapshot() throws Exception {

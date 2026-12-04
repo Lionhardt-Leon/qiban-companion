@@ -24,6 +24,23 @@ enum ARScalePreset: String, CaseIterable {
     }
 }
 
+private final class ARFrameGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    func tryEnter() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if pending { return false }
+        pending = true
+        return true
+    }
+    func leave() {
+        lock.lock()
+        pending = false
+        lock.unlock()
+    }
+}
+
 @MainActor final class SnowbreakARController: NSObject, ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var placed = false
@@ -45,6 +62,7 @@ enum ARScalePreset: String, CaseIterable {
     private var reticleNode: SCNNode?
     private var showReticle = true
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private nonisolated let frameGate = ARFrameGate()
     private var generation = 0
     private var sessionRunning = false
 
@@ -294,8 +312,12 @@ enum ARScalePreset: String, CaseIterable {
         let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let cg = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         let image = UIImage(cgImage: cg)
-        guard let jpeg = image.jpegData(compressionQuality: 0.65), jpeg.count <= 524_288 else { return nil }
-        return try? CameraFrame(jpeg: jpeg)
+        for quality in [CGFloat(0.65), CGFloat(0.48), CGFloat(0.35)] {
+            if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= 524_288 {
+                return try? CameraFrame(jpeg: jpeg)
+            }
+        }
+        return nil
     }
 
     private func processFrame(_ frame: ARFrame) {
@@ -455,7 +477,10 @@ extension SnowbreakARController: ARSessionDelegate {
     }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard frameGate.tryEnter() else { return }
+        let gate = frameGate
         Task { @MainActor [weak self] in
+            defer { gate.leave() }
             self?.processFrame(frame)
         }
     }

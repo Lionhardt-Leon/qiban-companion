@@ -88,9 +88,14 @@ final class LocalOrigin {
             ZipEntry entry = zip.getEntry("assets/" + assetId);
             if (entry == null) return error(404, "资产不存在");
             long maxLen = 128L * 1024 * 1024;
-            if (entry.getSize() > maxLen) throw new IOException("单个资产超过上限");
+            long declared = entry.getSize();
+            if (declared > maxLen) throw new IOException("单个资产超过上限");
+            int readCap = declared >= 0 ? (int) Math.min(maxLen + 1, declared + 1) : (int) (maxLen + 1);
             try (InputStream in = zip.getInputStream(entry)) {
-                data = FilesSupportBytes.read(in, (int) Math.min(maxLen, Math.max(65536, entry.getSize() + 1024)));
+                data = FilesSupportBytes.read(in, readCap);
+            }
+            if (data.length > maxLen || (declared >= 0 && data.length != declared)) {
+                throw new IOException("单个资产长度校验失败");
             }
         }
         Map<String,String> headers = new HashMap<>();

@@ -24,7 +24,7 @@ export function mountSurfaceEditor(display,canvas,host,{load,save,tracker,onEven
   function mark(hit){const key=surfaceKey(hit);if(!key||!hit.alphaVerified)return;labels.set(key,active.region||undefined);schedule();status.textContent=`当前共 ${labels.state().count} 个表面三角形；${SURFACE_REGIONS[active.region]||'擦除'}，松手保存。`;}
   function down(e){
     if(active||canvas.dataset.snowbreakFrameEdit==='true'||(!edit.checked&&!enabled()))return;e.stopPropagation();const hit=display.pickSurface(e.clientX,e.clientY);
-    active={id:e.pointerId,mode:edit.checked?'paint':'touch',region:select.value};canvas.setPointerCapture(e.pointerId);
+    active={id:e.pointerId,mode:edit.checked?'paint':'touch',region:select.value};try{canvas.setPointerCapture(e.pointerId);}catch{}
     if(active.mode==='paint'){labels.begin();try{mark(hit);}catch(err){status.textContent=err.message;}}
     else{const region=classify(hit);display.senseTouch?.(hit,region);if(region){tracker.begin({pointerId:e.pointerId,x:e.clientX,y:e.clientY,region,source:'skinned-surface'});active.known=true;active.hit=hit;onInteracting?.(true);}else if(hit?.alphaVerified){tracker.begin({pointerId:e.pointerId,x:e.clientX,y:e.clientY,region:{id:'body',label:'身体（具体部位未确认）',confidence:0,source:'unknown-skinned-triangle'},source:'skinned-surface'});active.known=true;active.hit=hit;onInteracting?.(true);}else status.textContent='背景：未命中角色。';}
   }
