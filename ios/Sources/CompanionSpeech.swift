@@ -70,6 +70,50 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             }catch {VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:error is CancellationError ? "cancelled":"failed");finish(error)}
         }
     }
+    func renderFastBuffer(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try cancellation.check()
+                    if self.fastEngine?.voice.id != voice.id || self.fastEngine?.computeMode != computeMode {
+                        self.fastEngine=nil
+                        self.fastEngine=try FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
+                    }
+                    guard let engine=self.fastEngine else {throw CompanionError.message("极速轻量化语音引擎未就绪。")}
+                    var all:[Float]=[]
+                    for text in parts {
+                        try cancellation.check()
+                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,cancellation:cancellation) }
+                        all.append(contentsOf:seg)
+                    }
+                    try cancellation.check()
+                    continuation.resume(returning:SpeechWAV.encode(all,rate:engine.sampleRate))
+                } catch { continuation.resume(throwing:error) }
+            }
+        }
+    }
+    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try cancellation.check()
+                    if self.engine?.voice.id != voice.id || self.engine?.computeMode != computeMode || self.engine?.residentCache != residentCache || self.engine?.skipChineseBert != skipChineseBert {
+                        self.engine=nil
+                        self.engine=try OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
+                    }
+                    guard let engine=self.engine else {throw CompanionError.message("离线语音引擎没有就绪。")}
+                    var all:[Float]=[]
+                    for text in parts {
+                        try cancellation.check()
+                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,cancellation:cancellation) }
+                        all.append(contentsOf:seg)
+                    }
+                    try cancellation.check()
+                    continuation.resume(returning:SpeechWAV.encode(all,rate:32000))
+                } catch { continuation.resume(throwing:error) }
+            }
+        }
+    }
     func unload() async {await withCheckedContinuation {continuation in queue.async{self.engine?.clearSessionCache();self.engine=nil;self.fastEngine=nil;continuation.resume()}}}
 }
 
@@ -146,6 +190,24 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);completion=nil;busy=false;status="";generationFinished=false
     }
     func unload() async {stop();await worker.unload()}
+    func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences) async throws -> Data {
+        guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
+        let parts=SpeechPreferences.sentences(text)
+        guard !parts.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
+        let cleanID=voiceID.hasPrefix("fast:") ? String(voiceID.dropFirst(5)) : (voiceID.hasPrefix("hq:") ? String(voiceID.dropFirst(3)) : voiceID)
+        let preferFast=voiceID.hasPrefix("fast:") || (!voiceID.hasPrefix("hq:") && preferences.effectiveEngineMode != .highQuality)
+        let token=SpeechCancellation()
+        if preferFast, let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first(where:{$0.language==language}) ?? fastVoices.first {
+            return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.current.appendingPathComponent("resources",isDirectory:true),voice:fastVoice,parts:parts,speed:speed,computeMode:preferences.acceleration,cancellation:token)
+        }
+        if let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
+            return try await worker.renderBuffer(root:library.current,voice:voice,parts:parts,speed:speed,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+        }
+        if let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first {
+            return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.current.appendingPathComponent("resources",isDirectory:true),voice:fastVoice,parts:parts,speed:speed,computeMode:preferences.acceleration,cancellation:token)
+        }
+        throw CompanionError.message("尚未导入离线语音包，请导入 .qvoice 或配置云端 TTS。")
+    }
     func importPackage(_ url:URL) {
         guard !importing else{return};stop();importing=true;importProgress=0;error=nil
         Task {

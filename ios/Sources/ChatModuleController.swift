@@ -31,6 +31,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var observation:AnyCancellable?
     private var settingsObservation:AnyCancellable?
     private var mouthObservation:AnyCancellable?
+    private var routeObserver:NSObjectProtocol?
     private var sessionID=UUID()
     private var refreshID:UUID?
     private var contentProcessTerminated=false
@@ -47,7 +48,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForResource = 3600
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
     private var httpSessionCreated = false
@@ -71,6 +72,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 Task{@MainActor [weak self] in try? await self?.emit(["type":"speech","busy":busy,"status":status,"id":self?.currentSpeechID ?? ""])}
             }
             mouthObservation=speech.$mouthLevel.sink{[weak self] level in Task{@MainActor [weak self] in try? await self?.emit(["type":"level","value":level])}}
+            routeObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification,object:nil,queue:.main){[weak self] _ in
+                Task{@MainActor [weak self] in
+                    guard let self=self else{return}
+                    let connected=CompanionSpeech.isBluetoothOrHeadphonesConnected()
+                    let name=AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? ""
+                    try? await self.emit(["type":"audioRoute","connected":connected,"routeName":name])
+                }
+            }
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
             }
@@ -125,6 +134,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func dispose() {
         GameOrientation.setGame(false)
         sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;mouthObservation=nil
+        if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
         webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
@@ -211,7 +221,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             if body["active"] as? Bool==true,let id=result["qibanId"] as? String{selectedCardID=UUID(uuidString:id)}
             return result
         case "fetch":
-            guard !suspended,requests.count<12,let id=body["id"] as? String,id.count<=100,requests[id]==nil else{throw CompanionError.message("当前网络任务过多或 App 已挂起。")}
+            guard !suspended,requests.count<16,let id=body["id"] as? String,id.count<=100,requests[id]==nil else{throw CompanionError.message("当前网络任务过多或 App 已挂起。")}
             requests[id]=Task{[weak self] in
                 guard let self=self else{return}
                 defer{self.requests.removeValue(forKey:id)}
@@ -219,6 +229,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             };return ["started":true]
         case "abort":if let id=body["id"] as? String{requests[id]?.cancel()};return ["cancelled":true]
         case "speak":return try await speak(body)
+        case "listVoices":return listVoices()
+        case "synthesizeVoice":return try await synthesizeVoice(body)
+        case "audioRoute":return configureAudioRoute(body)
         case "setTTSEnabled":setSpeechEnabled(body["enabled"] as? Bool ?? false);return ["enabled":speechEnabled]
         case "speechText":return ["text":try dialogueText(body)]
         case "stopSpeech":stopSpeech();return ["stopped":true]
@@ -327,7 +340,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         var object=(try JSONSerialization.jsonObject(with:original.httpBody ?? Data())) as? [String:Any] ?? [:]
         let settings=store.archive.settings
         var request=original;request.url=try APIClient.endpoint(settings.endpoint)
-        let mainKey=try store.mainKey()
+        let overrideKey=(original.value(forHTTPHeaderField:"X-Qiban-Api-Key") ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        request.setValue(nil,forHTTPHeaderField:"X-Qiban-Api-Key")
+        let mainKey=overrideKey.isEmpty ? (try store.mainKey()) : overrideKey
         request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization");request.setValue(nil,forHTTPHeaderField:"api-key")
         object["model"]=settings.model
         if let profile=settings.services?.vision,profile.enabled,var turns=object["messages"] as? [[String:Any]] {
@@ -468,6 +483,61 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let next=self.speechQueue.removeFirst();self.play(next.0,id:next.1)
         }
     }
+    private func listVoices() -> [String:Any] {
+        let prefs=store.archive.settings.speech ?? SpeechPreferences()
+        let remote=store.archive.settings.services?.tts
+        return [
+            "language":prefs.language,
+            "remoteEnabled":remote?.enabled == true,
+            "remoteVoice":remote?.voice ?? "",
+            "remoteProtocol":remote?.apiProtocol.rawValue ?? "",
+            "fastVoices":speech.fastVoices.map{["id":"fast:"+$0.id,"title":$0.title+"（极速）","language":$0.language]},
+            "voices":speech.voices.map{["id":"hq:"+$0.id,"title":$0.title,"language":$0.language]}
+        ]
+    }
+    private func synthesizeVoice(_ body:[String:Any]) async throws -> [String:Any] {
+        guard !suspended else{throw CompanionError.message("App 已挂起。")}
+        let prefs=store.archive.settings.speech ?? SpeechPreferences()
+        let text=try dialogueText(body)
+        guard !text.isEmpty else{return ["skipped":true]}
+        let voiceID=(body["voiceID"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        let speed=max(0.5,min(2.0,Float(body["speed"] as? Double ?? Double(prefs.speed))))
+        let lang=(body["language"] as? String).flatMap{$0.isEmpty ? nil:$0} ?? prefs.language
+        let forceLocal=voiceID.hasPrefix("fast:") || voiceID.hasPrefix("hq:")
+        if !forceLocal, let remote=store.archive.settings.services?.tts, remote.enabled {
+            var overrideProfile=remote
+            if !voiceID.isEmpty && voiceID != "auto" { overrideProfile.voice=voiceID }
+            try overrideProfile.validate(for:.tts)
+            let key=try APIKeyStore.read(kind:.tts,profile:remote)
+            httpSessionCreated=true
+            let wav=try await ServiceClient.speech(overrideProfile,key:key,text:String(text.prefix(600)),speed:speed,session:httpSession)
+            return ["audioBase64":wav.base64EncodedString(),"mime":"audio/wav","source":"remote"]
+        }
+        let wav=try await speech.synthesizeOfflineWav(text:String(text.prefix(600)),voiceID:voiceID,speed:speed,language:lang,preferences:prefs)
+        return ["audioBase64":wav.base64EncodedString(),"mime":"audio/wav","source":"offline"]
+    }
+    private func configureAudioRoute(_ body:[String:Any]) -> [String:Any] {
+        let active=body["active"] as? Bool ?? true
+        let bluetoothOnly=body["bluetoothOnly"] as? Bool ?? true
+        let speakerphone=body["speakerphone"] as? Bool ?? !bluetoothOnly
+        let session=AVAudioSession.sharedInstance()
+        do {
+            if active {
+                let opts:AVAudioSession.CategoryOptions=(!bluetoothOnly && speakerphone)
+                    ? [.defaultToSpeaker,.allowBluetooth,.allowBluetoothA2DP]
+                    : [.allowBluetooth,.allowBluetoothA2DP]
+                try session.setCategory(.playAndRecord,mode:.voiceChat,options:opts)
+                try session.setActive(true)
+                try? session.overrideOutputAudioPort((!bluetoothOnly && speakerphone) ? .speaker : .none)
+            } else {
+                try session.setCategory(.playback,mode:.spokenAudio,options:[.allowBluetooth,.allowBluetoothA2DP])
+                try? session.overrideOutputAudioPort(.none)
+            }
+        } catch {}
+        let connected=CompanionSpeech.isBluetoothOrHeadphonesConnected()
+        let name=session.currentRoute.outputs.first?.portName ?? ""
+        return ["connected":connected,"routeName":name,"blocked":bluetoothOnly && !connected]
+    }
     private func beginFile(_ body:[String:Any]) throws -> [String:Any] {
         guard writes.count<2,let size=body["size"] as? Int,(1...256*1024*1024).contains(size),let name=body["name"] as? String,name.count<=180 else {throw CompanionError.message("导出文件无效或超过256MB。")}
         let safe=URL(fileURLWithPath:name).lastPathComponent;guard !safe.isEmpty,safe != ".",safe != ".." else{throw CompanionError.message("导出文件名无效。")}
@@ -513,6 +583,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         var current = root
         while let presented = current?.presentedViewController { current = presented }
         return current
+    }
+    @available(iOS 15.0, *)
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        if origin.host == "127.0.0.1" && origin.port == Int(ChatModuleServer.port) {
+            decisionHandler(.grant)
+        } else {
+            decisionHandler(.deny)
+        }
     }
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         guard let presenter = topPresenter() else { completionHandler(); return }

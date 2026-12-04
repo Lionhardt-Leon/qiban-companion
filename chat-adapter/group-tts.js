@@ -1,0 +1,636 @@
+/* Qiban Multi-Speaker Concurrent TTS & Spatial WebAudio Mixer. GPL-3.0-or-later. */
+
+export const GROUP_TTS_STORAGE_KEY = 'fritia_qiban_group_tts_v1';
+
+export const DEFAULT_GROUP_TTS_CONFIG = Object.freeze({
+  playbackMode: 'pipeline',       // 'pipeline' (并发预合成·无缝轮播) | 'simultaneous' (真·多轨同时发声)
+  audioOutputMode: 'bluetooth-only', // 'bluetooth-only' (仅蓝牙/耳机防社恐) | 'speaker' (允许扬声器外放)
+  maxConcurrentSynth: 3,          // 1..4 concurrent TTS synthesis workers
+  overlapMs: 160,                 // Natural overlap in pipeline mode (0..500ms)
+  spatialStereo: true,            // Stereo panning per speaker (-0.45..+0.45)
+  speed: 1.0,
+  volume: 1.0,
+  extraTtsEndpointsText: '',      // Optional lines: "https://.../audio/speech | sk-key | tts-1 | nova | openai"
+  characterVoices: {}             // { [charId]: { source: 'auto'|'native'|'mimo'|'cloud'|'webspeech', voiceId: '', pitch: 1, rate: 1 } }
+});
+
+const DEFAULT_OPENAI_VOICES = ['nova', 'shimmer', 'coral', 'alloy', 'sage', 'echo', 'fable'];
+const DEFAULT_PITCHES = [1.08, 0.94, 1.18, 0.88, 1.24, 1.0];
+const DEFAULT_RATES = [1.02, 0.96, 1.08, 1.0, 1.05, 0.98];
+
+export function normalizeGroupTtsConfig(raw = {}) {
+  const playbackMode = ['pipeline', 'simultaneous'].includes(raw?.playbackMode)
+    ? raw.playbackMode
+    : DEFAULT_GROUP_TTS_CONFIG.playbackMode;
+  const audioOutputMode = ['bluetooth-only', 'speaker'].includes(raw?.audioOutputMode)
+    ? raw.audioOutputMode
+    : DEFAULT_GROUP_TTS_CONFIG.audioOutputMode;
+  const maxConcurrentSynth = Math.max(1, Math.min(4, Math.round(Number(raw?.maxConcurrentSynth) || DEFAULT_GROUP_TTS_CONFIG.maxConcurrentSynth)));
+  const overlapMs = Math.max(0, Math.min(500, Math.round(Number(raw?.overlapMs ?? DEFAULT_GROUP_TTS_CONFIG.overlapMs) || 0)));
+  const spatialStereo = raw?.spatialStereo !== false;
+  const speed = Math.max(0.6, Math.min(1.8, Number(raw?.speed) || 1.0));
+  const volume = Math.max(0.1, Math.min(1.0, Number(raw?.volume) || 1.0));
+  const extraTtsEndpointsText = typeof raw?.extraTtsEndpointsText === 'string' ? raw.extraTtsEndpointsText.slice(0, 16000) : '';
+  const characterVoices = {};
+  if (raw?.characterVoices && typeof raw.characterVoices === 'object') {
+    for (const [k, v] of Object.entries(raw.characterVoices)) {
+      if (!k || !v || typeof v !== 'object') continue;
+      characterVoices[String(k)] = {
+        source: ['auto', 'native', 'mimo', 'cloud', 'webspeech'].includes(v.source) ? v.source : 'auto',
+        voiceId: String(v.voiceId || '').trim().slice(0, 160),
+        pitch: Math.max(0.6, Math.min(1.6, Number(v.pitch) || 1.0)),
+        rate: Math.max(0.6, Math.min(1.6, Number(v.rate) || 1.0))
+      };
+    }
+  }
+  return {
+    playbackMode,
+    audioOutputMode,
+    maxConcurrentSynth,
+    overlapMs,
+    spatialStereo,
+    speed,
+    volume,
+    extraTtsEndpointsText,
+    characterVoices
+  };
+}
+
+export function loadGroupTtsConfig(storage = globalThis.localStorage) {
+  try {
+    const raw = storage?.getItem(GROUP_TTS_STORAGE_KEY);
+    if (!raw) return normalizeGroupTtsConfig();
+    return normalizeGroupTtsConfig(JSON.parse(raw));
+  } catch {
+    return normalizeGroupTtsConfig();
+  }
+}
+
+export function saveGroupTtsConfig(next, storage = globalThis.localStorage) {
+  const normalized = normalizeGroupTtsConfig(next);
+  try {
+    storage?.setItem(GROUP_TTS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {}
+  return normalized;
+}
+
+export function parseExtraTtsEndpoints(text = '') {
+  const out = [];
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    const parts = line.split(/\s*[|｜]\s*/).map(s => s.trim());
+    if (parts.length < 2) continue;
+    const url = parts[0].replace(/\/+$/, '');
+    const apiKey = parts[1];
+    if (!/^https?:\/\//i.test(url) || !apiKey) continue;
+    out.push({
+      id: `cloud-tts-${out.length + 1}`,
+      url,
+      apiKey,
+      model: parts[2] || 'tts-1',
+      voice: parts[3] || DEFAULT_OPENAI_VOICES[out.length % DEFAULT_OPENAI_VOICES.length],
+      protocol: (parts[4] || (url.includes('/tools/tts') ? 'deepseek' : 'openai')).toLowerCase()
+    });
+  }
+  return out;
+}
+
+export function cleanSpokenCallLine(text = '') {
+  return String(text || '')
+    .replace(/^@\s*[^\s，。！？、：:]+[\s，。！？、：:]*/, '')
+    .replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '')
+    .replace(/（[^）]{1,80}）|\([^)]{1,80}\)|\*[^*]{1,80}\*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 420);
+}
+
+export function computeSpatialPan(speakerIndex = 0, totalSpeakers = 1) {
+  if (totalSpeakers <= 1) return 0;
+  const clamped = Math.max(0, Math.min(totalSpeakers - 1, speakerIndex));
+  const ratio = clamped / (totalSpeakers - 1); // 0..1
+  return Number(((ratio * 2 - 1) * 0.45).toFixed(2));
+}
+
+function base64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function dataUrlToArrayBuffer(dataUrl) {
+  const comma = String(dataUrl || '').indexOf(',');
+  if (comma < 0) throw new Error('Invalid audio data URL');
+  return base64ToArrayBuffer(dataUrl.slice(comma + 1));
+}
+
+/**
+ * Bounded async semaphore to allow true multi-TTS concurrent generation
+ * while protecting mobile memory/CPU from unbounded simultaneous ONNX/network jobs.
+ */
+class AsyncSemaphore {
+  constructor(limit = 3) {
+    this.limit = Math.max(1, limit);
+    this.active = 0;
+    this.queue = [];
+  }
+  setLimit(limit) {
+    this.limit = Math.max(1, limit);
+    this._drain();
+  }
+  acquire() {
+    if (this.active < this.limit) {
+      this.active += 1;
+      return Promise.resolve(() => this._release());
+    }
+    return new Promise(resolve => {
+      this.queue.push(() => {
+        this.active += 1;
+        resolve(() => this._release());
+      });
+    });
+  }
+  _release() {
+    this.active = Math.max(0, this.active - 1);
+    this._drain();
+  }
+  _drain() {
+    while (this.active < this.limit && this.queue.length) {
+      const next = this.queue.shift();
+      next();
+    }
+  }
+}
+
+export class GroupTtsEngine {
+  constructor({ synthesizeMimo = null, getTtsProvider = null } = {}) {
+    this.synthesizeMimo = synthesizeMimo;
+    this.getTtsProvider = getTtsProvider;
+    this.audioCtx = null;
+    this.nativeVoices = null;
+    this.generation = 0;
+    this.activeTracks = new Map(); // id -> { source, gain, analyser, stop }
+    this.playbackChain = Promise.resolve();
+    this.pendingItems = [];
+    this.semaphore = new AsyncSemaphore(3);
+    this.meterRaf = 0;
+    this.onStats = null;
+    this.outputBlocked = false;
+    this.stats = { synthesizing: 0, playing: 0, totalSynthesized: 0, maxConcurrentObserved: 0 };
+  }
+
+  setOutputBlocked(blocked) {
+    this.outputBlocked = Boolean(blocked);
+    if (this.outputBlocked) {
+      // Immediately mute/stop active audio so disconnecting headphones never blasts out of speaker!
+      for (const track of [...this.activeTracks.values()]) {
+        track.stop?.();
+      }
+      this.activeTracks.clear();
+      this.stats.playing = 0;
+      this._emitStats();
+    }
+  }
+
+  ensureAudioContext() {
+    if (typeof window === 'undefined') return null;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!this.audioCtx) this.audioCtx = new Ctx();
+    if (this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  async refreshNativeVoices() {
+    if (!window.QibanNative?.available) {
+      this.nativeVoices = { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
+      return this.nativeVoices;
+    }
+    try {
+      this.nativeVoices = await window.QibanNative.call('listVoices');
+    } catch {
+      this.nativeVoices = { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
+    }
+    return this.nativeVoices;
+  }
+
+  resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
+    const bound = config.characterVoices?.[character?.id] || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
+    const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
+    const nativeInfo = this.nativeVoices || { remoteEnabled: false, fastVoices: [], voices: [] };
+    const allNativeLocal = [...(nativeInfo.fastVoices || []), ...(nativeInfo.voices || [])];
+    const mimoProvider = this.getTtsProvider?.();
+    const hasMimo = Boolean(mimoProvider?.apiKey && mimoProvider?.baseUrl && character?.voiceSample);
+
+    if (bound.source === 'webspeech') {
+      return {
+        kind: 'webspeech',
+        pitch: bound.pitch || DEFAULT_PITCHES[speakerIndex % DEFAULT_PITCHES.length],
+        rate: bound.rate || DEFAULT_RATES[speakerIndex % DEFAULT_RATES.length]
+      };
+    }
+    if (bound.source === 'mimo' && hasMimo) {
+      return { kind: 'mimo', voiceSample: character.voiceSample };
+    }
+    if (bound.source === 'cloud' && extraEndpoints.length) {
+      const ep = extraEndpoints[speakerIndex % extraEndpoints.length];
+      return { kind: 'cloud', endpoint: ep, voiceId: bound.voiceId || ep.voice };
+    }
+    if (bound.source === 'native' && window.QibanNative?.available) {
+      return { kind: 'native', voiceId: bound.voiceId || allNativeLocal[speakerIndex % Math.max(1, allNativeLocal.length)]?.id || '' };
+    }
+
+    // Auto priority: 1) Cloud Multi-TTS pool -> 2) MiMO character clone -> 3) Native Remote/Offline voices -> 4) WebSpeech distinct pitch
+    if (extraEndpoints.length) {
+      const ep = extraEndpoints[speakerIndex % extraEndpoints.length];
+      return {
+        kind: 'cloud',
+        endpoint: ep,
+        voiceId: bound.voiceId || (extraEndpoints.length === 1 ? DEFAULT_OPENAI_VOICES[speakerIndex % DEFAULT_OPENAI_VOICES.length] : ep.voice)
+      };
+    }
+    if (hasMimo) {
+      return { kind: 'mimo', voiceSample: character.voiceSample };
+    }
+    if (window.QibanNative?.available && (nativeInfo.remoteEnabled || allNativeLocal.length)) {
+      const autoNativeVoice = bound.voiceId
+        || (nativeInfo.remoteEnabled
+          ? (DEFAULT_OPENAI_VOICES[speakerIndex % DEFAULT_OPENAI_VOICES.length])
+          : (allNativeLocal[speakerIndex % allNativeLocal.length]?.id || ''));
+      return { kind: 'native', voiceId: autoNativeVoice };
+    }
+    return {
+      kind: 'webspeech',
+      pitch: DEFAULT_PITCHES[speakerIndex % DEFAULT_PITCHES.length],
+      rate: DEFAULT_RATES[speakerIndex % DEFAULT_RATES.length]
+    };
+  }
+
+  async synthesizeClip({ character, speakerIndex = 0, text = '', config = loadGroupTtsConfig(), signal = null }) {
+    const clean = cleanSpokenCallLine(text);
+    if (!clean) return { skipped: true };
+    const voice = this.resolveSpeakerVoice(character, speakerIndex, config);
+    if (voice.kind === 'webspeech') {
+      return { kind: 'webspeech', text: clean, pitch: voice.pitch, rate: voice.rate * config.speed };
+    }
+
+    this.semaphore.setLimit(config.maxConcurrentSynth);
+    const release = await this.semaphore.acquire();
+    this.stats.synthesizing += 1;
+    if (this.stats.synthesizing > this.stats.maxConcurrentObserved) {
+      this.stats.maxConcurrentObserved = this.stats.synthesizing;
+    }
+    this._emitStats();
+
+    try {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (voice.kind === 'cloud') {
+        const ep = voice.endpoint;
+        const isDeep = ep.protocol === 'deepseek' || ep.url.includes('/tools/tts');
+        const payload = isDeep
+          ? { text: clean, voice_id: voice.voiceId || ep.voice, format: 'wav', filter_markdown: true }
+          : { model: ep.model || 'tts-1', input: clean, voice: voice.voiceId || ep.voice, response_format: 'wav', speed: config.speed };
+        const resp = await fetch(ep.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ep.apiKey}`
+          },
+          body: JSON.stringify(payload),
+          signal
+        });
+        if (!resp.ok) throw new Error(`云端 TTS HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        this.stats.totalSynthesized += 1;
+        return { kind: 'buffer', arrayBuffer: buf, source: 'cloud' };
+      }
+
+      if (voice.kind === 'mimo' && this.synthesizeMimo) {
+        const result = await this.synthesizeMimo({ text: clean, voiceSample: voice.voiceSample });
+        this.stats.totalSynthesized += 1;
+        return { kind: 'buffer', arrayBuffer: dataUrlToArrayBuffer(result.dataUrl), source: 'mimo' };
+      }
+
+      if (voice.kind === 'native' && window.QibanNative?.available) {
+        const res = await window.QibanNative.call('synthesizeVoice', {
+          text: clean,
+          voiceID: voice.voiceId || '',
+          speed: config.speed,
+          language: this.nativeVoices?.language || 'zh'
+        });
+        if (res?.skipped || !res?.audioBase64) return { skipped: true };
+        this.stats.totalSynthesized += 1;
+        return { kind: 'buffer', arrayBuffer: base64ToArrayBuffer(res.audioBase64), source: res.source || 'native' };
+      }
+
+      return { kind: 'webspeech', text: clean, pitch: DEFAULT_PITCHES[speakerIndex % DEFAULT_PITCHES.length], rate: config.speed };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      // Graceful fallback to distinct WebSpeech so the call never goes silent!
+      return {
+        kind: 'webspeech',
+        text: clean,
+        pitch: DEFAULT_PITCHES[speakerIndex % DEFAULT_PITCHES.length],
+        rate: DEFAULT_RATES[speakerIndex % DEFAULT_RATES.length] * config.speed,
+        fallbackReason: err?.message || 'TTS fallback'
+      };
+    } finally {
+      this.stats.synthesizing = Math.max(0, this.stats.synthesizing - 1);
+      this._emitStats();
+      release();
+    }
+  }
+
+  /**
+   * Immediately start synthesizing audio in parallel AND schedule playback
+   * according to playbackMode ('pipeline' or 'simultaneous').
+   */
+  enqueueSpeech({
+    id,
+    character,
+    speakerIndex = 0,
+    totalSpeakers = 1,
+    text = '',
+    onSynthStart = null,
+    onPlayStart = null,
+    onLevel = null,
+    onPlayEnd = null
+  }) {
+    const ticket = this.generation;
+    const config = loadGroupTtsConfig();
+    const controller = new AbortController();
+    const entry = { id, ticket, controller, cancelled: false };
+    this.pendingItems.push(entry);
+
+    onSynthStart?.();
+    const synthPromise = this.synthesizeClip({
+      character,
+      speakerIndex,
+      text,
+      config,
+      signal: controller.signal
+    });
+
+    const playTask = async () => {
+      let clip;
+      try {
+        clip = await synthPromise;
+      } catch {
+        onPlayEnd?.(false);
+        return;
+      }
+      if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
+        onPlayEnd?.(false);
+        return;
+      }
+      await this._playClip({
+        id,
+        clip,
+        ticket,
+        pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
+        volume: config.volume,
+        onPlayStart,
+        onLevel,
+        onPlayEnd
+      });
+    };
+
+    if (config.playbackMode === 'simultaneous') {
+      // True multi-track simultaneous playback!
+      const p = playTask();
+      return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); } };
+    }
+
+    // Parallel pre-synthesis + seamless pipelined playback (with optional natural overlap)
+    const prevChain = this.playbackChain;
+    let releaseNext = null;
+    const nextReady = new Promise(resolve => { releaseNext = resolve; });
+    this.playbackChain = nextReady;
+
+    const p = (async () => {
+      // Wait for previous track AND wait for our OWN pre-synthesis (which already ran in parallel!)
+      const [clip] = await Promise.all([
+        synthPromise.catch(() => ({ skipped: true })),
+        prevChain.catch(() => {})
+      ]);
+      if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
+        releaseNext();
+        onPlayEnd?.(false);
+        return;
+      }
+      let overlapTimer = 0;
+      const done = this._playClip({
+        id,
+        clip,
+        ticket,
+        pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
+        volume: config.volume,
+        onPlayStart: durationSec => {
+          onPlayStart?.(durationSec);
+          if (config.overlapMs > 0 && durationSec > 0.6) {
+            const cueMs = Math.max(250, Math.round(durationSec * 1000) - config.overlapMs);
+            overlapTimer = setTimeout(() => releaseNext(), cueMs);
+          }
+        },
+        onLevel,
+        onPlayEnd: ok => {
+          clearTimeout(overlapTimer);
+          releaseNext();
+          onPlayEnd?.(ok);
+        }
+      });
+      await done;
+    })();
+
+    return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); releaseNext?.(); } };
+  }
+
+  async _playClip({ id, clip, ticket, pan, volume, onPlayStart, onLevel, onPlayEnd }) {
+    if (this.outputBlocked) {
+      onPlayEnd?.(false);
+      return;
+    }
+    if (clip.kind === 'buffer') {
+      const ctx = this.ensureAudioContext();
+      if (ctx) {
+        try {
+          const decoded = await ctx.decodeAudioData(clip.arrayBuffer.slice(0));
+          if (ticket !== this.generation) { onPlayEnd?.(false); return; }
+          const source = ctx.createBufferSource();
+          source.buffer = decoded;
+          const gain = ctx.createGain();
+          gain.gain.value = volume;
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          if (typeof ctx.createStereoPanner === 'function') {
+            const panner = ctx.createStereoPanner();
+            panner.pan.value = pan;
+            analyser.connect(panner);
+            panner.connect(gain);
+          } else {
+            analyser.connect(gain);
+          }
+          gain.connect(ctx.destination);
+
+          return await new Promise(resolve => {
+            let finished = false;
+            const cleanup = ok => {
+              if (finished) return;
+              finished = true;
+              this.activeTracks.delete(id);
+              this.stats.playing = this.activeTracks.size;
+              this._emitStats();
+              onLevel?.(0);
+              onPlayEnd?.(ok);
+              resolve();
+            };
+            const stop = () => {
+              try { source.stop(); } catch {}
+              cleanup(false);
+            };
+            source.onended = () => cleanup(true);
+            this.activeTracks.set(id, { source, analyser, stop, onLevel, bins: new Uint8Array(analyser.frequencyBinCount) });
+            this.stats.playing = this.activeTracks.size;
+            this._emitStats();
+            this._startMeterLoop();
+            onPlayStart?.(decoded.duration);
+            source.start(0);
+          });
+        } catch {
+          // Fall through to HTMLAudioElement if decodeAudioData fails on a codec
+        }
+      }
+      // HTMLAudioElement fallback
+      const blob = new Blob([clip.arrayBuffer], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.volume = volume;
+      return await new Promise(resolve => {
+        let finished = false;
+        const cleanup = ok => {
+          if (finished) return;
+          finished = true;
+          URL.revokeObjectURL(url);
+          this.activeTracks.delete(id);
+          this.stats.playing = this.activeTracks.size;
+          this._emitStats();
+          onLevel?.(0);
+          onPlayEnd?.(ok);
+          resolve();
+        };
+        const stop = () => { audio.pause(); cleanup(false); };
+        audio.onended = () => cleanup(true);
+        audio.onerror = () => cleanup(false);
+        this.activeTracks.set(id, { stop, onLevel, fakeMeter: true });
+        this.stats.playing = this.activeTracks.size;
+        this._emitStats();
+        this._startMeterLoop();
+        audio.play().then(() => onPlayStart?.(audio.duration || 2.0)).catch(() => cleanup(false));
+      });
+    }
+
+    // WebSpeech API fallback (distinct pitch/rate per character)
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      return await new Promise(resolve => {
+        let finished = false;
+        const utter = new SpeechSynthesisUtterance(clip.text);
+        utter.lang = 'zh-CN';
+        utter.pitch = clip.pitch || 1.0;
+        utter.rate = clip.rate || 1.0;
+        utter.volume = volume;
+        const estSec = Math.max(1.0, clip.text.length / 5.2);
+        const safety = setTimeout(() => cleanup(true), Math.round((estSec + 8) * 1000));
+        const cleanup = ok => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(safety);
+          this.activeTracks.delete(id);
+          this.stats.playing = this.activeTracks.size;
+          this._emitStats();
+          onLevel?.(0);
+          onPlayEnd?.(ok);
+          resolve();
+        };
+        const stop = () => {
+          try { window.speechSynthesis.cancel(); } catch {}
+          cleanup(false);
+        };
+        utter.onstart = () => onPlayStart?.(estSec);
+        utter.onend = () => cleanup(true);
+        utter.onerror = () => cleanup(false);
+        this.activeTracks.set(id, { stop, onLevel, fakeMeter: true });
+        this.stats.playing = this.activeTracks.size;
+        this._emitStats();
+        this._startMeterLoop();
+        try {
+          window.speechSynthesis.speak(utter);
+        } catch {
+          cleanup(false);
+        }
+      });
+    }
+
+    // Headless / test environment fallback
+    onPlayStart?.(0.3);
+    onLevel?.(0.45);
+    await new Promise(r => setTimeout(r, 120));
+    onLevel?.(0);
+    onPlayEnd?.(true);
+  }
+
+  _startMeterLoop() {
+    if (this.meterRaf || typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      if (!this.activeTracks.size) {
+        this.meterRaf = 0;
+        return;
+      }
+      const t = performance.now() / 120;
+      for (const track of this.activeTracks.values()) {
+        if (track.analyser && track.bins) {
+          track.analyser.getByteTimeDomainData(track.bins);
+          let sum = 0;
+          for (let i = 0; i < track.bins.length; i += 1) {
+            const v = (track.bins[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.min(1, Math.sqrt(sum / track.bins.length) * 4.2);
+          track.onLevel?.(rms);
+        } else if (track.fakeMeter) {
+          track.onLevel?.(0.25 + 0.35 * Math.abs(Math.sin(t)));
+        }
+      }
+      this.meterRaf = requestAnimationFrame(tick);
+    };
+    this.meterRaf = requestAnimationFrame(tick);
+  }
+
+  stopAll() {
+    this.generation += 1;
+    for (const item of this.pendingItems) {
+      item.cancelled = true;
+      try { item.controller.abort(); } catch {}
+    }
+    this.pendingItems = [];
+    for (const track of [...this.activeTracks.values()]) {
+      track.stop?.();
+    }
+    this.activeTracks.clear();
+    this.playbackChain = Promise.resolve();
+    this.stats.playing = 0;
+    this._emitStats();
+    if (this.meterRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.meterRaf);
+      this.meterRaf = 0;
+    }
+  }
+
+  _emitStats() {
+    this.onStats?.({ ...this.stats });
+  }
+}

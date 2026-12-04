@@ -195,7 +195,7 @@ public final class MainActivity extends Activity {
     }
     void show(String name){runOnUiThread(()->safe(()->{
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
-        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v15.qchat。");pickImport();return;}
+        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v16.qchat。");pickImport();return;}
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(rendererFailure!=null){content.removeView(rendererFailure);rendererFailure=null;}
         speech.stop();network.cancelAll();String previous=surface;surface=name;
@@ -237,6 +237,9 @@ public final class MainActivity extends Activity {
         if(command.equals("fetch")){if(suspended)throw new IOException("App 已挂起。");streams.execute(()->{try{network.fetch(b,this::emitChat);}catch(Exception e){try{emitChat(new JSONObject().put("type","fetchError").put("id",b.optString("id")).put("error",cleanError(e)));}catch(Exception ignored){}}});return new JSONObject().put("started",true);}
         if(command.equals("abort")){network.abort(b.optString("id"));return new JSONObject().put("cancelled",true);}
         if(command.equals("speak"))return speech.speak(b,()->{});
+        if(command.equals("listVoices"))return speech.listVoices();
+        if(command.equals("synthesizeVoice"))return speech.synthesizeWav(b);
+        if(command.equals("audioRoute"))return configureAudioRoute(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));
         if(command.equals("stopSpeech")){speech.stop();return new JSONObject().put("stopped",true);}
         if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return new JSONObject().put("enabled",b.optBoolean("enabled"));}
@@ -424,6 +427,31 @@ public final class MainActivity extends Activity {
     private void applyHardwareBudget(){applyHardwareBudget(false);}
     private void applyHardwareBudget(boolean reloadOnTierChange){PowerManager p=(PowerManager)getSystemService(POWER_SERVICE);String quality=getPreferences(0).getString("renderQuality","balanced");if(quality.equals("automatic"))quality="balanced";if(quality.equals("economy"))quality="powersave";String thermal=Build.VERSION.SDK_INT>=29&&p.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE?"serious":"nominal";boolean low=quality.equals("powersave")||(p.isPowerSaveMode()&&!quality.equals("performance"));int maxTex=quality.equals("performance")?4096:(quality.equals("powersave")?1024:2048);homeEvent(json("type","budget","mode",quality,"thermal",thermal,"lowPower",low,"maxTextureSize",maxTex,"reload",reloadOnTierChange));}
     private void showMenu(View anchor){PopupMenu menu=new PopupMenu(this,anchor);String[] options=surface.equals("chat")?new String[]{"面对面对话","开启新对话","历史对话／切换对话","App 系统提示词／用户与 AI 人设","App 对话与独立接口","App 配音与 TTS","通讯使用 App 配音","通讯使用 MiMO 参考音色","停止朗读","导入／更新模块与素材","重新打开页面"}:new String[]{"导入立绘／完整视听包","停止朗读","返回陪伴"};for(String s:options)menu.getMenu().add(s);menu.setOnMenuItemClickListener(item->{String s=item.getTitle().toString();safe(()->{if(s.equals("面对面对话"))script("chat","window.QibanNative?.openGal?.().catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("开启新对话"))script("chat","window.QibanNative?.conversationSessions('new').catch(e=>window.QibanNative.notice(e.message))");else if(s.startsWith("历史对话"))script("chat","window.QibanNative?.conversationSessions('history').catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("通讯使用 App 配音")||s.equals("通讯使用 MiMO 参考音色"))script("chat","window.QibanNative?.receive("+json("type","ttsMode","enabled",s.equals("通讯使用 App 配音"))+")");else if(s.equals("停止朗读"))speech.stop();else if(s.startsWith("导入"))pickImport();else if(s.equals("重新打开页面"))views.get(surface).reload();else {show("home");homeEvent(json("type","settings","pane",s.contains("人设")?"persona":s.contains("TTS")?"speech":"api"));}});return true;});menu.show();}
+    private JSONObject configureAudioRoute(JSONObject b)throws Exception {
+        boolean active=b.optBoolean("active",true);
+        boolean bluetoothOnly=b.optBoolean("bluetoothOnly",true);
+        boolean speakerphone=b.optBoolean("speakerphone",!bluetoothOnly);
+        android.media.AudioManager am=(android.media.AudioManager)getSystemService(AUDIO_SERVICE);
+        boolean connected=false;String routeName="";
+        if(am!=null){
+            for(android.media.AudioDeviceInfo d:am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)){
+                int t=d.getType();
+                if(t==android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP||t==android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO||t==android.media.AudioDeviceInfo.TYPE_BLE_HEADSET||t==android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET||t==android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES||t==android.media.AudioDeviceInfo.TYPE_USB_HEADSET||t==android.media.AudioDeviceInfo.TYPE_HEARING_AID){
+                    connected=true;CharSequence pn=d.getProductName();routeName=pn==null?"耳机/蓝牙":pn.toString();break;
+                }
+            }
+            try{
+                if(active){
+                    am.setMode(android.media.AudioManager.MODE_IN_COMMUNICATION);
+                    am.setSpeakerphoneOn(!bluetoothOnly&&speakerphone&&!connected);
+                }else{
+                    am.setSpeakerphoneOn(false);
+                    am.setMode(android.media.AudioManager.MODE_NORMAL);
+                }
+            }catch(Exception ignored){}
+        }
+        return json("connected",connected,"routeName",routeName,"blocked",bluetoothOnly&&!connected);
+    }
     private void toggleTTS()throws Exception {setTTS(!store.settings().getJSONObject("speech").optBoolean("enabled",true));}
     private void setTTS(boolean enabled)throws Exception {
         synchronized (store) {

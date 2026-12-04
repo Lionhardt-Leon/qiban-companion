@@ -93,6 +93,8 @@ patch('index.html',
                   <output id="adv-history-limit-value" class="advanced-value-pill">80</output>
                   <input id="adv-history-limit" type="number" min="4" max="240">
                 </label>''')
+patch('src/js/settings.js','  roundtableCallLimit: 15,','  roundtableCallLimit: 36,')
+patch('src/js/settings.js','  roundtableTokenHardLimit: 300000,','  roundtableTokenHardLimit: 600000,')
 patch('src/js/settings.js','  historyLimit: 24,','  historyLimit: 80,')
 patch('src/js/settings.js','    historyLimit: clampNumber(raw.historyLimit, 4, 80, DEFAULT_ADVANCED_SETTINGS.historyLimit),','    historyLimit: clampNumber(raw.historyLimit, 4, 240, DEFAULT_ADVANCED_SETTINGS.historyLimit),')
 patch('src/js/main.js',"import { ensurePresetCharacters }", "import { initQibanChat } from './qiban_native.js';\nimport { ensurePresetCharacters }")
@@ -122,13 +124,15 @@ for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js']:
     patch(path,'const memoryMessage = await buildLongTermMemoryMessage({','const memoryMessage = await buildLongTermMemoryMessage({\n    qibanMessageIds:window.QibanNative?.memoryIDs?.(store),')
 patch('src/js/long_term_memory.js','    if (result.memories.length === 0 && result.edges.length === 0) return null;', '    const limited=window.QibanNative?.limitMemory?.(result,loadRawStore(),options.qibanMessageIds);\n    if(limited)Object.assign(result,limited);\n    if (result.memories.length === 0 && result.edges.length === 0) return null;')
 patch('src/js/tts_engine.js','response = await fetch(request.url, request.init);',"response = await fetch(request.url,{...request.init,...(window.QibanNative?.available ? {signal:window.QibanNative.ttsSignal()}:{})});")
-files['src/js/ui.js']=b"import {initQibanGal} from './qiban_gal.js';\nimport {initQibanSessions} from './qiban_sessions.js';\nimport {initQibanMessageActions,decorateQibanMessage} from './qiban_messages.js';\nimport {initQibanCharacterStickers,commitStagedStickersToCharacter,resetStagedStickers,refreshCharacterStickerEditPanel,updateDetailStickerButton} from './qiban_stickers.js';\nimport {initQibanKbMemory} from './qiban_kb_memory.js';\n"+files['src/js/ui.js']
+files['src/js/ui.js']=b"import {initQibanGal} from './qiban_gal.js';\nimport {initQibanSessions} from './qiban_sessions.js';\nimport {initQibanMessageActions,decorateQibanMessage} from './qiban_messages.js';\nimport {initQibanCharacterStickers,commitStagedStickersToCharacter,resetStagedStickers,refreshCharacterStickerEditPanel,updateDetailStickerButton} from './qiban_stickers.js';\nimport {initQibanKbMemory} from './qiban_kb_memory.js';\nimport {initQibanGroupAccel} from './qiban_roundtable_ui.js';\nimport {initQibanGroupCall} from './qiban_group_call.js';\n"+files['src/js/ui.js']
 patch('src/js/ui.js','  state.store = loadAppStore();',"""  state.store = loadAppStore();
   initQibanGal({getStore:()=>state.store,isBusy:()=>pendingConversationReplies>0 || Boolean(state.activeToolRun),send:text=>{const committed=commitOutgoingMessage(text);if(!committed)return false;updateStore(committed.store);continueConversationAfterOutgoing(committed);return true;},selectCharacter:id=>{const card=getCharacterById(state.store.characters,id);if(!card)throw Error('角色不存在');const conversation=ensurePrivateConversation(state.store,card);updateStore(loadAppStore());selectConversation(conversation.id,true);return conversation;}});
   initQibanSessions({getStore:()=>state.store,isBusy:()=>pendingConversationReplies>0 || Boolean(state.activeToolRun),replace:updateStore,select:id=>selectConversation(id,true)});
   initQibanMessageActions({getStore:()=>state.store,isBusy:()=>pendingConversationReplies>0 || Boolean(state.activeToolRun),changeBusy:delta=>{pendingConversationReplies=Math.max(0,pendingConversationReplies+delta);},refresh:()=>renderAll(),stopPlayback:()=>stopVoicePlayback(),chatSettings:key=>buildCharacterChatSettings(key)});
   initQibanCharacterStickers({getStore:()=>state.store,getActivePrivateCharacter:()=>getActivePrivateCharacter(),notice:text=>window.QibanNative?.notice?.(text)});
-  initQibanKbMemory({getStore:()=>state.store,getActivePrivateCharacter:()=>getActivePrivateCharacter()});""")
+  initQibanKbMemory({getStore:()=>state.store,getActivePrivateCharacter:()=>getActivePrivateCharacter()});
+  initQibanGroupAccel({getStore:()=>state.store,notice:text=>window.QibanNative?.notice?.(text)});
+  initQibanGroupCall({getStore:()=>state.store,replaceStore:updateStore,buildGroupRuntime:id=>buildCharacterChatSettings('group:'+id),notice:text=>window.QibanNative?.notice?.(text)});""")
 patch('src/js/ui.js','      examples: document.getElementById(\'char-examples\').value.trim(),','      examples: document.getElementById(\'char-examples\').value.trim(),\n      scenario: document.getElementById(\'char-scenario\')?.value.trim() || \'\',')
 patch('src/js/ui.js','  setValue(\'edit-char-examples\', character.examples);','  setValue(\'edit-char-examples\', character.examples);\n  setValue(\'edit-char-scenario\', character.scenario || \'\');')
 patch('src/js/ui.js','    examples: document.getElementById(\'edit-char-examples\')?.value.trim(),','    examples: document.getElementById(\'edit-char-examples\')?.value.trim(),\n    scenario: document.getElementById(\'edit-char-scenario\')?.value.trim() || \'\',')
@@ -215,7 +219,7 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
 async function qibanOriginalVoiceAttachment(text, character) {""")
 files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
 files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
-files['src/js/roundtable.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\n"+files['src/js/roundtable.js']
+files['src/js/roundtable.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
 patch('src/js/chat_engine.js',"    const reply = typeof result === 'string' ? result : result.text;",'''    const rawReply = typeof result === 'string' ? result : result.text;
     const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawReply, character) : { text: rawReply, expressionId: null };
     const stickerParsed = applyCharacterStickerReply(galExpr.text, character);
@@ -245,6 +249,9 @@ patch('src/js/llm_request.js',
 patch('src/js/llm_request.js',
 'async function fetchCompletion(provider, body, onCompletion, attachmentIssues, deferImages = false) {',
 'async function fetchCompletion(provider, body, onCompletion, attachmentIssues, deferImages = false, onDelta = null) {')
+patch('src/js/llm_request.js',
+'  if (isXiaomiMimoProvider(provider)) headers[\'api-key\'] = provider.apiKey;',
+'  if (isXiaomiMimoProvider(provider)) headers[\'api-key\'] = provider.apiKey;\n  if (provider?.id === \'qiban-app\' && provider?.apiKey && provider.apiKey !== \'qiban-app-managed\') headers[\'X-Qiban-Api-Key\'] = provider.apiKey;')
 patch('src/js/llm_request.js',
 '  return readCompletionStream(response, message => onCompletion?.(message, provider), isDeepSeekMaxReply(provider, body));',
 '  return readCompletionStream(response, message => onCompletion?.(message, provider), isDeepSeekMaxReply(provider, body), onDelta);')
@@ -427,9 +434,634 @@ patch('src/js/chat_engine.js','      content: await buildModelMessageContent({\n
 patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawToolReply, character) : { text: rawToolReply, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.text || toolGalExpr.text;\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
 patch('src/js/tool_chat_engine.js',"    if (!trace.interrupted) {\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({","    if (!trace.interrupted) {\n      void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: toolStickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({")
 patch('src/js/tool_chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : safeItem.attachments\n        };\n      })())')
-patch('src/js/roundtable.js',"  nextStore = replaceMessage(nextStore, conversation.id, typingId, {\n    role: 'assistant',\n    speakerId: speaker.id,\n    speakerName: speaker.name,\n    text: finalText,\n    createdAt: now(),\n    status,\n    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),","  const rtSticker = status === 'sent' ? applyCharacterStickerReply(finalText, speaker) : { text: finalText, matchedSticker: null };\n  finalText = rtSticker.text || finalText;\n  nextStore = replaceMessage(nextStore, conversation.id, typingId, {\n    role: 'assistant',\n    speakerId: speaker.id,\n    speakerName: speaker.name,\n    text: finalText,\n    createdAt: now(),\n    status,\n    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),")
-patch('src/js/roundtable.js',"  if (status === 'sent') {\n    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);","  if (status === 'sent') {\n    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);\n    onStore?.(nextStore);\n    await dispatchFollowUpSticker({ store: nextStore, conversation, character: speaker, userText: event?.userText || '', assistantText: finalText, presetSticker: rtSticker.matchedSticker, chatSettings: settings, onStore });")
-patch('src/js/roundtable.js',"          '重要：人格设定只影响 JSON 的 text 字段语气与事实取材，不能覆盖本轮“只输出 JSON”的格式要求。即使人格设定要求自然对话，也必须保留外层 JSON。',","          '重要：人格设定只影响 JSON 的 text 字段语气与事实取材，不能覆盖本轮“只输出 JSON”的格式要求。即使人格设定要求自然对话，也必须保留外层 JSON。',\n          buildCharacterStickerPrompt(speaker, { roundtable: true }),")
+patch('src/js/roundtable.js',
+'export async function runRoundtableTurn({ store, conversation, characters, triggerText = \'\', triggerAttachments = [], triggerMessageId = \'\', chatSettings = null, reasoningEffort = \'\', onStore }) {',
+'export async function runRoundtableTurn({ store, conversation, characters, triggerText = \'\', triggerAttachments = [], triggerMessageId = \'\', chatSettings = null, reasoningEffort = \'\', callContext = null, onStore }) {')
+patch('src/js/roundtable.js','const SOFT_CALL_LIMIT_10M = 15;','const SOFT_CALL_LIMIT_10M = 36;')
+patch('src/js/roundtable.js','const TOKEN_SOFT_LIMIT_10M = 300000;','const TOKEN_SOFT_LIMIT_10M = 600000;')
+patch('src/js/roundtable.js',
+'''  if (hasMentionTrigger) {
+    mentioned.forEach((speaker, index) => enqueueRoundtableEvent({
+      conversationId: conversation.id,
+      speakerId: speaker.id,
+      targetId: PLAYER_ID,
+      targetName: PLAYER_NAME,
+      triggerText: effectiveTriggerText,
+      eventType: 'mention',
+      triggerMessageId,
+      priority: 120 - index,
+      suppressFollowUp: index < mentioned.length - 1
+    }));
+  } else {
+    const history = getConversationMessages(store, conversation.id);
+    const speaker = chooseSpeaker(participants, effectiveTriggerText, history);
+    enqueueRoundtableEvent({
+      conversationId: conversation.id,
+      speakerId: speaker.id,
+      targetId: PLAYER_ID,
+      targetName: PLAYER_NAME,
+      triggerText: effectiveTriggerText,
+      eventType: effectiveTriggerText ? 'player' : 'idle',
+      triggerMessageId,
+      priority: effectiveTriggerText ? 80 : 40
+    });
+  }''',
+'''  const poolCfg = loadGroupPoolConfig();
+  const waveId = createId('wave');
+  if (hasMentionTrigger) {
+    mentioned.forEach((speaker, index) => enqueueRoundtableEvent({
+      conversationId: conversation.id,
+      speakerId: speaker.id,
+      targetId: PLAYER_ID,
+      targetName: PLAYER_NAME,
+      triggerText: effectiveTriggerText,
+      eventType: 'mention',
+      triggerMessageId,
+      waveId: mentioned.length > 1 ? waveId : '',
+      waveSpeakers: mentioned.map(s => ({ id: s.id, name: s.name })),
+      waveIndex: index,
+      callContext,
+      priority: 120 - index,
+      suppressFollowUp: index < mentioned.length - 1
+    }));
+  } else {
+    const history = getConversationMessages(store, conversation.id);
+    const speaker = chooseSpeaker(participants, effectiveTriggerText, history);
+    if (effectiveTriggerText && poolCfg.coordinationMode === 'parallel' && participants.length > 1) {
+      const waveSpeakers = selectParallelWaveSpeakers(participants, speaker, poolCfg.autoParallelCount, roundtableState.lastSpeakerId);
+      waveSpeakers.forEach((member, index) => enqueueRoundtableEvent({
+        conversationId: conversation.id,
+        speakerId: member.id,
+        targetId: PLAYER_ID,
+        targetName: PLAYER_NAME,
+        triggerText: effectiveTriggerText,
+        eventType: 'player',
+        triggerMessageId,
+        waveId,
+        waveSpeakers: waveSpeakers.map(s => ({ id: s.id, name: s.name })),
+        waveIndex: index,
+        callContext,
+        priority: 85 - index,
+        suppressFollowUp: index < waveSpeakers.length - 1
+      }));
+    } else {
+      enqueueRoundtableEvent({
+        conversationId: conversation.id,
+        speakerId: speaker.id,
+        targetId: PLAYER_ID,
+        targetName: PLAYER_NAME,
+        triggerText: effectiveTriggerText,
+        eventType: effectiveTriggerText ? 'player' : 'idle',
+        triggerMessageId,
+        callContext,
+        priority: effectiveTriggerText ? 80 : 40
+      });
+    }
+  }''')
+patch('src/js/roundtable.js',
+'''  if (!nextSpeaker && payload.wantsFollowUp && !event.suppressFollowUp) {
+    const rate = getRoundtableFollowUpRate();
+    if (Math.random() <= rate) {
+      nextSpeaker = chooseFollowUpSpeaker(participants, speaker, event);
+      reason = 'followup';
+    }
+  }
+  if (!nextSpeaker) return;
+
+  enqueueRoundtableEvent({
+    conversationId: conversation.id,
+    speakerId: nextSpeaker.id,
+    targetId: speaker.id,
+    targetName: speaker.name,
+    triggerText: text,
+    sourceText: text,
+    previousSpeakerId: speaker.id,
+    replyTargetId: speaker.id,
+    eventType: reason || 'followup',
+    mentionFollowUp: reason === 'mentionFollowUp',
+    interBotChain: true,
+    priority: reason === 'mentionFollowUp' ? 90 : 55
+  });''',
+'''  const liveAiListen = Boolean(event?.callContext?.inCall && event?.callContext?.aiListenEachOther);
+  if (!nextSpeaker && !event.suppressFollowUp && (payload.wantsFollowUp || liveAiListen)) {
+    const rate = liveAiListen ? 1 : getRoundtableFollowUpRate();
+    if (Math.random() <= rate) {
+      nextSpeaker = chooseFollowUpSpeaker(participants, speaker, event);
+      reason = 'followup';
+    }
+  }
+  if (!nextSpeaker) return;
+
+  enqueueRoundtableEvent({
+    conversationId: conversation.id,
+    speakerId: nextSpeaker.id,
+    targetId: speaker.id,
+    targetName: speaker.name,
+    triggerText: text,
+    sourceText: text,
+    previousSpeakerId: speaker.id,
+    replyTargetId: speaker.id,
+    eventType: reason || 'followup',
+    mentionFollowUp: reason === 'mentionFollowUp',
+    interBotChain: true,
+    callContext: event?.callContext || null,
+    priority: reason === 'mentionFollowUp' ? 90 : 55
+  });''')
+patch('src/js/roundtable.js',
+'''async function processRoundtableQueue({ store, conversationId, characters, onStore }) {
+  if (roundtableState.processing) return store;
+  roundtableState.processing = true;
+  let nextStore = store;
+  let processed = 0;
+  const successfulTriggers = new Set();
+  try {
+    while (processed < MAX_EVENTS_PER_DRAIN) {
+      const event = dequeueRoundtableEvent(conversationId);
+      if (!event) break;
+      if (event.triggerMessageId && isFailedTurnMessage({ id: event.triggerMessageId }, conversationId)) continue;
+      const conversation = getGroupConversation(nextStore, event.conversationId);
+      if (!conversation) continue;
+      const settings = resolveRoundtableSettings(conversation);
+      const participants = resolveParticipants(conversation, characters, settings);
+      const speaker = participants.find(item => item.id === event.speakerId);
+      if (!speaker) {
+        setRoundtableBug('no-speaker', '圆桌密语无法选择发言成员', {
+          conversationId: conversation.id,
+          event: describeEvent(event),
+          activeParticipantIds: conversation.memberIds || []
+        });
+        continue;
+      }
+      if (isInterBotEvent(event) && roundtableState.interBotDebt >= settings.botChainLimit) {
+        roundtableState.playerFloorLock = true;
+        break;
+      }
+      if (!canRunEvent(event, conversation.id)) {
+        processed += 1;
+        continue;
+      }
+
+      const target = resolveEventTarget(event, participants, speaker);
+      roundtableState.activeSpeakerId = speaker.id;
+      const result = await runSpeakerReply({
+        store: nextStore,
+        conversation,
+        speaker,
+        participants,
+        target,
+        triggerText: event.triggerText,
+        eventType: event.eventType,
+        event,
+        interBotDebt: roundtableState.interBotDebt,
+        botChainLimit: settings.botChainLimit,
+        successfulTriggers,
+        onStore
+      });
+      nextStore = result.store;
+      roundtableState.lastSpeakerId = speaker.id;
+      if (isInterBotEvent(event)) {
+        roundtableState.interBotDebt = Math.min(settings.botChainLimit, roundtableState.interBotDebt + 1);
+      } else {
+        roundtableState.interBotDebt = 0;
+      }
+      onStore?.(nextStore);
+      handlePostBotEvent({
+        conversation,
+        participants,
+        speaker,
+        settings,
+        event,
+        payload: result.payload,
+        text: result.text
+      });
+      processed += 1;
+    }
+    return nextStore;
+  } finally {
+    roundtableState.processing = false;
+    roundtableState.activeSpeakerId = '';
+  }
+}''',
+'''const sharedTurnContextCache = new Map();
+
+function getSharedTurnContext({ conversation, event, eventType, triggerText, history, settings }) {
+  const key = event?.triggerMessageId ? `${conversation.id}:${event.triggerMessageId}` : '';
+  if (key && sharedTurnContextCache.has(key)) return sharedTurnContextCache.get(key);
+  const promise = (async () => {
+    const provider = getDefaultChatProvider(settings);
+    const currentUserId = ['player', 'mention'].includes(eventType) ? event?.triggerMessageId || '' : '';
+    const tempEvent = { type: mapEventType(eventType), text: triggerText || '', sourceText: event?.sourceText || '' };
+    const [mediaContentParts, ragMessage, intimateMessage, webReference] = await Promise.all([
+      buildRoundtableMediaContentParts(history, [], currentUserId, provider),
+      buildRoundtableRagMessage(tempEvent, history),
+      buildDeepSeekIntimateUserMessage(settings),
+      (settings.deepseekWebSearch || settings.deepseekReadUrl) && ['player', 'mention'].includes(eventType)
+        ? buildDeepSeekWebReference({ settings, userText: triggerText, history })
+        : Promise.resolve(null)
+    ]);
+    return { mediaContentParts, ragMessage, intimateMessage, webReference };
+  })();
+  if (key) {
+    sharedTurnContextCache.set(key, promise);
+    if (sharedTurnContextCache.size > 16) {
+      const oldest = sharedTurnContextCache.keys().next().value;
+      sharedTurnContextCache.delete(oldest);
+    }
+  }
+  return promise;
+}
+
+async function processRoundtableQueue({ store, conversationId, characters, onStore }) {
+  if (roundtableState.processing) return store;
+  roundtableState.processing = true;
+  let nextStore = store;
+  let processed = 0;
+  const successfulTriggers = new Set();
+  const commitStore = updater => {
+    nextStore = updater(nextStore);
+    onStore?.(nextStore);
+    return nextStore;
+  };
+  try {
+    while (processed < MAX_EVENTS_PER_DRAIN) {
+      const firstEvent = dequeueRoundtableEvent(conversationId);
+      if (!firstEvent) break;
+      const poolCfg = loadGroupPoolConfig();
+      const baseSettings = groupModelRuntime.get(conversationId)?.chatSettings || getSettings();
+      const channelPool = buildGroupChannelPool(baseSettings, poolCfg);
+      const maxConc = poolCfg.coordinationMode === 'serial'
+        ? 1
+        : Math.max(1, Math.min(poolCfg.maxConcurrency, channelPool.length > 1 ? channelPool.length : 2));
+
+      const batch = [firstEvent];
+      if (maxConc > 1 && firstEvent.waveId) {
+        while (batch.length < maxConc) {
+          const idx = roundtableState.queue.findIndex(e => e.conversationId === conversationId && e.waveId === firstEvent.waveId);
+          if (idx < 0) break;
+          batch.push(roundtableState.queue.splice(idx, 1)[0]);
+        }
+      }
+
+      const runnable = [];
+      for (const event of batch) {
+        if (event.triggerMessageId && isFailedTurnMessage({ id: event.triggerMessageId }, conversationId)) continue;
+        const conversation = getGroupConversation(nextStore, event.conversationId);
+        if (!conversation) continue;
+        const settings = resolveRoundtableSettings(conversation);
+        const participants = resolveParticipants(conversation, characters, settings);
+        const speaker = participants.find(item => item.id === event.speakerId);
+        if (!speaker) {
+          setRoundtableBug('no-speaker', '圆桌密语无法选择发言成员', {
+            conversationId: conversation.id,
+            event: describeEvent(event),
+            activeParticipantIds: conversation.memberIds || []
+          });
+          continue;
+        }
+        if (isInterBotEvent(event) && roundtableState.interBotDebt >= settings.botChainLimit) {
+          roundtableState.playerFloorLock = true;
+          continue;
+        }
+        if (!canRunEvent(event, conversation.id)) {
+          processed += 1;
+          continue;
+        }
+        const target = resolveEventTarget(event, participants, speaker);
+        const typingId = createId('typing');
+        commitStore(curr => appendMessage(curr, conversation.id, {
+          id: typingId,
+          role: 'assistant',
+          speakerId: speaker.id,
+          speakerName: speaker.name,
+          text: '',
+          createdAt: now(),
+          status: 'typing'
+        }));
+        runnable.push({
+          event,
+          conversation,
+          settings,
+          participants,
+          speaker,
+          speakerIndex: participants.findIndex(p => p.id === speaker.id),
+          target,
+          typingId
+        });
+      }
+
+      if (!runnable.length) continue;
+
+      const waveCompleted = [];
+      const results = await Promise.all(runnable.map(async task => {
+        roundtableState.activeSpeakerId = task.speaker.id;
+        const res = await runSpeakerReply({
+          store: nextStore,
+          commitStore,
+          typingId: task.typingId,
+          conversation: task.conversation,
+          speaker: task.speaker,
+          speakerIndex: task.speakerIndex,
+          participants: task.participants,
+          target: task.target,
+          triggerText: task.event.triggerText,
+          eventType: task.event.eventType,
+          event: task.event,
+          interBotDebt: roundtableState.interBotDebt,
+          botChainLimit: task.settings.botChainLimit,
+          successfulTriggers,
+          waveCompleted,
+          onStore
+        });
+        waveCompleted.push({ speakerName: task.speaker.name, text: res.text });
+        return { task, res };
+      }));
+
+      for (const { task, res } of results) {
+        roundtableState.lastSpeakerId = task.speaker.id;
+        if (isInterBotEvent(task.event)) {
+          roundtableState.interBotDebt = Math.min(task.settings.botChainLimit, roundtableState.interBotDebt + 1);
+        } else {
+          roundtableState.interBotDebt = 0;
+        }
+        processed += 1;
+        handlePostBotEvent({
+          conversation: task.conversation,
+          participants: task.participants,
+          speaker: task.speaker,
+          settings: task.settings,
+          event: task.event,
+          payload: res.payload,
+          text: res.text
+        });
+      }
+    }
+    return nextStore;
+  } finally {
+    roundtableState.processing = false;
+    roundtableState.activeSpeakerId = '';
+  }
+}''')
+patch('src/js/roundtable.js',
+'''async function runSpeakerReply({
+  store,
+  conversation,
+  speaker,
+  participants,
+  target,
+  triggerText,
+  eventType,
+  event,
+  interBotDebt,
+  botChainLimit,
+  successfulTriggers = new Set(),
+  onStore
+}) {
+  const typingId = createId('typing');
+  let nextStore = appendMessage(store, conversation.id, {
+    id: typingId,
+    role: 'assistant',
+    speakerId: speaker.id,
+    speakerName: speaker.name,
+    text: '',
+    createdAt: now(),
+    status: 'typing'
+  });
+  onStore?.(nextStore);''',
+'''async function runSpeakerReply({
+  store,
+  commitStore = null,
+  typingId: presetTypingId = '',
+  conversation,
+  speaker,
+  speakerIndex = -1,
+  participants,
+  target,
+  triggerText,
+  eventType,
+  event,
+  interBotDebt,
+  botChainLimit,
+  successfulTriggers = new Set(),
+  waveCompleted = [],
+  onStore
+}) {
+  const typingId = presetTypingId || createId('typing');
+  let nextStore = store;
+  if (!presetTypingId) {
+    nextStore = appendMessage(store, conversation.id, {
+      id: typingId,
+      role: 'assistant',
+      speakerId: speaker.id,
+      speakerName: speaker.name,
+      text: '',
+      createdAt: now(),
+      status: 'typing'
+    });
+    onStore?.(nextStore);
+  }''')
+patch('src/js/roundtable.js',
+'''    const currentUserId = ['player','mention'].includes(eventType) ? event.triggerMessageId || '' : '';
+    const mediaContentParts = await buildRoundtableMediaContentParts(history, attachmentIssues, currentUserId, getDefaultChatProvider(settings));
+    const ragMessage = await buildRoundtableRagMessage(requestEvent, history);
+    const memoryMessage = await buildRoundtableMemoryMessage(requestEvent, speakerForRequest, history);
+    intimateMessage = await buildDeepSeekIntimateUserMessage(settings);
+    // Only player-triggered turns retrieve; bot follow-ups and idle messages
+    // keep their existing scheduling and never initiate background web calls.
+    let webReference = (settings.deepseekWebSearch || settings.deepseekReadUrl) && ['player', 'mention'].includes(eventType)
+      ? await buildDeepSeekWebReference({ settings, userText: triggerText, history }) : null;''',
+'''    const [sharedCtx, memoryMessage] = await Promise.all([
+      getSharedTurnContext({ conversation, event, eventType, triggerText, history, settings }),
+      buildRoundtableMemoryMessage(requestEvent, speakerForRequest, history)
+    ]);
+    const mediaContentParts = sharedCtx.mediaContentParts || [];
+    const ragMessage = sharedCtx.ragMessage || null;
+    intimateMessage = sharedCtx.intimateMessage || null;
+    let webReference = sharedCtx.webReference || null;''')
+patch('src/js/roundtable.js',
+'''    const body = buildRequestBody(settings, speakerForRequest, requestEvent, ragMessage, memoryMessage, intimateMessage, mediaContentParts);
+    if (webReference) body.messages.splice(1, 0, webReference);
+    toolResult = await requestRoundtableCompletion({ settings, body, attachmentIssues, conversationId: conversation.id, reasoningEffort: modelRuntime?.reasoningEffort || '' });''',
+'''    const callVoiceNote = event?.callContext?.inCall
+      ? `【实时群组${event.callContext.mode === 'video' ? '视频' : '语音'}通话现场】你正与${PLAYER_NAME}及其他成员在同一实时语音房里连麦！你能直接听见其他成员刚刚说的话，请用自然口语短句回应（像真人通话一样，不要写长段旁白），可以直接接其他成员的话、打趣或补充，再自然互动回${PLAYER_NAME}。`
+      : '';
+    const coordDirective = [callVoiceNote, buildCoordinationDirective({
+      speaker: speakerForRequest,
+      waveSpeakers: event?.waveSpeakers || [],
+      waveIndex: Number(event?.waveIndex) || 0,
+      alreadyRepliedInWave: waveCompleted
+    })].filter(Boolean).join('\\n');
+    const body = buildRequestBody(settings, speakerForRequest, requestEvent, ragMessage, memoryMessage, intimateMessage, mediaContentParts, webReference, coordDirective);
+    let lastStreamEmit = 0;
+    toolResult = await requestRoundtableCompletion({
+      settings,
+      body,
+      attachmentIssues,
+      conversationId: conversation.id,
+      reasoningEffort: modelRuntime?.reasoningEffort || '',
+      speakerId: speaker.id,
+      speakerIndex,
+      onDelta: delta => {
+        const t = performance.now();
+        if (t - lastStreamEmit < 55) return;
+        lastStreamEmit = t;
+        const partial = extractStreamingJsonText(delta?.text || '');
+        window.QibanNative?.onStreamDelta?.(conversation.id, typingId, partial, delta?.reasoningLen || 0);
+      }
+    });''')
+patch('src/js/roundtable.js',
+'''  nextStore = replaceMessage(nextStore, conversation.id, typingId, {
+    role: 'assistant',
+    speakerId: speaker.id,
+    speakerName: speaker.name,
+    text: finalText,
+    createdAt: now(),
+    status,
+    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),''',
+'''  const rtSticker = status === 'sent' ? applyCharacterStickerReply(finalText, speaker) : { text: finalText, matchedSticker: null };
+  finalText = rtSticker.text || finalText;
+  const applyFinal = targetStore => replaceMessage(targetStore, conversation.id, typingId, {
+    role: 'assistant',
+    speakerId: speaker.id,
+    speakerName: speaker.name,
+    text: finalText,
+    createdAt: now(),
+    status,
+    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),''')
+patch('src/js/roundtable.js',
+'''      ...(status === 'sent' && toolResult?.trace ? { toolMode: true, toolTrace: toolResult.trace } : {})
+    }
+  });
+  if (status === 'sent') {
+    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);''',
+'''      ...(status === 'sent' && toolResult?.trace ? { toolMode: true, toolTrace: toolResult.trace } : {})
+    }
+  });
+  nextStore = commitStore ? commitStore(applyFinal) : applyFinal(nextStore);
+  if (status === 'sent') {
+    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);
+    if (!commitStore) onStore?.(nextStore);
+    void dispatchFollowUpSticker({ store: nextStore, conversation, character: speaker, userText: event?.triggerText || event?.userText || '', assistantText: finalText, presetSticker: rtSticker.matchedSticker, chatSettings: currentSettings, onStore }).catch(()=>{});''')
+patch('src/js/roundtable.js',
+'''async function requestRoundtableCompletion({ settings, body, attachmentIssues, conversationId, reasoningEffort }) {
+  const selected = /(?:^|\\/)grok-/i.test(settings.model) ? getSelectedMcpClientIds(conversationId) : [];
+  if (selected.length) return requestGrokGroupTools({ settings, messages: body.messages, selected, attachmentIssues, reasoningEffort });
+  return requestLlmCompletion({
+    settings,
+    messages: body.messages,
+    body,
+    reasoningEffort,
+    attachmentIssues
+  });
+}''',
+'''async function requestRoundtableCompletion({ settings, body, attachmentIssues, conversationId, reasoningEffort, speakerId = '', speakerIndex = -1, onDelta = null }) {
+  const selected = /(?:^|\\/)grok-/i.test(settings.model) ? getSelectedMcpClientIds(conversationId) : [];
+  if (selected.length) return requestGrokGroupTools({ settings, messages: body.messages, selected, attachmentIssues, reasoningEffort });
+  const poolCfg = loadGroupPoolConfig();
+  const pool = buildGroupChannelPool(settings, poolCfg);
+  if (pool.length <= 1) {
+    return requestLlmCompletion({
+      settings,
+      messages: body.messages,
+      body,
+      reasoningEffort,
+      onDelta,
+      attachmentIssues
+    });
+  }
+  const excludedIds = new Set();
+  const maxAttempts = Math.min(pool.length, 4);
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const channel = selectChannelForSpeaker({ pool, speakerId, speakerIndex, config: poolCfg, excludedIds });
+    if (!channel) break;
+    excludedIds.add(channel.id);
+    const channelSettings = buildSettingsForChannel(settings, channel);
+    const channelBody = { ...body, model: channel.model || body.model };
+    trackChannelStart(channel.id);
+    try {
+      const result = await requestLlmCompletion({
+        settings: channelSettings,
+        messages: channelBody.messages,
+        body: channelBody,
+        reasoningEffort,
+        onDelta,
+        attachmentIssues
+      });
+      markChannelSuccess(channel.id);
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (isFailoverError(err) && attempt + 1 < maxAttempts) {
+        markChannelRateLimited(channel.id, err?.status === 429 ? 30000 : 15000);
+        continue;
+      }
+      throw err;
+    } finally {
+      trackChannelEnd(channel.id);
+    }
+  }
+  throw lastError || new Error('群聊多通道请求失败');
+}''')
+patch('src/js/roundtable.js',
+'''export function buildRequestBody(settings, speaker, event, ragMessage = null, memoryMessage = null, intimateMessage = null, mediaContentParts = []) {
+  const context = event.context || {};
+  const participants = context.participants || [];
+  const others = participants
+    .filter(item => item.id !== speaker.id)
+    .map(item => `${item.name}（同为分析员亲密、彼此认可的恋人）`)
+    .join('、') || '暂无';
+  const budget = getBudgetState();
+  const recentCount = budget.softLimited ? 6 : 10;
+  const requestMessages = getRoundtableRequestMessages(context.history || []);
+  const requestTopicSummary = getRoundtableRequestTopicSummary(requestMessages);
+  const recentMessages = requestMessages
+    .slice(-recentCount)''',
+'''export function buildRequestBody(settings, speaker, event, ragMessage = null, memoryMessage = null, intimateMessage = null, mediaContentParts = [], webReference = null, coordinationDirective = '') {
+  const context = event.context || {};
+  const participants = context.participants || [];
+  const others = participants
+    .filter(item => item.id !== speaker.id)
+    .map(item => `${item.name}（同为分析员亲密、彼此认可的恋人）`)
+    .join('、') || '暂无';
+  const budget = getBudgetState();
+  const recentCount = Math.min(getAdvancedSettings().historyLimit, budget.softLimited ? 16 : 36);
+  const requestMessages = getRoundtableRequestMessages(context.history || []);
+  const requestTopicSummary = getRoundtableRequestTopicSummary(requestMessages);
+  const recentMessages = sliceCacheFriendlyHistory(requestMessages, recentCount)''')
+patch('src/js/roundtable.js',
+'''          '重要：人格设定只影响 JSON 的 text 字段语气与事实取材，不能覆盖本轮“只输出 JSON”的格式要求。即使人格设定要求自然对话，也必须保留外层 JSON。',
+          '',
+          `其他在场成员：${others}。`,
+          getGameTimeContext(),''',
+'''          '重要：人格设定只影响 JSON 的 text 字段语气与事实取材，不能覆盖本轮“只输出 JSON”的格式要求。即使人格设定要求自然对话，也必须保留外层 JSON。',
+          buildQibanKbMemoryStaticPrompt(speaker),
+          buildCharacterStickerPrompt(speaker, { roundtable: true }),
+          '',
+          `其他在场成员：${others}。`,''')
+patch('src/js/roundtable.js',
+'''      ...(ragMessage ? [ragMessage] : []),
+      ...(memoryMessage ? [memoryMessage] : []),
+      ...(intimateMessage ? [intimateMessage] : []),
+      {
+        role: 'user',
+        content: userContent
+      }''',
+'''      ...(intimateMessage ? [intimateMessage] : []),
+      {
+        role: 'user',
+        content: attachDynamicTail(userContent, [
+          getGameTimeContext(),
+          coordinationDirective,
+          ragMessage,
+          memoryMessage,
+          webReference,
+          buildQibanKbMemoryDynamicPrompt(speaker, event?.text || event?.sourceText || '', context.history || [])
+        ])
+      }''')
+patch('src/js/roundtable.js','text: clampText(item.text || attachmentText(item.attachments), 600),','text: clampText(item.text || attachmentText(item.attachments), 1200),')
+patch('src/js/roundtable.js','return clampText(lines.join(\' / \'), 360) || \'暂无稳定主题\';','return clampText(lines.join(\' / \'), 900) || \'暂无稳定主题\';')
+patch('src/js/roundtable.js','totalCallLimit: clampNumber(advanced.roundtableCallLimit, 1, 60, 15),','totalCallLimit: clampNumber(advanced.roundtableCallLimit, 1, 120, 36),')
+patch('src/js/roundtable.js','return `当前现实时间：${date.toLocaleString(\'zh-CN\', { hour12: false })}`;','return `当前现实时间：${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,\'0\')}-${String(date.getDate()).padStart(2,\'0\')} ${String(date.getHours()).padStart(2,\'0\')}:${String(date.getMinutes()).padStart(2,\'0\')}`;')
 for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js']:
     text=files[path].decode('utf-8')
     text=text.replace('character.prompt', '(window.QibanNative?.available ? window.QibanNative.characterPrompt(character) : character.prompt)')
@@ -578,7 +1210,7 @@ files['qiban_boot.js']="""try {await window.QibanNative.initialize(); await impo
 catch(error) {document.body.textContent='通讯模块启动失败：'+error.message;if(window.QibanNative?.available)await window.QibanNative.call('pageError',{message:error.message});}
 """.encode('utf-8')
 files['src/js/qiban_native.js']=(ROOT/'chat-adapter/native.js').read_bytes()
-for name,target in [('identity.js','qiban_identity.js'),('contact-repair.js','qiban_contact_repair.js'),('message-ops.js','qiban_message_ops.js'),('message-actions.js','qiban_messages.js'),('session-ops.js','qiban_session_ops.js'),('sessions.js','qiban_sessions.js'),('gal.js','qiban_gal.js'),('gal-state.js','qiban_gal_state.js'),('stickers-core.js','qiban_stickers_core.js'),('stickers.js','qiban_stickers.js'),('kb-memory-core.js','qiban_kb_memory_core.js'),('kb-memory.js','qiban_kb_memory.js'),('kv-cache.js','qiban_kv_cache.js')]:
+for name,target in [('identity.js','qiban_identity.js'),('contact-repair.js','qiban_contact_repair.js'),('message-ops.js','qiban_message_ops.js'),('message-actions.js','qiban_messages.js'),('session-ops.js','qiban_session_ops.js'),('sessions.js','qiban_sessions.js'),('gal.js','qiban_gal.js'),('gal-state.js','qiban_gal_state.js'),('stickers-core.js','qiban_stickers_core.js'),('stickers.js','qiban_stickers.js'),('kb-memory-core.js','qiban_kb_memory_core.js'),('kb-memory.js','qiban_kb_memory.js'),('kv-cache.js','qiban_kv_cache.js'),('roundtable-pool.js','qiban_roundtable_pool.js'),('roundtable-ui.js','qiban_roundtable_ui.js'),('group-tts.js','qiban_group_tts.js'),('group-call.js','qiban_group_call.js')]:
     files['src/js/'+target]=(ROOT/'chat-adapter'/name).read_bytes()
 files['qiban_ios.css']=(ROOT/'chat-adapter/ios.css').read_bytes()
 files['LICENSE.txt']=files['LICENSE']
@@ -607,11 +1239,11 @@ for path in (ROOT/'chat-adapter').glob('*'):
     if path.is_file():site['source/adapters/'+path.name]=path.read_bytes()
 site['source/README.txt']=notice.encode('utf-8')
 manifest={'schema':'qiban-chat-module/1','revision':REVISION,'upstream':UPSTREAM,'license':'GPL-3.0','files':{name:hashlib.sha256(data).hexdigest() for name,data in site.items()}}
-out=ROOT/'dist/Fritia-Chat-Mobile-v15.qchat'
+out=ROOT/'dist/Fritia-Chat-Mobile-v16.qchat'
 out.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_STORED) as z:
     def write(name,data):
-        info=zipfile.ZipInfo(name,date_time=(2026,12,4,0,0,0));info.external_attr=0o100644<<16
+        info=zipfile.ZipInfo(name,date_time=(2026,12,5,0,0,0));info.external_attr=0o100644<<16
         z.writestr(info,data)
     write('module.json',json.dumps(manifest,ensure_ascii=False,sort_keys=True).encode('utf-8'))
     for name,data in sorted(site.items()):write(name,data)
@@ -619,5 +1251,5 @@ digest=hashlib.sha256(out.read_bytes()).hexdigest()
 native=ROOT/'ios/Sources/ChatModuleLibrary.swift'
 native.write_text(re.sub(r'static let packageSHA256 = "[^"]+"','static let packageSHA256 = "'+digest+'"',native.read_text(encoding='utf-8')),encoding='utf-8')
 report={'file':str(out),'bytes':out.stat().st_size,'sha256':digest,'files':len(site)+1,'upstreamRevision':REVISION,'upstreamZipSHA256':hashlib.sha256(archive.read_bytes()).hexdigest(),'originalAssetsPubliclyUploaded':False,'licenseAndSourceIncluded':True}
-(ROOT/'dist/Chat-Module-v15-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+(ROOT/'dist/Chat-Module-v16-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(report,ensure_ascii=True))

@@ -71,6 +71,47 @@ final class SpeechPlayer implements AutoCloseable {
     private void playSystem(String text,JSONObject speech,String id,AtomicBoolean cancelled,Runnable begin)throws Exception {if(!systemReady.await(10,TimeUnit.SECONDS)||systemStatus!=TextToSpeech.SUCCESS)throw new IOException("本机没有可用的系统语音服务，请安装音色或导入 .qvoice。");Locale language=speech.optString("language","zh").equals("ja")?Locale.JAPANESE:Locale.SIMPLIFIED_CHINESE;int result=system.setLanguage(language);if(result<0)throw new IOException("系统未安装所选语言音色，请在安卓语音设置中下载。");Set<Voice> voices=system.getVoices();Voice offline=null;if(voices!=null)for(Voice v:voices)if(v.getLocale().getLanguage().equals(language.getLanguage())&&!v.isNetworkConnectionRequired()&&!v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)){offline=v;if(v.equals(system.getVoice()))break;}if(offline==null||system.setVoice(offline)<0)throw new IOException("系统未安装本机离线音色，请下载对应语言或导入 .qvoice。");system.setSpeechRate((float)speech.optDouble("speed",1));CountDownLatch done=new CountDownLatch(1);String utterance=UUID.randomUUID().toString();system.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String u){if(!u.equals(utterance)||cancelled.get())return;begin.run();event("speech",id,true,"正在朗读");level(.35f);}public void onDone(String u){if(u.equals(utterance))done.countDown();}public void onError(String u){if(u.equals(utterance))done.countDown();}});Bundle params=new Bundle();params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME,(float)speech.optDouble("volume",1));main.post(()->{if(!cancelled.get())system.speak(text,TextToSpeech.QUEUE_FLUSH,params,utterance);});while(!cancelled.get()&&!done.await(100,TimeUnit.MILLISECONDS)){}level(0);}
     void previewWav(byte[] wav)throws Exception {stop();JSONObject preferences=store.settings().getJSONObject("speech");int ticket=generation.get();worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{playWav(wav,preferences,"preview",cancelled,()->{});}catch(Exception error){event("speech","preview",false,error.getMessage());}finally{active=false;event("speech","preview",false,"");}});}
     void stop(){active=false;generation.incrementAndGet();cancellation.set(true);system.stop();AudioTrack t=track;if(t!=null)try{t.pause();t.flush();}catch(IllegalStateException ignored){}MediaPlayer m=media;if(m!=null)try{m.pause();}catch(IllegalStateException ignored){}level(0);event("speech","",false,"");}
+    JSONObject listVoices()throws Exception {
+        JSONObject speech=store.settings().getJSONObject("speech"),remote=network.service("tts");
+        JSONArray voices=new JSONArray();
+        File manifestFile=new File(packs.voice,"manifest.json");
+        if(manifestFile.isFile()){
+            try{JSONObject m=FilesSupport.json(manifestFile,512*1024);JSONArray arr=m.optJSONArray("voices");if(arr!=null)for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);voices.put(new JSONObject().put("id","hq:"+v.optString("id")).put("title",v.optString("title",v.optString("id"))).put("language",v.optString("language","zh")));}}catch(Exception ignored){}
+        }
+        return new JSONObject().put("language",speech.optString("language","zh")).put("remoteEnabled",remote!=null&&remote.optBoolean("enabled")).put("remoteVoice",remote==null?"":remote.optString("voice")).put("remoteProtocol",remote==null?"":remote.optString("apiProtocol")).put("fastVoices",new JSONArray()).put("voices",voices);
+    }
+    JSONObject synthesizeWav(JSONObject input)throws Exception {
+        JSONObject speech=store.settings().getJSONObject("speech");
+        String zh=input.isNull("spokenChinese")?SpokenDialogue.dialogue(input.optString("text")):SpokenDialogue.explicit(input.optString("spokenChinese"));
+        if(zh.isEmpty())return new JSONObject().put("skipped",true);
+        String line=zh.substring(0,Math.min(600,zh.length()));
+        String voiceID=input.optString("voiceID","").trim();
+        float speed=(float)Math.max(0.5,Math.min(2.0,input.optDouble("speed",speech.optDouble("speed",1.0))));
+        boolean forceLocal=voiceID.startsWith("hq:")||voiceID.startsWith("fast:");
+        JSONObject remote=network.service("tts");
+        if(!forceLocal&&remote!=null&&remote.optBoolean("enabled")){
+            byte[] wav=network.speech(remote,line,speed,voiceID);
+            return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","remote");
+        }
+        if(packs.voice==null||!new File(packs.voice,"manifest.json").isFile())throw new IOException("尚未导入离线语音包，请导入 .qvoice 或配置云端 TTS。");
+        float[] pcm;
+        synchronized(this){
+            String language=input.optString("language",speech.optString("language","zh")),key=language+"|"+new File(packs.voice,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");
+            if(neural==null||!neuralKey.equals(key)){neural=null;neural=new NeuralVoice(packs.voice,language,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)));neuralKey=key;}
+            pcm=neural.synthesize(line,speed,new AtomicBoolean(false));
+        }
+        byte[] wav=encodeWav16(pcm,32000);
+        return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","offline");
+    }
+    private static byte[] encodeWav16(float[] samples,int rate){
+        int dataLen=samples.length*2;byte[] out=new byte[44+dataLen];
+        out[0]='R';out[1]='I';out[2]='F';out[3]='F';putIntLE(out,4,36+dataLen);out[8]='W';out[9]='A';out[10]='V';out[11]='E';
+        out[12]='f';out[13]='m';out[14]='t';out[15]=' ';putIntLE(out,16,16);out[20]=1;out[22]=1;putIntLE(out,24,rate);putIntLE(out,28,rate*2);out[32]=2;out[34]=16;
+        out[36]='d';out[37]='a';out[38]='t';out[39]='a';putIntLE(out,40,dataLen);
+        int pos=44;for(float s:samples){float c=Float.isFinite(s)?Math.max(-1f,Math.min(1f,s)):0f;int v=(int)(c*32767f);out[pos++]=(byte)(v&0xff);out[pos++]=(byte)((v>>8)&0xff);}
+        return out;
+    }
+    private static void putIntLE(byte[] b,int o,int v){b[o]=(byte)(v&0xff);b[o+1]=(byte)((v>>8)&0xff);b[o+2]=(byte)((v>>16)&0xff);b[o+3]=(byte)((v>>24)&0xff);}
     void invalidateVoice(){stop();worker.execute(()->{neural=null;neuralKey="";});}
     public void close(){stop();worker.shutdownNow();system.shutdown();}
 }
