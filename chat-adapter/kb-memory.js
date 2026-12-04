@@ -566,5 +566,13 @@ export function initQibanKbMemory(context) {
 }
 
 export function buildQibanKbMemoryPrompt(character, query, history) {
-  return buildStructuredPromptBlock({ character, query, history });
+  return buildStructuredPromptBlock({ character, query, history, mode: 'all' });
+}
+
+export function buildQibanKbMemoryStaticPrompt(character) {
+  return buildStructuredPromptBlock({ character, query: '', history: [], mode: 'static' });
+}
+
+export function buildQibanKbMemoryDynamicPrompt(character, query, history) {
+  return buildStructuredPromptBlock({ character, query, history, mode: 'dynamic' });
 }

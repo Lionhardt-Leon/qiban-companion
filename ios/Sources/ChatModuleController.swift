@@ -42,6 +42,15 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var currentSpeechID=""
     private var speechRevision=UUID()
     private var japaneseCache:[String:String]=[:]
+    private lazy var httpSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForResource = 3600
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+    private var httpSessionCreated = false
     private let temp=FileManager.default.temporaryDirectory.appendingPathComponent("qiban-chat-"+UUID().uuidString,isDirectory:true)
 
     init(store:LocalStore,speech:CompanionSpeech,appearance:String=""){self.store=store;self.speech=speech;self.appearance=appearance;super.init()}
@@ -119,6 +128,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
         webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
+        if httpSessionCreated { httpSession.invalidateAndCancel(); httpSessionCreated = false }
         for write in writes.values{try? write.handle.close()};writes.removeAll()
         try? FileManager.default.removeItem(at:temp)
     }
@@ -269,8 +279,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             guard key.count<=200,value.count<=16384,!key.contains("\r"),!key.contains("\n"),!value.contains("\r"),!value.contains("\n") else{throw CompanionError.message("请求头无效。")};request.setValue(value,forHTTPHeaderField:key)
         }
         if !body.isEmpty {request.httpBody=body}
-        let config=URLSessionConfiguration.ephemeral;config.httpCookieStorage=nil;config.urlCache=nil;config.timeoutIntervalForResource=3600
-        let session=URLSession(configuration:config,delegate:NoRedirects(),delegateQueue:nil);defer{session.invalidateAndCancel()}
+        httpSessionCreated = true
+        let session = httpSession
         if url.host=="qiban.app" {
             if url.path.hasSuffix("/tools/search") {
                 guard let profile=store.archive.settings.services?.search,profile.enabled else{throw CompanionError.message("请在 App 独立接口中启用联网搜索。")}
@@ -299,12 +309,17 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     /// WebKit bridge, with JavaScript stream backpressure between chunks.
     nonisolated private static func relay(_ stream:URLSession.AsyncBytes,sse:Bool,limit:Int,send:@escaping @Sendable(Data) async throws->Void) async throws {
         var chunk=Data(),total=0;chunk.reserveCapacity(64*1024)
+        var lastFlush=ProcessInfo.processInfo.systemUptime
         for try await byte in stream {
             chunk.append(byte);total+=1;guard total<=limit else{throw CompanionError.message("网络响应达到大小上限，已停止读取。")}
-            if chunk.count>=64*1024 {try Task.checkCancellation();try await send(chunk);chunk.removeAll(keepingCapacity:true)}
-            // SSE events must reach the JavaScript client before a long-lived
-            // connection fills a large transport chunk.
-            else if sse,byte==10,(chunk.suffix(2)==Data([10,10]) || chunk.suffix(4)==Data([13,10,13,10])) {try Task.checkCancellation();try await send(chunk);chunk.removeAll(keepingCapacity:true)}
+            if chunk.count>=64*1024 {
+                try Task.checkCancellation();try await send(chunk);chunk.removeAll(keepingCapacity:true);lastFlush=ProcessInfo.processInfo.systemUptime
+            } else if sse,byte==10,(chunk.suffix(2)==Data([10,10]) || chunk.suffix(4)==Data([13,10,13,10])) {
+                let now=ProcessInfo.processInfo.systemUptime
+                if chunk.count>=4096 || now-lastFlush>=0.035 {
+                    try Task.checkCancellation();try await send(chunk);chunk.removeAll(keepingCapacity:true);lastFlush=now
+                }
+            }
         }
         if !chunk.isEmpty {try await send(chunk)}
     }

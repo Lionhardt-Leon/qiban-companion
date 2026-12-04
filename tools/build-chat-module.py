@@ -32,6 +32,69 @@ patch('index.html','<strong>分析员</strong>','<strong id="qiban-user-name">�
 for old,new in [('maxlength="60000"','maxlength="4000000"'),('maxlength="30000"','maxlength="2000000"')]:
     files['index.html']=files['index.html'].replace(old.encode(),new.encode())
 files['index.html']=files['index.html'].replace(b'maxlength="30"',b'maxlength="120"').replace(b'maxlength="50"',b'maxlength="260"')
+patch('index.html',
+'''                  <textarea id="char-prompt" required maxlength="4000000" placeholder="请详细描述该角色的性格、说话风格、知识背景、价值观、行为习惯等内容..."></textarea>
+                  <small class="character-count" data-count-for="char-prompt">0/60000</small>
+                </label>
+              </section>''',
+'''                  <textarea id="char-prompt" required maxlength="4000000" placeholder="请详细描述该角色的性格、说话风格、知识背景、价值观、行为习惯等内容..."></textarea>
+                  <small class="character-count" data-count-for="char-prompt">0/60000</small>
+                </label>
+              </section>
+
+              <section class="character-import-card character-text-card character-scenario-card">
+                <div class="character-import-card-head">
+                  <span class="character-import-card-icon">
+                    <img src="src/_logo/icons/role-card.svg" alt="">
+                  </span>
+                  <div>
+                    <h3>背景设定（对话开端引子）</h3>
+                    <p>填写当前情景、关系背景或开场氛围词，作为对话开端引子自然切入剧情</p>
+                  </div>
+                </div>
+                <label class="character-textarea-field">
+                  <textarea id="char-scenario" maxlength="1000000" placeholder="选填：例如“傍晚下着小雨，你推开基地休息室的门，她正靠在窗边泡着红茶，抬头看见你……”"></textarea>
+                  <small class="character-count" data-count-for="char-scenario">0/1000000</small>
+                </label>
+              </section>''')
+patch('index.html',
+'''                  <textarea id="edit-char-prompt" required maxlength="4000000" placeholder="请详细描述该角色的性格、说话风格、知识背景、价值观、行为习惯等内容..."></textarea>
+                  <small class="character-count" data-count-for="edit-char-prompt">0/60000</small>
+                </label>
+              </section>''',
+'''                  <textarea id="edit-char-prompt" required maxlength="4000000" placeholder="请详细描述该角色的性格、说话风格、知识背景、价值观、行为习惯等内容..."></textarea>
+                  <small class="character-count" data-count-for="edit-char-prompt">0/60000</small>
+                </label>
+              </section>
+
+              <section class="character-import-card character-text-card character-scenario-card">
+                <div class="character-import-card-head">
+                  <span class="character-import-card-icon">
+                    <img src="src/_logo/icons/role-card.svg" alt="">
+                  </span>
+                  <div>
+                    <h3>背景设定（对话开端引子）</h3>
+                    <p>填写当前情景、关系背景或开场氛围词，作为对话开端引子自然切入剧情</p>
+                  </div>
+                </div>
+                <label class="character-textarea-field">
+                  <textarea id="edit-char-scenario" maxlength="1000000" placeholder="选填：例如“傍晚下着小雨，你推开基地休息室的门，她正靠在窗边泡着红茶，抬头看见你……”"></textarea>
+                  <small class="character-count" data-count-for="edit-char-scenario">0/1000000</small>
+                </label>
+              </section>''')
+patch('index.html',
+'''                <label class="advanced-setting-row" for="adv-history-limit">
+                  <span class="advanced-setting-copy"><strong>上下文消息上限 <em>(HISTORY_LIMIT)</em></strong><small>发送给模型的最近聊天消息数量。</small></span>
+                  <output id="adv-history-limit-value" class="advanced-value-pill">24</output>
+                  <input id="adv-history-limit" type="number" min="4" max="80">
+                </label>''',
+'''                <label class="advanced-setting-row" for="adv-history-limit">
+                  <span class="advanced-setting-copy"><strong>上下文消息上限 <em>(HISTORY_LIMIT)</em></strong><small>发送给模型的最近聊天消息基准条数（已启用分块前缀缓存对齐，更长上下文且更省钱）。</small></span>
+                  <output id="adv-history-limit-value" class="advanced-value-pill">80</output>
+                  <input id="adv-history-limit" type="number" min="4" max="240">
+                </label>''')
+patch('src/js/settings.js','  historyLimit: 24,','  historyLimit: 80,')
+patch('src/js/settings.js','    historyLimit: clampNumber(raw.historyLimit, 4, 80, DEFAULT_ADVANCED_SETTINGS.historyLimit),','    historyLimit: clampNumber(raw.historyLimit, 4, 240, DEFAULT_ADVANCED_SETTINGS.historyLimit),')
 patch('src/js/main.js',"import { ensurePresetCharacters }", "import { initQibanChat } from './qiban_native.js';\nimport { ensurePresetCharacters }")
 patch('src/js/main.js','  initUi();','  await initQibanChat();\n  initUi();')
 patch('src/js/main.js','  initOnboarding({',"  if(window.QibanNative?.available) await window.QibanNative.call('ready');\n  initOnboarding({")
@@ -46,7 +109,7 @@ patch('src/js/storage.js','    unread: Math.max(0, Math.floor(Number(raw.unread)
 patch('src/js/storage.js','export function ensurePrivateConversation(store, character) {', '''export function ensurePrivateConversation(store, character) {
   const preferred=window.QibanNative?.preferredConversation?.(store,character.id);if(preferred)return preferred;''')
 patch('src/js/storage.js','prompt: clampText(raw.prompt, 60000)','prompt: clampText(raw.prompt, 4000000)')
-patch('src/js/storage.js','examples: clampText(raw.examples, 30000)','examples: clampText(raw.examples, 2000000)')
+patch('src/js/storage.js','examples: clampText(raw.examples, 30000)','examples: clampText(raw.examples, 2000000),\n    scenario: clampText(raw.scenario || raw.background || \'\', 1000000)')
 patch('src/js/storage.js','text: clampText(raw.text, 12000)','text: clampText(raw.text, 100000)')
 patch('src/js/storage.js','const name = clampText(raw.name, 80);','const name = clampText(raw.name, 120);')
 
@@ -66,6 +129,56 @@ patch('src/js/ui.js','  state.store = loadAppStore();',"""  state.store = loadAp
   initQibanMessageActions({getStore:()=>state.store,isBusy:()=>pendingConversationReplies>0 || Boolean(state.activeToolRun),changeBusy:delta=>{pendingConversationReplies=Math.max(0,pendingConversationReplies+delta);},refresh:()=>renderAll(),stopPlayback:()=>stopVoicePlayback(),chatSettings:key=>buildCharacterChatSettings(key)});
   initQibanCharacterStickers({getStore:()=>state.store,getActivePrivateCharacter:()=>getActivePrivateCharacter(),notice:text=>window.QibanNative?.notice?.(text)});
   initQibanKbMemory({getStore:()=>state.store,getActivePrivateCharacter:()=>getActivePrivateCharacter()});""")
+patch('src/js/ui.js','      examples: document.getElementById(\'char-examples\').value.trim(),','      examples: document.getElementById(\'char-examples\').value.trim(),\n      scenario: document.getElementById(\'char-scenario\')?.value.trim() || \'\',')
+patch('src/js/ui.js','  setValue(\'edit-char-examples\', character.examples);','  setValue(\'edit-char-examples\', character.examples);\n  setValue(\'edit-char-scenario\', character.scenario || \'\');')
+patch('src/js/ui.js','    examples: document.getElementById(\'edit-char-examples\')?.value.trim(),','    examples: document.getElementById(\'edit-char-examples\')?.value.trim(),\n    scenario: document.getElementById(\'edit-char-scenario\')?.value.trim() || \'\',')
+patch('src/js/ui.js',
+'''  const messages = getConversationMessages(state.store, conversation.id);
+  if (!messages.length) {
+    container.innerHTML = `<div class="empty-state"><img src="src/_logo/emoji/speech_balloon_3d.png" alt=""><h2>${escapeHtml(conversation.title || conversationTitle(conversation))}</h2><p>发送第一条消息。</p></div>`;
+    if (state.voiceNotice?.conversationId === conversation.id) {
+      container.appendChild(createVoiceNoticeNode(state.voiceNotice));
+    }
+    messageNodeCache.clear();
+    chatScrollController.afterRender();
+    return;
+  }
+  const nodes = [];''',
+'''  const activeScenarioChar = conversation.type === 'private' ? getCharacterById(state.store.characters, conversation.memberIds?.[0]) : null;
+  const activeScenarioText = activeScenarioChar?.scenario?.trim()
+    ? activeScenarioChar.scenario.trim().replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, k) => k.toLowerCase() === 'char' ? (activeScenarioChar.name || '角色') : (window.QibanProfile?.userName || '分析员'))
+    : '';
+  const buildScenarioBanner = () => {
+    const b = document.createElement('div');
+    b.className = 'qiban-scenario-banner';
+    const t = document.createElement('strong');
+    t.textContent = '背景引子';
+    b.append(t, document.createTextNode(activeScenarioText));
+    return b;
+  };
+  const messages = getConversationMessages(state.store, conversation.id);
+  if (!messages.length) {
+    container.innerHTML = `<div class="empty-state"><img src="src/_logo/emoji/speech_balloon_3d.png" alt=""><h2>${escapeHtml(conversation.title || conversationTitle(conversation))}</h2><p>发送第一条消息。</p></div>`;
+    if (activeScenarioText) container.prepend(buildScenarioBanner());
+    if (state.voiceNotice?.conversationId === conversation.id) {
+      container.appendChild(createVoiceNoticeNode(state.voiceNotice));
+    }
+    messageNodeCache.clear();
+    chatScrollController.afterRender();
+    return;
+  }
+  const nodes = [];
+  if (activeScenarioText) {
+    const existingBanner = container.querySelector(':scope > .qiban-scenario-banner');
+    if (existingBanner && existingBanner.dataset.scenarioText === activeScenarioText) {
+      nodes.push(existingBanner);
+    } else {
+      const bannerNode = buildScenarioBanner();
+      bannerNode.dataset.scenarioText = activeScenarioText;
+      nodes.push(bannerNode);
+    }
+  }''')
+patch('src/js/ui.js','  if (message.status === \'typing\' && !hasGeneratedToolContent) {','  if (message.status === \'typing\' && !hasGeneratedToolContent && !text.trim()) {')
 patch('src/js/ui.js','    requestAnimationFrame(resetCharacterImportPreview);','    requestAnimationFrame(resetCharacterImportPreview);\n    resetStagedStickers();')
 patch('src/js/ui.js','    const next = upsertCharacter(state.store, character);','    const next = upsertCharacter(state.store, character);\n    commitStagedStickersToCharacter(character);')
 patch('src/js/ui.js',"  document.getElementById('character-edit-panel')?.classList.remove('hidden');","  refreshCharacterStickerEditPanel(character);\n  document.getElementById('character-edit-panel')?.classList.remove('hidden');")
@@ -100,8 +213,8 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
   }catch(error){if(!window.QibanNative.ttsEnabled() || ticket!==window.QibanNative.speechTicket())return null;throw error;}
 }
 async function qibanOriginalVoiceAttachment(text, character) {""")
-files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryPrompt} from './qiban_kb_memory.js';\n"+files['src/js/chat_engine.js']
-files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryPrompt} from './qiban_kb_memory.js';\n"+files['src/js/tool_chat_engine.js']
+files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
+files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
 files['src/js/roundtable.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\n"+files['src/js/roundtable.js']
 patch('src/js/chat_engine.js',"    const reply = typeof result === 'string' ? result : result.text;",'''    const rawReply = typeof result === 'string' ? result : result.text;
     const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawReply, character) : { text: rawReply, expressionId: null };
@@ -112,10 +225,207 @@ patch('src/js/chat_engine.js',"    const baseMeta = {\n      modelReplySucceeded
 patch('src/js/chat_engine.js','        const voiceAttachment = await buildVoiceReplyAttachment(reply, character);','        const voiceAttachment = reply.trim() ? await buildVoiceReplyAttachment(reply, character) : null;')
 patch('src/js/chat_engine.js','attachments: [voiceAttachment]','attachments: [voiceAttachment].filter(Boolean)')
 patch('src/js/chat_engine.js','voiceReply: true','voiceReply: Boolean(voiceAttachment)')
-patch('src/js/chat_engine.js','    onStore?.(nextStore);\n    return reply;','    onStore?.(nextStore);\n    if(window.QibanNative?.available) window.QibanNative.call("recordInteraction",{cardID:character?.qibanId||"",characterName:character?.name||"",userText:text||""}).catch(()=>{});\n    await dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: stickerParsed.matchedSticker, chatSettings, onStore });\n    return reply;')
+patch('src/js/llm_request.js',
+'export async function requestLlmCompletion({ settings = getSettings(), messages = [], body = {}, reasoningEffort = \'\', onCompletion, attachmentIssues = [] } = {}) {',
+'export async function requestLlmCompletion({ settings = getSettings(), messages = [], body = {}, reasoningEffort = \'\', onCompletion, onDelta, attachmentIssues = [] } = {}) {')
+patch('src/js/llm_request.js',
+'''          stream: body.stream ?? false
+        }
+      }));''',
+'''          stream: body.stream ?? false
+        },
+        onDelta: onDelta ? (() => { let acc = ''; return chunk => { acc += chunk; onDelta({ text: acc, reasoningLen: 0 }); }; })() : undefined
+      }));''')
+patch('src/js/llm_request.js',
+'    return await fetchCompletion(primaryProvider, primaryBody, onCompletion, attachmentIssues, needsImages && primaryProvider?.id !== imageProvider?.id);',
+'    return await fetchCompletion(primaryProvider, primaryBody, onCompletion, attachmentIssues, needsImages && primaryProvider?.id !== imageProvider?.id, onDelta);')
+patch('src/js/llm_request.js',
+'      return await fetchCompletion(imageProvider, buildProviderBody(imageProvider, settings, body, requestMessages), onCompletion, attachmentIssues);',
+'      return await fetchCompletion(imageProvider, buildProviderBody(imageProvider, settings, body, requestMessages), onCompletion, attachmentIssues, false, onDelta);')
+patch('src/js/llm_request.js',
+'async function fetchCompletion(provider, body, onCompletion, attachmentIssues, deferImages = false) {',
+'async function fetchCompletion(provider, body, onCompletion, attachmentIssues, deferImages = false, onDelta = null) {')
+patch('src/js/llm_request.js',
+'  return readCompletionStream(response, message => onCompletion?.(message, provider), isDeepSeekMaxReply(provider, body));',
+'  return readCompletionStream(response, message => onCompletion?.(message, provider), isDeepSeekMaxReply(provider, body), onDelta);')
+patch('src/js/llm_request.js',
+'async function readCompletionStream(response, onCompletion, preserveEmptyFallback = false) {',
+'async function readCompletionStream(response, onCompletion, preserveEmptyFallback = false, onDelta = null) {')
+patch('src/js/llm_request.js',
+'        output += extractCompletionText(json);\n        mergeReasoningDelta(reasoning, json?.choices?.[0]?.delta || {});',
+'        const deltaText = extractCompletionText(json);\n        output += deltaText;\n        mergeReasoningDelta(reasoning, json?.choices?.[0]?.delta || {});\n        if (onDelta && (deltaText || reasoning.reasoning_content || reasoning.reasoning)) onDelta({ text: output, reasoningLen: String(reasoning.reasoning_content || reasoning.reasoning || \'\').length });')
+patch('src/js/chat_engine.js',
+'''    const result = await requestCharacterReply({
+      store: nextStore,
+      conversation,
+      character,
+      userText: text,
+      userMessage,
+      chatSettings,
+      reasoningEffort
+    });''',
+'''    let lastStreamEmit = 0;
+    const result = await requestCharacterReply({
+      store: nextStore,
+      conversation,
+      character,
+      userText: text,
+      userMessage,
+      chatSettings,
+      reasoningEffort,
+      onDelta: delta => {
+        const t = performance.now();
+        if (t - lastStreamEmit < 50) return;
+        lastStreamEmit = t;
+        window.QibanNative?.onStreamDelta?.(conversation.id, typingId, delta.text, delta.reasoningLen);
+      }
+    });''')
+patch('src/js/chat_engine.js',
+'export async function requestCharacterReply({ store, conversation, character, userText, mode = \'private\', event = null, userMessage = null, chatSettings = null, reasoningEffort = \'\' }) {',
+'export async function requestCharacterReply({ store, conversation, character, userText, mode = \'private\', event = null, userMessage = null, chatSettings = null, reasoningEffort = \'\', onDelta = null }) {')
+patch('src/js/chat_engine.js',
+'''  const intimateMessage = await buildDeepSeekIntimateUserMessage(settings);
+  const ragMessage = await buildRagReferenceMessage({
+    mode,
+    query: userText,
+    userText,
+    history
+  });
+  const memoryMessage = await buildLongTermMemoryMessage({
+    qibanMessageIds:window.QibanNative?.memoryIDs?.(store),
+    mode,
+    characterId: character.id,
+    characterName: character.name,
+    query: userText,
+    userText,
+    history
+  });
+  const messages = await buildMessages({
+    character,
+    history,
+    userText,
+    userMessage,
+    ragMessage,
+    memoryMessage,
+    intimateMessage,
+    historyLimit: advanced.historyLimit,
+    mode,
+    event,
+    attachmentIssues,
+    currentUserContent,
+    provider
+  });
+  const webReference = settings.deepseekWebSearch || settings.deepseekReadUrl
+    ? await buildDeepSeekWebReference({ settings, provider, userText, history }) : null;
+  if (webReference) messages.splice(1, 0, webReference);''',
+'''  const [intimateMessage, ragMessage, memoryMessage, webReference] = await Promise.all([
+    buildDeepSeekIntimateUserMessage(settings),
+    buildRagReferenceMessage({ mode, query: userText, userText, history }),
+    buildLongTermMemoryMessage({
+      qibanMessageIds:window.QibanNative?.memoryIDs?.(store),
+      mode,
+      characterId: character.id,
+      characterName: character.name,
+      query: userText,
+      userText,
+      history
+    }),
+    settings.deepseekWebSearch || settings.deepseekReadUrl
+      ? buildDeepSeekWebReference({ settings, provider, userText, history }) : Promise.resolve(null)
+  ]);
+  const messages = await buildMessages({
+    character,
+    history,
+    userText,
+    userMessage,
+    ragMessage,
+    memoryMessage,
+    webReference,
+    intimateMessage,
+    historyLimit: advanced.historyLimit,
+    mode,
+    event,
+    attachmentIssues,
+    currentUserContent,
+    provider
+  });''')
+patch('src/js/chat_engine.js',
+'async function buildMessages({ character, history, userText, userMessage, ragMessage, memoryMessage, intimateMessage, historyLimit, mode, event, attachmentIssues, currentUserContent, provider }) {',
+'async function buildMessages({ character, history, userText, userMessage, ragMessage, memoryMessage, webReference = null, intimateMessage, historyLimit, mode, event, attachmentIssues, currentUserContent, provider }) {')
+patch('src/js/chat_engine.js',
+'''  const recent = await Promise.all(history
+    .filter(item => !currentMessageId || item.id !== currentMessageId)
+    .slice(-historyLimit)''',
+'''  const recent = await Promise.all(sliceCacheFriendlyHistory(
+    history.filter(item => !currentMessageId || item.id !== currentMessageId),
+    historyLimit
+  )''')
+patch('src/js/chat_engine.js',
+'''  return [
+    { role: 'system', content: system },
+    ...(ragMessage ? [ragMessage] : []),
+    ...(memoryMessage ? [memoryMessage] : []),
+    ...(intimateMessage ? [intimateMessage] : []),
+    ...recent.filter(message => message.content?.length),
+    { role: 'user', content: currentUserContent }
+  ];''',
+'''  const tailUserContent = attachDynamicTail(currentUserContent, [
+    ragMessage,
+    memoryMessage,
+    webReference,
+    buildQibanKbMemoryDynamicPrompt(character, userText, history),
+    event?.targetName ? `本轮主要回应对象：${event.targetName}` : '',
+    event?.botChainLimit ? `互聊进度：${event.interBotDebt || 0}/${event.botChainLimit}` : ''
+  ]);
+  return [
+    { role: 'system', content: system },
+    ...(intimateMessage ? [intimateMessage] : []),
+    ...recent.filter(message => message.content?.length),
+    { role: 'user', content: tailUserContent }
+  ];''')
+patch('src/js/chat_engine.js',
+'  const response = await requestOpenAICompatible(settings, messages, reasoningEffort, attachmentIssues);',
+'  const response = await requestOpenAICompatible(settings, messages, reasoningEffort, attachmentIssues, onDelta, mode === \'private\' && Boolean(onDelta));')
+patch('src/js/chat_engine.js',
+'''async function requestOpenAICompatible(settings, messages, reasoningEffort = '', attachmentIssues = []) {
+  let reasoning = {};
+  let reasoningProvider = '';
+  const text = await requestLlmCompletion({
+    settings,
+    messages,
+    reasoningEffort,
+    attachmentIssues,
+    onCompletion: (message, provider) => {
+      reasoning = getReasoningFields(message);
+      reasoningProvider = reasoningProviderKey(provider);
+    },
+    body: {
+      temperature: settings.temperature,
+      stream: false
+    }
+  });''',
+'''async function requestOpenAICompatible(settings, messages, reasoningEffort = '', attachmentIssues = [], onDelta = null, enableStream = false) {
+  let reasoning = {};
+  let reasoningProvider = '';
+  const text = await requestLlmCompletion({
+    settings,
+    messages,
+    reasoningEffort,
+    attachmentIssues,
+    onDelta,
+    onCompletion: (message, provider) => {
+      reasoning = getReasoningFields(message);
+      reasoningProvider = reasoningProviderKey(provider);
+    },
+    body: {
+      temperature: settings.temperature,
+      stream: enableStream
+    }
+  });''')
+patch('src/js/chat_engine.js','    onStore?.(nextStore);\n    return reply;','    onStore?.(nextStore);\n    if(window.QibanNative?.available) window.QibanNative.call("recordInteraction",{cardID:character?.qibanId||"",characterName:character?.name||"",userText:text||""}).catch(()=>{});\n    void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: stickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n    return reply;')
 patch('src/js/chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true ? [] : safeItem.attachments\n        };\n      })())')
 patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawToolReply, character) : { text: rawToolReply, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.text || toolGalExpr.text;\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
-patch('src/js/tool_chat_engine.js',"    if (!trace.interrupted) {\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({","    if (!trace.interrupted) {\n      await dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: toolStickerParsed.matchedSticker, chatSettings, onStore });\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({")
+patch('src/js/tool_chat_engine.js',"    if (!trace.interrupted) {\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({","    if (!trace.interrupted) {\n      void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: toolStickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({")
 patch('src/js/tool_chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : safeItem.attachments\n        };\n      })())')
 patch('src/js/roundtable.js',"  nextStore = replaceMessage(nextStore, conversation.id, typingId, {\n    role: 'assistant',\n    speakerId: speaker.id,\n    speakerName: speaker.name,\n    text: finalText,\n    createdAt: now(),\n    status,\n    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),","  const rtSticker = status === 'sent' ? applyCharacterStickerReply(finalText, speaker) : { text: finalText, matchedSticker: null };\n  finalText = rtSticker.text || finalText;\n  nextStore = replaceMessage(nextStore, conversation.id, typingId, {\n    role: 'assistant',\n    speakerId: speaker.id,\n    speakerName: speaker.name,\n    text: finalText,\n    createdAt: now(),\n    status,\n    ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),")
 patch('src/js/roundtable.js',"  if (status === 'sent') {\n    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);","  if (status === 'sent') {\n    if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);\n    onStore?.(nextStore);\n    await dispatchFollowUpSticker({ store: nextStore, conversation, character: speaker, userText: event?.userText || '', assistantText: finalText, presetSticker: rtSticker.matchedSticker, chatSettings: settings, onStore });")
@@ -126,12 +436,115 @@ for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js']:
     files[path]=text.encode('utf-8')
 for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js','src/js/roundtable.js']:
     patch(path,"const PLAYER_NAME = '分析员';","const PLAYER_NAME = window.QibanProfile?.userName || '分析员';")
-patch('src/js/roundtable.js', '${speaker.prompt || `你正在扮演 ${speaker.name}。`}', '${window.QibanNative?.available ? window.QibanNative.characterPrompt(speaker) : (speaker.prompt || `你正在扮演 ${speaker.name}。`)}')
+patch('src/js/roundtable.js', '${speaker.prompt || `你正在扮演 ${speaker.name}。`}', '${window.QibanNative?.available ? window.QibanNative.characterPrompt(speaker) : (speaker.prompt || `你正在扮演 ${speaker.name}。`)}${speaker.scenario ? `\\n\\n【对话背景与开场引子】\\n${speaker.scenario.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === "char" ? speaker.name : PLAYER_NAME)}` : ""}')
 for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js']:
     patch(path, '${character.examples}', r'${window.QibanNative?.available ? character.examples.replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, name) => name.toLowerCase() === "char" ? character.name : PLAYER_NAME) : character.examples}')
 patch('src/js/chat_engine.js','  const system = [','  const system = [\n    window.QibanNative?.available ? window.QibanNative.nativeMemory(character,mode) : \'\',')
-patch('src/js/chat_engine.js',"    event?.botChainLimit ? `互聊进度：${event.interBotDebt || 0}/${event.botChainLimit}` : ''","    event?.botChainLimit ? `互聊进度：${event.interBotDebt || 0}/${event.botChainLimit}` : '',\n    buildQibanKbMemoryPrompt(character, userText, history),\n    buildCharacterStickerPrompt(character, { roundtable: mode === 'roundtable' && event?.expectsJson })")
-patch('src/js/tool_chat_engine.js',"    character.examples ? `示例对话：\\n${window.QibanNative?.available ? character.examples.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === \"char\" ? character.name : PLAYER_NAME) : character.examples}` : ''\n  ].filter(Boolean).join('\\n\\n');","    character.examples ? `示例对话：\\n${window.QibanNative?.available ? character.examples.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === \"char\" ? character.name : PLAYER_NAME) : character.examples}` : '',\n    buildQibanKbMemoryPrompt(character, userText, history),\n    buildCharacterStickerPrompt(character)\n  ].filter(Boolean).join('\\n\\n');")
+patch('src/js/chat_engine.js',
+'''    event?.targetName ? `本轮主要回应对象：${event.targetName}` : '',
+    event?.botChainLimit ? `互聊进度：${event.interBotDebt || 0}/${event.botChainLimit}` : \'\'''',
+'''    character.scenario ? `【对话背景与开场引子】\\n${character.scenario.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === 'char' ? character.name : PLAYER_NAME)}\\n（请沿着上述情景背景与氛围自然展开对话，保持场景连贯，不要生硬复述设定。）` : '',
+    buildQibanKbMemoryStaticPrompt(character),
+    buildCharacterStickerPrompt(character, { roundtable: mode === 'roundtable' && event?.expectsJson })''')
+patch('src/js/tool_chat_engine.js',
+'''    const baseMessages = resumeState?.messages?.length ? [] : await buildToolMessages({
+      store: nextStore,
+      conversation,
+      character,
+      userText: text,
+      userMessage,
+      toolSummary,
+      settings,
+      attachmentIssues
+    });
+    const agentMessages = resumeState?.messages?.length
+      ? cloneResumeMessages(resumeState.messages)
+      : [...baseMessages];
+    if (!resumeState && (settings.deepseekWebSearch || settings.deepseekReadUrl)) {
+      const history = filterFailedTurnHistory(getConversationMessages(nextStore, conversation.id), conversation.id)
+        .filter(item => shouldKeepMessageForCurrentDeepSeekMode(item, settings));
+      const webReference = await buildDeepSeekWebReference({ settings, userText: text, history, signal });
+      if (webReference) agentMessages.splice(1, 0, webReference);
+    }''',
+'''    const baseMessages = resumeState?.messages?.length ? [] : await buildToolMessages({
+      store: nextStore,
+      conversation,
+      character,
+      userText: text,
+      userMessage,
+      toolSummary,
+      settings,
+      attachmentIssues,
+      signal
+    });
+    const agentMessages = resumeState?.messages?.length
+      ? cloneResumeMessages(resumeState.messages)
+      : [...baseMessages];''')
+patch('src/js/tool_chat_engine.js',
+'async function buildToolMessages({ store, conversation, character, userText, userMessage, toolSummary, settings = getSettings(), attachmentIssues = [] }) {',
+'async function buildToolMessages({ store, conversation, character, userText, userMessage, toolSummary, settings = getSettings(), attachmentIssues = [], signal = null }) {')
+patch('src/js/tool_chat_engine.js',
+'''  const intimateMessage = await buildDeepSeekIntimateUserMessage(settings);
+  const ragMessage = await buildRagReferenceMessage({
+    mode: 'private',
+    query: userText,
+    userText,
+    history
+  });
+  const memoryMessage = await buildLongTermMemoryMessage({
+    qibanMessageIds:window.QibanNative?.memoryIDs?.(store),
+    mode: 'private',
+    characterId: character.id,
+    characterName: character.name,
+    query: userText,
+    userText,
+    history
+  });''',
+'''  const [intimateMessage, ragMessage, memoryMessage, webReference] = await Promise.all([
+    buildDeepSeekIntimateUserMessage(settings),
+    buildRagReferenceMessage({ mode: 'private', query: userText, userText, history }),
+    buildLongTermMemoryMessage({
+      qibanMessageIds:window.QibanNative?.memoryIDs?.(store),
+      mode: 'private',
+      characterId: character.id,
+      characterName: character.name,
+      query: userText,
+      userText,
+      history
+    }),
+    settings.deepseekWebSearch || settings.deepseekReadUrl
+      ? buildDeepSeekWebReference({ settings, userText, history, signal }) : Promise.resolve(null)
+  ]);''')
+patch('src/js/tool_chat_engine.js',"    character.examples ? `示例对话：\\n${window.QibanNative?.available ? character.examples.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === \"char\" ? character.name : PLAYER_NAME) : character.examples}` : ''\n  ].filter(Boolean).join('\\n\\n');","    character.scenario ? `【对话背景与开场引子】\\n${character.scenario.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === 'char' ? character.name : PLAYER_NAME)}\\n（请沿着上述情景背景与氛围自然展开对话，保持场景连贯，不要生硬复述设定。）` : '',\n    character.examples ? `示例对话：\\n${window.QibanNative?.available ? character.examples.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === \"char\" ? character.name : PLAYER_NAME) : character.examples}` : '',\n    buildQibanKbMemoryStaticPrompt(character),\n    buildCharacterStickerPrompt(character)\n  ].filter(Boolean).join('\\n\\n');")
+patch('src/js/tool_chat_engine.js',
+'''  const recent = await Promise.all(history
+    .filter(item => !currentMessageId || item.id !== currentMessageId)
+    .slice(-advanced.historyLimit)''',
+'''  const recent = await Promise.all(sliceCacheFriendlyHistory(
+    history.filter(item => !currentMessageId || item.id !== currentMessageId),
+    advanced.historyLimit
+  )''')
+patch('src/js/tool_chat_engine.js',
+'''  return [
+    { role: 'system', content: system },
+    ...(ragMessage ? [ragMessage] : []),
+    ...(memoryMessage ? [memoryMessage] : []),
+    ...(intimateMessage ? [intimateMessage] : []),
+    ...recent.filter(message => message.content?.length),
+    { role: 'user', content: currentUserContent }
+  ];''',
+'''  const tailUserContent = attachDynamicTail(currentUserContent, [
+    ragMessage,
+    memoryMessage,
+    webReference,
+    buildQibanKbMemoryDynamicPrompt(character, userText, history)
+  ]);
+  return [
+    { role: 'system', content: system },
+    ...(intimateMessage ? [intimateMessage] : []),
+    ...recent.filter(message => message.content?.length),
+    { role: 'user', content: tailUserContent }
+  ];''')
 patch('src/js/ui.js','async function toggleVoicePlayback(messageId, attachment) {', '''async function toggleVoicePlayback(messageId, attachment) {
   if(window.QibanNative?.available && !window.QibanNative.ttsEnabled() && attachment?.source==='tts-reply'){window.QibanNative.notice('TTS 已关闭。');return;}
   if (attachment?.path?.startsWith('qiban-speech:') && window.QibanNative?.available) {
@@ -165,7 +578,7 @@ files['qiban_boot.js']="""try {await window.QibanNative.initialize(); await impo
 catch(error) {document.body.textContent='通讯模块启动失败：'+error.message;if(window.QibanNative?.available)await window.QibanNative.call('pageError',{message:error.message});}
 """.encode('utf-8')
 files['src/js/qiban_native.js']=(ROOT/'chat-adapter/native.js').read_bytes()
-for name,target in [('identity.js','qiban_identity.js'),('contact-repair.js','qiban_contact_repair.js'),('message-ops.js','qiban_message_ops.js'),('message-actions.js','qiban_messages.js'),('session-ops.js','qiban_session_ops.js'),('sessions.js','qiban_sessions.js'),('gal.js','qiban_gal.js'),('gal-state.js','qiban_gal_state.js'),('stickers-core.js','qiban_stickers_core.js'),('stickers.js','qiban_stickers.js'),('kb-memory-core.js','qiban_kb_memory_core.js'),('kb-memory.js','qiban_kb_memory.js')]:
+for name,target in [('identity.js','qiban_identity.js'),('contact-repair.js','qiban_contact_repair.js'),('message-ops.js','qiban_message_ops.js'),('message-actions.js','qiban_messages.js'),('session-ops.js','qiban_session_ops.js'),('sessions.js','qiban_sessions.js'),('gal.js','qiban_gal.js'),('gal-state.js','qiban_gal_state.js'),('stickers-core.js','qiban_stickers_core.js'),('stickers.js','qiban_stickers.js'),('kb-memory-core.js','qiban_kb_memory_core.js'),('kb-memory.js','qiban_kb_memory.js'),('kv-cache.js','qiban_kv_cache.js')]:
     files['src/js/'+target]=(ROOT/'chat-adapter'/name).read_bytes()
 files['qiban_ios.css']=(ROOT/'chat-adapter/ios.css').read_bytes()
 files['LICENSE.txt']=files['LICENSE']
@@ -194,11 +607,11 @@ for path in (ROOT/'chat-adapter').glob('*'):
     if path.is_file():site['source/adapters/'+path.name]=path.read_bytes()
 site['source/README.txt']=notice.encode('utf-8')
 manifest={'schema':'qiban-chat-module/1','revision':REVISION,'upstream':UPSTREAM,'license':'GPL-3.0','files':{name:hashlib.sha256(data).hexdigest() for name,data in site.items()}}
-out=ROOT/'dist/Fritia-Chat-Mobile-v14.qchat'
+out=ROOT/'dist/Fritia-Chat-Mobile-v15.qchat'
 out.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_STORED) as z:
     def write(name,data):
-        info=zipfile.ZipInfo(name,date_time=(2026,11,17,0,0,0));info.external_attr=0o100644<<16
+        info=zipfile.ZipInfo(name,date_time=(2026,12,4,0,0,0));info.external_attr=0o100644<<16
         z.writestr(info,data)
     write('module.json',json.dumps(manifest,ensure_ascii=False,sort_keys=True).encode('utf-8'))
     for name,data in sorted(site.items()):write(name,data)
@@ -206,5 +619,5 @@ digest=hashlib.sha256(out.read_bytes()).hexdigest()
 native=ROOT/'ios/Sources/ChatModuleLibrary.swift'
 native.write_text(re.sub(r'static let packageSHA256 = "[^"]+"','static let packageSHA256 = "'+digest+'"',native.read_text(encoding='utf-8')),encoding='utf-8')
 report={'file':str(out),'bytes':out.stat().st_size,'sha256':digest,'files':len(site)+1,'upstreamRevision':REVISION,'upstreamZipSHA256':hashlib.sha256(archive.read_bytes()).hexdigest(),'originalAssetsPubliclyUploaded':False,'licenseAndSourceIncluded':True}
-(ROOT/'dist/Chat-Module-v14-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+(ROOT/'dist/Chat-Module-v15-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(report,ensure_ascii=True))

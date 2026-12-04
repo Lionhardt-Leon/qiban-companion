@@ -29,19 +29,31 @@
     const storage = window.localStorage, proto = Storage.prototype;
     const get = proto.getItem, set = proto.setItem, remove = proto.removeItem, keyAt = proto.key, clear = proto.clear;
     const length = Object.getOwnPropertyDescriptor(proto, 'length').get;
-    const cache = new Map(Object.entries(initial || {})), deleted = new Set(), revisions = new Map();
+    const cache = new Map(Object.entries(initial || {})), deleted = new Set(), revisions = new Map(), timers = new Map(), queued = new Map();
     const managed = key => key.startsWith('fritia_') || key.startsWith('fritia-');
     function keys() {
       const result = new Set(cache.keys());
       for (let n = 0; n < length.call(storage); n++) {const key = keyAt.call(storage, n);if (!deleted.has(key)) result.add(key);}
       return [...result];
     }
-    function persist(key, value) {
-      const revision = (revisions.get(key) || 0) + 1;revisions.set(key, revision);
+    function commitPersist(key, value, revision) {
       const task = (pending.get(key) || Promise.resolve()).catch(() => {}).then(() => call('persist', { key, value }))
         .then(result => {if (revision === revisions.get(key) && typeof result.value === 'string') cache.set(key, result.value);failures.delete(key);})
         .catch(error => {failures.set(key, { key, value, error });notice('通讯资料保存失败：' + error.message);throw error;});
       pending.set(key, task);task.catch(() => {});
+      return task;
+    }
+    function persist(key, value) {
+      const revision = (revisions.get(key) || 0) + 1;revisions.set(key, revision);
+      queued.set(key, { value, revision });
+      clearTimeout(timers.get(key));
+      timers.set(key, setTimeout(() => {
+        timers.delete(key);
+        const item = queued.get(key);
+        if (!item || item.revision !== revision) return;
+        queued.delete(key);
+        commitPersist(key, item.value, item.revision);
+      }, 220));
     }
     proto.getItem = function(key) {key=String(key);if (this!==storage) return get.call(this,key);return deleted.has(key) ? null : cache.has(key) ? cache.get(key) : get.call(this,key);};
     proto.setItem = function(key,value) {
@@ -53,8 +65,13 @@
     Object.defineProperty(proto,'length',{configurable:true,get(){return this===storage ? keys().length : length.call(this);}});
     proto.clear = function(){if(this!==storage)return clear.call(this);for(const key of keys()) this.removeItem(key);};
     window.QibanNative.flushStorage = async () => {
+      for (const [key, timerId] of [...timers.entries()]) {
+        clearTimeout(timerId);timers.delete(key);
+        const item = queued.get(key);queued.delete(key);
+        if (item) commitPersist(key, item.value, item.revision);
+      }
       await Promise.allSettled([...pending.values()]);
-      if (failures.size) {const retry=[...failures.values()];for(const item of retry) persist(item.key,item.value);await Promise.allSettled([...pending.values()]);}
+      if (failures.size) {const retry=[...failures.values()];for(const item of retry) {const rev=(revisions.get(item.key)||0)+1;revisions.set(item.key,rev);commitPersist(item.key,item.value,rev);}await Promise.allSettled([...pending.values()]);}
       if (failures.size) throw [...failures.values()][0].error;
     };
   }
@@ -147,6 +164,26 @@
       return (profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+(window.QibanNative.galContext?.(character)||'');
     },
     nativeMemory(character,mode){if(mode!=='private')return '';const item=profile?.contacts?.find(item=>item.id===character?.id);const current=this.currentConversation?.(),memories=item?.sessions?.find(s=>s.id===current?.qibanSessionId)?.memories || '';return (memories ? '【本体已有的本段对话记忆】\n'+memories : '')+(character?.id===profile?.activeId && profile?.appearance ? '\n【进入通讯时的载体状态，当前模型已暂停】\n'+profile.appearance : '');},
+    onStreamDelta(conversationId,messageId,partialText,reasoningLen=0){
+      try {
+        const escaped=typeof CSS!=='undefined'&&CSS.escape ? CSS.escape(messageId) : String(messageId).replace(/"/g,'\\"');
+        const row=document.querySelector(`article.message-row[data-message-id="${escaped}"]`);
+        const box=row?.querySelector('.message-content');
+        if(!box)return;
+        const clean=String(partialText || '').replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi,'').trimStart();
+        if(clean){
+          box.classList.add('qiban-streaming-live');
+          box.textContent=clean;
+        }else if(reasoningLen>0){
+          box.classList.remove('qiban-streaming-live');
+          let pill=box.querySelector('.qiban-thinking-live');
+          if(!pill){box.innerHTML='<span class="qiban-thinking-live"></span>';pill=box.querySelector('.qiban-thinking-live');}
+          if(pill)pill.textContent=`思考中…（已思考 ${reasoningLen} 字）`;
+        }
+        const scroller=box.closest('#message-list, .messages-list, .chat-messages');
+        if(scroller && scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<200)scroller.scrollTop=scroller.scrollHeight;
+      } catch {}
+    },
     async flush(){await window.QibanNative.flushStorage?.();},
   };
 })();

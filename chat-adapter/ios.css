@@ -50,3 +50,7 @@ button,input,textarea{touch-action:manipulation}
 .qiban-sticker-field input,.qiban-sticker-field textarea{box-sizing:border-box;width:100%;border:1px solid #d9deef;border-radius:10px;padding:8px 10px;font:inherit;font-size:14px;color:#232944;background:#fff}
 .qiban-sticker-dialog-footer{display:flex;justify-content:flex-end;gap:8px}
 .message-content--voice .message-image-sticker{margin-top:8px;display:block}
+.qiban-streaming-live{white-space:pre-wrap;word-break:break-word}
+.qiban-thinking-live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#626a99;background:#eef0ff;padding:4px 10px;border-radius:12px}
+.qiban-scenario-banner{margin:10px 14px 4px;padding:10px 14px;border-radius:14px;background:linear-gradient(135deg,#f3f4ff,#f8f5ff);border:1px solid #e1e4f8;color:#3d4468;font-size:13px;line-height:1.55;white-space:pre-wrap}
+.qiban-scenario-banner strong{display:block;font-size:12px;color:#5758ff;margin-bottom:4px}

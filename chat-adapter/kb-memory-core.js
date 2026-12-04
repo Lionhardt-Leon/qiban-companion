@@ -177,14 +177,16 @@ export function selectActiveItems(items, { characterId = '', qibanId = '', query
   return [...alwaysList, ...triggered];
 }
 
-export function buildStructuredPromptBlock({ character = null, query = '', history = [], kbItems = null, memItems = null, storage = globalThis.localStorage } = {}) {
+export function buildStructuredPromptBlock({ character = null, query = '', history = [], kbItems = null, memItems = null, storage = globalThis.localStorage, mode = 'all' } = {}) {
   const characterId = character?.id || '';
   const qibanId = character?.qibanId || '';
   const kbs = kbItems ?? loadStructuredItems('kb', storage);
   const mems = memItems ?? loadStructuredItems('memory', storage);
 
-  const selectedKb = selectActiveItems(kbs, { characterId, qibanId, query, history, maxAlways: 6, maxTriggered: 6 });
-  const selectedMem = selectActiveItems(mems, { characterId, qibanId, query, history, maxAlways: 6, maxTriggered: 6 });
+  const maxAlways = mode === 'dynamic' ? 0 : 6;
+  const maxTriggered = mode === 'static' ? 0 : 6;
+  const selectedKb = selectActiveItems(kbs, { characterId, qibanId, query, history, maxAlways, maxTriggered });
+  const selectedMem = selectActiveItems(mems, { characterId, qibanId, query, history, maxAlways, maxTriggered });
 
   const sections = [];
   if (selectedKb.length) {

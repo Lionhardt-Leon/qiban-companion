@@ -101,10 +101,11 @@ export async function dispatchFollowUpSticker({
       const rawDecision = await requestLlmCompletion({
         settings,
         messages,
+        reasoningEffort: 'none',
         body: {
           temperature: 0.25,
           stream: false,
-          max_tokens: 180
+          max_tokens: 96
         }
       });
       const decision = parseStickerDecision(rawDecision, pack.stickers);

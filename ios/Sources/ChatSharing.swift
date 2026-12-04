@@ -16,8 +16,10 @@ struct ChatContactChange:Decodable {
     let name:String
     let prompt:String
     let examples:String
+    let scenario:String?
     let promptEdited:Bool
     let examplesEdited:Bool?
+    let scenarioEdited:Bool?
     let messages:[ChatSharedMessage]
     let removedIds:[String]
     let sessionID:String?
@@ -48,15 +50,16 @@ extension LocalStore {
     func chatContactSnapshot(_ card:PersonaCard)->[String:Any] {
         var settings=archive.settings;var library=settings.personas!
         library.defaultCardID=card.id;library.modelBindings["native"]=card.id
-        // The communications module adds examples as a separate prompt section.
+        // The communications module adds examples and scenario as separate prompt sections.
         if let index=library.cards.firstIndex(where:{$0.id==card.id}) {
             library.cards[index].examples=""
+            library.cards[index].scenario=""
         }
         settings.personas=library
         let rendered=(try? PersonaPrompt.character(settings:settings,context:CompanionContext())) ?? card.description
         let session=chatSession(card.id)
         return ["id":archive.chatContactOrigins?[card.id.uuidString] ?? "qiban_"+card.id.uuidString,"qibanId":card.id.uuidString,"name":card.name,"description":card.title,
-                "prompt":rendered,"examples":card.examples,"source":"qiban","tags":["App人设"],
+                "prompt":rendered,"examples":card.examples,"scenario":card.scenario,"source":"qiban","tags":["App人设"],
                 "stickers":CharacterStickerLibrary().webSnapshot(for:card.id),
                 "memories":session.memories,"resetToken":archive.chatResetTokens?[card.id.uuidString] ?? "0",
                 "sessions":(archive.conversationSessions ?? []).filter{$0.personaKey==card.id.uuidString}.map{meta->[String:Any] in
@@ -103,6 +106,7 @@ extension LocalStore {
         guard !busy,change.messages.count<=300,change.removedIds.count<=300,change.name.count<=120,
               Set(change.messages.map(\.id)).count==change.messages.count,
               change.prompt.count<=PersonaLimits.promptCharacters,change.examples.count<=PersonaLimits.fieldCharacters,
+              (change.scenario?.count ?? 0)<=PersonaLimits.fieldCharacters,
               change.messages.allSatisfy({["user","assistant"].contains($0.role) && $0.id.count<=100 && $0.text.count<=100_000 && $0.createdAt.isFinite && ($0.spokenJapanese?.count ?? 0)<=100_000 && ($0.spokenChinese?.count ?? 0)<=100_000}) else{throw CompanionError.message("通讯同步内容无效或本体正在回复，请稍后再试。")}
         try prepareChatSharing();var next=archive;var library=next.settings.personas!
         let id=change.qibanId.flatMap(UUID.init(uuidString:)) ?? ChatIdentifiers.uuid("contact:"+change.id)
@@ -117,6 +121,9 @@ extension LocalStore {
         }
         if index == nil || (change.examplesEdited ?? change.promptEdited) {
             card.examples=change.examples
+        }
+        if index == nil || (change.scenarioEdited ?? change.promptEdited) {
+            card.scenario=change.scenario ?? ""
         }
         if let index=index {library.cards[index]=card}else{library.cards.append(card)}
         next.settings.personas=library;next.schemaVersion=max(next.schemaVersion,2)
