@@ -195,7 +195,7 @@ public final class MainActivity extends Activity {
     }
     void show(String name){runOnUiThread(()->safe(()->{
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
-        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v16.qchat。");pickImport();return;}
+        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v17.qchat。");pickImport();return;}
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(rendererFailure!=null){content.removeView(rendererFailure);rendererFailure=null;}
         speech.stop();network.cancelAll();String previous=surface;surface=name;
@@ -238,6 +238,7 @@ public final class MainActivity extends Activity {
         if(command.equals("abort")){network.abort(b.optString("id"));return new JSONObject().put("cancelled",true);}
         if(command.equals("speak"))return speech.speak(b,()->{});
         if(command.equals("listVoices"))return speech.listVoices();
+        if(command.equals("prewarmVoices"))return new JSONObject().put("prewarming",0);
         if(command.equals("synthesizeVoice"))return speech.synthesizeWav(b);
         if(command.equals("audioRoute"))return configureAudioRoute(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));

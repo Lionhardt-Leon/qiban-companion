@@ -31,8 +31,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
-        MARKETING_VERSION: "0.46.0"
-        CURRENT_PROJECT_VERSION: "75"
+        MARKETING_VERSION: "0.46.1"
+        CURRENT_PROJECT_VERSION: "76"
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - package: ONNXRuntime

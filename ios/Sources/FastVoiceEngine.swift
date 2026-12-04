@@ -194,7 +194,10 @@ final class FastVoiceEngine {
                 throw CompanionError.message("极速语音包缺少文字前端字典（resources）。")
             }
             let g2pConfig = path.appendingPathComponent("config.json").path
-            let ok = resDir.path.withCString { r in g2pConfig.withCString { c in qiban_g2p_initialize(r, c) } }
+            let ok: Int32 = {
+                QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+                return resDir.path.withCString { r in g2pConfig.withCString { c in qiban_g2p_initialize(r, c) } }
+            }()
             guard ok == 1 else { throw CompanionError.message("极速语音文字前端初始化失败。") }
             self.lexicon = nil
             self.punctuationIds = [:]
@@ -362,13 +365,16 @@ final class FastVoiceEngine {
 
     private func textToPhonesAndTones(_ text: String) throws -> ([Int64], [Int64]?) {
         if config.frontend == "qiban_g2p" {
-            let data = try text.withCString { tp in
-                try voice.language.withCString { lp -> Data in
-                    guard let res = qiban_g2p_process(tp, lp) else { throw CompanionError.message("极速文字转音素失败。") }
-                    defer { qiban_g2p_free(res) }
-                    return Data(String(cString: res).utf8)
+            let data: Data = try {
+                QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+                return try text.withCString { tp in
+                    try voice.language.withCString { lp -> Data in
+                        guard let res = qiban_g2p_process(tp, lp) else { throw CompanionError.message("极速文字转音素失败。") }
+                        defer { qiban_g2p_free(res) }
+                        return Data(String(cString: res).utf8)
+                    }
                 }
-            }
+            }()
             let parsed = try JSONDecoder().decode(VoicePhones.self, from: data)
             if let err = parsed.error { throw CompanionError.message("极速前端错误：\(err)") }
             guard let rawIds = parsed.ids, !rawIds.isEmpty else {

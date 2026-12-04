@@ -17,6 +17,53 @@ export const DEFAULT_GROUP_TTS_CONFIG = Object.freeze({
 const DEFAULT_OPENAI_VOICES = ['nova', 'shimmer', 'coral', 'alloy', 'sage', 'echo', 'fable'];
 const DEFAULT_PITCHES = [1.08, 0.94, 1.18, 0.88, 1.24, 1.0];
 const DEFAULT_RATES = [1.02, 0.96, 1.08, 1.0, 1.05, 0.98];
+const VOICE_NAME_ALIASES = [
+  ['恩雅', 'enya'],
+  ['芬妮', 'fenny'],
+  ['芙提雅', 'fritia'],
+  ['琴诺', 'cherno'],
+  ['里芙', 'lyfe'],
+  ['凯茜娅', 'katya'],
+  ['苔丝', 'tess'],
+  ['辰星', 'chenxing'],
+  ['安卡希雅', 'acacia'],
+  ['肴', 'yao'],
+  ['晴', 'haru'],
+  ['伊切尔', 'eatchel'],
+  ['瑟瑞斯', 'sirius', 'siris'],
+  ['奈莉德', 'nerida'],
+  ['卜卜', 'bubu'],
+  ['猫汐尔', 'mauxir'],
+  ['妮塔', 'nita'],
+  ['薇蒂雅', 'vidya'],
+  ['玛丽安', 'marian'],
+  ['茉莉安', 'marian']
+];
+
+export function matchLocalVoiceForCharacter(character = null, localVoices = [], speakerIndex = 0) {
+  if (!Array.isArray(localVoices) || !localVoices.length) return null;
+  const charName = String(character?.name || '').trim().toLowerCase();
+  const charId = String(character?.id || '').trim().toLowerCase();
+  if (charName || charId) {
+    const tokens = new Set();
+    if (charName) tokens.add(charName);
+    if (charId) tokens.add(charId);
+    for (const group of VOICE_NAME_ALIASES) {
+      if (group.some(alias => charName.includes(alias) || charId.includes(alias))) {
+        for (const alias of group) tokens.add(alias);
+      }
+    }
+    const matched = localVoices.find(v => {
+      const hay = `${v.title || ''} ${v.id || ''}`.toLowerCase();
+      for (const tok of tokens) {
+        if (tok && tok.length >= 1 && hay.includes(tok)) return true;
+      }
+      return false;
+    });
+    if (matched) return matched;
+  }
+  return localVoices[Math.abs(Number(speakerIndex) || 0) % localVoices.length];
+}
 
 export function normalizeGroupTtsConfig(raw = {}) {
   const playbackMode = ['pipeline', 'simultaneous'].includes(raw?.playbackMode)
@@ -241,10 +288,16 @@ export class GroupTtsEngine {
       return { kind: 'cloud', endpoint: ep, voiceId: bound.voiceId || ep.voice };
     }
     if (bound.source === 'native' && window.QibanNative?.available) {
-      return { kind: 'native', voiceId: bound.voiceId || allNativeLocal[speakerIndex % Math.max(1, allNativeLocal.length)]?.id || '' };
+      const matched = matchLocalVoiceForCharacter(character, allNativeLocal, speakerIndex);
+      return { kind: 'native', voiceId: bound.voiceId || matched?.id || '', voiceTitle: matched?.title || '' };
     }
 
-    // Auto priority: 1) Cloud Multi-TTS pool -> 2) MiMO character clone -> 3) Native Remote/Offline voices -> 4) WebSpeech distinct pitch
+    // Auto priority:
+    // 1) Custom cloud TTS pool (if explicitly entered by user)
+    // 2) Local installed offline multi-voice pack (.qvoice / FastLite — TRUE concurrent on-device multi-voice!)
+    // 3) MiMO character clone sample
+    // 4) Native remote cloud TTS (if enabled in App)
+    // 5) WebSpeech distinct pitch fallback
     if (extraEndpoints.length) {
       const ep = extraEndpoints[speakerIndex % extraEndpoints.length];
       return {
@@ -253,15 +306,22 @@ export class GroupTtsEngine {
         voiceId: bound.voiceId || (extraEndpoints.length === 1 ? DEFAULT_OPENAI_VOICES[speakerIndex % DEFAULT_OPENAI_VOICES.length] : ep.voice)
       };
     }
+    if (window.QibanNative?.available && allNativeLocal.length) {
+      const matched = matchLocalVoiceForCharacter(character, allNativeLocal, speakerIndex);
+      return {
+        kind: 'native',
+        voiceId: bound.voiceId || matched?.id || '',
+        voiceTitle: matched?.title || ''
+      };
+    }
     if (hasMimo) {
       return { kind: 'mimo', voiceSample: character.voiceSample };
     }
-    if (window.QibanNative?.available && (nativeInfo.remoteEnabled || allNativeLocal.length)) {
-      const autoNativeVoice = bound.voiceId
-        || (nativeInfo.remoteEnabled
-          ? (DEFAULT_OPENAI_VOICES[speakerIndex % DEFAULT_OPENAI_VOICES.length])
-          : (allNativeLocal[speakerIndex % allNativeLocal.length]?.id || ''));
-      return { kind: 'native', voiceId: autoNativeVoice };
+    if (window.QibanNative?.available && nativeInfo.remoteEnabled) {
+      return {
+        kind: 'native',
+        voiceId: bound.voiceId || DEFAULT_OPENAI_VOICES[speakerIndex % DEFAULT_OPENAI_VOICES.length]
+      };
     }
     return {
       kind: 'webspeech',

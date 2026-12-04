@@ -67,7 +67,13 @@ final class VoiceWordPiece {
     }
 }
 
-// One instance lives on the synthesis queue. The UI never runs neural inference.
+// Global lock guarding the lightweight (~1ms) C G2P frontend so multiple
+// OfflineVoiceEngine / FastVoiceEngine instances can run heavy ONNX inference concurrently.
+enum QibanG2PLock {
+    static let lock = NSLock()
+}
+
+// Multiple instances can run concurrently inside SpeechEngineWorker's LRU pool.
 final class OfflineVoiceEngine {
     static var frontendSafetyRevision:Int {Int(qiban_g2p_safety_revision())}
     let voice:VoiceManifest.Voice
@@ -94,7 +100,11 @@ final class OfflineVoiceEngine {
         prompt=try Self.tensor(Self.feature(path.appendingPathComponent("prompt_semantic.bin"),bytes:condition.promptShape[1]*8),.int64,condition.promptShape)
         spectrogram=try Self.tensor(Self.feature(path.appendingPathComponent("refer_spec.bin"),bytes:1025*condition.spectrogramShape[2]*4),.float,condition.spectrogramShape)
         let resources=root.appendingPathComponent("resources").path,config=path.appendingPathComponent("config.json").path
-        guard resources.withCString({resource in config.withCString{qiban_g2p_initialize(resource,$0)}})==1 else {throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")}
+        let g2pOK: Int32 = {
+            QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+            return resources.withCString({resource in config.withCString{qiban_g2p_initialize(resource,$0)}})
+        }()
+        guard g2pOK==1 else {throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")}
         env=try ORTEnv(loggingLevel:.warning)
         cacheRoot=try AcceleratedVoiceSession.cacheDirectory(root:root)
         if voice.language=="zh" {tokenizer=try VoiceWordPiece(url:root.appendingPathComponent("shared/tokenizer.json"))}else{tokenizer=nil}
@@ -156,9 +166,12 @@ final class OfflineVoiceEngine {
     }
     private func phones(_ text:String,cancellation:SpeechCancellation) throws -> (ids:[Int64],features:[Float]) {
         try cancellation.check();VoiceBreadcrumb.record(voice:voice.id,stage:"g2p-text",state:"running")
-        let data=try text.withCString {textPointer in try voice.language.withCString {languagePointer -> Data in
-            guard let result=qiban_g2p_process(textPointer,languagePointer) else {throw CompanionError.message("文字转音素失败。")};defer{qiban_g2p_free(result)};return Data(String(cString:result).utf8)
-        }}
+        let data:Data = try {
+            QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+            return try text.withCString {textPointer in try voice.language.withCString {languagePointer -> Data in
+                guard let result=qiban_g2p_process(textPointer,languagePointer) else {throw CompanionError.message("文字转音素失败。")};defer{qiban_g2p_free(result)};return Data(String(cString:result).utf8)
+            }}
+        }()
         let parsed=try JSONDecoder().decode(VoicePhones.self,from:data)
         try cancellation.check()
         if let error=parsed.error {

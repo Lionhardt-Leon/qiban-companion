@@ -13,8 +13,63 @@ enum SpeechWAV {
 
 private final class SpeechEngineWorker:@unchecked Sendable {
     private let queue=DispatchQueue(label:"qiban.offline-speech",qos:.userInitiated)
+    private let concurrentPoolQueue=DispatchQueue(label:"qiban.offline-speech.concurrent",qos:.userInitiated,attributes:.concurrent)
+    private let poolLock=NSLock()
+    private let fastConcurrencyGate=DispatchSemaphore(value:3)
+    private let hqConcurrencyGate=DispatchSemaphore(value:ProcessInfo.processInfo.physicalMemory >= 5_500_000_000 ? 2 : 1)
     private var engine:OfflineVoiceEngine?
     private var fastEngine:FastVoiceEngine?
+    private var hqPool:[String:OfflineVoiceEngine]=[:]
+    private var hqOrder:[String]=[]
+    private var fastPool:[String:FastVoiceEngine]=[:]
+    private var fastOrder:[String]=[]
+    private var voiceLocks:[String:NSLock]=[:]
+    private var maxHqResident:Int {
+        let ram=ProcessInfo.processInfo.physicalMemory
+        if ram >= 7_500_000_000 { return 3 }
+        if ram >= 5_500_000_000 { return 2 }
+        return 1
+    }
+    private let maxFastResident=4
+    private func lockForVoice(_ key:String)->NSLock {
+        poolLock.lock(); defer { poolLock.unlock() }
+        if let existing=voiceLocks[key] { return existing }
+        let created=NSLock(); voiceLocks[key]=created; return created
+    }
+    private func acquireFastEngine(key:String,root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,computeMode:VoiceComputeMode) throws -> FastVoiceEngine {
+        poolLock.lock()
+        if let existing=fastPool[key] {
+            fastOrder.removeAll{$0==key}; fastOrder.append(key)
+            poolLock.unlock()
+            return existing
+        }
+        poolLock.unlock()
+        let created=try FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
+        poolLock.lock(); defer { poolLock.unlock() }
+        fastPool[key]=created; fastOrder.removeAll{$0==key}; fastOrder.append(key)
+        while fastOrder.count > maxFastResident {
+            let victim=fastOrder.removeFirst(); fastPool.removeValue(forKey:victim)
+        }
+        return created
+    }
+    private func acquireHqEngine(key:String,root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) throws -> OfflineVoiceEngine {
+        poolLock.lock()
+        if let existing=hqPool[key] {
+            hqOrder.removeAll{$0==key}; hqOrder.append(key)
+            poolLock.unlock()
+            return existing
+        }
+        poolLock.unlock()
+        let created=try OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
+        poolLock.lock(); defer { poolLock.unlock() }
+        hqPool[key]=created; hqOrder.removeAll{$0==key}; hqOrder.append(key)
+        while hqOrder.count > maxHqResident {
+            let victim=hqOrder.removeFirst()
+            hqPool[victim]?.clearSessionCache()
+            hqPool.removeValue(forKey:victim)
+        }
+        return created
+    }
     func prewarm(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
         queue.async {
             if self.engine?.voice.id != voice.id || self.engine?.computeMode != computeMode || self.engine?.residentCache != residentCache || self.engine?.skipChineseBert != skipChineseBert {
@@ -72,14 +127,14 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func renderFastBuffer(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            concurrentPoolQueue.async {
+                self.fastConcurrencyGate.wait(); defer { self.fastConcurrencyGate.signal() }
+                let key="fast:\(voice.id)|\(computeMode.rawValue)"
+                let vLock=self.lockForVoice(key)
+                vLock.lock(); defer { vLock.unlock() }
                 do {
                     try cancellation.check()
-                    if self.fastEngine?.voice.id != voice.id || self.fastEngine?.computeMode != computeMode {
-                        self.fastEngine=nil
-                        self.fastEngine=try FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
-                    }
-                    guard let engine=self.fastEngine else {throw CompanionError.message("极速轻量化语音引擎未就绪。")}
+                    let engine=try self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
                     var all:[Float]=[]
                     for text in parts {
                         try cancellation.check()
@@ -94,14 +149,14 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            concurrentPoolQueue.async {
+                self.hqConcurrencyGate.wait(); defer { self.hqConcurrencyGate.signal() }
+                let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
+                let vLock=self.lockForVoice(key)
+                vLock.lock(); defer { vLock.unlock() }
                 do {
                     try cancellation.check()
-                    if self.engine?.voice.id != voice.id || self.engine?.computeMode != computeMode || self.engine?.residentCache != residentCache || self.engine?.skipChineseBert != skipChineseBert {
-                        self.engine=nil
-                        self.engine=try OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                    }
-                    guard let engine=self.engine else {throw CompanionError.message("离线语音引擎没有就绪。")}
+                    let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
                     var all:[Float]=[]
                     for text in parts {
                         try cancellation.check()
@@ -114,7 +169,39 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             }
         }
     }
-    func unload() async {await withCheckedContinuation {continuation in queue.async{self.engine?.clearSessionCache();self.engine=nil;self.fastEngine=nil;continuation.resume()}}}
+    func prewarmPool(root:URL,fastRoot:URL,sharedResourcesRoot:URL?,fastVoices:[FastVoiceManifest.Voice],hqVoices:[VoiceManifest.Voice],computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
+        concurrentPoolQueue.async {
+            for fv in fastVoices.prefix(self.maxFastResident) {
+                let key="fast:\(fv.id)|\(computeMode.rawValue)"
+                let vLock=self.lockForVoice(key)
+                vLock.lock()
+                _ = try? self.acquireFastEngine(key:key,root:fastRoot,sharedResourcesRoot:sharedResourcesRoot,voice:fv,computeMode:computeMode)
+                vLock.unlock()
+            }
+            for hv in hqVoices.prefix(self.maxHqResident) {
+                let key="hq:\(hv.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
+                let vLock=self.lockForVoice(key)
+                vLock.lock()
+                if let eng = try? self.acquireHqEngine(key:key,root:root,voice:hv,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert) {
+                    eng.prewarm()
+                }
+                vLock.unlock()
+            }
+        }
+    }
+    func unload() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.engine?.clearSessionCache(); self.engine=nil; self.fastEngine=nil
+                self.poolLock.lock()
+                for (_, eng) in self.hqPool { eng.clearSessionCache() }
+                self.hqPool.removeAll(); self.hqOrder.removeAll()
+                self.fastPool.removeAll(); self.fastOrder.removeAll()
+                self.poolLock.unlock()
+                continuation.resume()
+            }
+        }
+    }
 }
 
 @MainActor final class CompanionSpeech:NSObject,ObservableObject,AVAudioPlayerDelegate,AVSpeechSynthesizerDelegate {
@@ -190,6 +277,19 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);completion=nil;busy=false;status="";generationFinished=false
     }
     func unload() async {stop();await worker.unload()}
+    func prewarmGroupVoices(_ voiceIDs:[String],preferences:SpeechPreferences) {
+        guard !importing,!voiceIDs.isEmpty else{return}
+        var fList:[FastVoiceManifest.Voice]=[]
+        var hList:[VoiceManifest.Voice]=[]
+        for raw in voiceIDs {
+            let clean=raw.hasPrefix("fast:") ? String(raw.dropFirst(5)) : (raw.hasPrefix("hq:") ? String(raw.dropFirst(3)) : raw)
+            if raw.hasPrefix("fast:"), let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
+            else if raw.hasPrefix("hq:"), let hv=voices.first(where:{$0.id==clean}) { hList.append(hv) }
+            else if let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
+            else if let hv=voices.first(where:{$0.id==clean}) { hList.append(hv) }
+        }
+        worker.prewarmPool(root:library.current,fastRoot:fastLibrary.current,sharedResourcesRoot:library.current.appendingPathComponent("resources",isDirectory:true),fastVoices:fList,hqVoices:hList,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled)
+    }
     func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences) async throws -> Data {
         guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
         let parts=SpeechPreferences.sentences(text)

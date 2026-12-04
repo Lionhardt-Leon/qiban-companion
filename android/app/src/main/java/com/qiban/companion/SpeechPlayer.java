@@ -14,7 +14,7 @@ final class SpeechPlayer implements AutoCloseable {
     private final java.util.function.Consumer<JSONObject> events;private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());private final AtomicInteger generation=new AtomicInteger();private volatile AtomicBoolean cancellation=new AtomicBoolean();
     private volatile AudioTrack track;private volatile MediaPlayer media;private final TextToSpeech system;private final CountDownLatch systemReady=new CountDownLatch(1);private volatile int systemStatus=-1;
-    private NeuralVoice neural;private String neuralKey="";private final Map<String,String> japanese=new ConcurrentHashMap<>();
+    private NeuralVoice neural;private String neuralKey="";private final Map<String,NeuralVoice> localVoicePool=new ConcurrentHashMap<>();private final Semaphore localSynthGate=new Semaphore(2);private final Map<String,String> japanese=new ConcurrentHashMap<>();
     private volatile boolean active=false;
     boolean isBusy(){return active;}
     SpeechPlayer(Context context,ArchiveStore store,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){this.context=context;this.store=store;this.packs=packs;this.network=network;this.events=events;system=new TextToSpeech(context,status->{systemStatus=status;systemReady.countDown();});}
@@ -94,12 +94,32 @@ final class SpeechPlayer implements AutoCloseable {
             return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","remote");
         }
         if(packs.voice==null||!new File(packs.voice,"manifest.json").isFile())throw new IOException("尚未导入离线语音包，请导入 .qvoice 或配置云端 TTS。");
+        String cleanId=voiceID.startsWith("hq:")?voiceID.substring(3):voiceID.startsWith("fast:")?voiceID.substring(5):voiceID;
+        String language=input.optString("language",speech.optString("language","zh"));
+        String voiceDir="voices/"+language;
+        try{
+            JSONObject m=FilesSupport.json(new File(packs.voice,"manifest.json"),512*1024);
+            JSONArray arr=m.optJSONArray("voices");
+            if(arr!=null&&arr.length()>0){
+                JSONObject matched=null;
+                for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);if(!cleanId.isEmpty()&&cleanId.equals(v.optString("id"))){matched=v;break;}}
+                if(matched==null)for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);if(language.equals(v.optString("language","zh"))){matched=v;break;}}
+                if(matched==null)matched=arr.getJSONObject(0);
+                if(matched!=null){language=matched.optString("language",language);String d=matched.optString("directory","");if(!d.isEmpty())voiceDir=d;}
+            }
+        }catch(Exception ignored){}
+        String poolKey=voiceDir+"|"+new File(packs.voice,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");
+        localSynthGate.acquire();
         float[] pcm;
-        synchronized(this){
-            String language=input.optString("language",speech.optString("language","zh")),key=language+"|"+new File(packs.voice,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");
-            if(neural==null||!neuralKey.equals(key)){neural=null;neural=new NeuralVoice(packs.voice,language,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)));neuralKey=key;}
-            pcm=neural.synthesize(line,speed,new AtomicBoolean(false));
-        }
+        try{
+            NeuralVoice engine=localVoicePool.get(poolKey);
+            if(engine==null){
+                if(localVoicePool.size()>=3)localVoicePool.clear();
+                engine=new NeuralVoice(packs.voice,language,voiceDir,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(3,Math.max(2,Runtime.getRuntime().availableProcessors()/3)));
+                localVoicePool.put(poolKey,engine);
+            }
+            pcm=engine.synthesize(line,speed,new AtomicBoolean(false));
+        }finally{localSynthGate.release();}
         byte[] wav=encodeWav16(pcm,32000);
         return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","offline");
     }
@@ -112,6 +132,6 @@ final class SpeechPlayer implements AutoCloseable {
         return out;
     }
     private static void putIntLE(byte[] b,int o,int v){b[o]=(byte)(v&0xff);b[o+1]=(byte)((v>>8)&0xff);b[o+2]=(byte)((v>>16)&0xff);b[o+3]=(byte)((v>>24)&0xff);}
-    void invalidateVoice(){stop();worker.execute(()->{neural=null;neuralKey="";});}
+    void invalidateVoice(){stop();localVoicePool.clear();worker.execute(()->{neural=null;neuralKey="";});}
     public void close(){stop();worker.shutdownNow();system.shutdown();}
 }

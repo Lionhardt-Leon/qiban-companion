@@ -55,13 +55,26 @@ export function initQibanGal(context){
   const inject=()=>{
     const target=document.querySelector('.chat-head');
     if(!target)return;
-    if(!target.querySelector('.qiban-open-gal'))target.append(button('面对面',open,'qiban-open-gal'));
-    if(!target.querySelector('.qiban-open-call'))target.append(button('语音通话',()=>startVoiceCall('full'),'qiban-open-call'));
+    const isGroup=state().conversation?.type==='group';
+    let galBtn=target.querySelector('.qiban-open-gal');
+    if(!galBtn){galBtn=button('面对面',open,'qiban-open-gal');target.append(galBtn);}
+    if(galBtn.hidden!==isGroup)galBtn.hidden=isGroup;
+    let callBtn=target.querySelector('.qiban-open-call');
+    if(!callBtn){callBtn=button('语音通话',()=>startVoiceCall('full'),'qiban-open-call');target.append(callBtn);}
+    const nextLabel=isGroup?'群语音':'语音通话';
+    if(callBtn.textContent!==nextLabel)callBtn.textContent=nextLabel;
   };
-  let scheduled=false;new MutationObserver(()=>{if(scheduled)return;scheduled=true;queueMicrotask(()=>{scheduled=false;inject();});}).observe(document.body,{subtree:true,childList:true});inject();
+  let timer=0;const schedule=()=>{if(timer)return;timer=setTimeout(()=>{timer=0;inject();},80);};
+  new MutationObserver(schedule).observe(document.body,{subtree:true,childList:true});
+  document.addEventListener('fritia-next-chat-store-updated',schedule);
+  inject();
 }
 async function startVoiceCall(mode){
   const s=state();
+  if(s.conversation?.type==='group'){
+    if(native()?.openGroupCall) return native().openGroupCall('voice');
+    throw Error('群组语音通话尚未就绪。');
+  }
   if(s.conversation?.type!=='private'||!s.character)throw Error('请先打开一个角色的私聊，再发起通话。');
   await native().stopAllSpeech();
   await native().flush?.();

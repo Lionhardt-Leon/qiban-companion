@@ -93,8 +93,10 @@ patch('index.html',
                   <output id="adv-history-limit-value" class="advanced-value-pill">80</output>
                   <input id="adv-history-limit" type="number" min="4" max="240">
                 </label>''')
-patch('src/js/settings.js','  roundtableCallLimit: 15,','  roundtableCallLimit: 36,')
-patch('src/js/settings.js','  roundtableTokenHardLimit: 300000,','  roundtableTokenHardLimit: 600000,')
+patch('src/js/settings.js','  roundtableCallLimit: 15,','  roundtableCallLimit: 240,')
+patch('src/js/settings.js','  roundtableTokenHardLimit: 300000,','  roundtableTokenHardLimit: 12000000,')
+patch('src/js/settings.js','    roundtableCallLimit: Math.round(clampNumber(raw.roundtableCallLimit, 1, 60, DEFAULT_ADVANCED_SETTINGS.roundtableCallLimit)),','    roundtableCallLimit: Math.round(clampNumber(raw.roundtableCallLimit, 1, 500, DEFAULT_ADVANCED_SETTINGS.roundtableCallLimit)),')
+patch('src/js/settings.js','    roundtableTokenHardLimit: Math.round(clampNumber(raw.roundtableTokenHardLimit, 1000, 1000000, DEFAULT_ADVANCED_SETTINGS.roundtableTokenHardLimit)),','    roundtableTokenHardLimit: Math.round(clampNumber(raw.roundtableTokenHardLimit, 1000, 20000000, DEFAULT_ADVANCED_SETTINGS.roundtableTokenHardLimit)),')
 patch('src/js/settings.js','  historyLimit: 24,','  historyLimit: 80,')
 patch('src/js/settings.js','    historyLimit: clampNumber(raw.historyLimit, 4, 80, DEFAULT_ADVANCED_SETTINGS.historyLimit),','    historyLimit: clampNumber(raw.historyLimit, 4, 240, DEFAULT_ADVANCED_SETTINGS.historyLimit),')
 patch('src/js/main.js',"import { ensurePresetCharacters }", "import { initQibanChat } from './qiban_native.js';\nimport { ensurePresetCharacters }")
@@ -437,8 +439,18 @@ patch('src/js/tool_chat_engine.js','      content: await buildModelMessageConten
 patch('src/js/roundtable.js',
 'export async function runRoundtableTurn({ store, conversation, characters, triggerText = \'\', triggerAttachments = [], triggerMessageId = \'\', chatSettings = null, reasoningEffort = \'\', onStore }) {',
 'export async function runRoundtableTurn({ store, conversation, characters, triggerText = \'\', triggerAttachments = [], triggerMessageId = \'\', chatSettings = null, reasoningEffort = \'\', callContext = null, onStore }) {')
-patch('src/js/roundtable.js','const SOFT_CALL_LIMIT_10M = 15;','const SOFT_CALL_LIMIT_10M = 36;')
-patch('src/js/roundtable.js','const TOKEN_SOFT_LIMIT_10M = 300000;','const TOKEN_SOFT_LIMIT_10M = 600000;')
+patch('src/js/roundtable.js','const SOFT_CALL_LIMIT_10M = 15;','const SOFT_CALL_LIMIT_10M = 240;')
+patch('src/js/roundtable.js','const TOKEN_SOFT_LIMIT_10M = 300000;','const TOKEN_SOFT_LIMIT_10M = 12000000;')
+patch('src/js/roundtable.js',
+'''  if (roundtableState.interBotDebt >= settings.botChainLimit - 1) {
+    roundtableState.playerFloorLock = true;
+    return;
+  }
+  if (getBudgetState().softLimited) return;''',
+'''  if (roundtableState.interBotDebt >= settings.botChainLimit) {
+    roundtableState.playerFloorLock = true;
+    return;
+  }''')
 patch('src/js/roundtable.js',
 '''  if (hasMentionTrigger) {
     mentioned.forEach((speaker, index) => enqueueRoundtableEvent({
@@ -466,7 +478,8 @@ patch('src/js/roundtable.js',
       priority: effectiveTriggerText ? 80 : 40
     });
   }''',
-'''  const poolCfg = loadGroupPoolConfig();
+'''  if (effectiveTriggerText) { roundtableState.playerFloorLock = false; roundtableState.interBotDebt = 0; }
+  const poolCfg = loadGroupPoolConfig();
   const waveId = createId('wave');
   if (hasMentionTrigger) {
     mentioned.forEach((speaker, index) => enqueueRoundtableEvent({
@@ -487,8 +500,9 @@ patch('src/js/roundtable.js',
   } else {
     const history = getConversationMessages(store, conversation.id);
     const speaker = chooseSpeaker(participants, effectiveTriggerText, history);
-    if (effectiveTriggerText && poolCfg.coordinationMode === 'parallel' && participants.length > 1) {
-      const waveSpeakers = selectParallelWaveSpeakers(participants, speaker, poolCfg.autoParallelCount, roundtableState.lastSpeakerId);
+    if (effectiveTriggerText && poolCfg.coordinationMode !== 'serial' && participants.length > 1) {
+      const waveCount = poolCfg.coordinationMode === 'parallel' ? poolCfg.autoParallelCount : Math.min(2, participants.length);
+      const waveSpeakers = selectParallelWaveSpeakers(participants, speaker, waveCount, roundtableState.lastSpeakerId);
       waveSpeakers.forEach((member, index) => enqueueRoundtableEvent({
         conversationId: conversation.id,
         speakerId: member.id,
@@ -1060,7 +1074,11 @@ patch('src/js/roundtable.js',
       }''')
 patch('src/js/roundtable.js','text: clampText(item.text || attachmentText(item.attachments), 600),','text: clampText(item.text || attachmentText(item.attachments), 1200),')
 patch('src/js/roundtable.js','return clampText(lines.join(\' / \'), 360) || \'暂无稳定主题\';','return clampText(lines.join(\' / \'), 900) || \'暂无稳定主题\';')
-patch('src/js/roundtable.js','totalCallLimit: clampNumber(advanced.roundtableCallLimit, 1, 60, 15),','totalCallLimit: clampNumber(advanced.roundtableCallLimit, 1, 120, 36),')
+patch('src/js/roundtable.js',
+'''    totalCallLimit: clampNumber(advanced.roundtableCallLimit, 1, 60, 15),
+    tokenHardLimit: clampNumber(advanced.roundtableTokenHardLimit, 1000, 1000000, 300000),''',
+'''    totalCallLimit: Math.max(120, clampNumber(advanced.roundtableCallLimit, 1, 500, 240)),
+    tokenHardLimit: Math.max(6000000, clampNumber(advanced.roundtableTokenHardLimit, 1000, 20000000, 12000000)),''')
 patch('src/js/roundtable.js','return `当前现实时间：${date.toLocaleString(\'zh-CN\', { hour12: false })}`;','return `当前现实时间：${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,\'0\')}-${String(date.getDate()).padStart(2,\'0\')} ${String(date.getHours()).padStart(2,\'0\')}:${String(date.getMinutes()).padStart(2,\'0\')}`;')
 for path in ['src/js/chat_engine.js','src/js/tool_chat_engine.js']:
     text=files[path].decode('utf-8')
@@ -1239,7 +1257,7 @@ for path in (ROOT/'chat-adapter').glob('*'):
     if path.is_file():site['source/adapters/'+path.name]=path.read_bytes()
 site['source/README.txt']=notice.encode('utf-8')
 manifest={'schema':'qiban-chat-module/1','revision':REVISION,'upstream':UPSTREAM,'license':'GPL-3.0','files':{name:hashlib.sha256(data).hexdigest() for name,data in site.items()}}
-out=ROOT/'dist/Fritia-Chat-Mobile-v16.qchat'
+out=ROOT/'dist/Fritia-Chat-Mobile-v17.qchat'
 out.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_STORED) as z:
     def write(name,data):
@@ -1251,5 +1269,5 @@ digest=hashlib.sha256(out.read_bytes()).hexdigest()
 native=ROOT/'ios/Sources/ChatModuleLibrary.swift'
 native.write_text(re.sub(r'static let packageSHA256 = "[^"]+"','static let packageSHA256 = "'+digest+'"',native.read_text(encoding='utf-8')),encoding='utf-8')
 report={'file':str(out),'bytes':out.stat().st_size,'sha256':digest,'files':len(site)+1,'upstreamRevision':REVISION,'upstreamZipSHA256':hashlib.sha256(archive.read_bytes()).hexdigest(),'originalAssetsPubliclyUploaded':False,'licenseAndSourceIncluded':True}
-(ROOT/'dist/Chat-Module-v16-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+(ROOT/'dist/Chat-Module-v17-manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(report,ensure_ascii=True))

@@ -230,6 +230,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "abort":if let id=body["id"] as? String{requests[id]?.cancel()};return ["cancelled":true]
         case "speak":return try await speak(body)
         case "listVoices":return listVoices()
+        case "prewarmVoices":
+            let ids=body["voiceIDs"] as? [String] ?? []
+            speech.prewarmGroupVoices(ids,preferences:store.archive.settings.speech ?? SpeechPreferences())
+            return ["prewarming":ids.count]
         case "synthesizeVoice":return try await synthesizeVoice(body)
         case "audioRoute":return configureAudioRoute(body)
         case "setTTSEnabled":setSpeechEnabled(body["enabled"] as? Bool ?? false);return ["enabled":speechEnabled]

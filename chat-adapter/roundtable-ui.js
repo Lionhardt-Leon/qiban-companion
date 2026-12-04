@@ -160,26 +160,38 @@ function renderModal() {
   document.body.appendChild(overlay);
 }
 
+function ensureGroupActionBar() {
+  const head = document.querySelector('.chat-head');
+  if (!head || !head.parentElement) return null;
+  let bar = head.parentElement.querySelector('.qgb-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'qgb-bar';
+    bar.hidden = true;
+    head.insertAdjacentElement('afterend', bar);
+  }
+  return bar;
+}
+
 function updateBadges() {
   const conv = getActiveGroupConversation();
   const cfg = loadGroupPoolConfig();
   const pool = buildGroupChannelPool(getSettings(), cfg);
   const label = `⚡ 并发(${pool.length})`;
-  const head = document.querySelector('.chat-head');
-  if (head) {
-    let btn = head.querySelector('.qgp-head-btn');
+  const bar = ensureGroupActionBar();
+  if (bar) {
+    const shouldHide = !conv;
+    if (bar.hidden !== shouldHide) bar.hidden = shouldHide;
+    let btn = bar.querySelector('.qgp-head-btn');
     if (conv) {
       if (!btn) {
         btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'qgp-head-btn';
+        btn.className = 'qgb-btn qgp-head-btn';
         btn.addEventListener('click', () => renderModal());
-        head.appendChild(btn);
+        bar.prepend(btn);
       }
       if (btn.textContent !== label) btn.textContent = label;
-      if (btn.hidden) btn.hidden = false;
-    } else if (btn && !btn.hidden) {
-      btn.hidden = true;
     }
   }
   const groupInfoMore = document.getElementById('group-info-more-settings');

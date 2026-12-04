@@ -4,7 +4,8 @@ import {
   GroupTtsEngine,
   loadGroupTtsConfig,
   saveGroupTtsConfig,
-  cleanSpokenCallLine
+  cleanSpokenCallLine,
+  matchLocalVoiceForCharacter
 } from './qiban_group_tts.js';
 import {
   loadGroupPoolConfig,
@@ -409,8 +410,9 @@ async function sendCallTurn(text, { isAiContinue = false } = {}) {
   }
 }
 
-function openTtsSettingsModal() {
+async function openTtsSettingsModal() {
   if (ttsModal) ttsModal.remove();
+  await ttsEngine.refreshNativeVoices();
   const cfg = loadGroupTtsConfig();
   const ctx = activeGroup();
   const members = ctx ? groupParticipants(ctx.store, ctx.conv) : [];
@@ -420,11 +422,11 @@ function openTtsSettingsModal() {
   ttsModal = document.createElement('div');
   ttsModal.className = 'qgp-overlay';
   ttsModal.innerHTML = `
-    <div class="qgp-sheet" role="dialog" aria-modal="true" aria-label="群聊多音色并发 TTS 设置">
+    <div class="qgp-sheet" role="dialog" aria-modal="true" aria-label="群聊本地多音色并发 TTS 设置">
       <header class="qgp-head">
         <div>
-          <h3>🔊 群聊多音色并发 TTS 引擎</h3>
-          <small>支持多 AI 同时并发合成不同声线 · 空间立体声定位 · 无缝轮播/同时发声</small>
+          <h3>🔊 群聊本地多音色并发 TTS 引擎</h3>
+          <small>${localVoices.length ? `✅ 已检测到 ${localVoices.length} 个本机离线音色 · 支持多角色本地并发合成` : '未检测到本地 .qvoice 音色包（可导入离线包或填云端 TTS）'}</small>
         </div>
         <button type="button" class="qgp-close" aria-label="关闭">✕</button>
       </header>
@@ -454,48 +456,45 @@ function openTtsSettingsModal() {
 
         <label class="qgp-check">
           <input id="qgtts-stereo" type="checkbox" ${cfg.spatialStereo ? 'checked' : ''}>
-          <span>开启空间立体声定位（不同 AI 分布在左/中/右声道，戴耳机沉浸感极强）</span>
+          <span>开启空间立体声定位（不同 AI 分布在左/中/右声道，戴耳机听感极清晰）</span>
         </label>
-
-        <div class="qgp-field">
-          <label>扩展云端并发 TTS 通道池（选填，一行一条，真正 3~4 路零卡顿并发）</label>
-          <textarea id="qgtts-endpoints" rows="3" placeholder="格式：接口地址 | API Key | 模型 | 音色ID | 协议(openai或deepseek)\n例如：\nhttps://api.openai.com/v1/audio/speech | sk-xxx | tts-1 | nova | openai\nhttps://api.openai.com/v1/audio/speech | sk-yyy | tts-1 | shimmer | openai">${esc(cfg.extraTtsEndpointsText)}</textarea>
-          <small class="qgp-hint">未填时自动优先使用角色 MiMO 参考音色 → App 独立/离线语音包（多音色） → 系统分声线兜底。</small>
-        </div>
 
         ${members.length ? `
         <div class="qgp-field">
-          <label>每个角色独立声线绑定</label>
+          <label>每个角色独立本地音色绑定（自动按角色名匹配，也可手动指定）</label>
           <div class="qgp-bindings">
             ${members.map((m, idx) => {
               const cur = cfg.characterVoices?.[m.id] || { source: 'auto', voiceId: '' };
+              const autoMatch = matchLocalVoiceForCharacter(m, localVoices, idx);
               return `
                 <div class="qgp-bind-row qgtts-bind-row">
                   <span>${esc(m.name)}</span>
                   <select data-tts-src="${esc(m.id)}">
-                    <option value="auto" ${cur.source === 'auto' ? 'selected' : ''}>自动最优声线</option>
-                    <option value="native" ${cur.source === 'native' ? 'selected' : ''}>App 本机/独立 TTS</option>
+                    <option value="auto" ${cur.source === 'auto' ? 'selected' : ''}>自动(优先本地)</option>
+                    <option value="native" ${cur.source === 'native' ? 'selected' : ''}>本地离线/App TTS</option>
+                    <option value="mimo" ${cur.source === 'mimo' ? 'selected' : ''}>MiMO 克隆</option>
                     <option value="cloud" ${cur.source === 'cloud' ? 'selected' : ''}>云端 TTS 池</option>
-                    <option value="mimo" ${cur.source === 'mimo' ? 'selected' : ''}>MiMO 参考克隆</option>
-                    <option value="webspeech" ${cur.source === 'webspeech' ? 'selected' : ''}>系统分音高语音</option>
+                    <option value="webspeech" ${cur.source === 'webspeech' ? 'selected' : ''}>系统分音高</option>
                   </select>
-                  <input data-tts-vid="${esc(m.id)}" list="qgtts-voice-list" placeholder="音色ID(如 nova 或留空自动)" value="${esc(cur.voiceId || '')}">
+                  ${localVoices.length ? `
+                  <select data-tts-vid="${esc(m.id)}">
+                    <option value="">自动匹配${autoMatch ? `（${esc(autoMatch.title)}）` : ''}</option>
+                    ${localVoices.map(v => `<option value="${esc(v.id)}" ${cur.voiceId === v.id ? 'selected' : ''}>${esc(v.title)}</option>`).join('')}
+                  </select>` : `
+                  <input data-tts-vid="${esc(m.id)}" placeholder="音色ID(如 nova 或留空自动)" value="${esc(cur.voiceId || '')}">`}
                 </div>
               `;
             }).join('')}
-            <datalist id="qgtts-voice-list">
-              ${localVoices.map(v => `<option value="${esc(v.id)}">${esc(v.title)}</option>`).join('')}
-              <option value="nova">nova</option>
-              <option value="shimmer">shimmer</option>
-              <option value="coral">coral</option>
-              <option value="alloy">alloy</option>
-              <option value="sage">sage</option>
-              <option value="echo">echo</option>
-            </datalist>
           </div>
         </div>` : ''}
+
+        <div class="qgp-field">
+          <label>扩展云端并发 TTS 通道池（选填；留空则优先使用本机离线多音色并发）</label>
+          <textarea id="qgtts-endpoints" rows="2" placeholder="可选格式：接口地址 | API Key | 模型 | 音色ID | 协议(openai或deepseek)">${esc(cfg.extraTtsEndpointsText)}</textarea>
+        </div>
       </div>
       <footer class="qgp-foot">
+        ${members.length ? '<button type="button" class="qgp-btn qgp-btn-soft" id="qgtts-test-all">🎵 并发试听全员声线</button>' : ''}
         <button type="button" class="qgp-btn qgp-btn-primary" id="qgtts-save">保存多音色设置</button>
       </footer>
     </div>
@@ -508,14 +507,14 @@ function openTtsSettingsModal() {
     }
   });
 
-  ttsModal.querySelector('#qgtts-save')?.addEventListener('click', () => {
+  const collectAndSave = () => {
     const nextVoices = { ...(cfg.characterVoices || {}) };
     ttsModal.querySelectorAll('[data-tts-src]').forEach(sel => {
       const cid = sel.getAttribute('data-tts-src');
       const vid = ttsModal.querySelector(`[data-tts-vid="${CSS.escape(cid)}"]`)?.value?.trim() || '';
       nextVoices[cid] = { ...(nextVoices[cid] || {}), source: sel.value, voiceId: vid };
     });
-    saveGroupTtsConfig({
+    return saveGroupTtsConfig({
       playbackMode: ttsModal.querySelector('#qgtts-mode')?.value || 'pipeline',
       audioOutputMode: ttsModal.querySelector('#qgtts-bt-only')?.checked ? 'bluetooth-only' : 'speaker',
       maxConcurrentSynth: Number(ttsModal.querySelector('#qgtts-conc')?.value) || 3,
@@ -524,9 +523,30 @@ function openTtsSettingsModal() {
       extraTtsEndpointsText: ttsModal.querySelector('#qgtts-endpoints')?.value || '',
       characterVoices: nextVoices
     });
+  };
+
+  ttsModal.querySelector('#qgtts-test-all')?.addEventListener('click', async () => {
+    collectAndSave();
+    await syncAudioRoute(true);
+    ttsEngine.ensureAudioContext();
+    ttsEngine.stopAll();
+    members.slice(0, 3).forEach((m, idx) => {
+      ttsEngine.enqueueSpeech({
+        id: `preview_${m.id}_${Date.now()}`,
+        character: m,
+        speakerIndex: idx,
+        totalSpeakers: Math.min(3, members.length),
+        text: `你好呀，我是${m.name}，现在正在本地并发语音测试中。`
+      });
+    });
+    hooks?.notice?.(`已同时触发 ${Math.min(3, members.length)} 位角色的本地多音色并发试听。`);
+  });
+
+  ttsModal.querySelector('#qgtts-save')?.addEventListener('click', () => {
+    collectAndSave();
     void syncAudioRoute(Boolean(root));
     updateStatusBar();
-    hooks?.notice?.('群聊多音色并发 TTS 设置已保存。');
+    hooks?.notice?.('群聊本地多音色并发 TTS 设置已保存。');
     ttsModal.remove();
     ttsModal = null;
   });
@@ -559,6 +579,12 @@ async function openGroupCall(mode = 'voice') {
   await window.QibanNative?.stopAllSpeech?.().catch(() => {});
   ttsEngine.ensureAudioContext();
   await ttsEngine.refreshNativeVoices();
+  // Prewarm all group members' local offline TTS engines in parallel on-device!
+  if (window.QibanNative?.available) {
+    const cfg = loadGroupTtsConfig();
+    const voiceIDs = [...new Set(members.map((m, idx) => ttsEngine.resolveSpeakerVoice(m, idx, cfg)?.voiceId).filter(Boolean))];
+    if (voiceIDs.length) window.QibanNative.call('prewarmVoices', { voiceIDs }).catch(() => {});
+  }
   ttsEngine.onStats = () => updateStatusBar();
 
   root = document.createElement('section');
@@ -762,34 +788,50 @@ async function syncAudioRoute(active = true) {
   updateStatusBar();
 }
 
+function ensureGroupActionBar() {
+  const head = document.querySelector('.chat-head');
+  if (!head || !head.parentElement) return null;
+  let bar = head.parentElement.querySelector('.qgb-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'qgb-bar';
+    bar.hidden = true;
+    head.insertAdjacentElement('afterend', bar);
+  }
+  return bar;
+}
+
 function injectGroupCallButtons() {
   const ctx = activeGroup();
-  const head = document.querySelector('.chat-head');
-  if (!head) return;
-  let vBtn = head.querySelector('.qgc-open-voice');
-  let vidBtn = head.querySelector('.qgc-open-video');
-  if (ctx) {
-    if (!vBtn) {
-      vBtn = document.createElement('button');
-      vBtn.type = 'button';
-      vBtn.className = 'qgc-head-btn qgc-open-voice';
-      vBtn.textContent = '📞 群语音';
-      vBtn.addEventListener('click', () => void openGroupCall('voice'));
-      head.appendChild(vBtn);
-    }
-    if (!vidBtn) {
-      vidBtn = document.createElement('button');
-      vidBtn.type = 'button';
-      vidBtn.className = 'qgc-head-btn qgc-open-video';
-      vidBtn.textContent = '📹 群视频';
-      vidBtn.addEventListener('click', () => void openGroupCall('video'));
-      head.appendChild(vidBtn);
-    }
-    if (vBtn.hidden) vBtn.hidden = false;
-    if (vidBtn.hidden) vidBtn.hidden = false;
-  } else {
-    if (vBtn && !vBtn.hidden) vBtn.hidden = true;
-    if (vidBtn && !vidBtn.hidden) vidBtn.hidden = true;
+  const bar = ensureGroupActionBar();
+  if (!bar) return;
+  const shouldHide = !ctx;
+  if (bar.hidden !== shouldHide) bar.hidden = shouldHide;
+  if (!ctx) return;
+
+  if (!bar.querySelector('.qgc-open-voice')) {
+    const vBtn = document.createElement('button');
+    vBtn.type = 'button';
+    vBtn.className = 'qgb-btn qgc-open-voice';
+    vBtn.textContent = '📞 群语音';
+    vBtn.addEventListener('click', () => void openGroupCall('voice'));
+    bar.appendChild(vBtn);
+  }
+  if (!bar.querySelector('.qgc-open-video')) {
+    const vidBtn = document.createElement('button');
+    vidBtn.type = 'button';
+    vidBtn.className = 'qgb-btn qgc-open-video';
+    vidBtn.textContent = '📹 群视频';
+    vidBtn.addEventListener('click', () => void openGroupCall('video'));
+    bar.appendChild(vidBtn);
+  }
+  if (!bar.querySelector('.qgc-open-tts')) {
+    const tBtn = document.createElement('button');
+    tBtn.type = 'button';
+    tBtn.className = 'qgb-btn qgc-open-tts';
+    tBtn.textContent = '🔊 多音色';
+    tBtn.addEventListener('click', () => void openTtsSettingsModal());
+    bar.appendChild(tBtn);
   }
 }
 
