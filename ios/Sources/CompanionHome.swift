@@ -101,6 +101,15 @@ struct CompanionHome: View {
     }
 
     var body: some View {
+        withStageObservers(
+            withConversationObservers(
+                withSheets(stageAndHudView)
+            )
+        )
+    }
+
+    @ViewBuilder
+    private var stageAndHudView: some View {
         ZStack {
             if isSnowbreak && ar.active {
                 SnowbreakARCameraView(controller: ar).ignoresSafeArea()
@@ -283,6 +292,10 @@ struct CompanionHome: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func withSheets<V: View>(_ content: V) -> some View {
+        content
         .sheet(isPresented:$showingLocalVision) {
             NavigationStack {ScrollView {Text(localVisionResult).textSelection(.enabled).padding()}.navigationTitle("本机识图").toolbar {ToolbarItem(placement:.confirmationAction){Button("完成"){showingLocalVision=false}};ToolbarItem(placement:.bottomBar){Button("附到聊天输入"){draft += (draft.isEmpty ? "":"\n")+localVisionResult;showingLocalVision=false}}}}
         }
@@ -332,16 +345,20 @@ struct CompanionHome: View {
             case .games: CardGameView(store:store,onClose:{sheet=nil})
             }
         }
-        .onChange(of: sheet) { if $0 != nil { clearTouches();camera.stop();ar.pauseSession();senses.suspend();if !callManager.active { speech.stop() };stage.stop();snowbreak.pause();portrait.pause() } }
-        .onChange(of:camera.enabled) { value in if !value { store.discardCameraFrame() } }
-        .onChange(of:senses.utterance?.id) { _ in
+        .onChange(of: sheet) { _, newValue in if newValue != nil { clearTouches();camera.stop();ar.pauseSession();senses.suspend();if !callManager.active { speech.stop() };stage.stop();snowbreak.pause();portrait.pause() } }
+    }
+
+    private func withConversationObservers<V: View>(_ content: V) -> some View {
+        content
+        .onChange(of:camera.enabled) { _, value in if !value { store.discardCameraFrame() } }
+        .onChange(of:senses.utterance?.id) { _, _ in
             guard let event=senses.utterance,!store.busy else{return};send(event.text,origin:"语音转录")
         }
-        .onChange(of:senses.sound?.id) { _ in
+        .onChange(of:senses.sound?.id) { _, _ in
             guard let event=senses.sound,!store.busy,!speech.busy,!modelEditing,!store.archive.settings.endpoint.isEmpty else{return}
             store.send("[环境聆听] "+event.text,actions:availableActions,context:companionContext("环境声音分类"));pendingMotionRevision=currentRevision
         }
-        .onChange(of:store.replyForSpeech?.id) { _ in
+        .onChange(of:store.replyForSpeech?.id) { _, _ in
             guard sheet == nil,scenePhase == .active,let reply=store.replyForSpeech else{return}
             let preferences=store.archive.settings.speech ?? SpeechPreferences()
             if preferences.autoPlay || senses.conversation {
@@ -351,14 +368,14 @@ struct CompanionHome: View {
                 }
             }
         }
-        .onChange(of:store.busy) { value in if value {waitingBodyAction=nil;speech.stop();senses.prepareReply()}else {if store.error != nil {senses.replyFailed()};scheduleTouches()} }
-        .onChange(of:store.conversationID) {_ in waitingBodyAction=nil;speech.stop();clearTouches()}
-        .onChange(of:store.archive.settings.speech) {_ in speech.stop();snowbreak.setOriginalLanguage(store.archive.settings.speech?.language ?? "zh")}
-        .onChange(of:store.archive.settings.services) {_ in waitingBodyAction=nil;clearTouches();speech.stop();senses.stop();if store.archive.settings.services?.search.enabled != true {useSearch=false}}
-        .onChange(of:speech.mouthLevel) {value in if isPortrait {portrait.setSpeechLevel(value)}else if isSnowbreak {snowbreak.setSpeechLevel(value)}else{stage.setSpeechLevel(value)}}
-        .onChange(of:touchAI) {if !$0 {clearTouches()};snowbreak.setTouchPolicy($0 && !store.archive.settings.endpoint.isEmpty)}
-        .onChange(of:store.archive.settings.endpoint) {_ in snowbreak.setTouchPolicy(touchAI && !store.archive.settings.endpoint.isEmpty)}
-        .onChange(of:store.dialogueAction?.id){_ in
+        .onChange(of:store.busy) { _, value in if value {waitingBodyAction=nil;speech.stop();senses.prepareReply()}else {if store.error != nil {senses.replyFailed()};scheduleTouches()} }
+        .onChange(of:store.conversationID) { _, _ in waitingBodyAction=nil;speech.stop();clearTouches()}
+        .onChange(of:store.archive.settings.speech) { _, _ in speech.stop();snowbreak.setOriginalLanguage(store.archive.settings.speech?.language ?? "zh")}
+        .onChange(of:store.archive.settings.services) { _, _ in waitingBodyAction=nil;clearTouches();speech.stop();senses.stop();if store.archive.settings.services?.search.enabled != true {useSearch=false}}
+        .onChange(of:speech.mouthLevel) { _, value in if isPortrait {portrait.setSpeechLevel(value)}else if isSnowbreak {snowbreak.setSpeechLevel(value)}else{stage.setSpeechLevel(value)}}
+        .onChange(of:touchAI) { _, newValue in if !newValue {clearTouches()};snowbreak.setTouchPolicy(newValue && !store.archive.settings.endpoint.isEmpty)}
+        .onChange(of:store.archive.settings.endpoint) { _, _ in snowbreak.setTouchPolicy(touchAI && !store.archive.settings.endpoint.isEmpty)}
+        .onChange(of:store.dialogueAction?.id){ _, _ in
             guard let event=store.dialogueAction else{return}
             if sheet==nil,scenePhase == .active,!modelEditing,pendingMotionRevision==currentRevision {
                 if event.action != "stop",let reply=store.replyForSpeech {
@@ -367,33 +384,37 @@ struct CompanionHome: View {
                 }else{performMotion(event)}
             };pendingMotionRevision=nil
         }
-        .onChange(of:speech.playbackStarted?.id){_ in
+        .onChange(of:speech.playbackStarted?.id){ _, _ in
             guard let started=speech.playbackStarted,let pending=waitingBodyAction else{return};waitingBodyAction=nil
             if sheet==nil,scenePhase == .active,!modelEditing,speech.busy,pending.matches(messageID:started.messageID,conversationID:store.conversationID,revision:currentRevision){performMotion(pending.event)}
         }
-        .onChange(of:speech.busy){if !$0 {waitingBodyAction=nil;scheduleTouches()}}
-        .onChange(of:snowbreak.isEditing){value in if value{waitingBodyAction=nil}else{scheduleTouches()}}
-        .onChange(of:snowbreak.isInteracting){interacting in if !interacting {scheduleTouches()}}
-        .onChange(of:deferredInteraction){value in snowbreak.setDeferredFeedback(value)}
-        .onChange(of:nativeEditing){value in if value{waitingBodyAction=nil}else{scheduleTouches()}}
+        .onChange(of:speech.busy){ _, newValue in if !newValue {waitingBodyAction=nil;scheduleTouches()}}
+    }
+
+    private func withStageObservers<V: View>(_ content: V) -> some View {
+        content
+        .onChange(of:snowbreak.isEditing){ _, value in if value{waitingBodyAction=nil}else{scheduleTouches()}}
+        .onChange(of:snowbreak.isInteracting){ _, interacting in if !interacting {scheduleTouches()}}
+        .onChange(of:deferredInteraction){ _, value in snowbreak.setDeferredFeedback(value)}
+        .onChange(of:nativeEditing){ _, value in if value{waitingBodyAction=nil}else{scheduleTouches()}}
         .alert("心情与行为状态",isPresented:$showingMood){Button("关闭",role:.cancel){}}message:{Text(store.mood.summary+"\n当前动作："+(activeAction ?? "待机")+"\n"+store.behaviorStatus+"\n非结构化回复会补一次动作决策请求。行为在语音实际开始时启动。")}
-        .onChange(of:snowbreak.touch?.id) { _ in
+        .onChange(of:snowbreak.touch?.id) { _, _ in
             guard isSnowbreak,let touch=snowbreak.touch else{return};queueTouch(touch.message)
         }
-        .onChange(of:portrait.selectedID){_ in if isPortrait{speech.stop();resumeStage()}}
-        .onChange(of:engine) { _ in clearTouches();pendingMotionRevision = nil;nativeEditing = false;resumeStage() }
-        .onChange(of:nativePresentation) { value in stage.setPresentation(value);value.save() }
-        .onChange(of:showBackground) { value in snowbreak.sceneVisible(value) }
-        .onChange(of: arPlacementMode) { placing in
+        .onChange(of:portrait.selectedID){ _, _ in if isPortrait{speech.stop();resumeStage()}}
+        .onChange(of:engine) { _, _ in clearTouches();pendingMotionRevision = nil;nativeEditing = false;resumeStage() }
+        .onChange(of:nativePresentation) { _, value in stage.setPresentation(value);value.save() }
+        .onChange(of:showBackground) { _, value in snowbreak.sceneVisible(value) }
+        .onChange(of: arPlacementMode) { _, placing in
             ar.setShowReticle(!ar.placed || placing)
         }
-        .onChange(of: ar.placed) { placed in
+        .onChange(of: ar.placed) { _, placed in
             ar.setShowReticle(!placed || arPlacementMode)
         }
-        .onChange(of:snowbreak.ready) { ready in if !ready {clearTouches();waitingBodyAction=nil};if ready {store.activateCompanion(modelKey);snowbreak.sceneVisible(showBackground);snowbreak.setVoice(snowbreakVoice);snowbreak.setOriginalLanguage(store.archive.settings.speech?.language ?? "zh");snowbreak.setTouchPolicy(touchAI && !store.archive.settings.endpoint.isEmpty);snowbreak.setDeferredFeedback(deferredInteraction);snowbreak.setProportionMode(isHeimdallQ ? "normal" : proportionMode);if ar.active { snowbreak.setARMode(true, hideRoom: ar.roomHidden) };greetIfReady() } }
-        .onChange(of:snowbreak.characterID){_ in clearTouches();waitingBodyAction=nil;pendingMotionRevision=nil;speech.stop();store.activateCompanion(modelKey)}
-        .onChange(of:snowbreakVoice) { value in snowbreak.setVoice(value) }
-        .onChange(of:stage.name){_ in greetIfReady()}
+        .onChange(of:snowbreak.ready) { _, ready in if !ready {clearTouches();waitingBodyAction=nil};if ready {store.activateCompanion(modelKey);snowbreak.sceneVisible(showBackground);snowbreak.setVoice(snowbreakVoice);snowbreak.setOriginalLanguage(store.archive.settings.speech?.language ?? "zh");snowbreak.setTouchPolicy(touchAI && !store.archive.settings.endpoint.isEmpty);snowbreak.setDeferredFeedback(deferredInteraction);snowbreak.setProportionMode(isHeimdallQ ? "normal" : proportionMode);if ar.active { snowbreak.setARMode(true, hideRoom: ar.roomHidden) };greetIfReady() } }
+        .onChange(of:snowbreak.characterID){ _, _ in clearTouches();waitingBodyAction=nil;pendingMotionRevision=nil;speech.stop();store.activateCompanion(modelKey)}
+        .onChange(of:snowbreakVoice) { _, value in snowbreak.setVoice(value) }
+        .onChange(of:stage.name){ _, _ in greetIfReady()}
         .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name.NSProcessInfoPowerStateDidChange)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
         .onReceive(NotificationCenter.default.publisher(for:AppleHardwareBudget.modeChangedNotification)){_ in stage.applyHardwareBudget()}
@@ -418,7 +439,7 @@ struct CompanionHome: View {
             guard sheet == nil else { return }
             resumeStage()
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             callManager.handleScenePhase(phase)
             switch phase {
             case .active:
