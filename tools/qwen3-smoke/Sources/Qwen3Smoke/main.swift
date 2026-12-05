@@ -4,6 +4,9 @@ import MLX
 import MLXNN
 import MLXRandom
 
+setbuf(stdout, nil)
+setbuf(stderr, nil)
+
 func makeQuantizedWeight(outDim: Int, inDim: Int, groupSize: Int = 64, bits: Int = 4) -> (MLXArray, MLXArray, MLXArray) {
     let raw = (MLXRandom.normal([outDim, inDim]) * Float(0.02)).asType(.bfloat16)
     let (qw, s, bOpt) = MLX.quantized(raw, groupSize: groupSize, bits: bits, mode: .affine)
@@ -16,7 +19,9 @@ func runSmoke(on device: Device, label: String) throws {
     print("=== Running Qwen3-TTS MLX smoke test on \(label) ===")
     try withError {
         try Device.withDefaultDevice(device) {
-            Memory.cacheLimit = 20 * 1024 * 1024
+            if device.deviceType == .gpu {
+                Memory.cacheLimit = 20 * 1024 * 1024
+            }
 
             // 1. Minimal Talker config matching v2-Slim.qvoice quantization schema (4-bit affine g64, BF16 scales/biases)
             var cfg = Qwen3TTSConfig(
@@ -199,11 +204,15 @@ func runSmoke(on device: Device, label: String) throws {
 }
 
 do {
+    Device.setDefault(device: .cpu)
     try runSmoke(on: .cpu, label: "CPU")
-    if MTLCreateSystemDefaultDevice() != nil {
+    let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    let hasMetallib = FileManager.default.fileExists(atPath: exeDir.appendingPathComponent("mlx.metallib").path)
+        || FileManager.default.fileExists(atPath: exeDir.appendingPathComponent("mlx-swift_Cmlx.bundle/default.metallib").path)
+    if hasMetallib && MTLCreateSystemDefaultDevice() != nil {
         try runSmoke(on: .gpu, label: "Metal GPU")
     } else {
-        print("  [INFO] No Metal GPU device on this runner; CPU validation passed.")
+        print("  [INFO] Skipping GPU pass in SwiftPM CLI (default.metallib is built by Xcode for iOS); CPU validation passed.")
     }
     print("ALL QWEN3 MLX SMOKE CHECKS PASSED!")
 } catch {
