@@ -26,7 +26,7 @@ final class SpeechPlayer implements AutoCloseable {
         if(!input.optBoolean("automatic"))stop();int ticket=generation.get();String zh=input.isNull("spokenChinese")?SpokenDialogue.dialogue(input.optString("text")):SpokenDialogue.explicit(input.optString("spokenChinese"));if(zh.isEmpty())return new JSONObject().put("skipped",true).put("spokenChinese","");String ja=SpokenDialogue.explicit(input.optString("spokenJapanese"));
         if(speech.optString("language","zh").equals("ja")&&ja.isEmpty()){ja=japanese.getOrDefault(zh,"");if(ja.isEmpty()){String translated=NetworkBroker.reply(network.complete(new JSONArray().put(new JSONObject().put("role","system").put("content","只将给定中文实际台词翻译成自然日语，不添加动作、心理或解释。只输出译文。")).put(new JSONObject().put("role","user").put("content",zh.substring(0,Math.min(1500,zh.length())))),null));ja=SpokenDialogue.explicit(translated);if(ja.isEmpty())throw new IOException("接口未返回日文台词。");japanese.put(zh,ja);}}
         if(ticket!=generation.get())return new JSONObject().put("skipped",true);String line=speech.optString("language","zh").equals("ja")?ja:zh,id=input.optString("id",UUID.randomUUID().toString());
-        worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{event("speech",id,true,"正在准备语音");JSONObject remote=network.service("tts");boolean started=false;for(String part:SpokenDialogue.sentences(line)){if(ticket!=generation.get()||cancelled.get())break;Runnable begin=started?()->{}:actualStart;started=true;if(remote!=null&&remote.optBoolean("enabled")){byte[] wav=network.speech(remote,part,(float)speech.optDouble("speed",1));if(ticket!=generation.get())break;playWav(wav,speech,id,cancelled,begin);}else if(!speech.optString("voiceID","system.zh").startsWith("system.")){String language=speech.optString("language","zh"),key=language+"|"+new File(packs.voice,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");if(neural==null||!neuralKey.equals(key)){neural=null;neural=new NeuralVoice(packs.voice,language,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)));neuralKey=key;}float[] audio=neural.synthesize(part,(float)speech.optDouble("speed",1),cancelled);if(ticket!=generation.get())break;playPCM(audio,speech,id,cancelled,begin);}else playSystem(part,speech,id,cancelled,begin);}}catch(Exception|LinkageError e){if(ticket==generation.get())event("speech",id,false,"语音失败："+e.getMessage());}finally{active=false;if(ticket==generation.get()){event("speech",id,false,"");level(0);}}});
+        worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{event("speech",id,true,"正在准备语音");JSONObject remote=network.service("tts");boolean started=false;for(String part:SpokenDialogue.sentences(line)){if(ticket!=generation.get()||cancelled.get())break;Runnable begin=started?()->{}:actualStart;started=true;if(remote!=null&&remote.optBoolean("enabled")){byte[] wav=network.speech(remote,part,(float)speech.optDouble("speed",1));if(ticket!=generation.get())break;playWav(wav,speech,id,cancelled,begin);}else if(!speech.optString("voiceID","system.zh").startsWith("system.")){String selId=speech.optString("voiceID","");String language=speech.optString("language","zh");List<File> dirs=packs.allVoicePackDirs();if(dirs.isEmpty())throw new IOException("尚未导入离线语音包。");File chosen=dirs.get(0);String vDir="voices/"+language;for(File pd:dirs){try{JSONObject mf=FilesSupport.json(new File(pd,"manifest.json"),512*1024);JSONArray arr=mf.optJSONArray("voices");if(arr!=null)for(int i=0;i<arr.length();i++){JSONObject vo=arr.getJSONObject(i);if(selId.equals(vo.optString("id"))){chosen=pd;language=vo.optString("language",language);String d=vo.optString("directory","");if(!d.isEmpty())vDir=d;break;}}}catch(Exception ignored){}}String key=chosen.getName()+"|"+vDir+"|"+new File(chosen,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");if(neural==null||!neuralKey.equals(key)){neural=null;neural=new NeuralVoice(chosen,language,vDir,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)));neuralKey=key;}float[] audio=neural.synthesize(part,(float)speech.optDouble("speed",1),cancelled);if(ticket!=generation.get())break;playPCM(audio,speech,id,cancelled,begin);}else playSystem(part,speech,id,cancelled,begin);}}catch(Exception|LinkageError e){if(ticket==generation.get())event("speech",id,false,"语音失败："+e.getMessage());}finally{active=false;if(ticket==generation.get()){event("speech",id,false,"");level(0);}}});
         return new JSONObject().put("started",true).put("spokenChinese",zh).put("spokenJapanese",ja);
     }
     private void event(String type,String id,boolean busy,String status){try{events.accept(new JSONObject().put("type",type).put("id",id).put("busy",busy).put("status",status));}catch(JSONException ignored){}}
@@ -74,11 +74,13 @@ final class SpeechPlayer implements AutoCloseable {
     JSONObject listVoices()throws Exception {
         JSONObject speech=store.settings().getJSONObject("speech"),remote=network.service("tts");
         JSONArray voices=new JSONArray();
-        File manifestFile=new File(packs.voice,"manifest.json");
-        if(manifestFile.isFile()){
-            try{JSONObject m=FilesSupport.json(manifestFile,512*1024);JSONArray arr=m.optJSONArray("voices");if(arr!=null)for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);voices.put(new JSONObject().put("id","hq:"+v.optString("id")).put("title",v.optString("title",v.optString("id"))).put("language",v.optString("language","zh")));}}catch(Exception ignored){}
+        Set<String> seen=new HashSet<>();
+        for(File packDir:packs.allVoicePackDirs()){
+            File manifestFile=new File(packDir,"manifest.json");
+            if(!manifestFile.isFile())continue;
+            try{JSONObject m=FilesSupport.json(manifestFile,512*1024);JSONArray arr=m.optJSONArray("voices");if(arr!=null)for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);String vid=v.optString("id");if(!seen.add(vid))continue;voices.put(new JSONObject().put("id","hq:"+vid).put("title",v.optString("title",vid)).put("language",v.optString("language","zh")));}}catch(Exception ignored){}
         }
-        return new JSONObject().put("language",speech.optString("language","zh")).put("remoteEnabled",remote!=null&&remote.optBoolean("enabled")).put("remoteVoice",remote==null?"":remote.optString("voice")).put("remoteProtocol",remote==null?"":remote.optString("apiProtocol")).put("fastVoices",new JSONArray()).put("voices",voices);
+        return new JSONObject().put("language",speech.optString("language","zh")).put("remoteEnabled",remote!=null&&remote.optBoolean("enabled")).put("remoteVoice",remote==null?"":remote.optString("voice")).put("remoteProtocol",remote==null?"":remote.optString("apiProtocol")).put("qwen3Voices",new JSONArray()).put("fastVoices",new JSONArray()).put("voices",voices);
     }
     JSONObject synthesizeWav(JSONObject input)throws Exception {
         JSONObject speech=store.settings().getJSONObject("speech");
@@ -87,35 +89,53 @@ final class SpeechPlayer implements AutoCloseable {
         String line=zh.substring(0,Math.min(600,zh.length()));
         String voiceID=input.optString("voiceID","").trim();
         float speed=(float)Math.max(0.5,Math.min(2.0,input.optDouble("speed",speech.optDouble("speed",1.0))));
-        boolean forceLocal=voiceID.startsWith("hq:")||voiceID.startsWith("fast:");
+        boolean forceLocal=voiceID.startsWith("hq:")||voiceID.startsWith("fast:")||voiceID.startsWith("qwen3:");
         JSONObject remote=network.service("tts");
         if(!forceLocal&&remote!=null&&remote.optBoolean("enabled")){
             byte[] wav=network.speech(remote,line,speed,voiceID);
             return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","remote");
         }
-        if(packs.voice==null||!new File(packs.voice,"manifest.json").isFile())throw new IOException("尚未导入离线语音包，请导入 .qvoice 或配置云端 TTS。");
-        String cleanId=voiceID.startsWith("hq:")?voiceID.substring(3):voiceID.startsWith("fast:")?voiceID.substring(5):voiceID;
+        List<File> packDirs=packs.allVoicePackDirs();
+        if(packDirs.isEmpty())throw new IOException("尚未导入离线语音包，请导入 .qvoice 或配置云端 TTS。");
+        String cleanId=voiceID.startsWith("qwen3:")?voiceID.substring(6):voiceID.startsWith("hq:")?voiceID.substring(3):voiceID.startsWith("fast:")?voiceID.substring(5):voiceID;
         String language=input.optString("language",speech.optString("language","zh"));
+        File chosenPack=packDirs.get(0);
         String voiceDir="voices/"+language;
-        try{
-            JSONObject m=FilesSupport.json(new File(packs.voice,"manifest.json"),512*1024);
-            JSONArray arr=m.optJSONArray("voices");
-            if(arr!=null&&arr.length()>0){
-                JSONObject matched=null;
-                for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);if(!cleanId.isEmpty()&&cleanId.equals(v.optString("id"))){matched=v;break;}}
-                if(matched==null)for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);if(language.equals(v.optString("language","zh"))){matched=v;break;}}
-                if(matched==null)matched=arr.getJSONObject(0);
-                if(matched!=null){language=matched.optString("language",language);String d=matched.optString("directory","");if(!d.isEmpty())voiceDir=d;}
-            }
-        }catch(Exception ignored){}
-        String poolKey=voiceDir+"|"+new File(packs.voice,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");
+        boolean exactFound=false;
+        for(File packDir:packDirs){
+            try{
+                JSONObject m=FilesSupport.json(new File(packDir,"manifest.json"),512*1024);
+                JSONArray arr=m.optJSONArray("voices");
+                if(arr==null)continue;
+                for(int i=0;i<arr.length();i++){
+                    JSONObject v=arr.getJSONObject(i);
+                    if(!cleanId.isEmpty()&&cleanId.equals(v.optString("id"))){
+                        chosenPack=packDir;language=v.optString("language",language);String d=v.optString("directory","");if(!d.isEmpty())voiceDir=d;exactFound=true;break;
+                    }
+                }
+                if(exactFound)break;
+            }catch(Exception ignored){}
+        }
+        if(!exactFound){
+            try{
+                JSONObject m=FilesSupport.json(new File(chosenPack,"manifest.json"),512*1024);
+                JSONArray arr=m.optJSONArray("voices");
+                if(arr!=null&&arr.length()>0){
+                    JSONObject matched=null;
+                    for(int i=0;i<arr.length();i++){JSONObject v=arr.getJSONObject(i);if(language.equals(v.optString("language","zh"))){matched=v;break;}}
+                    if(matched==null)matched=arr.getJSONObject(0);
+                    language=matched.optString("language",language);String d=matched.optString("directory","");if(!d.isEmpty())voiceDir=d;
+                }
+            }catch(Exception ignored){}
+        }
+        String poolKey=chosenPack.getName()+"|"+voiceDir+"|"+new File(chosenPack,"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");
         localSynthGate.acquire();
         float[] pcm;
         try{
             NeuralVoice engine=localVoicePool.get(poolKey);
             if(engine==null){
                 if(localVoicePool.size()>=3)localVoicePool.clear();
-                engine=new NeuralVoice(packs.voice,language,voiceDir,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(3,Math.max(2,Runtime.getRuntime().availableProcessors()/3)));
+                engine=new NeuralVoice(chosenPack,language,voiceDir,!speech.optString("computeMode","automatic").equals("cpu"),Math.min(3,Math.max(2,Runtime.getRuntime().availableProcessors()/3)));
                 localVoicePool.put(poolKey,engine);
             }
             pcm=engine.synthesize(line,speed,new AtomicBoolean(false));

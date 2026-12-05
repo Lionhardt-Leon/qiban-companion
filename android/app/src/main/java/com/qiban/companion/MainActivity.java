@@ -195,7 +195,7 @@ public final class MainActivity extends Activity {
     }
     void show(String name){runOnUiThread(()->safe(()->{
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
-        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v17.qchat。");pickImport();return;}
+        if(name.equals("chat")&&!packs.hasChat()){notice("请先导入随本版提供的 Fritia-Chat-Mobile-v18.qchat。");pickImport();return;}
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(rendererFailure!=null){content.removeView(rendererFailure);rendererFailure=null;}
         speech.stop();network.cancelAll();String previous=surface;surface=name;
@@ -318,7 +318,7 @@ public final class MainActivity extends Activity {
     private JSONObject homeBootstrap()throws Exception {
         JSONArray models=new JSONArray();for(String id:PackLibrary.SUPPORTED_CHARACTERS)if(packs.model(id).isFile())models.put(json("id",id,"file",id+".snowbreak","name",PackLibrary.displayName(id)));if(new File(packs.models,"generic.json").isFile())models.put(json("id","generic","file","generic.json","name","本地伙伴"));
         JSONObject portraits=new PortraitLibrary(packs.root).catalog();JSONArray portraitModels=portraits.getJSONArray("models");for(int i=0;i<portraitModels.length();i++){JSONObject m=portraitModels.getJSONObject(i);models.put(json("id","portrait:"+m.getString("id"),"file","portrait:"+m.getString("id"),"name","2D · "+m.getString("name")));}
-        JSONArray voices=new JSONArray().put(json("id","system.zh","title","系统中文（非训练音色）","language","zh")).put(json("id","system.ja","title","系统日语（非训练音色）","language","ja"));File manifest=new File(packs.voice,"manifest.json");String voiceName="";if(manifest.isFile()){JSONObject source=FilesSupport.json(manifest,1024*1024);voiceName=source.optString("title",source.optString("name","已导入训练语音包"));JSONArray list=source.getJSONArray("voices");for(int i=0;i<list.length();i++)voices.put(list.getJSONObject(i));}
+        JSONArray voices=new JSONArray().put(json("id","system.zh","title","系统中文（非训练音色）","language","zh")).put(json("id","system.ja","title","系统日语（非训练音色）","language","ja"));List<String> packTitles=new ArrayList<>();Set<String> seenVoiceIds=new HashSet<>();for(File packDir:packs.allVoicePackDirs()){File manifest=new File(packDir,"manifest.json");if(!manifest.isFile())continue;try{JSONObject source=FilesSupport.json(manifest,1024*1024);packTitles.add(source.optString("title",source.optString("name","已导入训练语音包")));JSONArray list=source.getJSONArray("voices");for(int i=0;i<list.length();i++){JSONObject v=list.getJSONObject(i);if(seenVoiceIds.add(v.optString("id")))voices.put(v);}}catch(Exception ignored){}}String voiceName=String.join("、",packTitles);
         JSONObject universal=packs.loadUniversalMotions();
         return json("archive",store.snapshot(),"portraits",portraits,"models",models,"pendingModel",stagedModel,"requireModelChoice",requireModelChoice,"selectedModel",getPreferences(0).getString("model",""),"voices",voices,"voicePackageName",voiceName,"chatInstalled",packs.hasChat(),"hasUniversalMotions",packs.hasUniversalMotions(),"universalMotions",universal==null?JSONObject.NULL:universal,"arState",ar==null?new JSONObject():ar.stateJson(),"version",BuildConfig.VERSION_NAME,"device",Build.MANUFACTURER+" "+Build.MODEL,"renderer",getPreferences(0).getString("renderQuality","balanced"),"touchAI",getPreferences(0).getBoolean("touchAI",true),"preferences",preferences());
     }

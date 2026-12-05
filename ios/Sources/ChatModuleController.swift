@@ -495,6 +495,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             "remoteEnabled":remote?.enabled == true,
             "remoteVoice":remote?.voice ?? "",
             "remoteProtocol":remote?.apiProtocol.rawValue ?? "",
+            "qwen3Voices":speech.qwen3Voices.map{["id":"qwen3:"+$0.id,"title":$0.title,"language":$0.language]},
             "fastVoices":speech.fastVoices.map{["id":"fast:"+$0.id,"title":$0.title+"（极速）","language":$0.language]},
             "voices":speech.voices.map{["id":"hq:"+$0.id,"title":$0.title,"language":$0.language]}
         ]
@@ -507,7 +508,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let voiceID=(body["voiceID"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let speed=max(0.5,min(2.0,Float(body["speed"] as? Double ?? Double(prefs.speed))))
         let lang=(body["language"] as? String).flatMap{$0.isEmpty ? nil:$0} ?? prefs.language
-        let forceLocal=voiceID.hasPrefix("fast:") || voiceID.hasPrefix("hq:")
+        let forceLocal=voiceID.hasPrefix("qwen3:") || voiceID.hasPrefix("fast:") || voiceID.hasPrefix("hq:")
         if !forceLocal, let remote=store.archive.settings.services?.tts, remote.enabled {
             var overrideProfile=remote
             if !voiceID.isEmpty && voiceID != "auto" { overrideProfile.voice=voiceID }

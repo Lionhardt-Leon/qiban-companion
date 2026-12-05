@@ -27,9 +27,27 @@ final class PackLibrary {
             default -> "本地伙伴";
         };
     }
-    final File root,chat,art,voice,models;
+    final File root,chat,art,voice,voicePacks,models;
     private File state,game;
-    PackLibrary(File root){this.root=root;chat=new File(root,"chat");art=new File(root,"art");voice=new File(root,"voice");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
+    PackLibrary(File root){this.root=root;chat=new File(root,"chat");art=new File(root,"art");voice=new File(root,"voice");voicePacks=new File(root,"voice-packs");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();voicePacks.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
+    List<File> allVoicePackDirs() {
+        List<File> out=new ArrayList<>();Set<String> seenIds=new HashSet<>();
+        File[] folders=voicePacks.listFiles();
+        if(folders!=null){
+            Arrays.sort(folders, Comparator.comparing(File::getName));
+            for(File folder:folders){
+                File mf=new File(folder,"manifest.json");
+                if(mf.isFile()){
+                    try{JSONObject m=FilesSupport.json(mf,512*1024);String id=m.optString("id",folder.getName());if(seenIds.add(id))out.add(folder);}catch(Exception ignored){}
+                }
+            }
+        }
+        File legacyMf=new File(voice,"manifest.json");
+        if(legacyMf.isFile()){
+            try{JSONObject m=FilesSupport.json(legacyMf,512*1024);String id=m.optString("id","legacy");if(seenIds.add(id))out.add(voice);}catch(Exception ignored){}
+        }
+        return out;
+    }
     File universalMotionsFile(){return new File(models,"universal-motions.json");}
     boolean hasUniversalMotions(){return universalMotionsFile().isFile();}
     JSONObject loadUniversalMotions(){try{File f=universalMotionsFile();if(!f.isFile())return null;return FilesSupport.json(f,16*1024*1024);}catch(Exception e){return null;}}
@@ -76,7 +94,8 @@ final class PackLibrary {
             }
             FilesSupport.atomic(new File(staging,manifestName),manifest.toString());File target;
             if(isChat){if(!new File(staging,"site/index.html").isFile())throw new IOException("模块缺少入口。");FilesSupport.atomic(new File(staging,"package.sha256"),BuildConfig.CHAT_SHA256);target=chat;}
-            else if(isArt){String id=manifest.getString("id");if(!id.matches("[A-Za-z0-9_-]{1,80}"))throw new IOException("立绘库标识无效。");target=new File(art,id);File old=new File(target,"catalog.json");if(old.isFile()&&!manifest.has("theme")&&FilesSupport.json(old,2*1024*1024).has("theme"))throw new IOException("已安装完整视听包，不能被旧版立绘包覆盖。");}else target=voice;
+            else if(isArt){String id=manifest.getString("id");if(!id.matches("[A-Za-z0-9_-]{1,80}"))throw new IOException("立绘库标识无效。");target=new File(art,id);File old=new File(target,"catalog.json");if(old.isFile()&&!manifest.has("theme")&&FilesSupport.json(old,2*1024*1024).has("theme"))throw new IOException("已安装完整视听包，不能被旧版立绘包覆盖。");}
+            else{String rawId=manifest.optString("id","default").replaceAll("[^A-Za-z0-9_-]","_");if(rawId.isEmpty())rawId="default";if(rawId.length()>80)rawId=rawId.substring(0,80);voicePacks.mkdirs();target=new File(voicePacks,rawId);}
             replace(staging,target);return new JSONObject().put("type",isChat?"chat":isArt?"art":"voice").put("title",manifest.optString("title","素材包")).put("files",files.length());
         }finally{if(staging.exists())FilesSupport.deleteTree(staging,root);}
     }

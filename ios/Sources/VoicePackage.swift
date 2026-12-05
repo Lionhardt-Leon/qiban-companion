@@ -27,30 +27,235 @@ struct VoiceManifest:Codable {
         guard files["shared/bert.onnx"] != nil,files["shared/tokenizer.json"] != nil,files.keys.contains(where:{$0.hasPrefix("resources/")}) else {throw CompanionError.message("语音包缺少共用模型或字典。")}
         var total:Int64=0
         for (path,file) in files {
-            guard Self.safePath(path),path != "manifest.json",file.bytes>=0,file.bytes<=768*1024*1024,file.sha256.count==64,file.sha256.allSatisfy({$0.isHexDigit}) else {throw CompanionError.message("语音包文件索引无效。")}
+            guard Self.safePath(path),path != "manifest.json",file.bytes>=0,file.bytes<=1536*1024*1024,file.sha256.count==64,file.sha256.allSatisfy({$0.isHexDigit}) else {throw CompanionError.message("语音包文件索引无效。")}
             total += file.bytes
         }
         guard total<=3_000_000_000 else {throw CompanionError.message("语音包超过3GB上限。")}
     }
 }
 
+struct Qwen3VoiceManifest:Codable {
+    struct Voice:Codable,Identifiable,Equatable {
+        let id:String
+        let title:String
+        let language:String
+        let refAudio:String
+        let refText:String?
+        let builtinSpeaker:String?
+        let isCustom:Bool?
+    }
+    let schema:String
+    let id:String
+    let title:String
+    let modelDir:String
+    let voices:[Voice]
+    let files:[String:VoiceManifest.File]
+    func validate() throws {
+        guard schema == "qiban-qwen3-tts/1",!id.isEmpty,id.count<=120,title.count<=120,
+              VoiceManifest.safePath(modelDir),!voices.isEmpty,voices.count<=64,
+              Set(voices.map(\.id)).count==voices.count,files.count<=2048 else {
+            throw CompanionError.message("不是当前版本支持的 Qwen3-0.6B 离线语音包。")
+        }
+        for req in ["config.json","model.safetensors","speech_tokenizer/config.json","speech_tokenizer/model.safetensors"] {
+            guard files[modelDir+"/"+req] != nil else {throw CompanionError.message("Qwen3 语音包缺少核心文件：\(req)。")}
+        }
+        guard files[modelDir+"/tokenizer.json"] != nil || (files[modelDir+"/vocab.json"] != nil && files[modelDir+"/merges.txt"] != nil) else {
+            throw CompanionError.message("Qwen3 语音包缺少分词器文件。")
+        }
+        for v in voices {
+            guard !v.id.isEmpty,v.id.count<=120,v.title.count<=120,VoiceManifest.safePath(v.refAudio),files[v.refAudio] != nil else {
+                throw CompanionError.message("Qwen3 角色参考音频索引无效：\(v.title)。")
+            }
+        }
+        var total:Int64=0
+        for (path,file) in files {
+            guard VoiceManifest.safePath(path),path != "manifest.json",file.bytes>=0,file.bytes<=1536*1024*1024,file.sha256.count==64,file.sha256.allSatisfy({$0.isHexDigit}) else {
+                throw CompanionError.message("Qwen3 语音包文件索引无效：\(path)。")
+            }
+            total += file.bytes
+        }
+        guard total<=3_000_000_000 else {throw CompanionError.message("Qwen3 语音包超过 3GB 上限。")}
+    }
+}
+
+struct Qwen3VoiceLibrary {
+    let directory:URL
+    var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
+    var customDirectory:URL {directory.appendingPathComponent("custom",isDirectory:true)}
+    private var customIndexURL:URL {customDirectory.appendingPathComponent("voices.json")}
+    init(directory:URL?=nil) {
+        self.directory=directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appendingPathComponent(AppIdentity.storageNamespace)
+            .appendingPathComponent("Qwen3Voices",isDirectory:true)
+    }
+    func manifest() throws -> Qwen3VoiceManifest {
+        let path=current.appendingPathComponent("manifest.json")
+        guard (try path.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=512*1024 else {throw CompanionError.message("Qwen3 语音索引过大。")}
+        let value=try JSONDecoder().decode(Qwen3VoiceManifest.self,from:Data(contentsOf:path));try value.validate();return value
+    }
+    func modelRoot() throws -> URL {
+        let m=try manifest()
+        return current.appendingPathComponent(m.modelDir,isDirectory:true)
+    }
+    func customVoices() -> [Qwen3VoiceManifest.Voice] {
+        guard let data=try? Data(contentsOf:customIndexURL),
+              let list=try? JSONDecoder().decode([Qwen3VoiceManifest.Voice].self,from:data) else {return []}
+        return list.filter{FileManager.default.fileExists(atPath:customDirectory.appendingPathComponent($0.refAudio).path)}
+    }
+    func allVoices() -> [Qwen3VoiceManifest.Voice] {
+        let builtIn=(try? manifest().voices) ?? []
+        return builtIn + customVoices()
+    }
+    func addCustomVoice(name:String,sourceAudioURL:URL) throws -> Qwen3VoiceManifest.Voice {
+        let trimmed=name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !trimmed.isEmpty,trimmed.count<=60 else {throw CompanionError.message("请先输入 1~60 字的角色音色名称。")}
+        let fm=FileManager.default
+        try fm.createDirectory(at:customDirectory,withIntermediateDirectories:true)
+        let samples=try Qwen3VoiceEngine.loadMono24kSamples(from:sourceAudioURL)
+        guard samples.count>=24000 else {throw CompanionError.message("参考音频需至少 1 秒（推荐 3~10 秒清晰人声）。")}
+        let capped=samples.count>240_000 ? Array(samples.prefix(240_000)) : samples
+        let wavData=SpeechWAV.encode(capped,rate:24000)
+        let id="custom_"+UUID().uuidString.prefix(8).lowercased()
+        let fileName="\(id).wav"
+        let outURL=customDirectory.appendingPathComponent(fileName)
+        try wavData.write(to:outURL,options:[.atomic,.completeFileProtection])
+        let voice=Qwen3VoiceManifest.Voice(id:id,title:trimmed+"（克隆）",language:"zh",refAudio:fileName,refText:nil,builtinSpeaker:nil,isCustom:true)
+        var list=customVoices()
+        list.append(voice)
+        let encoded=try JSONEncoder().encode(list)
+        try encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtection])
+        return voice
+    }
+    func removeCustomVoice(id:String) {
+        var list=customVoices()
+        if let hit=list.first(where:{$0.id==id}) {
+            let wavURL=customDirectory.appendingPathComponent(hit.refAudio)
+            try? FileManager.default.removeItem(at:wavURL)
+            try? FileManager.default.removeItem(at:wavURL.deletingPathExtension().appendingPathExtension("emb.bin"))
+        }
+        list.removeAll{$0.id==id}
+        if let encoded=try? JSONEncoder().encode(list) {
+            try? encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtection])
+        }
+    }
+    func importPackage(_ url:URL,progress:(Double)->Void = {_ in}) throws -> Qwen3VoiceManifest {
+        let archive=try StoredVoiceArchive(url:url)
+        let bytes=try archive.read("manifest.json",limit:512*1024)
+        let manifest=try JSONDecoder().decode(Qwen3VoiceManifest.self,from:bytes);try manifest.validate()
+        guard Set(archive.entries.map(\.path))==Set(manifest.files.keys).union(["manifest.json"]) else {throw CompanionError.message("Qwen3 语音包文件与索引不一致。")}
+        let fm=FileManager.default;try fm.createDirectory(at:directory,withIntermediateDirectories:true)
+        let staging=directory.appendingPathComponent("staging-"+UUID().uuidString,isDirectory:true)
+        let prior=directory.appendingPathComponent("prior-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:staging,withIntermediateDirectories:false)
+        var installed=false
+        defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
+        var done:Int64=0;let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
+            try Task.checkCancellation()
+            guard let entry=archive.entries.first(where:{$0.path==path}),entry.size==record.bytes else {throw CompanionError.message("Qwen3 语音包大小索引错误。")}
+            let target=staging.appendingPathComponent(path);try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
+            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法写入 Qwen3 离线语音文件，请检查储存空间。")}
+            let output=try FileHandle(forWritingTo:target);defer{try? output.close()}
+            var hash=SHA256()
+            try archive.stream(entry) {data in
+                try Task.checkCancellation();try output.write(contentsOf:data);hash.update(data:data);done+=Int64(data.count)
+                let value=Double(done)/Double(max(1,total));if value-reported>=0.01 {progress(value);reported=value}
+            }
+            guard hash.finalize().map({String(format:"%02x",$0)}).joined()==record.sha256.lowercased() else {throw CompanionError.message("Qwen3 语音文件校验失败：\(path)。原语音包未替换。")}
+        }
+        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtection])
+        let hadCurrent=fm.fileExists(atPath:current.path)
+        if hadCurrent {try fm.moveItem(at:current,to:prior)}
+        do {try fm.moveItem(at:staging,to:current)} catch {
+            if hadCurrent {try? fm.moveItem(at:prior,to:current)}
+            throw error
+        }
+        installed=true;progress(1);return manifest
+    }
+    private func cleanTemporary(_ url:URL) {
+        let root=directory.resolvingSymlinksInPath().standardizedFileURL.path+"/"
+        let target=url.resolvingSymlinksInPath().standardizedFileURL
+        guard target.path.hasPrefix(root),url.lastPathComponent.hasPrefix("staging-") || url.lastPathComponent.hasPrefix("prior-") else {return}
+        try? FileManager.default.removeItem(at:target)
+    }
+}
+
 struct VoicePackageLibrary {
     let directory:URL
     var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
+    var packsDirectory:URL {directory.appendingPathComponent("packs",isDirectory:true)}
     init(directory:URL?=nil) {
         self.directory=directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent(AppIdentity.storageNamespace).appendingPathComponent("OfflineVoices",isDirectory:true)
     }
-    func manifest() throws -> VoiceManifest {
-        let path=current.appendingPathComponent("manifest.json")
+    private static func safePackDirName(_ id:String)->String {
+        let cleaned=id.map{($0.isLetter || $0.isNumber || $0=="-" || $0=="_") ? $0 : "_"}
+        let s=String(cleaned).prefix(80)
+        return s.isEmpty ? "default" : String(s)
+    }
+    private func loadManifest(at root:URL) throws -> VoiceManifest {
+        let path=root.appendingPathComponent("manifest.json")
         guard (try path.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=512*1024 else {throw CompanionError.message("语音索引过大。")}
         let value=try JSONDecoder().decode(VoiceManifest.self,from:Data(contentsOf:path));try value.validate();return value
+    }
+    func manifest() throws -> VoiceManifest {
+        if let m=try? loadManifest(at:current) {return m}
+        if let first=allInstalledPacks().first {return first.manifest}
+        return try loadManifest(at:current)
+    }
+    /// Returns ALL installed classic GPT-SoVITS voice packs (multi-pack coexistence: importing Fenny no longer overwrites Enya!).
+    func allInstalledPacks() -> [(root:URL,manifest:VoiceManifest)] {
+        var result:[(root:URL,manifest:VoiceManifest)]=[]
+        var seenIDs=Set<String>()
+        let fm=FileManager.default
+        if let dirs=try? fm.contentsOfDirectory(at:packsDirectory,includingPropertiesForKeys:[.isDirectoryKey],options:[.skipsHiddenFiles]) {
+            for dir in dirs.sorted(by:{$0.lastPathComponent < $1.lastPathComponent}) {
+                if let m=try? loadManifest(at:dir),seenIDs.insert(m.id).inserted {
+                    result.append((root:dir,manifest:m))
+                }
+            }
+        }
+        if let legacy=try? loadManifest(at:current),seenIDs.insert(legacy.id).inserted {
+            result.append((root:current,manifest:legacy))
+        }
+        return result
+    }
+    func allVoices() -> [VoiceManifest.Voice] {
+        var out:[VoiceManifest.Voice]=[]
+        var seen=Set<String>()
+        for pack in allInstalledPacks() {
+            for v in pack.manifest.voices where seen.insert(v.id).inserted {
+                out.append(v)
+            }
+        }
+        return out
+    }
+    func rootForVoice(_ voiceID:String) -> URL {
+        for pack in allInstalledPacks() {
+            if pack.manifest.voices.contains(where:{$0.id==voiceID}) {return pack.root}
+        }
+        return allInstalledPacks().first?.root ?? current
+    }
+    func sharedResourcesRoot() -> URL {
+        for pack in allInstalledPacks() {
+            let res=pack.root.appendingPathComponent("resources",isDirectory:true)
+            if FileManager.default.fileExists(atPath:res.path) {return res}
+        }
+        return current.appendingPathComponent("resources",isDirectory:true)
     }
     func importPackage(_ url:URL,progress:(Double)->Void = {_ in}) throws -> VoiceManifest {
         let archive=try StoredVoiceArchive(url:url)
         let bytes=try archive.read("manifest.json",limit:512*1024)
         let manifest=try JSONDecoder().decode(VoiceManifest.self,from:bytes);try manifest.validate()
         guard Set(archive.entries.map(\.path))==Set(manifest.files.keys).union(["manifest.json"]) else {throw CompanionError.message("语音包文件与索引不一致。")}
-        let fm=FileManager.default;try fm.createDirectory(at:directory,withIntermediateDirectories:true)
+        let fm=FileManager.default;try fm.createDirectory(at:packsDirectory,withIntermediateDirectories:true)
+        // Migrate legacy single-slot `current/` into `packs/<id>/` before installing new pack so prior characters are preserved!
+        if let legacy=try? loadManifest(at:current) {
+            let legacyTarget=packsDirectory.appendingPathComponent(Self.safePackDirName(legacy.id),isDirectory:true)
+            if !fm.fileExists(atPath:legacyTarget.path) {
+                try? fm.moveItem(at:current,to:legacyTarget)
+            }
+        }
+        let targetPack=packsDirectory.appendingPathComponent(Self.safePackDirName(manifest.id),isDirectory:true)
         let staging=directory.appendingPathComponent("staging-"+UUID().uuidString,isDirectory:true)
         let prior=directory.appendingPathComponent("prior-"+UUID().uuidString,isDirectory:true)
         try fm.createDirectory(at:staging,withIntermediateDirectories:false)
@@ -71,10 +276,10 @@ struct VoicePackageLibrary {
             guard hash.finalize().map({String(format:"%02x",$0)}).joined()==record.sha256.lowercased() else {throw CompanionError.message("语音文件校验失败：\(path)。原语音包未替换。")}
         }
         try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtection])
-        let hadCurrent=fm.fileExists(atPath:current.path)
-        if hadCurrent {try fm.moveItem(at:current,to:prior)}
-        do {try fm.moveItem(at:staging,to:current)} catch {
-            if hadCurrent {try? fm.moveItem(at:prior,to:current)}
+        let hadExisting=fm.fileExists(atPath:targetPack.path)
+        if hadExisting {try fm.moveItem(at:targetPack,to:prior)}
+        do {try fm.moveItem(at:staging,to:targetPack)} catch {
+            if hadExisting {try? fm.moveItem(at:prior,to:targetPack)}
             throw error
         }
         installed=true;progress(1);return manifest
@@ -109,7 +314,7 @@ final class StoredVoiceArchive {
             guard n>0,n<=1024,next<=central.count,Self.number(central,at+8,2)&(~UInt64(0x800))==0,Self.number(central,at+10,2)==0,
                   let path=String(data:central.subdata(in:at+46..<at+46+n),encoding:.utf8),VoiceManifest.safePath(path),seen.insert(path).inserted else {throw CompanionError.message("仅支持未压缩、未加密、路径安全的栖伴语音包。")}
             let length=Self.number(central,at+24,4)
-            guard length<=768*1024*1024,length==Self.number(central,at+20,4) else {throw CompanionError.message("语音文件过大或经过压缩。")}
+            guard length<=1536*1024*1024,length==Self.number(central,at+20,4) else {throw CompanionError.message("语音文件过大或经过压缩。")}
             list.append(Entry(path:path,size:Int64(length),offset:Self.number(central,at+42,4),crc:UInt32(Self.number(central,at+16,4))));at=next
         }
         guard at==central.count else {throw CompanionError.message("语音包目录长度不匹配。")};entries=list

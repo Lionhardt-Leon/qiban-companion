@@ -1,0 +1,224 @@
+import Foundation
+import AVFoundation
+#if canImport(Qwen3TTS)
+import Qwen3TTS
+#endif
+
+/// On-device Apple Silicon MLX Qwen3-TTS-12Hz-0.6B engine.
+/// Holds a single shared 4-bit/8-bit model in memory and switches between
+/// arbitrary characters (built-in or 3-10s zero-shot cloned voices) in <1ms
+/// using cached 1024-dim speaker embeddings.
+final class Qwen3VoiceEngine: @unchecked Sendable {
+    let modelRoot: URL
+    private(set) var diagnostics: String = "Qwen3-0.6B MLX 尚未加载"
+    private let lock = NSLock()
+    private var embeddingCache: [String: [Float]] = [:]
+    #if canImport(Qwen3TTS)
+    private var pipeline: Qwen3TTSPipeline?
+    #endif
+
+    init(modelRoot: URL) {
+        self.modelRoot = modelRoot
+    }
+
+    static var isSupportedOnDevice: Bool {
+        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    func prewarm(voices: [Qwen3VoiceManifest.Voice], packRoot: URL, customRoot: URL) {
+        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            let pipe = try ensurePipelineLocked()
+            for v in voices.prefix(6) {
+                if embeddingCache[v.id] == nil {
+                    _ = try? resolveEmbeddingLocked(for: v, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
+                }
+            }
+        } catch {
+            diagnostics = "Qwen3-0.6B 预热失败：\(error.localizedDescription)"
+        }
+        #endif
+    }
+
+    func synthesize(
+        text: String,
+        voice: Qwen3VoiceManifest.Voice,
+        packRoot: URL,
+        customRoot: URL,
+        speed: Float,
+        cancellation: SpeechCancellation
+    ) throws -> [Float] {
+        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        lock.lock()
+        defer { lock.unlock() }
+        try cancellation.check()
+        let started = ProcessInfo.processInfo.systemUptime
+        let pipe = try ensurePipelineLocked()
+        try cancellation.check()
+
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+
+        // Bound maxTokens tightly relative to utterance length (~12Hz: 12 frames/sec, ~3-5 chars/sec)
+        // so autoregressive generation can never hang on an edge case.
+        let estFrames = max(48, min(360, cleaned.count * 8 + 40))
+        let samples: [Float]
+        if let spkName = voice.builtinSpeaker, !spkName.isEmpty,
+           pipe.availableSpeakers.contains(where: { $0.caseInsensitiveCompare(spkName) == .orderedSame }) {
+            samples = pipe.generate(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames)
+        } else {
+            let emb = try resolveEmbeddingLocked(for: voice, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
+            try cancellation.check()
+            samples = pipe.generate(text: cleaned, speakerEmbedding: emb, temperature: 0.78, maxTokens: estFrames)
+        }
+        try cancellation.check()
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let audioSec = Double(samples.count) / Double(Qwen3TTSPipeline.sampleRate)
+        let rtf = audioSec > 0.05 ? elapsed / audioSec : 0
+        diagnostics = String(format: "Qwen3-0.6B MLX (Metal 4-bit) · %@ · 生成 %.2fs / 音频 %.2fs (RTF %.2f×)", voice.title, elapsed, audioSec, rtf)
+        guard !samples.isEmpty else {
+            throw CompanionError.message("Qwen3-0.6B 未生成有效音频，请重试或换短句。")
+        }
+        return samples
+        #else
+        throw CompanionError.message("当前运行环境不支持 MLX Metal GPU（需在 iOS 17+ Apple Silicon 真机运行）。")
+        #endif
+    }
+
+    func clearCache() {
+        #if canImport(Qwen3TTS)
+        lock.lock()
+        defer { lock.unlock() }
+        pipeline?.clearCache()
+        #endif
+    }
+
+    func unload() {
+        lock.lock()
+        defer { lock.unlock() }
+        #if canImport(Qwen3TTS)
+        pipeline?.clearCache()
+        pipeline = nil
+        #endif
+        embeddingCache.removeAll()
+        diagnostics = "Qwen3-0.6B MLX 已释放内存"
+    }
+
+    #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+    private func ensurePipelineLocked() throws -> Qwen3TTSPipeline {
+        if let existing = pipeline { return existing }
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let cfg = Qwen3TTSPipelineConfiguration(
+            applyRuntimeQuantization: false,
+            defaultTemperature: 0.78,
+            defaultMaxTokens: 320,
+            defaultStreamingChunkSize: 12,
+            crossfadeSamples: 480
+        )
+        let loaded = try Qwen3TTSPipeline(modelPath: modelRoot, configuration: cfg)
+        pipeline = loaded
+        diagnostics = String(format: "Qwen3-0.6B MLX 已就绪（加载 %.2fs · 声纹克隆%@）",
+                             ProcessInfo.processInfo.systemUptime - t0,
+                             loaded.supportsVoiceCloning ? "可用" : "不可用")
+        return loaded
+    }
+
+    private func resolveEmbeddingLocked(
+        for voice: Qwen3VoiceManifest.Voice,
+        packRoot: URL,
+        customRoot: URL,
+        pipeline: Qwen3TTSPipeline
+    ) throws -> [Float] {
+        if let cached = embeddingCache[voice.id] { return cached }
+
+        let baseDir = voice.isCustom == true ? customRoot : packRoot
+        let audioURL = baseDir.appendingPathComponent(voice.refAudio)
+        let embCacheURL = audioURL.deletingPathExtension().appendingPathExtension("emb.bin")
+
+        if let data = try? Data(contentsOf: embCacheURL), data.count == 1024 * MemoryLayout<Float>.size {
+            let cachedVec = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            embeddingCache[voice.id] = cachedVec
+            return cachedVec
+        }
+
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            throw CompanionError.message("找不到角色 \(voice.title) 的参考音频文件。")
+        }
+        let refSamples = try Self.loadMono24kSamples(from: audioURL)
+        guard refSamples.count >= 12000 else {
+            throw CompanionError.message("角色 \(voice.title) 的参考音频过短（需至少 1 秒）。")
+        }
+        // Cap reference audio to 10 seconds to keep SpeakerEncoder fast and bounded in RAM.
+        let capped = refSamples.count > 240_000 ? Array(refSamples.prefix(240_000)) : refSamples
+        guard let extracted = pipeline.extractSpeakerEmbedding(audioSamples: capped), !extracted.isEmpty else {
+            throw CompanionError.message("当前 Qwen3 模型不含声纹编码器，无法提取 \(voice.title) 音色。")
+        }
+        embeddingCache[voice.id] = extracted
+        // Persist 4KB speaker vector on disk so next app launch switches voices in <1ms.
+        let bytes = extracted.withUnsafeBufferPointer { Data(buffer: $0) }
+        try? bytes.write(to: embCacheURL, options: [.atomic, .completeFileProtection])
+        return extracted
+    }
+    #endif
+
+    /// Loads any iOS-supported audio file (.wav/.m4a/.mp3/.caf) and resamples to 24kHz mono Float32.
+    static func loadMono24kSamples(from url: URL) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+        if file.processingFormat.sampleRate == 24000 && file.processingFormat.channelCount == 1 && file.processingFormat.commonFormat == .pcmFormatFloat32 {
+            let count = AVAudioFrameCount(min(file.length, 240_000 * 3))
+            guard let buf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: count) else {
+                throw CompanionError.message("音频缓冲分配失败。")
+            }
+            try file.read(into: buf, frameCount: count)
+            guard let ptr = buf.floatChannelData?[0] else { return [] }
+            return Array(UnsafeBufferPointer(start: ptr, count: Int(buf.frameLength)))
+        }
+
+        guard let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat) else {
+            throw CompanionError.message("无法转换参考音频格式，请尝试导入 WAV 或 M4A 文件。")
+        }
+        let ratio = 24000.0 / max(1.0, file.processingFormat.sampleRate)
+        let outCap = AVAudioFrameCount(min(Double(file.length) * ratio + 4096, 240_000 * 3))
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
+            throw CompanionError.message("音频缓冲分配失败。")
+        }
+
+        var done = false
+        var readErr: Error?
+        var convErr: NSError?
+        let status = converter.convert(to: outBuf, error: &convErr) { inPacketCount, outStatus in
+            if done {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: inPacketCount)!
+            do {
+                try file.read(into: inBuf, frameCount: inPacketCount)
+                if inBuf.frameLength == 0 {
+                    done = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return inBuf
+            } catch {
+                readErr = error
+                done = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+        }
+        if let readErr = readErr { throw readErr }
+        if status == .error, let convErr = convErr { throw convErr }
+        guard let ptr = outBuf.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: ptr, count: Int(outBuf.frameLength)))
+    }
+}

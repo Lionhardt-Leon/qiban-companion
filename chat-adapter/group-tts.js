@@ -268,8 +268,8 @@ export class GroupTtsEngine {
   resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
     const bound = config.characterVoices?.[character?.id] || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
     const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
-    const nativeInfo = this.nativeVoices || { remoteEnabled: false, fastVoices: [], voices: [] };
-    const allNativeLocal = [...(nativeInfo.fastVoices || []), ...(nativeInfo.voices || [])];
+    const nativeInfo = this.nativeVoices || { remoteEnabled: false, qwen3Voices: [], fastVoices: [], voices: [] };
+    const allNativeLocal = [...(nativeInfo.qwen3Voices || []), ...(nativeInfo.fastVoices || []), ...(nativeInfo.voices || [])];
     const mimoProvider = this.getTtsProvider?.();
     const hasMimo = Boolean(mimoProvider?.apiKey && mimoProvider?.baseUrl && character?.voiceSample);
 

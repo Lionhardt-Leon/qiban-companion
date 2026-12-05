@@ -17,6 +17,7 @@ struct SpeechPreferences:Codable,Equatable {
     var computeMode:String?
     var engineMode:String? = nil
     var fastVoiceID:String? = nil
+    var qwen3VoiceID:String? = nil
     var residentCache:Bool? = nil
     var skipChineseBert:Bool? = nil
     var symbolFilter:SpeechSymbolFilter? = nil
@@ -28,7 +29,7 @@ struct SpeechPreferences:Codable,Equatable {
     func validate() throws {
         guard computeMode == nil || VoiceComputeMode(rawValue:computeMode!) != nil else{throw CompanionError.message("语音加速设置无效。")}
         guard engineMode == nil || VoiceEngineMode(rawValue:engineMode!) != nil else{throw CompanionError.message("语音引擎模式无效。")}
-        guard ["zh","ja"].contains(language),!voiceID.isEmpty,voiceID.count <= 120,(fastVoiceID?.count ?? 0) <= 120,speed.isFinite,(0.7...1.3).contains(speed),volume.isFinite,(0...1).contains(volume) else {throw CompanionError.message("语音设置无效。")}
+        guard ["zh","ja"].contains(language),!voiceID.isEmpty,voiceID.count <= 120,(fastVoiceID?.count ?? 0) <= 120,(qwen3VoiceID?.count ?? 0) <= 120,speed.isFinite,(0.7...1.3).contains(speed),volume.isFinite,(0...1).contains(volume) else {throw CompanionError.message("语音设置无效。")}
         try symbolFilter?.validate()
     }
     func text(for message:Message,inCall:Bool=false) throws -> String {
