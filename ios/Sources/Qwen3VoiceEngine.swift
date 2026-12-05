@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
-#if canImport(Qwen3TTS)
-import Qwen3TTS
+#if canImport(MLX)
+import MLX
 #endif
 
 /// On-device Apple Silicon MLX Qwen3-TTS-12Hz-0.6B engine.
@@ -13,7 +13,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     private(set) var diagnostics: String = "Qwen3-0.6B MLX 尚未加载"
     private let lock = NSLock()
     private var embeddingCache: [String: [Float]] = [:]
-    #if canImport(Qwen3TTS)
+    #if canImport(MLX)
     private var pipeline: Qwen3TTSPipeline?
     #endif
 
@@ -22,7 +22,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     }
 
     static var isSupportedOnDevice: Bool {
-        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        #if canImport(MLX) && !targetEnvironment(simulator)
         return true
         #else
         return false
@@ -30,7 +30,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     }
 
     func prewarm(voices: [Qwen3VoiceManifest.Voice], packRoot: URL, customRoot: URL) {
-        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        #if canImport(MLX) && !targetEnvironment(simulator)
         lock.lock()
         defer { lock.unlock() }
         do {
@@ -54,10 +54,11 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         speed: Float,
         cancellation: SpeechCancellation
     ) throws -> [Float] {
-        #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+        #if canImport(MLX) && !targetEnvironment(simulator)
         lock.lock()
         defer { lock.unlock() }
         try cancellation.check()
+        VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "load_pipeline", state: "running")
         let started = ProcessInfo.processInfo.systemUptime
         let pipe = try ensurePipelineLocked()
         try cancellation.check()
@@ -66,15 +67,17 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         guard !cleaned.isEmpty else { return [] }
 
         // Bound maxTokens tightly relative to utterance length (~12Hz: 12 frames/sec, ~3-5 chars/sec)
-        // so autoregressive generation can never hang on an edge case.
-        let estFrames = max(48, min(360, cleaned.count * 8 + 40))
+        let estFrames = max(48, min(320, cleaned.count * 7 + 36))
         let samples: [Float]
         if let spkName = voice.builtinSpeaker, !spkName.isEmpty,
            pipe.availableSpeakers.contains(where: { $0.caseInsensitiveCompare(spkName) == .orderedSame }) {
+            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_builtin", state: "running")
             samples = pipe.generate(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames)
         } else {
+            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "resolve_embedding", state: "running")
             let emb = try resolveEmbeddingLocked(for: voice, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
             try cancellation.check()
+            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_cloned", state: "running")
             samples = pipe.generate(text: cleaned, speakerEmbedding: emb, temperature: 0.78, maxTokens: estFrames)
         }
         try cancellation.check()
@@ -82,7 +85,9 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         let audioSec = Double(samples.count) / Double(Qwen3TTSPipeline.sampleRate)
         let rtf = audioSec > 0.05 ? elapsed / audioSec : 0
-        diagnostics = String(format: "Qwen3-0.6B MLX (Metal 4-bit) · %@ · 生成 %.2fs / 音频 %.2fs (RTF %.2f×)", voice.title, elapsed, audioSec, rtf)
+        let activeMB = Double(Memory.activeMemory) / (1024 * 1024)
+        let peakMB = Double(Memory.peakMemory) / (1024 * 1024)
+        diagnostics = String(format: "Qwen3-0.6B MLX (Metal 4-bit) · %@ · 生成 %.2fs / 音频 %.2fs (RTF %.2f×) · 显存 %.0fMB (峰值 %.0fMB)", voice.title, elapsed, audioSec, rtf, activeMB, peakMB)
         guard !samples.isEmpty else {
             throw CompanionError.message("Qwen3-0.6B 未生成有效音频，请重试或换短句。")
         }
@@ -93,28 +98,32 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     }
 
     func clearCache() {
-        #if canImport(Qwen3TTS)
+        #if canImport(MLX)
         lock.lock()
         defer { lock.unlock() }
         pipeline?.clearCache()
+        Memory.clearCache()
         #endif
     }
 
     func unload() {
         lock.lock()
         defer { lock.unlock() }
-        #if canImport(Qwen3TTS)
+        #if canImport(MLX)
         pipeline?.clearCache()
         pipeline = nil
+        Memory.clearCache()
         #endif
         embeddingCache.removeAll()
         diagnostics = "Qwen3-0.6B MLX 已释放内存"
     }
 
-    #if canImport(Qwen3TTS) && !targetEnvironment(simulator)
+    #if canImport(MLX) && !targetEnvironment(simulator)
     private func ensurePipelineLocked() throws -> Qwen3TTSPipeline {
         if let existing = pipeline { return existing }
         let t0 = ProcessInfo.processInfo.systemUptime
+        Memory.cacheLimit = 20 * 1024 * 1024
+        Memory.clearCache()
         let cfg = Qwen3TTSPipelineConfiguration(
             applyRuntimeQuantization: false,
             defaultTemperature: 0.78,
@@ -124,9 +133,9 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         )
         let loaded = try Qwen3TTSPipeline(modelPath: modelRoot, configuration: cfg)
         pipeline = loaded
-        diagnostics = String(format: "Qwen3-0.6B MLX 已就绪（加载 %.2fs · 声纹克隆%@）",
-                             ProcessInfo.processInfo.systemUptime - t0,
-                             loaded.supportsVoiceCloning ? "可用" : "不可用")
+        let activeMB = Double(Memory.activeMemory) / (1024 * 1024)
+        diagnostics = String(format: "Qwen3-0.6B MLX 已就绪（加载 %.2fs · 内存 %.0fMB）",
+                             ProcessInfo.processInfo.systemUptime - t0, activeMB)
         return loaded
     }
 
