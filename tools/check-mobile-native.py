@@ -1,5 +1,5 @@
 """Focused new-feature check: production Android archive/parser, JVM host and optional Swift peer."""
-import argparse,hashlib,json,os,re,shutil,subprocess,sys,tempfile,urllib.request
+import argparse,hashlib,json,os,re,shutil,subprocess,sys,tempfile,time,urllib.request
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser();parser.add_argument('--with-swift',action='store_true');parser.add_argument('--java-home',type=Path);args=parser.parse_args()
@@ -10,7 +10,15 @@ deps={
  'android-json.jar':('https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar','dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79')}
 for name,(url,digest) in deps.items():
     path=work/name
-    if not path.exists():urllib.request.urlretrieve(url,path)
+    if not path.exists():
+        for attempt in range(5):
+            try:
+                req=urllib.request.Request(url,headers={'User-Agent':'qiban-ci/1.0'})
+                with urllib.request.urlopen(req,timeout=30) as resp:path.write_bytes(resp.read())
+                break
+            except Exception:
+                if attempt==4:raise
+                time.sleep(2*(attempt+1))
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
 classes=work/'classes';classes.mkdir(exist_ok=True);package=root/'android/app/src/main/java/com/qiban/companion';cp=os.pathsep.join(str(work/name) for name in deps)
 subprocess.run([javac,'-encoding','UTF-8','--release','17','-cp',cp,'-d',str(classes),*[str(package/name) for name in ['RoomEngine.java','PhoneRooms.java','ArchiveStore.java','FilesSupport.java','SpokenDialogue.java','PersonaPrompt.java','IOSPromptText.java','DialogueDecision.java']],str(root/'tools/mobile-probe/NativeProbe.java'),str(root/'tools/mobile-probe/NativePromptProbe.java')],check=True)

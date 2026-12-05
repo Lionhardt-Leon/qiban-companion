@@ -82,7 +82,7 @@ struct Qwen3VoiceLibrary {
     let directory:URL
     var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
     var customDirectory:URL {directory.appendingPathComponent("custom",isDirectory:true)}
-    private var customIndexURL:URL {customDirectory.appendingPathComponent("voices.json")}
+    var customIndexURL:URL {customDirectory.appendingPathComponent("voices.json")}
     init(directory:URL?=nil) {
         self.directory=directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace)
@@ -105,26 +105,6 @@ struct Qwen3VoiceLibrary {
     func allVoices() -> [Qwen3VoiceManifest.Voice] {
         let builtIn=(try? manifest().voices) ?? []
         return builtIn + customVoices()
-    }
-    func addCustomVoice(name:String,sourceAudioURL:URL) throws -> Qwen3VoiceManifest.Voice {
-        let trimmed=name.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !trimmed.isEmpty,trimmed.count<=60 else {throw CompanionError.message("请先输入 1~60 字的角色音色名称。")}
-        let fm=FileManager.default
-        try fm.createDirectory(at:customDirectory,withIntermediateDirectories:true)
-        let samples=try Qwen3VoiceEngine.loadMono24kSamples(from:sourceAudioURL)
-        guard samples.count>=24000 else {throw CompanionError.message("参考音频需至少 1 秒（推荐 3~10 秒清晰人声）。")}
-        let capped=samples.count>240_000 ? Array(samples.prefix(240_000)) : samples
-        let wavData=SpeechWAV.encode(capped,rate:24000)
-        let id="custom_"+UUID().uuidString.prefix(8).lowercased()
-        let fileName="\(id).wav"
-        let outURL=customDirectory.appendingPathComponent(fileName)
-        try wavData.write(to:outURL,options:[.atomic,.completeFileProtection])
-        let voice=Qwen3VoiceManifest.Voice(id:id,title:trimmed+"（克隆）",language:"zh",refAudio:fileName,refText:nil,builtinSpeaker:nil,isCustom:true)
-        var list=customVoices()
-        list.append(voice)
-        let encoded=try JSONEncoder().encode(list)
-        try encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtection])
-        return voice
     }
     func removeCustomVoice(id:String) {
         var list=customVoices()
