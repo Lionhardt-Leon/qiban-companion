@@ -101,9 +101,13 @@ struct CompanionHome: View {
     }
 
     var body: some View {
-        withStageObservers(
-            withConversationObservers(
-                withSheets(stageAndHudView)
+        withLifecycleObservers(
+            withStageReadyObservers(
+                withStageEditObservers(
+                    withConversationObservers(
+                        withSheets(stageAndHudView)
+                    )
+                )
             )
         )
     }
@@ -391,7 +395,7 @@ struct CompanionHome: View {
         .onChange(of:speech.busy){ _, newValue in if !newValue {waitingBodyAction=nil;scheduleTouches()}}
     }
 
-    private func withStageObservers<V: View>(_ content: V) -> some View {
+    private func withStageEditObservers<V: View>(_ content: V) -> some View {
         content
         .onChange(of:snowbreak.isEditing){ _, value in if value{waitingBodyAction=nil}else{scheduleTouches()}}
         .onChange(of:snowbreak.isInteracting){ _, interacting in if !interacting {scheduleTouches()}}
@@ -402,6 +406,10 @@ struct CompanionHome: View {
             guard isSnowbreak,let touch=snowbreak.touch else{return};queueTouch(touch.message)
         }
         .onChange(of:portrait.selectedID){ _, _ in if isPortrait{speech.stop();resumeStage()}}
+    }
+
+    private func withStageReadyObservers<V: View>(_ content: V) -> some View {
+        content
         .onChange(of:engine) { _, _ in clearTouches();pendingMotionRevision = nil;nativeEditing = false;resumeStage() }
         .onChange(of:nativePresentation) { _, value in stage.setPresentation(value);value.save() }
         .onChange(of:showBackground) { _, value in snowbreak.sceneVisible(value) }
@@ -415,6 +423,10 @@ struct CompanionHome: View {
         .onChange(of:snowbreak.characterID){ _, _ in clearTouches();waitingBodyAction=nil;pendingMotionRevision=nil;speech.stop();store.activateCompanion(modelKey)}
         .onChange(of:snowbreakVoice) { _, value in snowbreak.setVoice(value) }
         .onChange(of:stage.name){ _, _ in greetIfReady()}
+    }
+
+    private func withLifecycleObservers<V: View>(_ content: V) -> some View {
+        content
         .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name.NSProcessInfoPowerStateDidChange)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
         .onReceive(NotificationCenter.default.publisher(for:AppleHardwareBudget.modeChangedNotification)){_ in stage.applyHardwareBudget()}
