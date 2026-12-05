@@ -6,7 +6,8 @@ import MLXRandom
 
 func makeQuantizedWeight(outDim: Int, inDim: Int, groupSize: Int = 64, bits: Int = 4) -> (MLXArray, MLXArray, MLXArray) {
     let raw = (MLXRandom.normal([outDim, inDim]) * Float(0.02)).asType(.bfloat16)
-    let (qw, s, b) = MLX.quantized(raw, groupSize: groupSize, bits: bits, mode: .affine)
+    let (qw, s, bOpt) = MLX.quantized(raw, groupSize: groupSize, bits: bits, mode: .affine)
+    let b = bOpt!
     eval(qw, s, b)
     return (qw, s, b)
 }
