@@ -48,10 +48,12 @@ jobs:
       - name: Run Qwen3-TTS MLX runtime smoke test
         run: |
           set -euo pipefail
-          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
+          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS tools/qwen3-smoke/.xcode-build
           cp -R ios/Sources/Qwen3TTS tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
-          swift run --package-path tools/qwen3-smoke Qwen3Smoke
-          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
+          (cd tools/qwen3-smoke && xcodebuild -scheme Qwen3Smoke -destination 'platform=macOS' -derivedDataPath .xcode-build build CODE_SIGNING_ALLOWED=NO)
+          ls -la tools/qwen3-smoke/.xcode-build/Build/Products/Debug/
+          tools/qwen3-smoke/.xcode-build/Build/Products/Debug/Qwen3Smoke
+          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS tools/qwen3-smoke/.xcode-build
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
