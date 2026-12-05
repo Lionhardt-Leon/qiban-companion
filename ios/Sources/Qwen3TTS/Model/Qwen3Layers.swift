@@ -167,9 +167,9 @@ nonisolated class Qwen3Attention: Module {
     func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil, cache: KVCache? = nil, positionIds: MLXArray? = nil) -> (MLXArray, KVCache) {
         let (B, L, _) = (x.shape[0], x.shape[1], x.shape[2])
 
-        var q = q_proj(x).reshaped([B, L, numHeads, headDim])
-        var k = k_proj(x).reshaped([B, L, numKVHeads, headDim])
-        var v = v_proj(x).reshaped([B, L, numKVHeads, headDim])
+        var q = q_proj.callMatchingDType(x).reshaped([B, L, numHeads, headDim])
+        var k = k_proj.callMatchingDType(x).reshaped([B, L, numKVHeads, headDim])
+        var v = v_proj.callMatchingDType(x).reshaped([B, L, numKVHeads, headDim])
 
         q = q_norm(q)
         k = k_norm(k)
@@ -179,10 +179,9 @@ nonisolated class Qwen3Attention: Module {
         v = v.transposed(0, 2, 1, 3)
 
         let positions = positionIds ?? MLXArray(0..<L).expandedDimensions(axis: 0)
-        let (cos, sin) = rope.cosSin(positionIds: positions)
-
-        let cosB = cos.expandedDimensions(axis: 1)
-        let sinB = sin.expandedDimensions(axis: 1)
+        let (cosRaw, sinRaw) = rope.cosSin(positionIds: positions)
+        let cosB = cosRaw.asType(q.dtype).expandedDimensions(axis: 1)
+        let sinB = sinRaw.asType(q.dtype).expandedDimensions(axis: 1)
 
         func rotateHalf(_ x: MLXArray) -> MLXArray {
             let parts = split(x, indices: [x.shape.last! / 2], axis: -1)
@@ -205,16 +204,16 @@ nonisolated class Qwen3Attention: Module {
             v = MLXArray.repeated(v, count: numKVGroups, axis: 1)
         }
 
-        let scores = matmul(q, k.transposed(0, 1, 3, 2)) * scale
+        let scores = matmul(q, k.transposed(0, 1, 3, 2)) * MLXArray(scale).asType(q.dtype)
 
         var probs = scores
         if let mask = mask {
-            probs = probs + mask
+            probs = probs + mask.asType(scores.dtype)
         }
-        probs = softmax(probs, axis: -1)
+        probs = softmax(probs.asType(.float32), axis: -1).asType(v.dtype)
 
         let output = matmul(probs, v).transposed(0, 2, 1, 3).reshaped([B, L, numHeads * headDim])
-        return (o_proj(output), newCache)
+        return (o_proj.callMatchingDType(output), newCache)
     }
 }
 
@@ -233,7 +232,7 @@ nonisolated class Qwen3MLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return down_proj(silu(gate_proj(x)) * up_proj(x))
+        return down_proj.callMatchingDType(silu(gate_proj.callMatchingDType(x)) * up_proj.callMatchingDType(x))
     }
 }
 
@@ -274,7 +273,7 @@ nonisolated public class Qwen3TextProjection: Module {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = silu(linear_fc1(x))
-        return linear_fc2(h)
+        let h = silu(linear_fc1.callMatchingDType(x))
+        return linear_fc2.callMatchingDType(h)
     }
 }

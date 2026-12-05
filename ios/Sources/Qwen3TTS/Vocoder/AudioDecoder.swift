@@ -142,6 +142,7 @@ nonisolated public class AudioDecoder: Module {
             let sanitized = AudioDecoder.sanitize(weights: weights)
             let parameters = ModuleParameters.unflattened(sanitized)
             try decoder.update(parameters: parameters, verify: .noUnusedKeys)
+            eval(decoder.parameters())
 
             mlxDecoder = decoder
             weights = [:]
@@ -279,6 +280,12 @@ nonisolated public class AudioDecoder: Module {
                 v = v.transposed(0, 2, 1)
             }
 
+            // Keep all decoder parameters in uniform BF16 so Conv1d/ConvTransposed1d weights, biases,
+            // norms, and SnakeBeta never mismatch dtypes on Metal/CPU while halving vocoder RAM.
+            if v.dtype == .float32 {
+                v = v.asType(.bfloat16)
+            }
+
             sanitized[newKey] = v
         }
 
@@ -286,8 +293,8 @@ nonisolated public class AudioDecoder: Module {
         for (basePath, data) in codebookData {
             if let clusterUsage = data["cluster_usage"],
                let embeddingSum = data["embedding_sum"] {
-                let usage = clip(clusterUsage, min: eps, max: Float.greatestFiniteMagnitude)
-                let embedding = embeddingSum / usage.expandedDimensions(axis: -1)
+                let usage = clip(clusterUsage.asType(.float32), min: eps, max: Float.greatestFiniteMagnitude)
+                let embedding = (embeddingSum.asType(.float32) / usage.expandedDimensions(axis: -1)).asType(.bfloat16)
 
                 let components = basePath.components(separatedBy: ".")
                 let camelComponents = components.map { component -> String in

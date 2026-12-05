@@ -251,6 +251,7 @@ nonisolated public class TimeDelayNetBlock: Module {
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var h = x.transposed(0, 2, 1)
         h = reflectPad1d(h, pad: padAmount)
+        if h.dtype != conv.weight.dtype { h = h.asType(conv.weight.dtype) }
         h = conv(h)
         h = h.transposed(0, 2, 1)
         return relu(h)
@@ -314,10 +315,12 @@ nonisolated public class SqueezeExcitationBlock: Module {
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let xMean = mean(x, axis: 2, keepDims: true)
         var se = xMean.transposed(0, 2, 1)
+        if se.dtype != conv1.weight.dtype { se = se.asType(conv1.weight.dtype) }
         se = relu(conv1(se))
+        if se.dtype != conv2.weight.dtype { se = se.asType(conv2.weight.dtype) }
         se = sigmoid(conv2(se))
         se = se.transposed(0, 2, 1)
-        return x * se
+        return x * se.asType(x.dtype)
     }
 }
 
@@ -379,6 +382,7 @@ nonisolated public class AttentiveStatisticsPooling: Module {
         attention = tanh(attention)
 
         attention = attention.transposed(0, 2, 1)
+        if attention.dtype != conv.weight.dtype { attention = attention.asType(conv.weight.dtype) }
         attention = conv(attention)
         attention = attention.transposed(0, 2, 1)
 
@@ -515,6 +519,7 @@ nonisolated public class SpeakerEncoder: Module {
         h = asp(h)
 
         h = h.transposed(0, 2, 1)
+        if h.dtype != fc.weight.dtype { h = h.asType(fc.weight.dtype) }
         h = fc(h)
         h = h.transposed(0, 2, 1)
 

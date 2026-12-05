@@ -77,7 +77,7 @@ nonisolated public class Qwen3Talker: Module {
 
         var mask: MLXArray? = nil
         if L > 1 {
-            mask = MLXNN.MultiHeadAttention.createAdditiveCausalMask(L, dtype: .float32)
+            mask = MLXNN.MultiHeadAttention.createAdditiveCausalMask(L, dtype: x.dtype)
         }
 
         var offset = positionOffset ?? 0
@@ -113,7 +113,7 @@ nonisolated public class Qwen3Talker: Module {
 
     // MARK: - Weight Loading
 
-    public func load(weights: [String: MLXArray]) {
+    public func load(weights: [String: MLXArray]) throws {
         var newWeights: [String: MLXArray] = [:]
 
         for (key, value) in weights {
@@ -176,109 +176,119 @@ nonisolated public class Qwen3Talker: Module {
             newWeights = newWeights.filter { !($0.key.hasSuffix(".scales") || $0.key.hasSuffix(".biases")) }
         }
 
-        do {
-            // Upgrade text_embedding to 4-bit QuantizedEmbedding when slim quantized weights are present!
-            if newWeights["text_embedding.scales"] != nil {
-                let qGroup = config.quantization?.group_size ?? 64
-                let qBits = config.quantization?.bits ?? 4
-                self.text_embedding = QuantizedEmbedding(
-                    weight: MLXArray.zeros([1, qGroup], dtype: .bfloat16),
-                    groupSize: qGroup,
-                    bits: qBits,
-                    mode: .affine
-                )
-            }
-            let params = ModuleParameters.unflattened(newWeights)
-            try self.update(parameters: params, verify: .none)
+        // Construct PreQuantizedEmbedding directly from safetensors (bypasses Module._items reflection cache!)
+        if let teWeight = newWeights["text_embedding.weight"],
+           let teScales = newWeights["text_embedding.scales"] {
+            let teBiases = newWeights["text_embedding.biases"]
+            let qGroup = config.quantization?.group_size ?? config.quantization_config?.group_size ?? 64
+            let qBits = config.quantization?.bits ?? config.quantization_config?.bits ?? 4
+            self.text_embedding = PreQuantizedEmbedding(
+                weight: teWeight,
+                scales: teScales,
+                biases: teBiases,
+                groupSize: qGroup,
+                bits: qBits,
+                mode: .affine
+            )
+            newWeights.removeValue(forKey: "text_embedding.weight")
+            newWeights.removeValue(forKey: "text_embedding.scales")
+            newWeights.removeValue(forKey: "text_embedding.biases")
+        }
 
-            // Manually load code predictor weights (arrays need explicit handling)
-            func loadQuantizedLinear(_ module: Linear, prefix: String) throws -> Bool {
-                guard let w = newWeights["\(prefix).weight"] else { return false }
-                var params: [String: MLXArray] = ["weight": w]
-                if let s = newWeights["\(prefix).scales"] {
-                    params["scales"] = s
-                }
-                if let b = newWeights["\(prefix).biases"] {
-                    params["biases"] = b
-                }
-                let p = ModuleParameters.unflattened(params)
-                try module.update(parameters: p, verify: .none)
-                return true
-            }
+        let params = ModuleParameters.unflattened(newWeights)
+        try self.update(parameters: params, verify: .none)
 
-            let numCodeEmbeddings = code_predictor.codec_embedding.count
-            for i in 0..<numCodeEmbeddings {
-                if let w = newWeights["code_predictor.codec_embedding.\(i).weight"] {
-                    let moduleParams = ModuleParameters.unflattened(["weight": w])
-                    try code_predictor.codec_embedding[i].update(parameters: moduleParams, verify: .none)
-                }
+        // Manually load code predictor weights (arrays need explicit handling)
+        func loadQuantizedLinear(_ module: Linear, prefix: String) throws -> Bool {
+            guard let w = newWeights["\(prefix).weight"] else { return false }
+            var params: [String: MLXArray] = ["weight": w]
+            if let s = newWeights["\(prefix).scales"] {
+                params["scales"] = s
             }
-
-            let numLmHeads = code_predictor.lm_head.count
-            for i in 0..<numLmHeads {
-                try loadQuantizedLinear(code_predictor.lm_head[i], prefix: "code_predictor.lm_head.\(i)")
+            if let b = newWeights["\(prefix).biases"] {
+                params["biases"] = b
             }
+            let p = ModuleParameters.unflattened(params)
+            try module.update(parameters: p, verify: .none)
+            return true
+        }
 
-            if let w = newWeights["code_predictor.norm.weight"] {
+        let numCodeEmbeddings = code_predictor.codec_embedding.count
+        for i in 0..<numCodeEmbeddings {
+            if let w = newWeights["code_predictor.codec_embedding.\(i).weight"] {
                 let moduleParams = ModuleParameters.unflattened(["weight": w])
-                try code_predictor.norm.update(parameters: moduleParams, verify: .none)
+                try code_predictor.codec_embedding[i].update(parameters: moduleParams, verify: .none)
+            }
+        }
+
+        let numLmHeads = code_predictor.lm_head.count
+        for i in 0..<numLmHeads {
+            _ = try loadQuantizedLinear(code_predictor.lm_head[i], prefix: "code_predictor.lm_head.\(i)")
+        }
+
+        if let w = newWeights["code_predictor.norm.weight"] {
+            let moduleParams = ModuleParameters.unflattened(["weight": w])
+            try code_predictor.norm.update(parameters: moduleParams, verify: .none)
+        }
+
+        if let proj = code_predictor.small_to_mtp_projection {
+            var params: [String: MLXArray] = [:]
+            if let w = newWeights["code_predictor.small_to_mtp_projection.weight"] {
+                params["weight"] = w
+            }
+            if let b = newWeights["code_predictor.small_to_mtp_projection.bias"] {
+                params["bias"] = b
+            }
+            if let s = newWeights["code_predictor.small_to_mtp_projection.scales"] {
+                params["scales"] = s
+            }
+            if let bi = newWeights["code_predictor.small_to_mtp_projection.biases"] {
+                params["biases"] = bi
+            }
+            if !params.isEmpty {
+                let moduleParams = ModuleParameters.unflattened(params)
+                try proj.update(parameters: moduleParams, verify: .none)
+            }
+        }
+
+        let numCpLayers = code_predictor.layers.count
+        for i in 0..<numCpLayers {
+            let prefix = "code_predictor.layers.\(i)"
+            let layer = code_predictor.layers[i]
+
+            if let w = newWeights["\(prefix).input_layernorm.weight"] {
+                let p = ModuleParameters.unflattened(["weight": w])
+                try layer.input_layernorm.update(parameters: p, verify: .none)
             }
 
-            if let proj = code_predictor.small_to_mtp_projection {
-                var params: [String: MLXArray] = [:]
-                if let w = newWeights["code_predictor.small_to_mtp_projection.weight"] {
-                    params["weight"] = w
-                }
-                if let b = newWeights["code_predictor.small_to_mtp_projection.bias"] {
-                    params["bias"] = b
-                }
-                if let s = newWeights["code_predictor.small_to_mtp_projection.scales"] {
-                    params["scales"] = s
-                }
-                if let bi = newWeights["code_predictor.small_to_mtp_projection.biases"] {
-                    params["biases"] = bi
-                }
-                if !params.isEmpty {
-                    let moduleParams = ModuleParameters.unflattened(params)
-                    try proj.update(parameters: moduleParams, verify: .none)
-                }
+            if let w = newWeights["\(prefix).post_attention_layernorm.weight"] {
+                let p = ModuleParameters.unflattened(["weight": w])
+                try layer.post_attention_layernorm.update(parameters: p, verify: .none)
             }
 
-            let numCpLayers = code_predictor.layers.count
-            for i in 0..<numCpLayers {
-                let prefix = "code_predictor.layers.\(i)"
-                let layer = code_predictor.layers[i]
+            _ = try loadQuantizedLinear(layer.self_attn.q_proj, prefix: "\(prefix).self_attn.q_proj")
+            _ = try loadQuantizedLinear(layer.self_attn.k_proj, prefix: "\(prefix).self_attn.k_proj")
+            _ = try loadQuantizedLinear(layer.self_attn.v_proj, prefix: "\(prefix).self_attn.v_proj")
+            _ = try loadQuantizedLinear(layer.self_attn.o_proj, prefix: "\(prefix).self_attn.o_proj")
 
-                if let w = newWeights["\(prefix).input_layernorm.weight"] {
-                    let p = ModuleParameters.unflattened(["weight": w])
-                    try layer.input_layernorm.update(parameters: p, verify: .none)
-                }
-
-                if let w = newWeights["\(prefix).post_attention_layernorm.weight"] {
-                    let p = ModuleParameters.unflattened(["weight": w])
-                    try layer.post_attention_layernorm.update(parameters: p, verify: .none)
-                }
-
-                try loadQuantizedLinear(layer.self_attn.q_proj, prefix: "\(prefix).self_attn.q_proj")
-                try loadQuantizedLinear(layer.self_attn.k_proj, prefix: "\(prefix).self_attn.k_proj")
-                try loadQuantizedLinear(layer.self_attn.v_proj, prefix: "\(prefix).self_attn.v_proj")
-                try loadQuantizedLinear(layer.self_attn.o_proj, prefix: "\(prefix).self_attn.o_proj")
-
-                if let w = newWeights["\(prefix).self_attn.q_norm.weight"] {
-                    let p = ModuleParameters.unflattened(["weight": w])
-                    try layer.self_attn.q_norm.update(parameters: p, verify: .none)
-                }
-                if let w = newWeights["\(prefix).self_attn.k_norm.weight"] {
-                    let p = ModuleParameters.unflattened(["weight": w])
-                    try layer.self_attn.k_norm.update(parameters: p, verify: .none)
-                }
-
-                try loadQuantizedLinear(layer.mlp.gate_proj, prefix: "\(prefix).mlp.gate_proj")
-                try loadQuantizedLinear(layer.mlp.up_proj, prefix: "\(prefix).mlp.up_proj")
-                try loadQuantizedLinear(layer.mlp.down_proj, prefix: "\(prefix).mlp.down_proj")
+            if let w = newWeights["\(prefix).self_attn.q_norm.weight"] {
+                let p = ModuleParameters.unflattened(["weight": w])
+                try layer.self_attn.q_norm.update(parameters: p, verify: .none)
             }
-        } catch {
-            // Weight update failed
+            if let w = newWeights["\(prefix).self_attn.k_norm.weight"] {
+                let p = ModuleParameters.unflattened(["weight": w])
+                try layer.self_attn.k_norm.update(parameters: p, verify: .none)
+            }
+
+            _ = try loadQuantizedLinear(layer.mlp.gate_proj, prefix: "\(prefix).mlp.gate_proj")
+            _ = try loadQuantizedLinear(layer.mlp.up_proj, prefix: "\(prefix).mlp.up_proj")
+            _ = try loadQuantizedLinear(layer.mlp.down_proj, prefix: "\(prefix).mlp.down_proj")
+        }
+
+        guard text_embedding.weight.shape[0] > 1,
+              codec_embedding.weight.shape[0] > 1,
+              let firstLayer = layers.first, firstLayer.self_attn.q_proj.weight.shape[0] > 1 else {
+            throw Qwen3TTSError.weightLoadIncomplete("text=\(text_embedding.weight.shape) codec=\(codec_embedding.weight.shape)")
         }
     }
 
@@ -349,7 +359,8 @@ nonisolated public class Qwen3Talker: Module {
         detailTemperature: Float? = nil,
         code0TopK: Int = 80,
         code0RepetitionPenalty: Float = 1.15,
-        maxTokens: Int = 1200
+        maxTokens: Int = 1200,
+        onStage: ((String) -> Void)? = nil
     ) -> [[Int32]] {
         // Detail codes (1-15) use lower temperature for acoustic fidelity;
         // code0 (semantic/prosodic) keeps the user-specified temperature for natural variation.
@@ -360,6 +371,7 @@ nonisolated public class Qwen3Talker: Module {
         let debugGenEntry = ProcessInfo.processInfo.environment["DUPER_DEBUG_GENERATION"] == "1"
         if debugGenEntry { print("DEBUG [generateCodes]: entry prompt='\(prompt.prefix(30))' text='\(text.prefix(30))' speakerId=\(speakerId as Any) spkEmbed=\(speakerEmbedding?.shape ?? []) useICL=\(useICL) temp=\(temperature) detailTemp=\(resolvedDetailTemp) code0TopK=\(code0TopK) code0RepPen=\(code0RepetitionPenalty)"); fflush(stdout) }
 
+        onStage?("gen_tok")
         let chatText = "<|im_start|>assistant\n\(text)<|im_end|>\n<|im_start|>assistant\n"
         let inputIds = tokenizer.encode(text: chatText).asType(.int32)
         if debugGenEntry { print("DEBUG [generateCodes]: inputIds shape=\(inputIds.shape)"); fflush(stdout) }
@@ -370,6 +382,7 @@ nonisolated public class Qwen3Talker: Module {
             return []
         }
 
+        onStage?("gen_embed")
         let ttsTokens = MLXArray([Int32(config.tts_bos_token_id), Int32(config.tts_eos_token_id), Int32(config.tts_pad_token_id)]).expandedDimensions(axis: 0)
         let ttsEmbeds = text_projection(text_embedding(ttsTokens))
         let ttsBosEmbed = ttsEmbeds[0..., 0..<1, 0...]
@@ -453,6 +466,7 @@ nonisolated public class Qwen3Talker: Module {
 
         let debugGen = ProcessInfo.processInfo.environment["DUPER_DEBUG_GENERATION"] == "1"
         if debugGen { print("DEBUG [generateCodes]: inputEmbeds shape=\(inputEmbeds.shape) trailingLen=\(trailingLen)") }
+        onStage?("gen_prefill")
         var (h, cache) = self.callAsFunction(inputEmbeds, cache: nil, positionOffset: nil)
         var positionOffset = inputEmbeds.shape[1]
         if debugGen { print("DEBUG [generateCodes]: prefill done, h shape=\(h.shape), positionOffset=\(positionOffset)") }
@@ -465,7 +479,9 @@ nonisolated public class Qwen3Talker: Module {
         let numCodeGroups = config.code_predictor_config.num_code_groups
         if debugGen { print("DEBUG [generateCodes]: numCodeGroups=\(numCodeGroups), code_predictor embeddings=\(code_predictor.codec_embedding.count), lm_heads=\(code_predictor.lm_head.count)") }
 
-        var logits = codec_head(h)
+        var logits = codec_head.callMatchingDType(h)
+        eval(h, logits)
+        onStage?("gen_step0")
 
         var generatedCode0Tokens: [Int32] = []
         var generatedCode0TokensSet: Set<Int32> = []
@@ -482,111 +498,120 @@ nonisolated public class Qwen3Talker: Module {
 
         for step in 0..<maxTokens {
             if Task.isCancelled { break }
-            if debugGen && (step < 3 || step % 50 == 0) {
-                print("DEBUG [generateCodes]: step \(step), logits shape=\(logits.shape), trailingIdx=\(trailingIdx)/\(totalTextTokens)")
-            }
-
-            let hasRemainingText = trailingIdx < totalTextTokens
-
-            var samplingLogits = logits
-            if hasRemainingText {
-                samplingLogits = logits + eosMaskArray
-            }
-
-            let nextToken = sampleToken(
-                logits: samplingLogits,
-                temperature: temperature,
-                topK: code0TopK,
-                repetitionPenalty: code0RepetitionPenalty,
-                generatedTokenSet: generatedCode0TokensSet.isEmpty ? nil : generatedCode0TokensSet
-            )
-            let code0Value = nextToken[0].item(Int32.self)
-            if debugGen && step < 3 { print("DEBUG [generateCodes]: step \(step) code0=\(code0Value)") }
-
-            if code0Value == eosTokenId {
-                break
-            } else if code0Value == padTokenId {
-                consecutivePad += 1
-                if consecutivePad > 6 {
-                    break
+            var shouldBreak = false
+            autoreleasepool {
+                if debugGen && (step < 3 || step % 50 == 0) {
+                    print("DEBUG [generateCodes]: step \(step), logits shape=\(logits.shape), trailingIdx=\(trailingIdx)/\(totalTextTokens)")
                 }
-            } else {
-                consecutivePad = 0
-            }
 
-            var codeTokens: [Int32] = [code0Value]
-            let nextTokenArray = nextToken.expandedDimensions(axis: 0)
-            let codeHidden = h[0..., (h.shape[1]-1)..<h.shape[1], 0...]
-            var codePredictorCache: [KVCache]? = nil
+                let hasRemainingText = trailingIdx < totalTextTokens
 
-            for codeIdx in 0..<(numCodeGroups - 1) {
-                let codeInput: MLXArray
-                if codeIdx == 0 {
-                    let code0Embed = codec_embedding(nextTokenArray)
-                    codeInput = concatenated([codeHidden, code0Embed], axis: 1)
-                } else {
-                    guard codeIdx < codeTokens.count else { break }
-                    guard codeIdx - 1 < code_predictor.codec_embedding.count else { break }
-                    let prevCode = MLXArray([codeTokens[codeIdx]]).expandedDimensions(axis: 0)
-                    codeInput = code_predictor.codec_embedding[codeIdx - 1](prevCode)
+                var samplingLogits = logits.asType(.float32)
+                if hasRemainingText {
+                    samplingLogits = samplingLogits + eosMaskArray
                 }
-                let (codeLogits, newCodeCache) = code_predictor(codeInput, cache: codePredictorCache, generationStep: codeIdx)
-                codePredictorCache = newCodeCache
 
-                let codeToken = sampleToken(
-                    logits: codeLogits,
-                    temperature: resolvedDetailTemp,
-                    generatedTokenSet: generatedCodePredictorSets[codeIdx].isEmpty ? nil : generatedCodePredictorSets[codeIdx]
+                let nextToken = sampleToken(
+                    logits: samplingLogits,
+                    temperature: temperature,
+                    topK: code0TopK,
+                    repetitionPenalty: code0RepetitionPenalty,
+                    generatedTokenSet: generatedCode0TokensSet.isEmpty ? nil : generatedCode0TokensSet
                 )
-                let codeValue = codeToken[0].item(Int32.self)
-                codeTokens.append(codeValue)
-                generatedCodePredictorSets[codeIdx].insert(codeValue)
+                let code0Value = nextToken[0].asType(.int32).item(Int32.self)
+                if debugGen && step < 3 { print("DEBUG [generateCodes]: step \(step) code0=\(code0Value)") }
+
+                if code0Value == eosTokenId {
+                    shouldBreak = true
+                    return
+                } else if code0Value == padTokenId {
+                    consecutivePad += 1
+                    if consecutivePad > 6 {
+                        shouldBreak = true
+                        return
+                    }
+                } else {
+                    consecutivePad = 0
+                }
+
+                var codeTokens: [Int32] = [code0Value]
+                let nextTokenArray = nextToken.asType(.int32).expandedDimensions(axis: 0)
+                let codeHidden = h[0..., (h.shape[1]-1)..<h.shape[1], 0...]
+                var codePredictorCache: [KVCache]? = nil
+
+                for codeIdx in 0..<(numCodeGroups - 1) {
+                    let codeInput: MLXArray
+                    if codeIdx == 0 {
+                        let code0Embed = codec_embedding(nextTokenArray)
+                        codeInput = concatenated([codeHidden.asType(code0Embed.dtype), code0Embed], axis: 1)
+                    } else {
+                        guard codeIdx < codeTokens.count else { break }
+                        guard codeIdx - 1 < code_predictor.codec_embedding.count else { break }
+                        let prevCode = MLXArray([codeTokens[codeIdx]]).expandedDimensions(axis: 0)
+                        codeInput = code_predictor.codec_embedding[codeIdx - 1](prevCode)
+                    }
+                    let (codeLogits, newCodeCache) = code_predictor(codeInput, cache: codePredictorCache, generationStep: codeIdx)
+                    codePredictorCache = newCodeCache
+
+                    let codeToken = sampleToken(
+                        logits: codeLogits.asType(.float32),
+                        temperature: resolvedDetailTemp,
+                        generatedTokenSet: generatedCodePredictorSets[codeIdx].isEmpty ? nil : generatedCodePredictorSets[codeIdx]
+                    )
+                    let codeValue = codeToken[0].asType(.int32).item(Int32.self)
+                    codeTokens.append(codeValue)
+                    generatedCodePredictorSets[codeIdx].insert(codeValue)
+                }
+
+                if step == 0 {
+                    onStage?("gen_loop")
+                }
+                if debugGen && step < 3 { print("DEBUG [generateCodes]: step \(step) codeTokens=\(codeTokens.count) values=\(codeTokens.prefix(4))") }
+                generatedCodes.append(codeTokens)
+                generatedCode0Tokens.append(code0Value)
+                generatedCode0TokensSet.insert(code0Value)
+                codePredictorCache = nil
+
+                let textEmbed: MLXArray
+                if trailingIdx < trailingTextHidden.shape[1] {
+                    textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
+                    trailingIdx += 1
+                } else {
+                    textEmbed = ttsPadEmbed
+                }
+
+                var codecEmbedSum = codec_embedding(nextTokenArray)
+                for i in 0..<(numCodeGroups - 1) {
+                    guard i + 1 < codeTokens.count else { break }
+                    guard i < code_predictor.codec_embedding.count else { break }
+                    let codeVal = MLXArray([codeTokens[i + 1]]).expandedDimensions(axis: 0)
+                    codecEmbedSum = codecEmbedSum + code_predictor.codec_embedding[i](codeVal)
+                }
+                eval(codecEmbedSum)
+
+                inputEmbeds = textEmbed + codecEmbedSum
+                eval(inputEmbeds)
+                let (hStep, cStep) = self.callAsFunction(inputEmbeds, cache: cache, positionOffset: positionOffset)
+                h = hStep
+                cache = cStep
+                logits = codec_head.callMatchingDType(h)
+                positionOffset += 1
+
+                if (step + 1) % 8 == 0 {
+                    cache = trimKVCache(cache, maxWindow: maxKVCacheWindow)
+                    eval(h, logits)
+                    Stream.defaultStream(Device.defaultDevice()).synchronize()
+                    Memory.clearCache()
+                }
             }
-
-            if debugGen && step < 3 { print("DEBUG [generateCodes]: step \(step) codeTokens=\(codeTokens.count) values=\(codeTokens.prefix(4))") }
-            generatedCodes.append(codeTokens)
-            generatedCode0Tokens.append(code0Value)
-            generatedCode0TokensSet.insert(code0Value)
-            codePredictorCache = nil
-
-            let textEmbed: MLXArray
-            if trailingIdx < trailingTextHidden.shape[1] {
-                textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
-                trailingIdx += 1
-            } else {
-                textEmbed = ttsPadEmbed
-            }
-
-            var codecEmbedSum = codec_embedding(nextTokenArray)
-            for i in 0..<(numCodeGroups - 1) {
-                guard i + 1 < codeTokens.count else { break }
-                guard i < code_predictor.codec_embedding.count else { break }
-                let codeVal = MLXArray([codeTokens[i + 1]]).expandedDimensions(axis: 0)
-                codecEmbedSum = codecEmbedSum + code_predictor.codec_embedding[i](codeVal)
-            }
-            eval(codecEmbedSum)
-
-            inputEmbeds = textEmbed + codecEmbedSum
-            eval(inputEmbeds)
-            let (hStep, cStep) = self.callAsFunction(inputEmbeds, cache: cache, positionOffset: positionOffset)
-            h = hStep
-            cache = cStep
-            logits = codec_head(h)
-            positionOffset += 1
-
-            if (step + 1) % 15 == 0 {
-                cache = trimKVCache(cache, maxWindow: maxKVCacheWindow)
-                eval(h, logits)
-                Stream.defaultStream(.gpu).synchronize()
-                Memory.clearCache()
-            }
+            if shouldBreak { break }
         }
 
         cache = []
         h = MLXArray([])
         logits = MLXArray([])
         inputEmbeds = MLXArray([])
-        Stream.defaultStream(.gpu).synchronize()
+        Stream.defaultStream(Device.defaultDevice()).synchronize()
         Memory.clearCache()
 
         let validCodes = generatedCodes.filter { frame in
@@ -610,7 +635,8 @@ nonisolated public class Qwen3Talker: Module {
         detailTemperature: Float? = nil,
         code0TopK: Int = 80,
         code0RepetitionPenalty: Float = 1.15,
-        maxTokens: Int = 1200
+        maxTokens: Int = 1200,
+        onStage: ((String) -> Void)? = nil
     ) -> [Float] {
         let generatedCodes = generateCodes(
             prompt: prompt,
@@ -623,13 +649,15 @@ nonisolated public class Qwen3Talker: Module {
             detailTemperature: detailTemperature,
             code0TopK: code0TopK,
             code0RepetitionPenalty: code0RepetitionPenalty,
-            maxTokens: maxTokens
+            maxTokens: maxTokens,
+            onStage: onStage
         )
 
         guard !generatedCodes.isEmpty else {
             return []
         }
 
+        onStage?("gen_decode")
         let numCodeGroups = config.code_predictor_config.num_code_groups
         // Low-RAM chunked vocoder decode (20 frames/chunk + 6-frame left context) so iOS never spikes on ConvTranspose!
         let samplesPerFrame = 1920
@@ -640,23 +668,27 @@ nonisolated public class Qwen3Talker: Module {
         var leftContext: [[Int32]] = []
         var pos = 0
         while pos < generatedCodes.count {
-            let endPos = min(pos + decodeChunkSize, generatedCodes.count)
-            let batchCodes = leftContext + Array(generatedCodes[pos..<endPos])
-            let flatCodes: [Int32] = batchCodes.flatMap { $0 }
-            let codesArray = MLXArray(flatCodes).reshaped([1, batchCodes.count, numCodeGroups])
-            let audio = decoder.mlxDecode(codes: codesArray)
-            let flatAudio = audio.reshaped([-1]).asType(.float32)
-            eval(flatAudio)
-            var chunkSamples = flatAudio.asArray(Float.self)
-            let dropCount = leftContext.count * samplesPerFrame
-            if dropCount > 0 && chunkSamples.count > dropCount {
-                chunkSamples = Array(chunkSamples.dropFirst(dropCount))
+            autoreleasepool {
+                let endPos = min(pos + decodeChunkSize, generatedCodes.count)
+                let batchCodes = leftContext + Array(generatedCodes[pos..<endPos])
+                let flatCodes: [Int32] = batchCodes.flatMap { $0 }
+                let codesArray = MLXArray(flatCodes).reshaped([1, batchCodes.count, numCodeGroups])
+                let audio = decoder.mlxDecode(codes: codesArray)
+                let flatAudio = audio.reshaped([-1]).asType(.float32)
+                eval(flatAudio)
+                var chunkSamples = flatAudio.asArray(Float.self)
+                let dropCount = leftContext.count * samplesPerFrame
+                if dropCount > 0 && chunkSamples.count > dropCount {
+                    chunkSamples = Array(chunkSamples.dropFirst(dropCount))
+                }
+                samples.append(contentsOf: chunkSamples)
+                leftContext = Array(generatedCodes[max(0, endPos - leftContextSize)..<endPos])
+                pos = endPos
             }
-            samples.append(contentsOf: chunkSamples)
-            leftContext = Array(generatedCodes[max(0, endPos - leftContextSize)..<endPos])
-            pos = endPos
+            Stream.defaultStream(Device.defaultDevice()).synchronize()
             Memory.clearCache()
         }
+        onStage?("gen_done")
 
         guard !samples.isEmpty else {
             return []
@@ -801,7 +833,7 @@ nonisolated public class Qwen3Talker: Module {
                 var consecutivePad = 0
                 let numCodeGroups = config.code_predictor_config.num_code_groups
 
-                var logits = model.codec_head(h)
+                var logits = model.codec_head.callMatchingDType(h)
 
                 var generatedCode0Tokens: [Int32] = []
                 var generatedCode0TokensSet: Set<Int32> = []
@@ -822,9 +854,9 @@ nonisolated public class Qwen3Talker: Module {
 
                     let hasRemainingText = trailingIdx < totalTextTokens
 
-                    var samplingLogits = logits
+                    var samplingLogits = logits.asType(.float32)
                     if hasRemainingText {
-                        samplingLogits = logits + streamEosMaskArray
+                        samplingLogits = samplingLogits + streamEosMaskArray
                     }
 
                     let nextToken = model.sampleToken(
@@ -834,7 +866,7 @@ nonisolated public class Qwen3Talker: Module {
                         repetitionPenalty: code0RepetitionPenalty,
                         generatedTokenSet: generatedCode0TokensSet.isEmpty ? nil : generatedCode0TokensSet
                     )
-                    let code0Value = nextToken[0].item(Int32.self)
+                    let code0Value = nextToken[0].asType(.int32).item(Int32.self)
 
                     if code0Value == eosTokenId {
                         break
@@ -848,7 +880,7 @@ nonisolated public class Qwen3Talker: Module {
                     }
 
                     var codeTokens: [Int32] = [code0Value]
-                    let nextTokenArray = nextToken.expandedDimensions(axis: 0)
+                    let nextTokenArray = nextToken.asType(.int32).expandedDimensions(axis: 0)
                     let codeHidden = h[0..., (h.shape[1]-1)..<h.shape[1], 0...]
                     var codePredictorCache: [KVCache]? = nil
 
@@ -857,7 +889,7 @@ nonisolated public class Qwen3Talker: Module {
 
                         if codeIdx == 0 {
                             let code0Embed = model.codec_embedding(nextTokenArray)
-                            codeInput = concatenated([codeHidden, code0Embed], axis: 1)
+                            codeInput = concatenated([codeHidden.asType(code0Embed.dtype), code0Embed], axis: 1)
                         } else {
                             guard codeIdx < codeTokens.count else { break }
                             guard codeIdx - 1 < model.code_predictor.codec_embedding.count else { break }
@@ -868,8 +900,8 @@ nonisolated public class Qwen3Talker: Module {
                         let (codeLogits, newCodeCache) = model.code_predictor(codeInput, cache: codePredictorCache, generationStep: codeIdx)
                         codePredictorCache = newCodeCache
 
-                        let codeToken = model.sampleToken(logits: codeLogits, temperature: resolvedDetailTemp)
-                        let codeValue = codeToken[0].item(Int32.self)
+                        let codeToken = model.sampleToken(logits: codeLogits.asType(.float32), temperature: resolvedDetailTemp)
+                        let codeValue = codeToken[0].asType(.int32).item(Int32.self)
                         codeTokens.append(codeValue)
                     }
 
@@ -907,13 +939,13 @@ nonisolated public class Qwen3Talker: Module {
                     let (hStep, cStep) = model.callAsFunction(inputEmbeds, cache: cache, positionOffset: positionOffset)
                     h = hStep
                     cache = cStep
-                    logits = model.codec_head(h)
+                    logits = model.codec_head.callMatchingDType(h)
                     positionOffset += 1
 
-                    if (step + 1) % 15 == 0 {
+                    if (step + 1) % 8 == 0 {
                         cache = trimKVCache(cache, maxWindow: maxKVCacheWindow)
                         eval(h, logits)
-                        Stream.defaultStream(.gpu).synchronize()
+                        Stream.defaultStream(Device.defaultDevice()).synchronize()
                         Memory.clearCache()
                     }
                 }
@@ -925,7 +957,7 @@ nonisolated public class Qwen3Talker: Module {
                 cache = []
                 h = MLXArray([])
                 logits = MLXArray([])
-                Stream.defaultStream(.gpu).synchronize()
+                Stream.defaultStream(Device.defaultDevice()).synchronize()
                 inputEmbeds = MLXArray([])
                 Memory.clearCache()
 

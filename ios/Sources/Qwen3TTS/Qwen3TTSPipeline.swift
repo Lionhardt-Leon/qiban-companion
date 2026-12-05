@@ -115,7 +115,11 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
     ///   - modelPath: Path to the model directory
     ///   - configuration: Pipeline configuration options
     /// - Throws: If any required file is missing or loading fails
-    public init(modelPath: URL, configuration: Qwen3TTSPipelineConfiguration = .default) throws {
+    public init(
+        modelPath: URL,
+        configuration: Qwen3TTSPipelineConfiguration = .default,
+        onStage: ((String) -> Void)? = nil
+    ) throws {
         self.pipelineConfig = configuration
         self.modelPath = modelPath
 
@@ -127,65 +131,74 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
         self.device = device
 
         // Load in the resolved device context with minimal peak RAM (no random FP32 eval, no duplicate vocoder load)
-        let result: (Qwen3Talker, Qwen3Tokenizer, AudioDecoder, Bool, Qwen3TTSConfig) = try Device.withDefaultDevice(device) {
-            // Parse config
-            let configURL = modelPath.appendingPathComponent("config.json")
-            guard FileManager.default.fileExists(atPath: configURL.path) else {
-                throw Qwen3TTSError.fileNotFound("config.json")
-            }
-            let configData = try Data(contentsOf: configURL)
-            let modelConfig = try JSONDecoder().decode(Qwen3TTSConfig.self, from: configData)
+        let result: (Qwen3Talker, Qwen3Tokenizer, AudioDecoder, Bool, Qwen3TTSConfig) = try withError {
+            try Device.withDefaultDevice(device) {
+                onStage?("metal_check")
+                let probe = MLXArray([Float(1.0), Float(2.0)]) + MLXArray([Float(3.0), Float(4.0)])
+                eval(probe)
 
-            // Load tokenizer
-            let tokenizer = Qwen3Tokenizer(modelPath: modelPath)
+                onStage?("load_config")
+                // Parse config
+                let configURL = modelPath.appendingPathComponent("config.json")
+                guard FileManager.default.fileExists(atPath: configURL.path) else {
+                    throw Qwen3TTSError.fileNotFound("config.json")
+                }
+                let configData = try Data(contentsOf: configURL)
+                let modelConfig = try JSONDecoder().decode(Qwen3TTSConfig.self, from: configData)
 
-            // Load model weights directly without pre-evaluating random init tensors!
-            let weightsURL = modelPath.appendingPathComponent("model.safetensors")
-            guard FileManager.default.fileExists(atPath: weightsURL.path) else {
-                throw Qwen3TTSError.fileNotFound("model.safetensors")
-            }
-            var weights = try MLX.loadArrays(url: weightsURL, stream: .cpu)
-            let hasSpeakerEncoder = weights.keys.contains { $0.hasPrefix("speaker_encoder.") }
+                // Load tokenizer
+                let tokenizer = Qwen3Tokenizer(modelPath: modelPath)
 
-            let model = Qwen3Talker(config: modelConfig)
-            model.load(weights: weights)
-            // Immediately release raw safetensors dictionary BEFORE materializing or loading vocoder!
-            weights = [:]
-            eval(model.parameters())
-            DeviceSelector.synchronizeIfNeeded(device: device)
-            Memory.clearCache()
+                onStage?("load_talker")
+                // Load model weights directly without pre-evaluating random init tensors!
+                let weightsURL = modelPath.appendingPathComponent("model.safetensors")
+                guard FileManager.default.fileExists(atPath: weightsURL.path) else {
+                    throw Qwen3TTSError.fileNotFound("model.safetensors")
+                }
+                var weights = try MLX.loadArrays(url: weightsURL, stream: .cpu)
+                let hasSpeakerEncoder = weights.keys.contains { $0.hasPrefix("speaker_encoder.") }
 
-            // Apply runtime quantization if needed
-            if modelConfig.quantization == nil && configuration.applyRuntimeQuantization {
-                Qwen3TTSPipeline.applyMixedQuantization(to: model)
+                let model = Qwen3Talker(config: modelConfig)
+                try model.load(weights: weights)
+                // Immediately release raw safetensors dictionary BEFORE materializing or loading vocoder!
+                weights = [:]
+                eval(model.parameters())
                 DeviceSelector.synchronizeIfNeeded(device: device)
                 Memory.clearCache()
+
+                // Apply runtime quantization if needed
+                if modelConfig.quantization == nil && configuration.applyRuntimeQuantization {
+                    Qwen3TTSPipeline.applyMixedQuantization(to: model)
+                    DeviceSelector.synchronizeIfNeeded(device: device)
+                    Memory.clearCache()
+                }
+
+                onStage?("load_decoder")
+                // Load speech tokenizer (decoder only; skip unused 650MB AudioEncoder load!)
+                let speechTokenizerURL = modelPath.appendingPathComponent("speech_tokenizer")
+                let speechConfigCandidates = [
+                    speechTokenizerURL.appendingPathComponent("config.json"),
+                    speechTokenizerURL.appendingPathComponent("configuration.json"),
+                    speechTokenizerURL.appendingPathComponent("speech_tokenizer_config.json")
+                ]
+                guard let speechConfigURL = speechConfigCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+                    throw Qwen3TTSError.fileNotFound("speech_tokenizer/config.json")
+                }
+                let audioConfigData = try Data(contentsOf: speechConfigURL)
+                let audioConfig = try JSONDecoder().decode(AudioDecoderConfig.self, from: audioConfigData)
+
+                let speechWeightsURL = speechTokenizerURL.appendingPathComponent("model.safetensors")
+                let decoder = AudioDecoder(config: audioConfig)
+                let mlxLoaded = decoder.loadMLXDecoder(configURL: speechConfigURL, weightsURL: speechWeightsURL)
+                guard mlxLoaded else {
+                    throw Qwen3TTSError.decoderLoadFailed
+                }
+
+                DeviceSelector.synchronizeIfNeeded(device: device)
+                Memory.clearCache()
+
+                return (model, tokenizer, decoder, hasSpeakerEncoder, modelConfig)
             }
-
-            // Load speech tokenizer (decoder only; skip unused 650MB AudioEncoder load!)
-            let speechTokenizerURL = modelPath.appendingPathComponent("speech_tokenizer")
-            let speechConfigCandidates = [
-                speechTokenizerURL.appendingPathComponent("config.json"),
-                speechTokenizerURL.appendingPathComponent("configuration.json"),
-                speechTokenizerURL.appendingPathComponent("speech_tokenizer_config.json")
-            ]
-            guard let speechConfigURL = speechConfigCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
-                throw Qwen3TTSError.fileNotFound("speech_tokenizer/config.json")
-            }
-            let audioConfigData = try Data(contentsOf: speechConfigURL)
-            let audioConfig = try JSONDecoder().decode(AudioDecoderConfig.self, from: audioConfigData)
-
-            let speechWeightsURL = speechTokenizerURL.appendingPathComponent("model.safetensors")
-            let decoder = AudioDecoder(config: audioConfig)
-            let mlxLoaded = decoder.loadMLXDecoder(configURL: speechConfigURL, weightsURL: speechWeightsURL)
-            guard mlxLoaded else {
-                throw Qwen3TTSError.decoderLoadFailed
-            }
-
-            DeviceSelector.synchronizeIfNeeded(device: device)
-            Memory.clearCache()
-
-            return (model, tokenizer, decoder, hasSpeakerEncoder, modelConfig)
         }
 
         self.model = result.0
@@ -209,64 +222,85 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
         text: String,
         speaker: String,
         temperature: Float? = nil,
-        maxTokens: Int? = nil
+        maxTokens: Int? = nil,
+        onStage: ((String) -> Void)? = nil
     ) -> [Float] {
+        (try? generateChecked(text: text, speaker: speaker, temperature: temperature, maxTokens: maxTokens, onStage: onStage)) ?? []
+    }
+
+    public func generateChecked(
+        text: String,
+        speaker: String,
+        temperature: Float? = nil,
+        maxTokens: Int? = nil,
+        onStage: ((String) -> Void)? = nil
+    ) throws -> [Float] {
         let temp = temperature ?? pipelineConfig.defaultTemperature
         let tokens = maxTokens ?? pipelineConfig.defaultMaxTokens
 
-        return Device.withDefaultDevice(device) {
-            defer {
-                model.clearGenerationCache()
-                decoder.clearCompiledCache()
-                DeviceSelector.synchronizeIfNeeded(device: device)
-                Memory.clearCache()
+        return try withError {
+            Device.withDefaultDevice(device) {
+                defer {
+                    model.clearGenerationCache()
+                    decoder.clearCompiledCache()
+                    DeviceSelector.synchronizeIfNeeded(device: device)
+                    Memory.clearCache()
+                }
+                return model.generate(
+                    prompt: speaker,
+                    text: text,
+                    tokenizer: tokenizer,
+                    decoder: decoder,
+                    temperature: temp,
+                    maxTokens: tokens,
+                    onStage: onStage
+                )
             }
-            return model.generate(
-                prompt: speaker,
-                text: text,
-                tokenizer: tokenizer,
-                decoder: decoder,
-                temperature: temp,
-                maxTokens: tokens
-            )
         }
     }
 
     /// Generate speech from text using a speaker embedding (voice cloning).
-    ///
-    /// - Parameters:
-    ///   - text: Text to synthesize
-    ///   - speakerEmbedding: 1024-dimensional speaker embedding
-    ///   - temperature: Generation temperature (default from configuration)
-    ///   - maxTokens: Maximum tokens to generate (default from configuration)
-    /// - Returns: Audio samples at 24kHz
     public func generate(
         text: String,
         speakerEmbedding: [Float],
         temperature: Float? = nil,
-        maxTokens: Int? = nil
+        maxTokens: Int? = nil,
+        onStage: ((String) -> Void)? = nil
     ) -> [Float] {
+        (try? generateChecked(text: text, speakerEmbedding: speakerEmbedding, temperature: temperature, maxTokens: maxTokens, onStage: onStage)) ?? []
+    }
+
+    public func generateChecked(
+        text: String,
+        speakerEmbedding: [Float],
+        temperature: Float? = nil,
+        maxTokens: Int? = nil,
+        onStage: ((String) -> Void)? = nil
+    ) throws -> [Float] {
         let temp = temperature ?? pipelineConfig.defaultTemperature
         let tokens = maxTokens ?? pipelineConfig.defaultMaxTokens
 
-        return Device.withDefaultDevice(device) {
-            defer {
-                model.clearGenerationCache()
-                decoder.clearCompiledCache()
-                DeviceSelector.synchronizeIfNeeded(device: device)
-                Memory.clearCache()
+        return try withError {
+            Device.withDefaultDevice(device) {
+                defer {
+                    model.clearGenerationCache()
+                    decoder.clearCompiledCache()
+                    DeviceSelector.synchronizeIfNeeded(device: device)
+                    Memory.clearCache()
+                }
+                // Cast speaker embedding to BF16 so all 28 Talker layers & KV caches stay in BF16 (half RAM, 2x faster!)
+                let embed = MLXArray(speakerEmbedding).asType(.bfloat16)
+                return model.generate(
+                    prompt: "",
+                    text: text,
+                    speakerEmbedding: embed,
+                    tokenizer: tokenizer,
+                    decoder: decoder,
+                    temperature: temp,
+                    maxTokens: tokens,
+                    onStage: onStage
+                )
             }
-            // Cast speaker embedding to BF16 so all 28 Talker layers & KV caches stay in BF16 (half RAM, 2x faster!)
-            let embed = MLXArray(speakerEmbedding).asType(.bfloat16)
-            return model.generate(
-                prompt: "",
-                text: text,
-                speakerEmbedding: embed,
-                tokenizer: tokenizer,
-                decoder: decoder,
-                temperature: temp,
-                maxTokens: tokens
-            )
         }
     }
 
@@ -868,18 +902,20 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
     public func extractSpeakerEmbedding(audioSamples: [Float]) -> [Float]? {
         guard hasSpeakerEncoderWeights else { return nil }
         let weightsURL = modelPath.appendingPathComponent("model.safetensors")
-        return Device.withDefaultDevice(device) {
-            defer { Memory.clearCache() }
-            guard var weights = try? MLX.loadArrays(url: weightsURL, stream: .cpu) else { return nil }
-            let spkWeights = weights.filter { $0.key.hasPrefix("speaker_encoder.") }
-            weights = [:]
-            let spkEncoder = SpeakerEncoder()
-            spkEncoder.load(weights: spkWeights)
-            guard spkEncoder.isWeightsLoaded else { return nil }
-            let audioArray = MLXArray(audioSamples)
-            let embedding = spkEncoder.extractEmbedding(audio: audioArray).asType(.float32)
-            eval(embedding)
-            return embedding.asArray(Float.self)
+        return try? withError {
+            Device.withDefaultDevice(device) {
+                defer { Memory.clearCache() }
+                guard var weights = try? MLX.loadArrays(url: weightsURL, stream: .cpu) else { return nil }
+                let spkWeights = weights.filter { $0.key.hasPrefix("speaker_encoder.") }
+                weights = [:]
+                let spkEncoder = SpeakerEncoder()
+                spkEncoder.load(weights: spkWeights)
+                guard spkEncoder.isWeightsLoaded else { return nil }
+                let audioArray = MLXArray(audioSamples)
+                let embedding = spkEncoder.extractEmbedding(audio: audioArray).asType(.float32)
+                eval(embedding)
+                return embedding.asArray(Float.self)
+            }
         }
     }
 
@@ -929,6 +965,7 @@ public enum Qwen3TTSError: LocalizedError {
     case fileNotFound(String)
     case decoderLoadFailed
     case modelNotLoaded
+    case weightLoadIncomplete(String)
 
     public var errorDescription: String? {
         switch self {
@@ -938,6 +975,8 @@ public enum Qwen3TTSError: LocalizedError {
             return "Failed to load MLX audio decoder"
         case .modelNotLoaded:
             return "Model is not loaded"
+        case .weightLoadIncomplete(let detail):
+            return "Qwen3 weights incomplete: \(detail)"
         }
     }
 }

@@ -60,7 +60,10 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         try cancellation.check()
         VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "load_pipeline", state: "running")
         let started = ProcessInfo.processInfo.systemUptime
-        let pipe = try ensurePipelineLocked()
+        let stageRecorder: (String) -> Void = { st in
+            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: st, state: "running")
+        }
+        let pipe = try ensurePipelineLocked(onStage: stageRecorder)
         try cancellation.check()
 
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,13 +75,13 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         if let spkName = voice.builtinSpeaker, !spkName.isEmpty,
            pipe.availableSpeakers.contains(where: { $0.caseInsensitiveCompare(spkName) == .orderedSame }) {
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_builtin", state: "running")
-            samples = pipe.generate(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames)
+            samples = try pipe.generateChecked(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames, onStage: stageRecorder)
         } else {
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "resolve_embedding", state: "running")
             let emb = try resolveEmbeddingLocked(for: voice, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
             try cancellation.check()
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_cloned", state: "running")
-            samples = pipe.generate(text: cleaned, speakerEmbedding: emb, temperature: 0.78, maxTokens: estFrames)
+            samples = try pipe.generateChecked(text: cleaned, speakerEmbedding: emb, temperature: 0.78, maxTokens: estFrames, onStage: stageRecorder)
         }
         try cancellation.check()
 
@@ -119,7 +122,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     }
 
     #if canImport(MLX) && !targetEnvironment(simulator)
-    private func ensurePipelineLocked() throws -> Qwen3TTSPipeline {
+    private func ensurePipelineLocked(onStage: ((String) -> Void)? = nil) throws -> Qwen3TTSPipeline {
         if let existing = pipeline { return existing }
         let t0 = ProcessInfo.processInfo.systemUptime
         Memory.cacheLimit = 20 * 1024 * 1024
@@ -131,7 +134,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
             defaultStreamingChunkSize: 12,
             crossfadeSamples: 480
         )
-        let loaded = try Qwen3TTSPipeline(modelPath: modelRoot, configuration: cfg)
+        let loaded = try Qwen3TTSPipeline(modelPath: modelRoot, configuration: cfg, onStage: onStage)
         pipeline = loaded
         let activeMB = Double(Memory.activeMemory) / (1024 * 1024)
         diagnostics = String(format: "Qwen3-0.6B MLX 已就绪（加载 %.2fs · 内存 %.0fMB）",

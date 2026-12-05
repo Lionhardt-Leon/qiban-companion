@@ -20,7 +20,7 @@ nonisolated class CodePredictorRotaryEmbedding: Module {
 
     func cosSin(positionIds: MLXArray) -> (MLXArray, MLXArray) {
         let invFreqExpanded = invFreq.expandedDimensions(axis: 0)
-        let posExpanded = positionIds.expandedDimensions(axis: -1)
+        let posExpanded = positionIds.asType(.float32).expandedDimensions(axis: -1)
         let emb = matmul(posExpanded, invFreqExpanded)
         let result = concatenated([emb, emb], axis: -1)
         return (cos(result), sin(result))
@@ -67,9 +67,9 @@ nonisolated class CodePredictorAttention: Module {
     func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil, cache: KVCache? = nil, positionIds: MLXArray? = nil) -> (MLXArray, KVCache) {
         let (B, L, _) = (x.shape[0], x.shape[1], x.shape[2])
 
-        var q = q_proj(x).reshaped([B, L, numHeads, headDim])
-        var k = k_proj(x).reshaped([B, L, numKVHeads, headDim])
-        var v = v_proj(x).reshaped([B, L, numKVHeads, headDim])
+        var q = q_proj.callMatchingDType(x).reshaped([B, L, numHeads, headDim])
+        var k = k_proj.callMatchingDType(x).reshaped([B, L, numKVHeads, headDim])
+        var v = v_proj.callMatchingDType(x).reshaped([B, L, numKVHeads, headDim])
 
         q = q_norm(q)
         k = k_norm(k)
@@ -79,9 +79,9 @@ nonisolated class CodePredictorAttention: Module {
         v = v.transposed(0, 2, 1, 3)
 
         let positions = positionIds ?? MLXArray(0..<L).expandedDimensions(axis: 0)
-        let (cos, sin) = rope.cosSin(positionIds: positions)
-        let cosB = cos.expandedDimensions(axis: 1)
-        let sinB = sin.expandedDimensions(axis: 1)
+        let (cosRaw, sinRaw) = rope.cosSin(positionIds: positions)
+        let cosB = cosRaw.asType(q.dtype).expandedDimensions(axis: 1)
+        let sinB = sinRaw.asType(q.dtype).expandedDimensions(axis: 1)
 
         func rotateHalf(_ x: MLXArray) -> MLXArray {
             let parts = split(x, indices: [x.shape.last! / 2], axis: -1)
@@ -102,14 +102,14 @@ nonisolated class CodePredictorAttention: Module {
             v = MLXArray.repeated(v, count: numKVGroups, axis: 1)
         }
 
-        var scores = matmul(q, k.transposed(0, 1, 3, 2)) * scale
+        var scores = matmul(q, k.transposed(0, 1, 3, 2)) * MLXArray(scale).asType(q.dtype)
         if let mask = mask {
-            scores = scores + mask
+            scores = scores + mask.asType(scores.dtype)
         }
-        let probs = softmax(scores, axis: -1)
+        let probs = softmax(scores.asType(.float32), axis: -1).asType(v.dtype)
         let output = matmul(probs, v).transposed(0, 2, 1, 3).reshaped([B, L, numHeads * headDim])
 
-        return (o_proj(output), newCache)
+        return (o_proj.callMatchingDType(output), newCache)
     }
 }
 
@@ -156,7 +156,7 @@ nonisolated public class Qwen3CodePredictor: Module {
         let qs = config.quantization
 
         self.codec_embedding = (0..<(config.num_code_groups - 1)).map { _ in
-            Embedding(embeddingCount: config.vocab_size, dimensions: talkerHiddenSize)
+            Embedding(weight: MLXArray.zeros([1, 1], dtype: .bfloat16))
         }
 
         self.layers = (0..<config.num_hidden_layers).map { _ in
@@ -181,13 +181,13 @@ nonisolated public class Qwen3CodePredictor: Module {
         var x = inputEmbeds
 
         if let proj = small_to_mtp_projection {
-            x = proj(x)
+            x = proj.callMatchingDType(x)
         }
 
         let L = x.shape[1]
         var mask: MLXArray? = nil
         if L > 1 {
-            mask = MLXNN.MultiHeadAttention.createAdditiveCausalMask(L, dtype: .float32)
+            mask = MLXNN.MultiHeadAttention.createAdditiveCausalMask(L, dtype: x.dtype)
         }
 
         var offset = 0
@@ -209,7 +209,7 @@ nonisolated public class Qwen3CodePredictor: Module {
             print("CRASH AVOIDED [CodePredictor]: generationStep=\(generationStep) >= lm_head.count=\(lm_head.count)")
             return (MLXArray.zeros(like: x), newCaches)
         }
-        let logits = lm_head[generationStep](x)
+        let logits = lm_head[generationStep].callMatchingDType(x)
 
         return (logits, newCaches)
     }

@@ -166,6 +166,9 @@ nonisolated public class CausalConv1d: Module {
         var padded = MLX.padded(x, widths: [.init((0, 0)), .init((0, 0)), .init((padding, extraPadding))])
 
         padded = padded.transposed(0, 2, 1)
+        if padded.dtype != conv.weight.dtype {
+            padded = padded.asType(conv.weight.dtype)
+        }
         var result = conv(padded)
         result = result.transposed(0, 2, 1)
         return result
@@ -192,6 +195,9 @@ nonisolated public class CausalTransposeConv1d: Module {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var result = x.transposed(0, 2, 1)
+        if result.dtype != conv.weight.dtype {
+            result = result.asType(conv.weight.dtype)
+        }
         result = conv(result)
         result = result.transposed(0, 2, 1)
 
@@ -571,7 +577,7 @@ nonisolated public class ResidualVectorQuantization: Module {
             print("CRASH AVOIDED [RVQ.decode]: layers is empty!")
             return MLXArray.zeros([codes.shape[1], 1, codes.shape[2]])
         }
-        var quantized = MLXArray.zeros([codes.shape[1], layers[0].codebook.dim, codes.shape[2]])
+        var quantized = MLXArray.zeros([codes.shape[1], layers[0].codebook.dim, codes.shape[2]], dtype: layers[0].codebook.embed.weight.dtype)
 
         let numIter = min(codes.shape[0], layers.count)
         if codes.shape[0] != layers.count {
@@ -635,6 +641,9 @@ nonisolated public class ResidualVectorQuantizer: Module {
 
         if let proj = outputProj {
             quantized = quantized.transposed(0, 2, 1)
+            if quantized.dtype != proj.weight.dtype {
+                quantized = quantized.asType(proj.weight.dtype)
+            }
             quantized = proj(quantized)
             quantized = quantized.transposed(0, 2, 1)
         }
@@ -739,6 +748,9 @@ nonisolated public class DecoderBlockUpsample: Module {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var result = x.transposed(0, 2, 1)
+        if result.dtype != conv.weight.dtype {
+            result = result.asType(conv.weight.dtype)
+        }
         result = conv(result)
         result = result.transposed(0, 2, 1)
 
@@ -799,6 +811,9 @@ nonisolated public class DecoderInitialConv: Module {
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var padded = MLX.padded(x, widths: [.init((0, 0)), .init((0, 0)), .init((kernelSize - 1, 0))])
         padded = padded.transposed(0, 2, 1)
+        if padded.dtype != conv.weight.dtype {
+            padded = padded.asType(conv.weight.dtype)
+        }
         var result = conv(padded)
         result = result.transposed(0, 2, 1)
         return result
@@ -817,9 +832,12 @@ nonisolated public class DecoderOutputSnake: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let alphaExp = exp(alpha).reshaped([1, -1, 1])
-        let betaExp = exp(beta).reshaped([1, -1, 1])
-        return x + (1.0 / (betaExp + eps)) * pow(sin(x * alphaExp), 2)
+        let dt = x.dtype
+        let alphaExp = exp(alpha).asType(dt).reshaped([1, -1, 1])
+        let betaExp = exp(beta).asType(dt).reshaped([1, -1, 1])
+        let one = MLXArray(Float(1.0)).asType(dt)
+        let epsArr = MLXArray(eps).asType(dt)
+        return x + (one / (betaExp + epsArr)) * pow(sin(x * alphaExp), 2)
     }
 }
 
@@ -836,6 +854,9 @@ nonisolated public class DecoderOutputConv: Module {
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var padded = MLX.padded(x, widths: [.init((0, 0)), .init((0, 0)), .init((kernelSize - 1, 0))])
         padded = padded.transposed(0, 2, 1)
+        if padded.dtype != conv.weight.dtype {
+            padded = padded.asType(conv.weight.dtype)
+        }
         var result = conv(padded)
         result = result.transposed(0, 2, 1)
         return result

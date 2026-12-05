@@ -45,6 +45,13 @@ jobs:
       - name: Verify speech cancellation lifecycle
         if: inputs.run_tests
         run: python3 tools/probe-speech-cancellation.py
+      - name: Run Qwen3-TTS MLX runtime smoke test
+        run: |
+          set -euo pipefail
+          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
+          cp -R ios/Sources/Qwen3TTS tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
+          swift run --package-path tools/qwen3-smoke Qwen3Smoke
+          rm -rf tools/qwen3-smoke/Sources/Qwen3Smoke/Qwen3TTS
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
