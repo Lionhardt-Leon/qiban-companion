@@ -167,20 +167,27 @@ func runSmoke(on device: Device, label: String) throws {
             eval(rawDecoder.parameters())
             print("  [OK] SpeechTokenizerDecoder sanitized to uniform BF16 (\(bf16Weights.count) tensors)")
 
-            // 3. Run Talker generateCodes (exact cloned-voice path with BF16 speaker embedding)
+            // 3. Run Talker generateCodes (exact non-streaming + Chinese language lock + full 16-codebook ICL path!)
             let tokenizer = Qwen3Tokenizer() // falls back to UTF-8 byte IDs (< 256)
             let spkEmbed = MLXArray([Float](repeating: 0.01, count: 128)).asType(.bfloat16)
+            let synthRefCodes: [[Int32]] = (0..<8).map { frame in
+                (0..<16).map { g in Int32((frame * 17 + g * 13) % 2048) }
+            }
             var stages: [String] = []
             let codes = talker.generateCodes(
                 prompt: "",
                 text: "Hello world test sentence for Qwen3 MLX",
+                language: "chinese",
                 speakerEmbedding: spkEmbed,
+                referenceTranscript: "Reference voice line for ICL",
+                referenceAudioCodes: synthRefCodes,
                 tokenizer: tokenizer,
-                temperature: 0.78,
+                nonStreamingMode: true,
+                temperature: 0.85,
                 maxTokens: 4,
                 onStage: { st in stages.append(st) }
             )
-            print("  [OK] generateCodes returned \(codes.count) frames, stages=\(stages)")
+            print("  [OK] generateCodes (non-streaming ICL + lang lock) returned \(codes.count) frames, stages=\(stages)")
             guard !codes.isEmpty else {
                 fatalError("generateCodes returned 0 frames!")
             }

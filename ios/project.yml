@@ -34,8 +34,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
-        MARKETING_VERSION: "0.47.2"
-        CURRENT_PROJECT_VERSION: "79"
+        MARKETING_VERSION: "0.48.0"
+        CURRENT_PROJECT_VERSION: "80"
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - package: ONNXRuntime
@@ -69,40 +69,40 @@ targets:
               NSExceptionAllowsInsecureHTTPLoads: true
             "192.168.0.0/16":
               NSExceptionAllowsInsecureHTTPLoads: true
-        NSLocalNetworkUsageDescription: 鐢ㄤ簬鎵嬫満鍒涘缓鐗屾鎴块棿銆佸彂鐜伴檮杩戞湅鍙嬪苟鍦ㄥ悓涓€ Wi-Fi锛忔墜鏈虹儹鐐瑰唴鑱旀満锛屼篃鐢ㄤ簬浣犻€夋嫨鐨?MCP銆佹ā鍨嬫垨 WebDAV 鏈嶅姟銆?
+        NSLocalNetworkUsageDescription: 閻劋绨幍瀣簚閸掓稑缂撻悧灞绢攽閹村潡妫块妴浣稿絺閻滀即妾潻鎴炴箙閸欏鑻熼崷銊ユ倱娑撯偓 Wi-Fi閿涘繑澧滈張铏瑰劰閻愮懓鍞撮懕鏃€婧€閿涘奔绡冮悽銊ょ艾娴ｇ娀鈧瀚ㄩ惃?MCP閵嗕焦膩閸ㄥ鍨?WebDAV 閺堝秴濮熼妴?
         NSBonjourServices: [_qiban-cards._tcp]
-        NSPhotoLibraryUsageDescription: 鐢变綘閫夋嫨瑕佸彂閫佺殑鐓х墖銆佽鑹插ご鍍忔垨琛ㄦ儏锛岀‘璁ゅ彂閫佸悗浜ょ粰浣犻厤缃殑鏈嶅姟澶勭悊銆?
-        CFBundleDisplayName: 鏍栦即
-        NSMicrophoneUsageDescription: 璇煶閫氳瘽鍜岀幆澧冨弽棣堥粯璁ゅ湪鏈満璇嗗埆锛涘惎鐢ㄧ嫭绔婣SR鍚庯紝姣忔褰曢煶浼氫笂浼犲埌浣犳寚瀹氱殑璇嗗埆鎺ュ彛銆傝瘑鍒枃瀛楀拰澹伴煶绫诲埆鍙敤浜嶢I瀵硅瘽銆?
-        NSSpeechRecognitionUsageDescription: 鍦ㄨ澶囨敮鎸佹椂灏嗕綘鐨勮闊虫湰鏈鸿浆鎴愬璇濇枃瀛椼€?
-        NSCameraUsageDescription: 寮€鍚?AR 绌洪棿鎶曞皠鎴栧悗缃棰戞椂浣跨敤鍚庣疆涓绘憚杩借釜鐜板疄骞抽潰涓庣幆澧冨厜鐓э紱鐐瑰嚮鐪嬬湅闀滃ご鎴栧彂閫佽瘑鍥炬秷鎭椂灏嗗綋鍓嶇敾闈㈠彂寰€浣犻厤缃殑 AI 鎺ュ彛锛屼笉淇濆瓨瑙嗛銆?
+        NSPhotoLibraryUsageDescription: 閻㈠彉缍橀柅澶嬪鐟曚礁褰傞柅浣烘畱閻撗呭閵嗕浇顫楅懝鎻掋仈閸嶅繑鍨ㄧ悰銊﹀剰閿涘瞼鈥樼拋銈呭絺闁礁鎮楁禍銈囩舶娴ｇ娀鍘ょ純顔炬畱閺堝秴濮熸径鍕倞閵?
+        CFBundleDisplayName: 閺嶆牔鍗?
+        NSMicrophoneUsageDescription: 鐠囶參鐓堕柅姘崇樈閸滃瞼骞嗘晶鍐ㄥ冀妫ｅ牓绮拋銈呮躬閺堫剚婧€鐠囧棗鍩嗛敍娑樻儙閻劎瀚粩濠R閸氬函绱濆В蹇旑唽瑜版洟鐓舵导姘瑐娴肩姴鍩屾担鐘冲瘹鐎规氨娈戠拠鍡楀焼閹恒儱褰涢妴鍌濈槕閸掝偅鏋冪€涙鎷版竟浼寸叾缁鍩嗛崣顖滄暏娴滃盯I鐎电鐦介妴?
+        NSSpeechRecognitionUsageDescription: 閸︺劏顔曟径鍥ㄦ暜閹镐焦妞傜亸鍡曠稑閻ㄥ嫯顕㈤棅铏拱閺堥缚娴嗛幋鎰嚠鐠囨繃鏋冪€涙ぜ鈧?
+        NSCameraUsageDescription: 瀵偓閸?AR 缁屾椽妫块幎鏇炵殸閹存牕鎮楃純顔款潒妫版垶妞傛担璺ㄦ暏閸氬海鐤嗘稉缁樻啔鏉╁€熼嚋閻滄澘鐤勯獮鎶芥桨娑撳海骞嗘晶鍐ㄥ帨閻撗嶇幢閻愮懓鍤惇瀣箙闂€婊冦仈閹存牕褰傞柅浣界槕閸ョ偓绉烽幁顖涙鐏忓棗缍嬮崜宥囨暰闂堛垹褰傚鈧担鐘诲帳缂冾喚娈?AI 閹恒儱褰涢敍灞肩瑝娣囨繂鐡ㄧ憴鍡涱暥閵?
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.qiban.portraitstage
-            UTTypeDescription: 鏍栦即2D鍔ㄦ€佺珛缁樼礌鏉愬寘
+            UTTypeDescription: 閺嶆牔鍗?D閸斻劍鈧胶鐝涚紒妯肩閺夋劕瀵?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qstage]
           - UTTypeIdentifier: com.qiban.cardart
-            UTTypeDescription: 鏍栦即鐗屾绔嬬粯鍖?
+            UTTypeDescription: 閺嶆牔鍗抽悧灞绢攽缁斿绮崠?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qcards]
           - UTTypeIdentifier: com.qiban.chatmodule
-            UTTypeDescription: 鏍栦即鏈湴閫氳妯″潡
+            UTTypeDescription: 閺嶆牔鍗抽張顒€婀撮柅姘愁唵濡€虫健
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qchat]
           - UTTypeIdentifier: com.qiban.offlinevoice
-            UTTypeDescription: 鏍栦即绂荤嚎璇煶鍖?
+            UTTypeDescription: 閺嶆牔鍗崇粋鑽ゅ殠鐠囶參鐓堕崠?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qvoice]
           - UTTypeIdentifier: com.qiban.universalmotion
-            UTTypeDescription: 鏍栦即閫氱敤3D鍔ㄤ綔鍖?
+            UTTypeDescription: 閺嶆牔鍗抽柅姘辨暏3D閸斻劋缍旈崠?
             UTTypeConformsTo: [public.data, public.json]
             UTTypeTagSpecification:
               public.filename-extension: [qmotion]

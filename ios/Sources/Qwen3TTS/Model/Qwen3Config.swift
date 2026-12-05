@@ -83,9 +83,11 @@ public struct Qwen3TTSConfig: Codable, Sendable {
     public var codec_bos_id: Int
     public var codec_eos_token_id: Int
     public var codec_pad_id: Int
+    public var codec_think_id: Int
     public var codec_nothink_id: Int
     public var codec_think_bos_id: Int
     public var codec_think_eos_id: Int
+    public var codec_language_id: [String: Int]
 
     // Speaker IDs
     public var spk_id: [String: Int]
@@ -147,9 +149,11 @@ public struct Qwen3TTSConfig: Codable, Sendable {
         case codec_bos_id
         case codec_eos_token_id
         case codec_pad_id
+        case codec_think_id
         case codec_nothink_id
         case codec_think_bos_id
         case codec_think_eos_id
+        case codec_language_id
         case spk_id
         case code_predictor_config
         case rope_scaling
@@ -170,7 +174,8 @@ public struct Qwen3TTSConfig: Codable, Sendable {
         max_position_embeddings: Int, rope_theta: Float,
         tts_bos_token_id: Int = 151672, tts_eos_token_id: Int = 151673, tts_pad_token_id: Int = 151671,
         codec_bos_id: Int = 2149, codec_eos_token_id: Int = 2150, codec_pad_id: Int = 2148,
-        codec_nothink_id: Int = 2155, codec_think_bos_id: Int = 2156, codec_think_eos_id: Int = 2157,
+        codec_think_id: Int = 2154, codec_nothink_id: Int = 2155, codec_think_bos_id: Int = 2156, codec_think_eos_id: Int = 2157,
+        codec_language_id: [String: Int] = ["chinese": 2055, "english": 2050, "japanese": 2058, "korean": 2064],
         spk_id: [String: Int] = [:],
         code_predictor_config: CodePredictorConfigJSON = CodePredictorConfigJSON(),
         mrope_section: [Int]? = nil,
@@ -194,9 +199,11 @@ public struct Qwen3TTSConfig: Codable, Sendable {
         self.codec_bos_id = codec_bos_id
         self.codec_eos_token_id = codec_eos_token_id
         self.codec_pad_id = codec_pad_id
+        self.codec_think_id = codec_think_id
         self.codec_nothink_id = codec_nothink_id
         self.codec_think_bos_id = codec_think_bos_id
         self.codec_think_eos_id = codec_think_eos_id
+        self.codec_language_id = codec_language_id
         self.spk_id = spk_id
         self.code_predictor_config = code_predictor_config
         self.mrope_section = mrope_section
@@ -235,9 +242,11 @@ public struct Qwen3TTSConfig: Codable, Sendable {
         self.codec_bos_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_bos_id) ?? 2149
         self.codec_eos_token_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_eos_token_id) ?? 2150
         self.codec_pad_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_pad_id) ?? 2148
+        self.codec_think_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_think_id) ?? 2154
         self.codec_nothink_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_nothink_id) ?? 2155
         self.codec_think_bos_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_think_bos_id) ?? 2156
         self.codec_think_eos_id = try sourceContainer.decodeIfPresent(Int.self, forKey: .codec_think_eos_id) ?? 2157
+        self.codec_language_id = try sourceContainer.decodeIfPresent([String: Int].self, forKey: .codec_language_id) ?? ["chinese": 2055, "english": 2050, "japanese": 2058, "korean": 2064]
         self.spk_id = try sourceContainer.decodeIfPresent([String: Int].self, forKey: .spk_id) ?? [:]
 
         self.code_predictor_config = try sourceContainer.decodeIfPresent(CodePredictorConfigJSON.self, forKey: .code_predictor_config) ?? CodePredictorConfigJSON()

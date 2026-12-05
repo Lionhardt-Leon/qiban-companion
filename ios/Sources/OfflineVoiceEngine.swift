@@ -73,6 +73,53 @@ enum QibanG2PLock {
     static let lock = NSLock()
 }
 
+/// Process-wide shared BERT session cache: all GPT-SoVITS characters (恩雅/芬妮/凯茜娅/琴诺)
+/// share ONE identical 368MB chinese-roberta BERT session instead of duplicating 368MB per speaker!
+final class SharedBertSessionCache: @unchecked Sendable {
+    static let shared = SharedBertSessionCache()
+    private let lock = NSLock()
+    private var cacheKey: String?
+    private var session: AcceleratedVoiceSession?
+
+    func run<T>(
+        env: ORTEnv,
+        model: URL,
+        mode: VoiceComputeMode,
+        cacheDir: URL,
+        allowResident: Bool,
+        operation: (AcceleratedVoiceSession) throws -> T
+    ) throws -> (result: T, summary: String, reused: Bool) {
+        let size = (try? model.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let key = "\(size)-\(mode.rawValue)"
+        lock.lock()
+        defer { lock.unlock() }
+        let active: AcceleratedVoiceSession
+        let reused: Bool
+        if allowResident, cacheKey == key, let existing = session {
+            existing.resetMetrics()
+            active = existing
+            reused = true
+        } else {
+            let created = try AcceleratedVoiceSession(env: env, model: model, module: "bert", mode: mode, cache: cacheDir)
+            if allowResident {
+                session = created
+                cacheKey = key
+            }
+            active = created
+            reused = false
+        }
+        let value = try operation(active)
+        return (value, active.summary, reused)
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        session = nil
+        cacheKey = nil
+    }
+}
+
 // Multiple instances can run concurrently inside SpeechEngineWorker's LRU pool.
 final class OfflineVoiceEngine {
     static var frontendSafetyRevision:Int {Int(qiban_g2p_safety_revision())}
@@ -112,18 +159,22 @@ final class OfflineVoiceEngine {
     private func canCacheModule(_ module:String)->Bool {
         guard residentCache else {return false}
         let ram=ProcessInfo.processInfo.physicalMemory
-        if module == "bert" {return ram >= 5_500_000_000}
+        if module == "bert" {return ram >= 5_000_000_000}
         return ram >= 3_500_000_000
     }
     private func modelURL(for module:String)->URL {
         module=="bert" ? modelRoot.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("shared/bert.onnx")
             : modelRoot.appendingPathComponent(module=="encoder" ? "gpt_encoder.onnx" : module=="step" ? "gpt_step.onnx" : "sovits.onnx")
     }
+    private var cacheNamespace:String {
+        let cleaned=voice.id.map{($0.isLetter || $0.isNumber || $0=="-" || $0=="_") ? $0 : "_"}
+        return cleaned.isEmpty ? voice.language : String(cleaned)
+    }
     func clearSessionCache() {cachedSessions.removeAll()}
     func prewarm() {
         guard residentCache else {return}
         for module in ["encoder","step","sovits"] where canCacheModule(module) && cachedSessions[module] == nil {
-            if let s = try? AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(voice.language+"-"+module)) {
+            if let s = try? AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(cacheNamespace+"-"+module)) {
                 cachedSessions[module] = s
             }
         }
@@ -131,13 +182,26 @@ final class OfflineVoiceEngine {
     private func stage<T>(_ module:String,cancellation:SpeechCancellation,_ operation:(AcceleratedVoiceSession)throws->T)throws->T {
         try autoreleasepool {
             try cancellation.check()
+            if module == "bert" {
+                VoiceBreadcrumb.record(voice:voice.id,stage:"bert-run",state:"running")
+                let sharedResult = try SharedBertSessionCache.shared.run(
+                    env: env,
+                    model: modelURL(for: "bert"),
+                    mode: computeMode,
+                    cacheDir: cacheRoot.appendingPathComponent("shared-bert"),
+                    allowResident: canCacheModule("bert"),
+                    operation: operation
+                )
+                stageMetrics.append("bert（" + (sharedResult.reused ? "共享常驻" : "共享加载") + "）：" + sharedResult.summary)
+                return sharedResult.result
+            }
             let session:AcceleratedVoiceSession
             let reused:Bool
             if canCacheModule(module), let existing = cachedSessions[module] {
                 existing.resetMetrics();session=existing;reused=true
             } else {
                 VoiceBreadcrumb.record(voice:voice.id,stage:module+"-load",state:"running")
-                session=try AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(voice.language+"-"+module))
+                session=try AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(cacheNamespace+"-"+module))
                 if canCacheModule(module) {cachedSessions[module]=session}
                 reused=false
             }

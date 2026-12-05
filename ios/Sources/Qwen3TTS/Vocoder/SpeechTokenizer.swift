@@ -103,12 +103,13 @@ nonisolated public class SnakeBeta: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
+        // Compute SnakeBeta harmonics in FP32 to eliminate 7-bit BF16 metallic grain, then cast back.
         let dt = x.dtype
-        let alphaExp = exp(alpha).asType(dt).expandedDimensions(axes: [0, 2])
-        let betaExp = exp(beta).asType(dt).expandedDimensions(axes: [0, 2])
-        let one = MLXArray(Float(1.0)).asType(dt)
-        let epsArr = MLXArray(eps).asType(dt)
-        return x + (one / (betaExp + epsArr)) * pow(sin(x * alphaExp), 2)
+        let xf = x.asType(.float32)
+        let alphaExp = exp(alpha.asType(.float32)).expandedDimensions(axes: [0, 2])
+        let betaExp = exp(beta.asType(.float32)).expandedDimensions(axes: [0, 2])
+        let y = xf + (1.0 / (betaExp + eps)) * pow(sin(xf * alphaExp), 2)
+        return y.asType(dt)
     }
 }
 
@@ -833,11 +834,11 @@ nonisolated public class DecoderOutputSnake: Module, UnaryLayer {
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let dt = x.dtype
-        let alphaExp = exp(alpha).asType(dt).reshaped([1, -1, 1])
-        let betaExp = exp(beta).asType(dt).reshaped([1, -1, 1])
-        let one = MLXArray(Float(1.0)).asType(dt)
-        let epsArr = MLXArray(eps).asType(dt)
-        return x + (one / (betaExp + epsArr)) * pow(sin(x * alphaExp), 2)
+        let xf = x.asType(.float32)
+        let alphaExp = exp(alpha.asType(.float32)).reshaped([1, -1, 1])
+        let betaExp = exp(beta.asType(.float32)).reshaped([1, -1, 1])
+        let y = xf + (1.0 / (betaExp + eps)) * pow(sin(xf * alphaExp), 2)
+        return y.asType(dt)
     }
 }
 

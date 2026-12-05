@@ -21,13 +21,12 @@ nonisolated public class Qwen3Talker: Module {
         if let mask = _cachedValidMask { return mask }
         let vocabSize = config.vocab_size
         let codebookSize = 2048
-        let padTokenId: Int32 = 2148
-        let eosTokenId: Int32 = 2150
+        let eosTokenId: Int32 = Int32(config.codec_eos_token_id)
         let indices = MLXArray(Array(0..<Int32(vocabSize)))
+        // Official Qwen3-TTS suppresses ALL control tokens [2048..3071] EXCEPT EOS (2150) — never sample pad (2148)!
         let validCodebook = indices .< Int32(codebookSize)
-        let validPad = indices .== padTokenId
         let validEos = indices .== eosTokenId
-        let mask = logicalOr(logicalOr(validCodebook, validPad), validEos)
+        let mask = logicalOr(validCodebook, validEos)
         _cachedValidMask = mask
         return mask
     }
@@ -318,7 +317,8 @@ nonisolated public class Qwen3Talker: Module {
                 }
             }
             let penaltyArray = MLXArray(penaltyValues).expandedDimensions(axis: 0)
-            logits = logits / penaltyArray
+            // Official HF RepetitionPenaltyLogitsProcessor: negative logits multiply, positive logits divide!
+            logits = which(logits .< 0, logits * penaltyArray, logits / penaltyArray)
         }
 
         if temperature > 0 {
@@ -346,30 +346,58 @@ nonisolated public class Qwen3Talker: Module {
 
     // MARK: - Generation
 
+    private func resolveLanguageId(language: String?, text: String) -> Int? {
+        if let explicit = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !explicit.isEmpty, explicit != "auto" {
+            let alias: String
+            switch explicit {
+            case "zh", "zh-cn", "zh-tw", "cn": alias = "chinese"
+            case "ja", "jp": alias = "japanese"
+            case "en", "en-us": alias = "english"
+            case "ko", "kr": alias = "korean"
+            default: alias = explicit
+            }
+            if let id = config.codec_language_id[alias] { return id }
+        }
+        // Auto-detect Japanese (Hiragana/Katakana) vs Chinese (CJK) from text
+        var hasKana = false
+        var hasCJK = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) { hasKana = true; break }
+            if (0x4E00...0x9FFF).contains(v) { hasCJK = true }
+        }
+        if hasKana { return config.codec_language_id["japanese"] }
+        if hasCJK { return config.codec_language_id["chinese"] }
+        return nil
+    }
+
     /// Generate audio codes without decoding (for batch decoding later).
     public func generateCodes(
         prompt: String,
         text: String,
+        language: String? = nil,
         instruct: String? = nil,
         speakerEmbedding: MLXArray? = nil,
         referenceTranscript: String? = nil,
         referenceAudioCodes: [[Int32]]? = nil,
         tokenizer: Qwen3Tokenizer,
-        temperature: Float = 0.9,
+        nonStreamingMode: Bool = true,
+        temperature: Float = 0.85,
         detailTemperature: Float? = nil,
-        code0TopK: Int = 80,
-        code0RepetitionPenalty: Float = 1.15,
+        code0TopK: Int = 50,
+        code0RepetitionPenalty: Float = 1.05,
         maxTokens: Int = 1200,
         onStage: ((String) -> Void)? = nil
     ) -> [[Int32]] {
-        // Detail codes (1-15) use lower temperature for acoustic fidelity;
-        // code0 (semantic/prosodic) keeps the user-specified temperature for natural variation.
-        let resolvedDetailTemp = detailTemperature ?? max(0.3, temperature * 0.65)
-        let useICL = referenceAudioCodes != nil && referenceTranscript != nil && !referenceTranscript!.isEmpty
+        // Detail codes (1-15) use slightly lower temperature for clean acoustic timbre;
+        // code0 (semantic/prosodic) keeps user-specified temperature for natural inflection.
+        let resolvedDetailTemp = detailTemperature ?? max(0.35, temperature * 0.85)
+        let useICL = referenceAudioCodes != nil && !(referenceAudioCodes!.isEmpty) && referenceTranscript != nil && !referenceTranscript!.isEmpty
         let speakerName = prompt.lowercased()
         let speakerId = config.spk_id[speakerName]
+        let languageId = resolveLanguageId(language: language, text: text)
         let debugGenEntry = ProcessInfo.processInfo.environment["DUPER_DEBUG_GENERATION"] == "1"
-        if debugGenEntry { print("DEBUG [generateCodes]: entry prompt='\(prompt.prefix(30))' text='\(text.prefix(30))' speakerId=\(speakerId as Any) spkEmbed=\(speakerEmbedding?.shape ?? []) useICL=\(useICL) temp=\(temperature) detailTemp=\(resolvedDetailTemp) code0TopK=\(code0TopK) code0RepPen=\(code0RepetitionPenalty)"); fflush(stdout) }
+        if debugGenEntry { print("DEBUG [generateCodes]: entry prompt='\(prompt.prefix(30))' text='\(text.prefix(30))' langId=\(languageId as Any) nonStream=\(nonStreamingMode) useICL=\(useICL)"); fflush(stdout) }
 
         onStage?("gen_tok")
         let chatText = "<|im_start|>assistant\n\(text)<|im_end|>\n<|im_start|>assistant\n"
@@ -389,11 +417,23 @@ nonisolated public class Qwen3Talker: Module {
         let ttsEosEmbed = ttsEmbeds[0..., 1..<2, 0...]
         let ttsPadEmbed = ttsEmbeds[0..., 2..<3, 0...]
 
-        let codecPrefill = MLXArray([
-            Int32(config.codec_nothink_id),
-            Int32(config.codec_think_bos_id),
-            Int32(config.codec_think_eos_id)
-        ]).expandedDimensions(axis: 0)
+        // Official codec prefill with explicit language token (Chinese=2055 / Japanese=2058) when known!
+        let codecPrefillIds: [Int32]
+        if let langId = languageId {
+            codecPrefillIds = [
+                Int32(config.codec_think_id),
+                Int32(config.codec_think_bos_id),
+                Int32(langId),
+                Int32(config.codec_think_eos_id)
+            ]
+        } else {
+            codecPrefillIds = [
+                Int32(config.codec_nothink_id),
+                Int32(config.codec_think_bos_id),
+                Int32(config.codec_think_eos_id)
+            ]
+        }
+        let codecPrefill = MLXArray(codecPrefillIds).expandedDimensions(axis: 0)
         var codecEmbed = codec_embedding(codecPrefill)
 
         let codecSuffix = MLXArray([Int32(config.codec_pad_id), Int32(config.codec_bos_id)]).expandedDimensions(axis: 0)
@@ -404,7 +444,7 @@ nonisolated public class Qwen3Talker: Module {
             let speakerEmbed = codec_embedding(speakerIds)
             codecEmbed = concatenated([codecEmbed, speakerEmbed, codecSuffixEmbed], axis: 1)
         } else if let spkEmbed = speakerEmbedding {
-            let speakerEmbed = spkEmbed.reshaped([1, 1, -1])
+            let speakerEmbed = spkEmbed.asType(codecEmbed.dtype).reshaped([1, 1, -1])
             codecEmbed = concatenated([codecEmbed, speakerEmbed, codecSuffixEmbed], axis: 1)
         } else {
             codecEmbed = concatenated([codecEmbed, codecSuffixEmbed], axis: 1)
@@ -419,26 +459,11 @@ nonisolated public class Qwen3Talker: Module {
 
         var instructEmbed: MLXArray? = nil
         if let instructText = instruct, !instructText.isEmpty {
-            // Explicit instruct text (VoiceDesign or CustomVoice mode)
             let formatted = "<|im_start|>user\n\(instructText)<|im_end|>\n"
             let instructIdsArray: [Int32] = tokenizer.encode(text: formatted)
             let instructIds = MLXArray(instructIdsArray).expandedDimensions(axis: 0)
             instructEmbed = text_projection(text_embedding(instructIds))
-        } else if useICL, let refCodes = referenceAudioCodes, let refTranscript = referenceTranscript {
-            let refText = "<|im_start|>user\n\(refTranscript)<|im_end|>\n"
-            let refTextIds: [Int32] = tokenizer.encode(text: refText)
-            let refTextEmbed = text_projection(text_embedding(MLXArray(refTextIds).expandedDimensions(axis: 0)))
-
-            let numFrames = refCodes.first?.count ?? 0
-            if numFrames > 0 && !refCodes.isEmpty {
-                let semanticCodes = MLXArray(refCodes[0]).expandedDimensions(axis: 0)
-                let refAudioEmbed = codec_embedding(semanticCodes)
-                instructEmbed = concatenated([refTextEmbed, refAudioEmbed], axis: 1)
-            } else {
-                instructEmbed = refTextEmbed
-            }
         } else if !prompt.isEmpty && speakerId == nil && speakerEmbedding == nil {
-            // Backward compat: treat prompt as instruct when no speaker resolved
             let formatted = "<|im_start|>user\n\(prompt)<|im_end|>\n"
             let instructIdsArray: [Int32] = tokenizer.encode(text: formatted)
             let instructIds = MLXArray(instructIdsArray).expandedDimensions(axis: 0)
@@ -452,20 +477,79 @@ nonisolated public class Qwen3Talker: Module {
             inputEmbeds = concatenated([roleEmbed, combinedEmbed], axis: 1)
         }
 
-        let firstTextEmbed = text_projection(text_embedding(inputIds[0..., 3..<4])) + codecEmbed[0..., (codecEmbed.shape[1]-1)..., 0...]
-        inputEmbeds = concatenated([inputEmbeds, firstTextEmbed], axis: 1)
-
-        let trailingLen = inputIds.shape[1] - 4 - 5
+        let numCodeGroups = config.code_predictor_config.num_code_groups
+        let targetTextIds = inputIds[0..., 3..<(inputIds.shape[1] - 5)]
         var trailingTextHidden: MLXArray
-        if trailingLen > 0 {
-            trailingTextHidden = text_projection(text_embedding(inputIds[0..., 4..<(inputIds.shape[1]-5)]))
-            trailingTextHidden = concatenated([trailingTextHidden, ttsEosEmbed], axis: 1)
+        let isNonStreamingEffective: Bool
+
+        if useICL, let refFrames = referenceAudioCodes, let refTranscript = referenceTranscript {
+            // Official modeling_qwen3_tts.py::generate_icl_prompt (ALL 16 codebooks summed + ref_text + target_text)!
+            let refChat = "<|im_start|>assistant\n\(refTranscript)<|im_end|>\n"
+            let refChatIds = tokenizer.encode(text: refChat).asType(.int32)
+            let refOnlyIds = refChatIds.shape[1] > 5 ? refChatIds[0..., 3..<(refChatIds.shape[1] - 2)] : refChatIds
+            let fullTextIds = concatenated([refOnlyIds, targetTextIds], axis: 1)
+            let iclTextEmbed = concatenated([text_projection(text_embedding(fullTextIds)), ttsEosEmbed], axis: 1)
+
+            // Sum ALL 16 codebooks across every reference frame: shape [1, T_ref, D]
+            let tRef = refFrames.count
+            var code0Vec = [Int32](repeating: 0, count: tRef)
+            for t in 0..<tRef { code0Vec[t] = refFrames[t][0] }
+            var refCodecSum = codec_embedding(MLXArray(code0Vec).expandedDimensions(axis: 0))
+            for g in 1..<min(numCodeGroups, refFrames[0].count) {
+                guard g - 1 < code_predictor.codec_embedding.count else { break }
+                var gVec = [Int32](repeating: 0, count: tRef)
+                for t in 0..<tRef { gVec[t] = refFrames[t][g] }
+                refCodecSum = refCodecSum + code_predictor.codec_embedding[g - 1](MLXArray(gVec).expandedDimensions(axis: 0))
+            }
+            let bosCodec = codec_embedding(MLXArray([Int32(config.codec_bos_id)]).expandedDimensions(axis: 0))
+            let iclCodecEmbed = concatenated([bosCodec, refCodecSum], axis: 1)
+
+            let textLen = iclTextEmbed.shape[1]
+            let codecLen = iclCodecEmbed.shape[1]
+            if nonStreamingMode {
+                let padCodec = codec_embedding(MLXArray([Int32](repeating: Int32(config.codec_pad_id), count: textLen)).expandedDimensions(axis: 0))
+                let padText = tiled(ttsPadEmbed, repetitions: [1, codecLen, 1])
+                let iclPrompt = concatenated([iclTextEmbed + padCodec, iclCodecEmbed + padText], axis: 1)
+                inputEmbeds = concatenated([inputEmbeds, iclPrompt], axis: 1)
+                trailingTextHidden = ttsPadEmbed
+                isNonStreamingEffective = true
+            } else if textLen > codecLen {
+                let iclPrompt = iclTextEmbed[0..., 0..<codecLen, 0...] + iclCodecEmbed
+                inputEmbeds = concatenated([inputEmbeds, iclPrompt], axis: 1)
+                trailingTextHidden = iclTextEmbed[0..., codecLen..., 0...]
+                isNonStreamingEffective = false
+            } else {
+                let extraPad = tiled(ttsPadEmbed, repetitions: [1, codecLen - textLen, 1])
+                let paddedText = concatenated([iclTextEmbed, extraPad], axis: 1)
+                inputEmbeds = concatenated([inputEmbeds, paddedText + iclCodecEmbed], axis: 1)
+                trailingTextHidden = ttsPadEmbed
+                isNonStreamingEffective = true
+            }
+        } else if nonStreamingMode {
+            // Official non_streaming_mode=True (modeling_qwen3_tts.py:2203-2227):
+            // Feeds ENTIRE sentence [targetText + tts_eos] + codec_pad BEFORE codec_bos so first syllable is NEVER swallowed!
+            let fullTextBlock = concatenated([text_projection(text_embedding(targetTextIds)), ttsEosEmbed], axis: 1)
+            let textLen = fullTextBlock.shape[1]
+            let padCodecBlock = codec_embedding(MLXArray([Int32](repeating: Int32(config.codec_pad_id), count: textLen)).expandedDimensions(axis: 0))
+            let bosStep = ttsPadEmbed + codecEmbed[0..., (codecEmbed.shape[1]-1)..., 0...]
+            inputEmbeds = concatenated([inputEmbeds, fullTextBlock + padCodecBlock, bosStep], axis: 1)
+            trailingTextHidden = ttsPadEmbed
+            isNonStreamingEffective = true
         } else {
-            trailingTextHidden = ttsEosEmbed
+            let firstTextEmbed = text_projection(text_embedding(inputIds[0..., 3..<4])) + codecEmbed[0..., (codecEmbed.shape[1]-1)..., 0...]
+            inputEmbeds = concatenated([inputEmbeds, firstTextEmbed], axis: 1)
+            let trailingLen = inputIds.shape[1] - 4 - 5
+            if trailingLen > 0 {
+                trailingTextHidden = text_projection(text_embedding(inputIds[0..., 4..<(inputIds.shape[1]-5)]))
+                trailingTextHidden = concatenated([trailingTextHidden, ttsEosEmbed], axis: 1)
+            } else {
+                trailingTextHidden = ttsEosEmbed
+            }
+            isNonStreamingEffective = false
         }
 
         let debugGen = ProcessInfo.processInfo.environment["DUPER_DEBUG_GENERATION"] == "1"
-        if debugGen { print("DEBUG [generateCodes]: inputEmbeds shape=\(inputEmbeds.shape) trailingLen=\(trailingLen)") }
+        if debugGen { print("DEBUG [generateCodes]: inputEmbeds shape=\(inputEmbeds.shape) nonStream=\(isNonStreamingEffective)") }
         onStage?("gen_prefill")
         var (h, cache) = self.callAsFunction(inputEmbeds, cache: nil, positionOffset: nil)
         var positionOffset = inputEmbeds.shape[1]
@@ -476,7 +560,6 @@ nonisolated public class Qwen3Talker: Module {
         let padTokenId: Int32 = Int32(config.codec_pad_id)
         var trailingIdx = 0
         var consecutivePad = 0
-        let numCodeGroups = config.code_predictor_config.num_code_groups
         if debugGen { print("DEBUG [generateCodes]: numCodeGroups=\(numCodeGroups), code_predictor embeddings=\(code_predictor.codec_embedding.count), lm_heads=\(code_predictor.lm_head.count)") }
 
         var logits = codec_head.callMatchingDType(h)
@@ -495,6 +578,7 @@ nonisolated public class Qwen3Talker: Module {
         let eosMaskArray = MLXArray(eosMaskValues).expandedDimensions(axis: 0)
 
         let totalTextTokens = trailingTextHidden.shape[1]
+        let minNewTokens = isNonStreamingEffective ? 4 : totalTextTokens
 
         for step in 0..<maxTokens {
             if Task.isCancelled { break }
@@ -504,10 +588,10 @@ nonisolated public class Qwen3Talker: Module {
                     print("DEBUG [generateCodes]: step \(step), logits shape=\(logits.shape), trailingIdx=\(trailingIdx)/\(totalTextTokens)")
                 }
 
-                let hasRemainingText = trailingIdx < totalTextTokens
+                let suppressEos = isNonStreamingEffective ? (step < minNewTokens) : (trailingIdx < totalTextTokens)
 
                 var samplingLogits = logits.asType(.float32)
-                if hasRemainingText {
+                if suppressEos {
                     samplingLogits = samplingLogits + eosMaskArray
                 }
 
@@ -556,6 +640,7 @@ nonisolated public class Qwen3Talker: Module {
                     let codeToken = sampleToken(
                         logits: codeLogits.asType(.float32),
                         temperature: resolvedDetailTemp,
+                        topK: 50,
                         generatedTokenSet: generatedCodePredictorSets[codeIdx].isEmpty ? nil : generatedCodePredictorSets[codeIdx]
                     )
                     let codeValue = codeToken[0].asType(.int32).item(Int32.self)
@@ -573,7 +658,7 @@ nonisolated public class Qwen3Talker: Module {
                 codePredictorCache = nil
 
                 let textEmbed: MLXArray
-                if trailingIdx < trailingTextHidden.shape[1] {
+                if !isNonStreamingEffective && trailingIdx < trailingTextHidden.shape[1] {
                     textEmbed = trailingTextHidden[0..., trailingIdx..<(trailingIdx + 1), 0...]
                     trailingIdx += 1
                 } else {
@@ -626,25 +711,31 @@ nonisolated public class Qwen3Talker: Module {
     public func generate(
         prompt: String,
         text: String,
+        language: String? = nil,
         instruct: String? = nil,
         speakerEmbedding: MLXArray? = nil,
         referenceTranscript: String? = nil,
+        referenceAudioCodes: [[Int32]]? = nil,
         tokenizer: Qwen3Tokenizer,
         decoder: AudioDecoder,
-        temperature: Float = 0.9,
+        nonStreamingMode: Bool = true,
+        temperature: Float = 0.85,
         detailTemperature: Float? = nil,
-        code0TopK: Int = 80,
-        code0RepetitionPenalty: Float = 1.15,
+        code0TopK: Int = 50,
+        code0RepetitionPenalty: Float = 1.05,
         maxTokens: Int = 1200,
         onStage: ((String) -> Void)? = nil
     ) -> [Float] {
         let generatedCodes = generateCodes(
             prompt: prompt,
             text: text,
+            language: language,
             instruct: instruct,
             speakerEmbedding: speakerEmbedding,
             referenceTranscript: referenceTranscript,
+            referenceAudioCodes: referenceAudioCodes,
             tokenizer: tokenizer,
+            nonStreamingMode: nonStreamingMode,
             temperature: temperature,
             detailTemperature: detailTemperature,
             code0TopK: code0TopK,
@@ -660,12 +751,13 @@ nonisolated public class Qwen3Talker: Module {
         onStage?("gen_decode")
         let numCodeGroups = config.code_predictor_config.num_code_groups
         // Low-RAM chunked vocoder decode (20 frames/chunk + 6-frame left context) so iOS never spikes on ConvTranspose!
+        // When ICL reference codes are available, seed initial leftContext with the tail of referenceAudioCodes for seamless acoustic continuity!
         let samplesPerFrame = 1920
         let decodeChunkSize = 20
         let leftContextSize = 6
         var samples: [Float] = []
         samples.reserveCapacity(generatedCodes.count * samplesPerFrame)
-        var leftContext: [[Int32]] = []
+        var leftContext: [[Int32]] = (referenceAudioCodes?.suffix(leftContextSize)).map(Array.init) ?? []
         var pos = 0
         while pos < generatedCodes.count {
             autoreleasepool {

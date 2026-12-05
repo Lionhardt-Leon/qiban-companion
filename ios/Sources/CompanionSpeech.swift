@@ -3,8 +3,17 @@ import AVFoundation
 import UIKit
 
 enum SpeechWAV {
-    static func encode(_ samples:[Float],rate:Int=32000)->Data {
-        let pcm=samples.map{Int16(max(-1,min(1,$0.isFinite ? $0:0))*32767).littleEndian}
+    static func encode(_ samples:[Float],rate:Int=32000,leadSilenceMs:Int=80)->Data {
+        // Prepend short silent lead-in + 3ms anti-click fade-in so iOS AudioSession / Bluetooth
+        // hardware wake-up NEVER clips or swallows the first syllable ("中午好" -> "午好")!
+        let leadCount = max(0, rate * leadSilenceMs / 1000)
+        let fadeCount = min(samples.count, max(1, rate * 3 / 1000))
+        var pcm = [Int16](repeating: 0, count: leadCount + samples.count)
+        for i in 0..<samples.count {
+            let raw = samples[i].isFinite ? samples[i] : 0
+            let gain: Float = i < fadeCount ? Float(i) / Float(fadeCount) : 1.0
+            pcm[leadCount + i] = Int16(max(-1, min(1, raw * gain)) * 32767).littleEndian
+        }
         let bytes=pcm.withUnsafeBufferPointer{Data(buffer:$0)};var data=Data()
         func number<T:FixedWidthInteger>(_ value:T){var little=value.littleEndian;withUnsafeBytes(of:&little){data.append(contentsOf:$0)}}
         data.append(Data("RIFF".utf8));number(UInt32(36+bytes.count));data.append(Data("WAVEfmt ".utf8));number(UInt32(16));number(UInt16(1));number(UInt16(1));number(UInt32(rate));number(UInt32(rate*2));number(UInt16(2));number(UInt16(16));data.append(Data("data".utf8));number(UInt32(bytes.count));data.append(bytes);return data
@@ -17,7 +26,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private let concurrentPoolQueue=DispatchQueue(label:"qiban.offline-speech.concurrent",qos:.userInitiated,attributes:.concurrent)
     private let poolLock=NSLock()
     private let fastConcurrencyGate=DispatchSemaphore(value:3)
-    private let hqConcurrencyGate=DispatchSemaphore(value:ProcessInfo.processInfo.physicalMemory >= 5_500_000_000 ? 2 : 1)
+    private let hqConcurrencyGate=DispatchSemaphore(value:ProcessInfo.processInfo.physicalMemory >= 7_500_000_000 ? 3 : (ProcessInfo.processInfo.physicalMemory >= 5_500_000_000 ? 2 : 1))
     private var engine:OfflineVoiceEngine?
     private var fastEngine:FastVoiceEngine?
     private var qwen3Engine:Qwen3VoiceEngine?
@@ -28,8 +37,9 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private var voiceLocks:[String:NSLock]=[:]
     private var maxHqResident:Int {
         let ram=ProcessInfo.processInfo.physicalMemory
-        if ram >= 7_500_000_000 { return 3 }
-        if ram >= 5_500_000_000 { return 2 }
+        // With SharedBertSessionCache (1 shared 368MB BERT), 3 characters stay safely within Jetsam on 6GB+/8GB+/12GB iPhones!
+        if ram >= 5_500_000_000 { return 3 }
+        if ram >= 3_800_000_000 { return 2 }
         return 1
     }
     private let maxFastResident=4
@@ -256,6 +266,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 self.hqPool.removeAll(); self.hqOrder.removeAll()
                 self.fastPool.removeAll(); self.fastOrder.removeAll()
                 self.poolLock.unlock()
+                SharedBertSessionCache.shared.clear()
                 self.qwen3Queue.async {
                     self.qwen3Engine?.unload(); self.qwen3Engine=nil
                     continuation.resume()
@@ -369,9 +380,9 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             if raw.hasPrefix("qwen3:"), let qv=qwen3Voices.first(where:{$0.id==clean}) { qList.append(qv) }
             else if raw.hasPrefix("fast:"), let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
             else if raw.hasPrefix("hq:"), let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
+            else if let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
             else if let qv=qwen3Voices.first(where:{$0.id==clean}) { qList.append(qv) }
             else if let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
-            else if let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
         }
         if !qList.isEmpty, let modelRoot=try? qwen3Library.modelRoot() {
             worker.prewarmQwen3(modelRoot:modelRoot,voices:qList,packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory)
@@ -386,6 +397,10 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         guard !parts.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
         let cleanID=voiceID.hasPrefix("qwen3:") ? String(voiceID.dropFirst(6)) : (voiceID.hasPrefix("fast:") ? String(voiceID.dropFirst(5)) : (voiceID.hasPrefix("hq:") ? String(voiceID.dropFirst(3)) : voiceID))
         let token=SpeechCancellation()
+        let preferHQ = voiceID.hasPrefix("hq:") || (!voiceID.hasPrefix("qwen3:") && !voiceID.hasPrefix("fast:") && voices.contains(where:{$0.id==cleanID}))
+        if preferHQ, let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
+            return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:speed,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+        }
         let preferQwen3 = voiceID.hasPrefix("qwen3:") || (!voiceID.hasPrefix("fast:") && !voiceID.hasPrefix("hq:") && !qwen3Voices.isEmpty && Qwen3VoiceEngine.isSupportedOnDevice)
         if preferQwen3, let qVoice = qwen3Voices.first(where:{$0.id==cleanID}) ?? qwen3Voices.first(where:{$0.language==language}) ?? qwen3Voices.first, let modelRoot=try? qwen3Library.modelRoot() {
             return try await worker.renderQwen3Buffer(modelRoot:modelRoot,voice:qVoice,packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory,parts:parts,speed:speed,cancellation:token)

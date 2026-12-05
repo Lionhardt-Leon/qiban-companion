@@ -23,7 +23,7 @@ const VOICE_NAME_ALIASES = [
   ['芙提雅', 'fritia'],
   ['琴诺', 'cherno'],
   ['里芙', 'lyfe'],
-  ['凯茜娅', 'katya'],
+  ['凯茜娅', '凯西娅', 'katya'],
   ['苔丝', 'tess'],
   ['辰星', 'chenxing'],
   ['安卡希雅', 'acacia'],
@@ -40,7 +40,7 @@ const VOICE_NAME_ALIASES = [
   ['茉莉安', 'marian']
 ];
 
-export function matchLocalVoiceForCharacter(character = null, localVoices = [], speakerIndex = 0) {
+export function matchLocalVoiceForCharacter(character = null, localVoices = [], speakerIndex = 0, allowIndexFallback = true) {
   if (!Array.isArray(localVoices) || !localVoices.length) return null;
   const charName = String(character?.name || '').trim().toLowerCase();
   const charId = String(character?.id || '').trim().toLowerCase();
@@ -62,6 +62,7 @@ export function matchLocalVoiceForCharacter(character = null, localVoices = [], 
     });
     if (matched) return matched;
   }
+  if (!allowIndexFallback) return null;
   return localVoices[Math.abs(Number(speakerIndex) || 0) % localVoices.length];
 }
 
@@ -268,8 +269,38 @@ export class GroupTtsEngine {
   resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
     const bound = config.characterVoices?.[character?.id] || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
     const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
-    const nativeInfo = this.nativeVoices || { remoteEnabled: false, qwen3Voices: [], fastVoices: [], voices: [] };
-    const allNativeLocal = [...(nativeInfo.qwen3Voices || []), ...(nativeInfo.fastVoices || []), ...(nativeInfo.voices || [])];
+    const nativeInfo = this.nativeVoices || { remoteEnabled: false, qwen3Voices: [], fastVoices: [], voices: [], language: 'zh' };
+    const preferredLang = String(nativeInfo.language || 'zh').toLowerCase();
+    const hqLangVoices = (nativeInfo.voices || []).filter(v => String(v.language || '').toLowerCase() === preferredLang);
+    const hqPool = hqLangVoices.length ? hqLangVoices : (nativeInfo.voices || []);
+    const qwen3Pool = nativeInfo.qwen3Voices || [];
+    const fastPool = nativeInfo.fastVoices || [];
+    const pickBestNative = () => {
+      // 1) Exact character match in fine-tuned 32kHz GPT-SoVITS (fastest + studio fidelity + concurrent 3-way!)
+      const hqExact = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, false);
+      if (hqExact) return { id: `hq:${hqExact.id}`, title: hqExact.title || '' };
+      // 2) Exact character match in Qwen3-0.6B (built-in or 3s custom cloned character!)
+      const q3Exact = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, false);
+      if (q3Exact) return { id: `qwen3:${q3Exact.id}`, title: q3Exact.title || '' };
+      // 3) Exact character match in FastLite VITS
+      const fastExact = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, false);
+      if (fastExact) return { id: `fast:${fastExact.id}`, title: fastExact.title || '' };
+      // 4) Index fallback across available local pools
+      if (hqPool.length) {
+        const fb = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, true);
+        if (fb) return { id: `hq:${fb.id}`, title: fb.title || '' };
+      }
+      if (qwen3Pool.length) {
+        const fb = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, true);
+        if (fb) return { id: `qwen3:${fb.id}`, title: fb.title || '' };
+      }
+      if (fastPool.length) {
+        const fb = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, true);
+        if (fb) return { id: `fast:${fb.id}`, title: fb.title || '' };
+      }
+      return null;
+    };
+    const allNativeLocal = [...hqPool, ...qwen3Pool, ...fastPool];
     const mimoProvider = this.getTtsProvider?.();
     const hasMimo = Boolean(mimoProvider?.apiKey && mimoProvider?.baseUrl && character?.voiceSample);
 
@@ -288,7 +319,7 @@ export class GroupTtsEngine {
       return { kind: 'cloud', endpoint: ep, voiceId: bound.voiceId || ep.voice };
     }
     if (bound.source === 'native' && window.QibanNative?.available) {
-      const matched = matchLocalVoiceForCharacter(character, allNativeLocal, speakerIndex);
+      const matched = pickBestNative();
       return { kind: 'native', voiceId: bound.voiceId || matched?.id || '', voiceTitle: matched?.title || '' };
     }
 
@@ -307,7 +338,7 @@ export class GroupTtsEngine {
       };
     }
     if (window.QibanNative?.available && allNativeLocal.length) {
-      const matched = matchLocalVoiceForCharacter(character, allNativeLocal, speakerIndex);
+      const matched = pickBestNative();
       return {
         kind: 'native',
         voiceId: bound.voiceId || matched?.id || '',

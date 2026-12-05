@@ -15,13 +15,25 @@ struct VoiceManifest:Codable {
         !value.isEmpty && !value.hasPrefix("/") && !value.contains("\\") && !value.contains(":") && !value.contains("\0") && value.split(separator:"/",omittingEmptySubsequences:false).allSatisfy{!$0.isEmpty && $0 != "." && $0 != ".."}
     }
     func validate() throws {
-        guard schema == "qiban-offline-voice/1",!id.isEmpty,id.count<=120,title.count<=120,
+        let isV1 = schema == "qiban-offline-voice/1"
+        let isV2 = schema == "qiban-offline-voice/2"
+        guard (isV1 || isV2),!id.isEmpty,id.count<=120,title.count<=120,
               frontendRevision == "384a2f995c48ef1903373ac8814569a8925779ba",
-              voices.count==2,Set(voices.map(\.id)).count==2,Set(voices.map(\.language))==Set(["zh","ja"]),files.count<=2048 else {throw CompanionError.message("不是当前版本支持的中／日离线语音包。")}
+              !voices.isEmpty,voices.count<=32,Set(voices.map(\.id)).count==voices.count,files.count<=4096 else {
+            throw CompanionError.message("不是当前版本支持的中／日离线语音包。")
+        }
+        if isV1 {
+            guard voices.count==2,Set(voices.map(\.language))==Set(["zh","ja"]) else {
+                throw CompanionError.message("不是当前版本支持的中／日离线语音包。")
+            }
+        }
         for voice in voices {
-            guard !voice.id.isEmpty,voice.id.count<=120,voice.title.count<=120,voice.directory == "voices/"+voice.language else {throw CompanionError.message("音色映射无效。")}
+            let validDir = isV1 ? (voice.directory == "voices/"+voice.language) : (voice.directory.hasPrefix("voices/") && Self.safePath(voice.directory))
+            guard !voice.id.isEmpty,voice.id.count<=120,voice.title.count<=120,["zh","ja"].contains(voice.language),validDir else {
+                throw CompanionError.message("音色映射无效。")
+            }
             for file in ["config.json","conditioning.json","reference_bert.bin","prompt_semantic.bin","refer_spec.bin","gpt_encoder.onnx","gpt_step.onnx","sovits.onnx"] {
-                guard files[voice.directory+"/"+file] != nil else {throw CompanionError.message("语音包缺少 \(voice.language) 的 \(file)。")}
+                guard files[voice.directory+"/"+file] != nil else {throw CompanionError.message("语音包缺少 \(voice.title) 的 \(file)。")}
             }
         }
         guard files["shared/bert.onnx"] != nil,files["shared/tokenizer.json"] != nil,files.keys.contains(where:{$0.hasPrefix("resources/")}) else {throw CompanionError.message("语音包缺少共用模型或字典。")}
@@ -30,7 +42,7 @@ struct VoiceManifest:Codable {
             guard Self.safePath(path),path != "manifest.json",file.bytes>=0,file.bytes<=1536*1024*1024,file.sha256.count==64,file.sha256.allSatisfy({$0.isHexDigit}) else {throw CompanionError.message("语音包文件索引无效。")}
             total += file.bytes
         }
-        guard total<=3_000_000_000 else {throw CompanionError.message("语音包超过3GB上限。")}
+        guard total<=3_900_000_000 else {throw CompanionError.message("语音包超过 3.9GB 上限。")}
     }
 }
 
@@ -281,12 +293,12 @@ final class StoredVoiceArchive {
     private static func number(_ data:Data,_ at:Int,_ bytes:Int)->UInt64 {data[at..<at+bytes].enumerated().reduce(UInt64(0)){$0 | UInt64($1.element)<<($1.offset*8)}}
     init(url:URL) throws {
         handle=try FileHandle(forReadingFrom:url)
-        let size=try handle.seekToEnd();guard size>=22,size<=3_100_000_000 else {throw CompanionError.message("语音包大小无效。")}
+        let size=try handle.seekToEnd();guard size>=22,size<=3_980_000_000 else {throw CompanionError.message("语音包大小无效。")}
         let tailSize=Int(min(size,65_557));try handle.seek(toOffset:size-UInt64(tailSize));let tail=try Self.exact(handle,tailSize)
         guard let end=(0...tailSize-22).reversed().first(where:{Self.number(tail,$0,4)==0x06054b50 && $0+22+Int(Self.number(tail,$0+20,2))==tailSize}),
               Self.number(tail,end+4,2)==0,Self.number(tail,end+6,2)==0 else {throw CompanionError.message("语音包不是支持的单卷 ZIP。")}
         let count=Int(Self.number(tail,end+10,2));let centralSize=Int(Self.number(tail,end+12,4));centralOffset=Self.number(tail,end+16,4)
-        guard count>0,count<=2049,Self.number(tail,end+8,2)==UInt64(count),centralSize<=2*1024*1024,centralOffset+UInt64(centralSize)<=size-UInt64(tailSize)+UInt64(end) else {throw CompanionError.message("语音包目录无效或使用了不支持的 ZIP64。")}
+        guard count>0,count<=4097,Self.number(tail,end+8,2)==UInt64(count),centralSize<=4*1024*1024,centralOffset+UInt64(centralSize)<=size-UInt64(tailSize)+UInt64(end) else {throw CompanionError.message("语音包目录无效或使用了不支持的 ZIP64。")}
         try handle.seek(toOffset:centralOffset);let central=try Self.exact(handle,centralSize);var at=0,list:[Entry]=[],seen=Set<String>()
         for _ in 0..<count {
             guard at+46<=central.count,Self.number(central,at,4)==0x02014b50 else {throw CompanionError.message("语音包目录损坏。")}

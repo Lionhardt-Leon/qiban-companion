@@ -13,6 +13,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     private(set) var diagnostics: String = "Qwen3-0.6B MLX 尚未加载"
     private let lock = NSLock()
     private var embeddingCache: [String: [Float]] = [:]
+    private var refCodesCache: [String: [[Int32]]] = [:]
     #if canImport(MLX)
     private var pipeline: Qwen3TTSPipeline?
     #endif
@@ -79,9 +80,20 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         } else {
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "resolve_embedding", state: "running")
             let emb = try resolveEmbeddingLocked(for: voice, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
+            let refCodes = resolveRefCodesLocked(for: voice, packRoot: packRoot, customRoot: customRoot)
             try cancellation.check()
-            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_cloned", state: "running")
-            samples = try pipe.generateChecked(text: cleaned, speakerEmbedding: emb, temperature: 0.78, maxTokens: estFrames, onStage: stageRecorder)
+            VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: refCodes != nil ? "generate_icl" : "generate_cloned", state: "running")
+            samples = try pipe.generateChecked(
+                text: cleaned,
+                speakerEmbedding: emb,
+                language: nil, // Auto-detect Chinese (2055) vs Japanese (2058) per sentence!
+                referenceTranscript: refCodes != nil ? voice.refText : nil,
+                referenceAudioCodes: refCodes,
+                nonStreamingMode: true,
+                temperature: 0.85,
+                maxTokens: estFrames,
+                onStage: stageRecorder
+            )
         }
         try cancellation.check()
 
@@ -118,6 +130,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         Memory.clearCache()
         #endif
         embeddingCache.removeAll()
+        refCodesCache.removeAll()
         diagnostics = "Qwen3-0.6B MLX 已释放内存"
     }
 
@@ -177,6 +190,39 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         let bytes = extracted.withUnsafeBufferPointer { Data(buffer: $0) }
         try? bytes.write(to: embCacheURL, options: [.atomic, .completeFileProtection])
         return extracted
+    }
+
+    /// Loads optional pre-encoded 16-codebook reference acoustic tokens (`voices/<id>.codes.bin`: Int32 [T, 16]).
+    /// Enables full official Qwen3-TTS ICL voice cloning with zero extra encoder RAM on iPhone!
+    private func resolveRefCodesLocked(
+        for voice: Qwen3VoiceManifest.Voice,
+        packRoot: URL,
+        customRoot: URL
+    ) -> [[Int32]]? {
+        if let cached = refCodesCache[voice.id] { return cached }
+        guard let refText = voice.refText, !refText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let baseDir = voice.isCustom == true ? customRoot : packRoot
+        let audioURL = baseDir.appendingPathComponent(voice.refAudio)
+        let codesURL = audioURL.deletingPathExtension().appendingPathExtension("codes.bin")
+        guard let data = try? Data(contentsOf: codesURL),
+              data.count >= 16 * MemoryLayout<Int32>.size,
+              data.count % (16 * MemoryLayout<Int32>.size) == 0 else {
+            return nil
+        }
+        let totalInts = data.count / MemoryLayout<Int32>.size
+        let frameCount = totalInts / 16
+        guard frameCount >= 4 && frameCount <= 300 else { return nil }
+        let flat: [Int32] = data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)) }
+        var frames: [[Int32]] = []
+        frames.reserveCapacity(frameCount)
+        for t in 0..<frameCount {
+            let start = t * 16
+            frames.append(Array(flat[start..<(start + 16)]))
+        }
+        refCodesCache[voice.id] = frames
+        return frames
     }
     #endif
 

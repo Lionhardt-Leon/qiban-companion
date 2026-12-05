@@ -104,8 +104,8 @@ nonisolated class Qwen3RotaryEmbedding: Module {
 
 public typealias KVCache = (MLXArray, MLXArray)
 
-/// Maximum number of tokens to keep in KV cache (sliding window)
-let maxKVCacheWindow: Int = 192
+/// Maximum number of tokens to keep in KV cache (large enough to preserve full ICL reference + prompt)
+let maxKVCacheWindow: Int = 512
 
 /// Trim KV cache to keep only the most recent tokens within the window.
 func trimKVCache(_ cache: [KVCache], maxWindow: Int) -> [KVCache] {

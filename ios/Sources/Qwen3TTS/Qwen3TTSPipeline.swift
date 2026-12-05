@@ -273,6 +273,10 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
     public func generateChecked(
         text: String,
         speakerEmbedding: [Float],
+        language: String? = nil,
+        referenceTranscript: String? = nil,
+        referenceAudioCodes: [[Int32]]? = nil,
+        nonStreamingMode: Bool = true,
         temperature: Float? = nil,
         maxTokens: Int? = nil,
         onStage: ((String) -> Void)? = nil
@@ -293,9 +297,13 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
                 return model.generate(
                     prompt: "",
                     text: text,
+                    language: language,
                     speakerEmbedding: embed,
+                    referenceTranscript: referenceTranscript,
+                    referenceAudioCodes: referenceAudioCodes,
                     tokenizer: tokenizer,
                     decoder: decoder,
+                    nonStreamingMode: nonStreamingMode,
                     temperature: temp,
                     maxTokens: tokens,
                     onStage: onStage
