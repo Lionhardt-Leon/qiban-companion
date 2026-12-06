@@ -213,7 +213,7 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
   try {
     const spoken=await window.QibanNative.spokenText(text);
     if(!spoken || !window.QibanNative.ttsEnabled() || ticket!==window.QibanNative.speechTicket())return null;
-    if(window.QibanNative.appSpeechEnabled())return window.QibanNative.voiceAttachment(text);
+    if(window.QibanNative.appSpeechEnabled())return window.QibanNative.voiceAttachment(text,character);
     const attachment=await qibanOriginalVoiceAttachment(spoken,character);
     return window.QibanNative.ttsEnabled() && ticket===window.QibanNative.speechTicket() ? attachment:null;
   }catch(error){if(!window.QibanNative.ttsEnabled() || ticket!==window.QibanNative.speechTicket())return null;throw error;}

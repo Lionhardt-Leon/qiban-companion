@@ -84,17 +84,20 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func prewarm(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
         queue.async {
-            if self.engine?.voice.id != voice.id || self.engine?.computeMode != computeMode || self.engine?.residentCache != residentCache || self.engine?.skipChineseBert != skipChineseBert {
-                self.engine = try? OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
+            let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
+            let vLock=self.lockForVoice(key)
+            vLock.lock(); defer { vLock.unlock() }
+            if let eng = try? self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert) {
+                eng.prewarm()
             }
-            self.engine?.prewarm()
         }
     }
     func prewarmFast(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,computeMode:VoiceComputeMode) {
         queue.async {
-            if self.fastEngine?.voice.id != voice.id || self.fastEngine?.computeMode != computeMode {
-                self.fastEngine = try? FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
-            }
+            let key="fast:\(voice.id)|\(computeMode.rawValue)"
+            let vLock=self.lockForVoice(key)
+            vLock.lock(); defer { vLock.unlock() }
+            _ = try? self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
         }
     }
     func prewarmQwen3(modelRoot:URL,voices:[Qwen3VoiceManifest.Voice],packRoot:URL,customRoot:URL) {
@@ -154,14 +157,15 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
         queue.async {
+            let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
+            let vLock=self.lockForVoice(key)
+            vLock.lock(); defer { vLock.unlock() }
             do {
                 let renderStarted=ProcessInfo.processInfo.systemUptime
                 try cancellation.check()
-                if self.engine?.voice.id != voice.id || self.engine?.computeMode != computeMode || self.engine?.residentCache != residentCache || self.engine?.skipChineseBert != skipChineseBert {
-                    self.engine=nil
-                    self.engine=try OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                }
-                guard let engine=self.engine else {throw CompanionError.message("离线语音引擎没有就绪。")}
+                // Reuse the 3-character resident LRU pool (+ SharedBertSessionCache) so switching speakers
+                // in group chat has 0 ms model reload instead of destroying & rebuilding ONNX sessions!
+                let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
                 for (partIndex,text) in parts.enumerated() {
                     try gate.acquire()
                     try cancellation.check()
@@ -174,14 +178,13 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func renderFast(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
         queue.async {
+            let key="fast:\(voice.id)|\(computeMode.rawValue)"
+            let vLock=self.lockForVoice(key)
+            vLock.lock(); defer { vLock.unlock() }
             do {
                 let renderStarted=ProcessInfo.processInfo.systemUptime
                 try cancellation.check()
-                if self.fastEngine?.voice.id != voice.id || self.fastEngine?.computeMode != computeMode {
-                    self.fastEngine=nil
-                    self.fastEngine=try FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
-                }
-                guard let engine=self.fastEngine else {throw CompanionError.message("极速轻量化语音引擎未就绪。")}
+                let engine=try self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
                 for (partIndex,text) in parts.enumerated() {
                     try gate.acquire()
                     try cancellation.check()
@@ -375,7 +378,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);completion=nil;busy=false;status="";generationFinished=false
     }
     func unload() async {stop();await worker.unload()}
-    private static func stripVoicePrefixes(_ raw:String) -> String {
+    static func stripVoicePrefixes(_ raw:String) -> String {
         var s = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         while s.hasPrefix("hq:") || s.hasPrefix("qwen3:") || s.hasPrefix("fast:") {
             if s.hasPrefix("hq:") { s = String(s.dropFirst(3)) }

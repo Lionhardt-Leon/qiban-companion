@@ -158,7 +158,8 @@ function showMessage(message,streaming=false){
 function reveal(){clearTimeout(typingTimer);if(root)$('.qgal-speech').textContent=$('.qgal-speech').dataset.full||'';}
 async function read(message,automatic){
   if(!root||!message||message.status==='typing'||!native().ttsEnabled())return;
-  return native().speak({id:message.id,text:message.text,spokenChinese:message.meta?.qibanSpokenChinese,spokenJapanese:message.meta?.qibanSpokenJapanese||'',automatic});
+  const voiceID=native().resolveVoiceForMessage?.(message,current?.conversation,current?.store)||'';
+  return native().speak({id:message.id,text:message.text,spokenChinese:message.meta?.qibanSpokenChinese,spokenJapanese:message.meta?.qibanSpokenJapanese||'',voiceID,automatic});
 }
 async function send(){const input=$('.qgal-compose textarea'),text=input.value.trim();if(!text||hooks.isBusy())return;await native().stopAllSpeech();if(hooks.send(text)){input.value='';closeDialog();refresh();}}
 function closeDialog(){dialog?.remove();dialog=null;}

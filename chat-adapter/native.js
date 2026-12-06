@@ -3,11 +3,42 @@ import {loadAppStore,saveAppStore,normalizeCharacterRecord} from './storage.js';
 import {getSettings,saveSettings} from './settings.js';
 import {signature,reconcileMessages,decorateIdentities} from './qiban_identity.js';
 import {repairContactBindings,recoveredContactID} from './qiban_contact_repair.js';
+import {resolveChatVoiceForCharacter} from './qiban_group_tts.js';
 
 const KEY='fritia_qiban_mirrors',HIDDEN='fritia_qiban_hidden_contacts',NATIVE='fritia_qiban_native_archive';
-let profile=null,seen=new Set(),timer=0,syncing=null,dirty=false,applyingIdentities=false;
+let profile=null,seen=new Set(),timer=0,syncing=null,dirty=false,applyingIdentities=false,nativeVoicesCache=null;
 const playKey=message=>message.id+':'+(message.meta?.qibanRevision || 0);
 const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key)) || fallback;}catch{return fallback;}};
+
+async function refreshNativeVoicesCache() {
+  if(!window.QibanNative?.available)return null;
+  try{nativeVoicesCache=await window.QibanNative.call('listVoices');}catch{}
+  return nativeVoicesCache;
+}
+
+function resolveVoiceForMessage(message,conversation=null,store=null) {
+  try {
+    const activeStore=store || loadAppStore();
+    let conv=conversation;
+    let msg=message;
+    if(!conv && msg?.id) {
+      for(const [cid,list] of Object.entries(activeStore.messages || {})) {
+        const found=list?.find?.(item=>item.id===msg.id);
+        if(found){conv=activeStore.conversations?.find(c=>c.id===cid) || null;msg=found;break;}
+      }
+    }
+    const isGroup=conv?.type==='group';
+    const speakerId=msg?.speakerId || (!isGroup ? conv?.memberIds?.[0] : '') || '';
+    const speakerName=msg?.speakerName || '';
+    let character=(activeStore.characters || []).find(c=>c.id===speakerId) || null;
+    if(!character && speakerName)character=(activeStore.characters || []).find(c=>c.name===speakerName) || null;
+    if(!character && (speakerId || speakerName))character={id:speakerId,name:speakerName};
+    const speakerIndex=isGroup ? Math.max(0,(conv?.memberIds || []).indexOf(character?.id || speakerId)) : 0;
+    return resolveChatVoiceForCharacter(character,nativeVoicesCache,{speakerIndex,isGroup}) || '';
+  } catch {
+    return '';
+  }
+}
 
 export async function initQibanChat() {
   if(!window.QibanNative?.available)return;
@@ -83,6 +114,11 @@ export async function initQibanChat() {
   configureProviders();
   saveAppStore(store);
   for(const list of Object.values(store.messages))for(const message of list)seen.add(playKey(message));
+  await refreshNativeVoicesCache();
+  window.QibanNative.resolveVoiceForMessage=(message,conversation,store)=>resolveVoiceForMessage(message,conversation,store);
+  window.QibanNative.refreshNativeVoices=refreshNativeVoicesCache;
+  document.addEventListener('qiban-group-tts-updated',()=>{void refreshNativeVoicesCache();});
+  document.addEventListener('qiban-tts-state',()=>{void refreshNativeVoicesCache();});
   document.addEventListener('fritia-next-chat-store-updated',onStore);
   document.addEventListener('qiban-speech-translated',event=>{
     let store=loadAppStore(),changed=false;
@@ -143,13 +179,19 @@ function configureProviders() {
 
 function onStore(event) {
   const store=event.detail || loadAppStore(),toSpeak=[];
-  for(const [conversationID,list] of Object.entries(store.messages))for(const message of list) {
-    if(!seen.has(playKey(message)) && message.role==='user')window.QibanNative.stopAllSpeech().catch(()=>{});
-    if(!window.QibanNative.galOwnsSpeech?.(conversationID) && window.QibanNative.appSpeechEnabled() && !seen.has(playKey(message)) && message.role==='assistant' && message.status==='sent' && !message.meta?.qibanRegenerating && message.text && !message.meta?.qibanSpokenJapanese)toSpeak.push(message);
-    if(message.status!=='typing')seen.add(playKey(message));
+  for(const [conversationID,list] of Object.entries(store.messages)) {
+    const conversation=(store.conversations || []).find(item=>item.id===conversationID) || null;
+    for(const message of list) {
+      if(!seen.has(playKey(message)) && message.role==='user')window.QibanNative.stopAllSpeech().catch(()=>{});
+      if(!window.QibanNative.galOwnsSpeech?.(conversationID) && !window.QibanNative.groupCallOwnsSpeech?.(conversationID) && window.QibanNative.appSpeechEnabled() && !seen.has(playKey(message)) && message.role==='assistant' && message.status==='sent' && !message.meta?.qibanRegenerating && message.text && !message.meta?.qibanSpokenJapanese)toSpeak.push({message,conversation});
+      if(message.status!=='typing')seen.add(playKey(message));
+    }
   }
   let queue=Promise.resolve();
-  for(const message of toSpeak)queue=queue.then(()=>window.QibanNative.speak({id:message.id,text:message.text,spokenJapanese:message.meta?.qibanSpokenJapanese || '',spokenChinese:message.meta?.qibanSpokenChinese,automatic:true})).catch(error=>window.QibanNative.notice('App 配音：'+error.message));
+  for(const {message,conversation} of toSpeak) {
+    const voiceID=resolveVoiceForMessage(message,conversation,store);
+    queue=queue.then(()=>window.QibanNative.speak({id:message.id,text:message.text,spokenJapanese:message.meta?.qibanSpokenJapanese || '',spokenChinese:message.meta?.qibanSpokenChinese,voiceID,automatic:true})).catch(error=>window.QibanNative.notice('App 配音：'+error.message));
+  }
   if(applyingIdentities)return;
   dirty=true;clearTimeout(timer);timer=setTimeout(()=>synchronize().catch(error=>window.QibanNative.notice('本体同步：'+error.message)),1200);
 }

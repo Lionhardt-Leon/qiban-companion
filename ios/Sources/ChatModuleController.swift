@@ -39,7 +39,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var exportContinuation:CheckedContinuation<[String:Any],Error>?
     private struct WriteSession {let handle:FileHandle;let url:URL;let expected:Int;var written:Int}
     private var writes:[String:WriteSession]=[:]
-    private var speechQueue:[(Message,String)]=[]
+    private var speechQueue:[(Message,String,String?)]=[]
     private var currentSpeechID=""
     private var speechRevision=UUID()
     private var japaneseCache:[String:String]=[:]
@@ -449,10 +449,51 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let message=Message(role:"assistant",content:text,spokenChinese:chinese)
         return message.resolvedSpokenChinese.map{SpeechPreferences.clean($0,filter:filter)} ?? SpokenDialogue.dialogue(message.displayContent,filter:filter)
     }
+    private func resolvedPreferences(voiceIDOverride:String?) -> SpeechPreferences {
+        var prefs = store.archive.settings.speech ?? SpeechPreferences()
+        let raw = (voiceIDOverride ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !raw.isEmpty else { return prefs }
+        let clean = CompanionSpeech.stripVoicePrefixes(raw)
+        if raw.hasPrefix("qwen3:"), let qv = speech.qwen3Voices.first(where:{$0.id == clean}) {
+            prefs.voiceID = "qwen3:" + qv.id
+            prefs.qwen3VoiceID = qv.id
+            prefs.language = qv.language
+            prefs.engineMode = VoiceEngineMode.qwen3MLX.rawValue
+            return prefs
+        }
+        if raw.hasPrefix("fast:"), let fv = speech.fastVoices.first(where:{$0.id == clean}) {
+            prefs.fastVoiceID = fv.id
+            prefs.language = fv.language
+            prefs.engineMode = VoiceEngineMode.fastLite.rawValue
+            return prefs
+        }
+        if let hv = speech.voices.first(where:{$0.id == clean}) {
+            prefs.voiceID = hv.id
+            prefs.language = hv.language
+            prefs.engineMode = VoiceEngineMode.highQuality.rawValue
+            return prefs
+        }
+        if let qv = speech.qwen3Voices.first(where:{$0.id == clean}) {
+            prefs.voiceID = "qwen3:" + qv.id
+            prefs.qwen3VoiceID = qv.id
+            prefs.language = qv.language
+            prefs.engineMode = VoiceEngineMode.qwen3MLX.rawValue
+            return prefs
+        }
+        if let fv = speech.fastVoices.first(where:{$0.id == clean}) {
+            prefs.fastVoiceID = fv.id
+            prefs.language = fv.language
+            prefs.engineMode = VoiceEngineMode.fastLite.rawValue
+            return prefs
+        }
+        return prefs
+    }
     private func speak(_ body:[String:Any]) async throws -> [String:Any] {
         guard !suspended else{throw CompanionError.message("App 已挂起，已停止朗读。")}
         let ticket=speechRevision
-        let automatic=body["automatic"] as? Bool ?? false,preferences=store.archive.settings.speech ?? SpeechPreferences()
+        let automatic=body["automatic"] as? Bool ?? false
+        let voiceIDOverride=(body["voiceID"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+        let preferences=resolvedPreferences(voiceIDOverride:voiceIDOverride)
         guard preferences.isEnabled else{return ["skipped":true]}
         if automatic && !preferences.autoPlay{return ["skipped":true]}
         let text=body["text"] as? String ?? "";guard text.count<=100_000 else{throw CompanionError.message("朗读正文过长。")}
@@ -476,15 +517,18 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let id=body["id"] as? String ?? UUID().uuidString
         try Task.checkCancellation();guard ticket==speechRevision else{throw CancellationError()}
         let message=Message(id:ChatIdentifiers.uuid("speech:"+id),role:"assistant",content:text,spokenJapanese:japanese,spokenChinese:clean)
-        if automatic,speech.busy {guard speechQueue.count<8 else{return ["skipped":true]};speechQueue.append((message,id))}
-        else {if !automatic{stopSpeech()};play(message,id:id)}
+        if automatic,speech.busy {guard speechQueue.count<8 else{return ["skipped":true]};speechQueue.append((message,id,voiceIDOverride))}
+        else {if !automatic{stopSpeech()};play(message,id:id,voiceIDOverride:voiceIDOverride)}
         return ["started":true,"spokenJapanese":japanese ?? "","spokenChinese":clean]
     }
-    private func play(_ message:Message,id:String) {
+    private func play(_ message:Message,id:String,voiceIDOverride:String?=nil) {
         currentSpeechID=id
-        speech.speak(message,preferences:store.archive.settings.speech ?? SpeechPreferences(),remote:store.archive.settings.services?.tts){[weak self] _ in
+        let prefs=resolvedPreferences(voiceIDOverride:voiceIDOverride)
+        let raw=voiceIDOverride ?? ""
+        let forceLocal=raw.hasPrefix("hq:") || raw.hasPrefix("qwen3:") || raw.hasPrefix("fast:")
+        speech.speak(message,preferences:prefs,remote:forceLocal ? nil : store.archive.settings.services?.tts){[weak self] _ in
             guard let self=self,!self.suspended,!self.speechQueue.isEmpty else{return}
-            let next=self.speechQueue.removeFirst();self.play(next.0,id:next.1)
+            let next=self.speechQueue.removeFirst();self.play(next.0,id:next.1,voiceIDOverride:next.2)
         }
     }
     private func listVoices() -> [String:Any] {

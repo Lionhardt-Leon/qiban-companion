@@ -157,9 +157,10 @@
     async playVoice(id,attachment){
       if(speechState.busy && speechState.id===id){await call('stopSpeech');return;}
       const payload=JSON.parse(decodeURIComponent(attachment.path.slice('qiban-speech:'.length)));
-      await speak({...payload,id,automatic:false});
+      const voiceID=payload.voiceID || window.QibanNative.resolveVoiceForMessage?.({id,speakerId:payload.speakerId,speakerName:payload.speakerName}) || '';
+      await speak({...payload,id,voiceID,automatic:false});
     },
-    voiceAttachment(text){return {id:'qiban-voice-'+crypto.randomUUID(),type:'audio',name:'App 全局配音',mime:'audio/x-qiban',path:'qiban-speech:'+encodeURIComponent(JSON.stringify({text})),source:'tts-reply',duration:Math.max(1,Math.ceil(text.length/5))};},
+    voiceAttachment(text,character=null){return {id:'qiban-voice-'+crypto.randomUUID(),type:'audio',name:'App 全局配音',mime:'audio/x-qiban',path:'qiban-speech:'+encodeURIComponent(JSON.stringify({text,speakerId:character?.id||'',speakerName:character?.name||''})),source:'tts-reply',duration:Math.max(1,Math.ceil(text.length/5))};},
     characterPrompt(character){
       if(character?.qibanId && profile?.contacts?.some(item=>item.qibanId===character.qibanId))return (character.prompt || '')+(profile?.bodyNotice || '')+'\n'+(profile?.speechFormat || '')+(window.QibanNative.galContext?.(character)||'');
       return (profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+(window.QibanNative.galContext?.(character)||'');

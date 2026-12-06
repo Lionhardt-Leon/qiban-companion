@@ -461,7 +461,7 @@ async function openTtsSettingsModal() {
 
         ${members.length ? `
         <div class="qgp-field">
-          <label>每个角色独立本地音色绑定（自动按角色名匹配，也可手动指定）</label>
+          <label>每个角色独立本地音色绑定（群聊文字、语音通话与私聊均生效；未手动指定时群聊自动按角色名匹配）</label>
           <div class="qgp-bindings">
             ${members.map((m, idx) => {
               const cur = cfg.characterVoices?.[m.id] || { source: 'auto', voiceId: '' };
@@ -512,9 +512,10 @@ async function openTtsSettingsModal() {
     ttsModal.querySelectorAll('[data-tts-src]').forEach(sel => {
       const cid = sel.getAttribute('data-tts-src');
       const vid = ttsModal.querySelector(`[data-tts-vid="${CSS.escape(cid)}"]`)?.value?.trim() || '';
-      nextVoices[cid] = { ...(nextVoices[cid] || {}), source: sel.value, voiceId: vid };
+      const member = members.find(m => m.id === cid);
+      nextVoices[cid] = { ...(nextVoices[cid] || {}), source: sel.value, voiceId: vid, name: member?.name || nextVoices[cid]?.name || '' };
     });
-    return saveGroupTtsConfig({
+    const saved = saveGroupTtsConfig({
       playbackMode: ttsModal.querySelector('#qgtts-mode')?.value || 'pipeline',
       audioOutputMode: ttsModal.querySelector('#qgtts-bt-only')?.checked ? 'bluetooth-only' : 'speaker',
       maxConcurrentSynth: Number(ttsModal.querySelector('#qgtts-conc')?.value) || 3,
@@ -523,6 +524,12 @@ async function openTtsSettingsModal() {
       extraTtsEndpointsText: ttsModal.querySelector('#qgtts-endpoints')?.value || '',
       characterVoices: nextVoices
     });
+    document.dispatchEvent(new CustomEvent('qiban-group-tts-updated', { detail: saved }));
+    if (window.QibanNative?.available && members.length) {
+      const voiceIDs = [...new Set(members.map((m, idx) => ttsEngine.resolveSpeakerVoice(m, idx, saved)?.voiceId).filter(Boolean))];
+      if (voiceIDs.length) window.QibanNative.call('prewarmVoices', { voiceIDs }).catch(() => {});
+    }
+    return saved;
   };
 
   ttsModal.querySelector('#qgtts-test-all')?.addEventListener('click', async () => {
@@ -840,6 +847,7 @@ export function initQibanGroupCall(context) {
   if (window.QibanNative) {
     window.QibanNative.openGroupCall = mode => openGroupCall(mode);
     window.QibanNative.openGroupTtsSettings = () => openTtsSettingsModal();
+    window.QibanNative.groupCallOwnsSpeech = id => Boolean(root && callConvId === id);
     window.QibanNative.groupTtsEngine = ttsEngine;
   }
   let timer = 0;

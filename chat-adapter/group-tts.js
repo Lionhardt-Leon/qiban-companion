@@ -86,6 +86,7 @@ export function normalizeGroupTtsConfig(raw = {}) {
       characterVoices[String(k)] = {
         source: ['auto', 'native', 'mimo', 'cloud', 'webspeech'].includes(v.source) ? v.source : 'auto',
         voiceId: String(v.voiceId || '').trim().slice(0, 160),
+        name: String(v.name || '').trim().slice(0, 80),
         pitch: Math.max(0.6, Math.min(1.6, Number(v.pitch) || 1.0)),
         rate: Math.max(0.6, Math.min(1.6, Number(v.rate) || 1.0))
       };
@@ -102,6 +103,66 @@ export function normalizeGroupTtsConfig(raw = {}) {
     extraTtsEndpointsText,
     characterVoices
   };
+}
+
+export function findCharacterVoiceBinding(character = null, config = loadGroupTtsConfig()) {
+  const map = config?.characterVoices;
+  if (!map || typeof map !== 'object') return null;
+  const charId = String(character?.id || '').trim();
+  if (charId && map[charId]) return map[charId];
+  const charName = String(character?.name || '').trim();
+  if (charName) {
+    for (const entry of Object.values(map)) {
+      if (entry && entry.name && String(entry.name).trim() === charName) return entry;
+    }
+  }
+  return null;
+}
+
+export function resolveChatVoiceForCharacter(character = null, nativeInfo = null, { speakerIndex = 0, isGroup = false, config = loadGroupTtsConfig() } = {}) {
+  const bound = findCharacterVoiceBinding(character, config);
+  const info = nativeInfo || { qwen3Voices: [], fastVoices: [], voices: [], language: 'zh' };
+  const preferredLang = String(info.language || 'zh').toLowerCase();
+  const hqLangVoices = (info.voices || []).filter(v => String(v.language || '').toLowerCase() === preferredLang);
+  const hqPool = hqLangVoices.length ? hqLangVoices : (info.voices || []);
+  const qwen3Pool = info.qwen3Voices || [];
+  const fastPool = info.fastVoices || [];
+  const withPrefix = (id, prefix) => {
+    const s = String(id || '').trim();
+    if (!s) return '';
+    return (s.startsWith('hq:') || s.startsWith('qwen3:') || s.startsWith('fast:')) ? s : `${prefix}${s}`;
+  };
+
+  // 1) Explicit user-assigned voice binding ALWAYS wins in BOTH group chat and private chat!
+  if (bound && bound.voiceId && (bound.source === 'native' || bound.source === 'auto')) {
+    return bound.voiceId;
+  }
+
+  // 2) Auto-match by character name when in group chat OR explicitly set to native/auto-match
+  if (!isGroup && bound?.source !== 'native') return '';
+
+  const hqExact = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, false);
+  if (hqExact) return withPrefix(hqExact.id, 'hq:');
+  const q3Exact = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, false);
+  if (q3Exact) return withPrefix(q3Exact.id, 'qwen3:');
+  const fastExact = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, false);
+  if (fastExact) return withPrefix(fastExact.id, 'fast:');
+
+  if (isGroup) {
+    if (hqPool.length) {
+      const fb = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, true);
+      if (fb) return withPrefix(fb.id, 'hq:');
+    }
+    if (qwen3Pool.length) {
+      const fb = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, true);
+      if (fb) return withPrefix(fb.id, 'qwen3:');
+    }
+    if (fastPool.length) {
+      const fb = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, true);
+      if (fb) return withPrefix(fb.id, 'fast:');
+    }
+  }
+  return '';
 }
 
 export function loadGroupTtsConfig(storage = globalThis.localStorage) {
@@ -267,7 +328,7 @@ export class GroupTtsEngine {
   }
 
   resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
-    const bound = config.characterVoices?.[character?.id] || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
+    const bound = findCharacterVoiceBinding(character, config) || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
     const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
     const nativeInfo = this.nativeVoices || { remoteEnabled: false, qwen3Voices: [], fastVoices: [], voices: [], language: 'zh' };
     const preferredLang = String(nativeInfo.language || 'zh').toLowerCase();
