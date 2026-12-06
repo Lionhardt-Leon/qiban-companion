@@ -275,28 +275,33 @@ export class GroupTtsEngine {
     const hqPool = hqLangVoices.length ? hqLangVoices : (nativeInfo.voices || []);
     const qwen3Pool = nativeInfo.qwen3Voices || [];
     const fastPool = nativeInfo.fastVoices || [];
+    const withPrefix = (id, prefix) => {
+      const s = String(id || '').trim();
+      if (!s) return '';
+      return s.startsWith(prefix) ? s : `${prefix}${s}`;
+    };
     const pickBestNative = () => {
       // 1) Exact character match in fine-tuned 32kHz GPT-SoVITS (fastest + studio fidelity + concurrent 3-way!)
       const hqExact = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, false);
-      if (hqExact) return { id: `hq:${hqExact.id}`, title: hqExact.title || '' };
+      if (hqExact) return { id: withPrefix(hqExact.id, 'hq:'), title: hqExact.title || '' };
       // 2) Exact character match in Qwen3-0.6B (built-in or 3s custom cloned character!)
       const q3Exact = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, false);
-      if (q3Exact) return { id: `qwen3:${q3Exact.id}`, title: q3Exact.title || '' };
+      if (q3Exact) return { id: withPrefix(q3Exact.id, 'qwen3:'), title: q3Exact.title || '' };
       // 3) Exact character match in FastLite VITS
       const fastExact = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, false);
-      if (fastExact) return { id: `fast:${fastExact.id}`, title: fastExact.title || '' };
+      if (fastExact) return { id: withPrefix(fastExact.id, 'fast:'), title: fastExact.title || '' };
       // 4) Index fallback across available local pools
       if (hqPool.length) {
         const fb = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, true);
-        if (fb) return { id: `hq:${fb.id}`, title: fb.title || '' };
+        if (fb) return { id: withPrefix(fb.id, 'hq:'), title: fb.title || '' };
       }
       if (qwen3Pool.length) {
         const fb = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, true);
-        if (fb) return { id: `qwen3:${fb.id}`, title: fb.title || '' };
+        if (fb) return { id: withPrefix(fb.id, 'qwen3:'), title: fb.title || '' };
       }
       if (fastPool.length) {
         const fb = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, true);
-        if (fb) return { id: `fast:${fb.id}`, title: fb.title || '' };
+        if (fb) return { id: withPrefix(fb.id, 'fast:'), title: fb.title || '' };
       }
       return null;
     };

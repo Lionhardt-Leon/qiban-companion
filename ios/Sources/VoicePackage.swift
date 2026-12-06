@@ -118,6 +118,9 @@ struct Qwen3VoiceLibrary {
         let builtIn=(try? manifest().voices) ?? []
         return builtIn + customVoices()
     }
+    func removeAll() {
+        try? FileManager.default.removeItem(at: current)
+    }
     func removeCustomVoice(id:String) {
         var list=customVoices()
         if let hit=list.first(where:{$0.id==id}) {

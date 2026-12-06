@@ -34,8 +34,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
-        MARKETING_VERSION: "0.48.0"
-        CURRENT_PROJECT_VERSION: "80"
+        MARKETING_VERSION: "0.48.1"
+        CURRENT_PROJECT_VERSION: "81"
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - package: ONNXRuntime
@@ -69,40 +69,40 @@ targets:
               NSExceptionAllowsInsecureHTTPLoads: true
             "192.168.0.0/16":
               NSExceptionAllowsInsecureHTTPLoads: true
-        NSLocalNetworkUsageDescription: 閻劋绨幍瀣簚閸掓稑缂撻悧灞绢攽閹村潡妫块妴浣稿絺閻滀即妾潻鎴炴箙閸欏鑻熼崷銊ユ倱娑撯偓 Wi-Fi閿涘繑澧滈張铏瑰劰閻愮懓鍞撮懕鏃€婧€閿涘奔绡冮悽銊ょ艾娴ｇ娀鈧瀚ㄩ惃?MCP閵嗕焦膩閸ㄥ鍨?WebDAV 閺堝秴濮熼妴?
+        NSLocalNetworkUsageDescription: 闁活潿鍔嬬花顒勫箥鐎ｎ偅绨氶柛鎺撶☉缂傛捇鎮х仦缁㈡斀闁规潙娼″Λ鍧楀Υ娴ｇ绲洪柣婊€鍗冲顔芥交閹寸偞绠欓柛娆忣儏閼荤喖宕烽妸銉﹀€卞☉鎾亾 Wi-Fi闁挎稑绻戞晶婊堝嫉閾忕懓鍔伴柣鎰嚀閸炴挳鎳曢弮鈧┃鈧柨娑樺缁″啴鎮介妸銈囪壘濞达絿濞€閳ь剙顦扮€氥劑鎯?MCP闁靛棔鐒﹁啯闁搞劌顑嗛崹?WebDAV 闁哄牆绉存慨鐔煎Υ?
         NSBonjourServices: [_qiban-cards._tcp]
-        NSPhotoLibraryUsageDescription: 閻㈠彉缍橀柅澶嬪鐟曚礁褰傞柅浣烘畱閻撗呭閵嗕浇顫楅懝鎻掋仈閸嶅繑鍨ㄧ悰銊﹀剰閿涘瞼鈥樼拋銈呭絺闁礁鎮楁禍銈囩舶娴ｇ娀鍘ょ純顔炬畱閺堝秴濮熸径鍕倞閵?
-        CFBundleDisplayName: 閺嶆牔鍗?
-        NSMicrophoneUsageDescription: 鐠囶參鐓堕柅姘崇樈閸滃瞼骞嗘晶鍐ㄥ冀妫ｅ牓绮拋銈呮躬閺堫剚婧€鐠囧棗鍩嗛敍娑樻儙閻劎瀚粩濠R閸氬函绱濆В蹇旑唽瑜版洟鐓舵导姘瑐娴肩姴鍩屾担鐘冲瘹鐎规氨娈戠拠鍡楀焼閹恒儱褰涢妴鍌濈槕閸掝偅鏋冪€涙鎷版竟浼寸叾缁鍩嗛崣顖滄暏娴滃盯I鐎电鐦介妴?
-        NSSpeechRecognitionUsageDescription: 閸︺劏顔曟径鍥ㄦ暜閹镐焦妞傜亸鍡曠稑閻ㄥ嫯顕㈤棅铏拱閺堥缚娴嗛幋鎰嚠鐠囨繃鏋冪€涙ぜ鈧?
-        NSCameraUsageDescription: 瀵偓閸?AR 缁屾椽妫块幎鏇炵殸閹存牕鎮楃純顔款潒妫版垶妞傛担璺ㄦ暏閸氬海鐤嗘稉缁樻啔鏉╁€熼嚋閻滄澘鐤勯獮鎶芥桨娑撳海骞嗘晶鍐ㄥ帨閻撗嶇幢閻愮懓鍤惇瀣箙闂€婊冦仈閹存牕褰傞柅浣界槕閸ョ偓绉烽幁顖涙鐏忓棗缍嬮崜宥囨暰闂堛垹褰傚鈧担鐘诲帳缂冾喚娈?AI 閹恒儱褰涢敍灞肩瑝娣囨繂鐡ㄧ憴鍡涱暥閵?
+        NSPhotoLibraryUsageDescription: 闁汇垹褰夌紞姗€鏌呮径瀣仴閻熸洑绀佽ぐ鍌炴焻娴ｇ儤鐣遍柣鎾楀懎顣婚柕鍡曟祰椤鎳濋幓鎺嬩粓闁稿秴绻戦崹銊ф偘閵婏箑鍓伴柨娑樼灱閳ユ鎷嬮妶鍛岛闂侇偂绀侀幃妤佺閵堝洨鑸跺ù锝囧█閸樸倗绱旈鐐暠闁哄牆绉存慨鐔稿緞閸曨厽鍊為柕?
+        CFBundleDisplayName: 闁哄秵鐗旈崡?
+        NSMicrophoneUsageDescription: 閻犲浂鍙冮悡鍫曟焻濮樺磭妯堥柛婊冪灱楠炲棙鏅堕崘銊ュ唨濡絽鐗撶划顖滄媼閵堝懏韬柡鍫墯濠р偓閻犲洤妫楅崺鍡涙晬濞戞ɑ鍎欓柣顫妿鐎氼厾绮╂繝顤橰闁告艾鍑界槐婵喰掕箛鏃戝斀鐟滅増娲熼悡鑸靛濮橆偆鐟愬ù鑲╁Т閸╁本鎷呴悩鍐茬樄閻庤姘ㄥ▓鎴犳嫚閸℃鐒奸柟鎭掑劚瑜版盯濡撮崒婵堟闁告帩鍋呴弸鍐偓娑欘殔閹风増绔熸导瀵稿従缂侇偉顕ч崺鍡涘矗椤栨粍鏆忓ù婊冪洴I閻庣數顢婇惁浠嬪Υ?
+        NSSpeechRecognitionUsageDescription: 闁革负鍔忛鏇熷緞閸ャ劍鏆滈柟闀愮劍濡炲倻浜搁崱鏇犵☉闁汇劌瀚銏ゆ閾忣偅鎷遍柡鍫ョ細濞村棝骞嬮幇顒夊殸閻犲洦绻冮弸鍐偓娑欍仠閳?
+        NSCameraUsageDescription: 鐎殿喒鍋撻柛?AR 缂佸本妞藉Λ鍧楀箮閺囩偟娈搁柟瀛樼墪閹绱旈娆炬綊濡増鍨跺鍌涙媴鐠恒劍鏆忛柛姘捣閻ゅ棙绋夌紒妯诲晹閺夆晛鈧喖鍤嬮柣婊勬緲閻ゅ嫰鐛幎鑺ユ〃濞戞挸娴烽獮鍡樻櫠閸愩劌甯ㄩ柣鎾楀秶骞㈤柣鎰嚀閸ゎ噣鎯囩€ｎ剚绠欓梻鈧鍐︿粓闁瑰瓨鐗曡ぐ鍌炴焻娴ｇ晫妲曢柛銉у亾缁夌兘骞侀娑欘槯閻忓繐妫楃紞瀣礈瀹ュ洦鏆伴梻鍫涘灩瑜板倸顕ラ埀顒佹媴閻樿甯崇紓鍐惧枤濞?AI 闁规亽鍎辫ぐ娑㈡晬鐏炶偐鐟濆ǎ鍥ㄧ箓閻°劎鎲撮崱娑辨殽闁?
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.qiban.portraitstage
-            UTTypeDescription: 閺嶆牔鍗?D閸斻劍鈧胶鐝涚紒妯肩閺夋劕瀵?
+            UTTypeDescription: 闁哄秵鐗旈崡?D闁告柣鍔嶉埀顑胯兌閻濇稓绱掑Ο鑲╊槺闁哄鍔曠€?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qstage]
           - UTTypeIdentifier: com.qiban.cardart
-            UTTypeDescription: 閺嶆牔鍗抽悧灞绢攽缁斿绮崠?
+            UTTypeDescription: 闁哄秵鐗旈崡鎶芥偋鐏炵虎鏀界紒鏂款儑缁垶宕?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qcards]
           - UTTypeIdentifier: com.qiban.chatmodule
-            UTTypeDescription: 閺嶆牔鍗抽張顒€婀撮柅姘愁唵濡€虫健
+            UTTypeDescription: 闁哄秵鐗旈崡鎶藉嫉椤掆偓濠€鎾焻濮樻剚鍞垫俊顖椻偓铏仴
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qchat]
           - UTTypeIdentifier: com.qiban.offlinevoice
-            UTTypeDescription: 閺嶆牔鍗崇粋鑽ゅ殠鐠囶參鐓堕崠?
+            UTTypeDescription: 闁哄秵鐗旈崡宕囩矉閼姐倕娈犻悹鍥跺弮閻撳爼宕?
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qvoice]
           - UTTypeIdentifier: com.qiban.universalmotion
-            UTTypeDescription: 閺嶆牔鍗抽柅姘辨暏3D閸斻劋缍旈崠?
+            UTTypeDescription: 闁哄秵鐗旈崡鎶芥焻濮樿鲸鏆?D闁告柣鍔嬬紞鏃堝礌?
             UTTypeConformsTo: [public.data, public.json]
             UTTypeTagSpecification:
               public.filename-extension: [qmotion]

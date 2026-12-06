@@ -294,6 +294,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     @Published private(set) var diagnostics="尚无本机合成记录"
     @Published private(set) var importing=false
     @Published private(set) var importProgress=0.0
+    @Published private(set) var lastImportedKind=""
     @Published var error:String?
     let library:VoicePackageLibrary
     let fastLibrary:FastVoicePackageLibrary
@@ -345,8 +346,12 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     private func resolvedQwen3Voice(preferences:SpeechPreferences)->Qwen3VoiceManifest.Voice? {
         guard !qwen3Voices.isEmpty,Qwen3VoiceEngine.isSupportedOnDevice else {return nil}
-        let explicitlyQwen3 = preferences.effectiveEngineMode == .qwen3MLX || preferences.voiceID.hasPrefix("qwen3:")
-        guard explicitlyQwen3 else {return nil}
+        // CRITICAL: Never hijack a selected fine-tuned GPT-SoVITS voice back to Qwen3!
+        // Only run Qwen3 when the user explicitly chose a `qwen3:` voice (or has NO matching GPT-SoVITS voice while in .qwen3MLX mode).
+        if !preferences.voiceID.hasPrefix("qwen3:") {
+            if voices.contains(where:{$0.id==preferences.voiceID}) { return nil }
+            guard preferences.effectiveEngineMode == .qwen3MLX else { return nil }
+        }
         let rawID = preferences.voiceID.hasPrefix("qwen3:") ? String(preferences.voiceID.dropFirst(6)) : (preferences.qwen3VoiceID ?? "")
         if !rawID.isEmpty, let exact = qwen3Voices.first(where:{$0.id==rawID}) {return exact}
         return qwen3Voices.first(where:{$0.language==preferences.language}) ?? qwen3Voices.first
@@ -370,13 +375,31 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);completion=nil;busy=false;status="";generationFinished=false
     }
     func unload() async {stop();await worker.unload()}
+    private static func stripVoicePrefixes(_ raw:String) -> String {
+        var s = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        while s.hasPrefix("hq:") || s.hasPrefix("qwen3:") || s.hasPrefix("fast:") {
+            if s.hasPrefix("hq:") { s = String(s.dropFirst(3)) }
+            else if s.hasPrefix("qwen3:") { s = String(s.dropFirst(6)) }
+            else if s.hasPrefix("fast:") { s = String(s.dropFirst(5)) }
+        }
+        return s
+    }
+    func removeQwen3Package() {
+        Task {
+            stop()
+            await worker.unload()
+            qwen3Library.removeAll()
+            reload()
+            status="已卸载 Qwen3 语音包，释放本机存储与显存。"
+        }
+    }
     func prewarmGroupVoices(_ voiceIDs:[String],preferences:SpeechPreferences) {
         guard !importing,!voiceIDs.isEmpty else{return}
         var qList:[Qwen3VoiceManifest.Voice]=[]
         var fList:[FastVoiceManifest.Voice]=[]
         var hList:[(root:URL,voice:VoiceManifest.Voice)]=[]
         for raw in voiceIDs {
-            let clean=raw.hasPrefix("qwen3:") ? String(raw.dropFirst(6)) : (raw.hasPrefix("fast:") ? String(raw.dropFirst(5)) : (raw.hasPrefix("hq:") ? String(raw.dropFirst(3)) : raw))
+            let clean=Self.stripVoicePrefixes(raw)
             if raw.hasPrefix("qwen3:"), let qv=qwen3Voices.first(where:{$0.id==clean}) { qList.append(qv) }
             else if raw.hasPrefix("fast:"), let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
             else if raw.hasPrefix("hq:"), let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
@@ -395,7 +418,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
         let parts=SpeechPreferences.sentences(text)
         guard !parts.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
-        let cleanID=voiceID.hasPrefix("qwen3:") ? String(voiceID.dropFirst(6)) : (voiceID.hasPrefix("fast:") ? String(voiceID.dropFirst(5)) : (voiceID.hasPrefix("hq:") ? String(voiceID.dropFirst(3)) : voiceID))
+        let cleanID=Self.stripVoicePrefixes(voiceID)
         let token=SpeechCancellation()
         let preferHQ = voiceID.hasPrefix("hq:") || (!voiceID.hasPrefix("qwen3:") && !voiceID.hasPrefix("fast:") && voices.contains(where:{$0.id==cleanID}))
         if preferHQ, let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
@@ -458,10 +481,11 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                     }
                 }.value
                 reload()
+                lastImportedKind = importedKind
                 switch importedKind {
-                case "qwen3": status="Qwen3-0.6B 全员单模型语音包已导入（共 \(qwen3Voices.count) 个角色音色），已支持群聊无切换延迟与自定义克隆。"
-                case "fast": status="极速轻量化语音包（方案B1）已导入，已保留原高保真与 Qwen3 语音包。"
-                default: status="高保真离线语音包已导入（当前已共存 \(installedPackNames.count) 套包，不会覆盖已有角色）。"
+                case "qwen3": status="Qwen3-0.6B 语音包已导入（共 \(qwen3Voices.count) 个声线，实验性）。"
+                case "fast": status="极速轻量化语音包（方案B1）已导入，已保留原高保真语音包。"
+                default: status="32kHz 精调高保真语音包已导入（已自动切换为 GPT-SoVITS 精调引擎，当前共存 \(installedPackNames.count) 套包）。"
                 }
             }catch {self.error=error.localizedDescription}
             importing=false

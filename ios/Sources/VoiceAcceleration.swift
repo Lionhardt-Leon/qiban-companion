@@ -7,10 +7,10 @@ enum VoiceEngineMode:String,CaseIterable,Identifiable {
     var id:String {rawValue}
     var title:String {
         switch self {
-        case .qwen3MLX: return "Qwen3-0.6B 全员单模型（推荐）"
-        case .highQuality: return "高保真（GPT-SoVITS 方案A加速）"
-        case .fastLite: return "极速轻量（VITS-Lite 方案B1）"
+        case .highQuality: return "高保真 32kHz 精调（GPT-SoVITS · 推荐）"
         case .autoCallFast: return "智能双轨（通话极速／聊天高保真）"
+        case .fastLite: return "极速轻量（VITS-Lite 方案B1）"
+        case .qwen3MLX: return "Qwen3-0.6B（实验性·仅自定义克隆）"
         }
     }
 }

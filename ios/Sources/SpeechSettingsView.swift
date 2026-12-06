@@ -12,12 +12,25 @@ struct SpeechSettingsView: View {
     @State private var loaded = false
 
     private var choices: [VoiceManifest.Voice] {
-        [
+        // Put studio fine-tuned 32kHz GPT-SoVITS voices FIRST (highest quality & fastest), then Qwen3, then system
+        speech.voices
+        + speech.qwen3Voices.map { .init(id: "qwen3:" + $0.id, title: $0.title, language: $0.language, directory: "") }
+        + [
             .init(id: "system.zh", title: "系统中文（非训练音色）", language: "zh", directory: ""),
             .init(id: "system.ja", title: "系统日语（非训练音色）", language: "ja", directory: "")
         ]
-        + speech.qwen3Voices.map { .init(id: "qwen3:" + $0.id, title: $0.title, language: $0.language, directory: "") }
-        + speech.voices
+    }
+
+    private var activeEngineBadge: String {
+        if draft.voiceID.hasPrefix("system.") { return "当前试听引擎：iOS 系统语音" }
+        if draft.voiceID.hasPrefix("qwen3:") {
+            let name = speech.qwen3Voices.first(where: { "qwen3:" + $0.id == draft.voiceID })?.title ?? draft.voiceID
+            return "当前试听引擎：Qwen3-0.6B（实验性）· \(name)"
+        }
+        if let hq = speech.voices.first(where: { $0.id == draft.voiceID }) {
+            return "当前试听引擎：32kHz 精调 GPT-SoVITS · \(hq.title)"
+        }
+        return "当前试听引擎：\(draft.effectiveEngineMode.title)"
     }
 
     var body: some View {
@@ -52,6 +65,11 @@ struct SpeechSettingsView: View {
         .onAppear {
             if !loaded {
                 draft = store.archive.settings.speech ?? SpeechPreferences()
+                if !draft.voiceID.hasPrefix("qwen3:"),
+                   speech.voices.contains(where: { $0.id == draft.voiceID }),
+                   draft.effectiveEngineMode == .qwen3MLX {
+                    draft.engineMode = VoiceEngineMode.highQuality.rawValue
+                }
                 loaded = true
             }
         }
@@ -69,39 +87,41 @@ struct SpeechSettingsView: View {
             if let choice = choices.first(where: { $0.id == id }) {
                 draft.language = choice.language
             }
+            if id.hasPrefix("qwen3:") {
+                draft.engineMode = VoiceEngineMode.qwen3MLX.rawValue
+            } else if !id.hasPrefix("system."), speech.voices.contains(where: { $0.id == id }) {
+                // Picking a 32kHz fine-tuned GPT-SoVITS voice ALWAYS switches engineMode to .highQuality so Qwen3 never hijacks it!
+                draft.engineMode = VoiceEngineMode.highQuality.rawValue
+            }
         }
         .onChange(of: speech.importing) { value in
             guard !value, speech.error == nil else { return }
             var changed = false
-            if !speech.qwen3Voices.isEmpty {
-                if draft.qwen3VoiceID == nil || !speech.qwen3Voices.contains(where: { $0.id == draft.qwen3VoiceID }) {
-                    draft.qwen3VoiceID = speech.qwen3Voices.first?.id
-                    changed = true
-                }
-                if draft.voiceID.hasPrefix("system.") || draft.voiceID.hasPrefix("qwen3:") {
-                    draft.voiceID = "qwen3:" + (draft.qwen3VoiceID ?? speech.qwen3Voices[0].id)
-                    draft.language = "zh"
-                    draft.engineMode = VoiceEngineMode.qwen3MLX.rawValue
-                    draft.autoPlay = true
-                    changed = true
-                }
-            }
-            if !speech.voices.isEmpty,
-               !draft.voiceID.hasPrefix("qwen3:"),
-               !speech.voices.contains(where: { $0.id == draft.voiceID }),
-               let first = speech.voices.first(where: { $0.language == "zh" }) {
+            if speech.lastImportedKind == "hq", !speech.voices.isEmpty {
+                let first = speech.voices.first(where: { $0.language == "zh" }) ?? speech.voices[0]
                 draft.voiceID = first.id
                 draft.language = first.language
+                draft.engineMode = VoiceEngineMode.highQuality.rawValue
+                draft.autoPlay = true
+                changed = true
+            } else if speech.lastImportedKind == "qwen3", !speech.qwen3Voices.isEmpty {
+                draft.qwen3VoiceID = speech.qwen3Voices.first?.id
+                draft.voiceID = "qwen3:" + (draft.qwen3VoiceID ?? speech.qwen3Voices[0].id)
+                draft.language = "zh"
+                draft.engineMode = VoiceEngineMode.qwen3MLX.rawValue
+                draft.autoPlay = true
+                changed = true
+            } else if !speech.voices.isEmpty, !speech.voices.contains(where: { $0.id == draft.voiceID }), !draft.voiceID.hasPrefix("qwen3:") {
+                let first = speech.voices.first(where: { $0.language == "zh" }) ?? speech.voices[0]
+                draft.voiceID = first.id
+                draft.language = first.language
+                draft.engineMode = VoiceEngineMode.highQuality.rawValue
                 draft.autoPlay = true
                 changed = true
             }
             if !speech.fastVoices.isEmpty {
                 if draft.fastVoiceID == nil || !speech.fastVoices.contains(where: { $0.id == draft.fastVoiceID }) {
                     draft.fastVoiceID = speech.fastVoices.first(where: { $0.language == draft.language })?.id ?? speech.fastVoices.first?.id
-                    changed = true
-                }
-                if draft.engineMode == nil {
-                    draft.engineMode = VoiceEngineMode.autoCallFast.rawValue
                     changed = true
                 }
             }
@@ -155,6 +175,16 @@ struct SpeechSettingsView: View {
                 }
             }
             if !speech.qwen3PackageName.isEmpty {
+                Button("卸载 Qwen3 语音包（释放 774MB，切回纯 32kHz 精调）", role: .destructive) {
+                    speech.removeQwen3Package()
+                    if let first = speech.voices.first(where: { $0.language == "zh" }) ?? speech.voices.first {
+                        draft.voiceID = first.id
+                        draft.language = first.language
+                        draft.engineMode = VoiceEngineMode.highQuality.rawValue
+                        save()
+                    }
+                }
+                .disabled(speech.importing || store.busy)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("3~10 秒零样本克隆自定义角色（如宫宵月／宫茹月）")
                         .font(.subheadline.weight(.medium))
@@ -315,6 +345,9 @@ struct SpeechSettingsView: View {
     @ViewBuilder
     private var previewSection: some View {
         Section("试听") {
+            Text(activeEngineBadge)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(draft.voiceID.hasPrefix("qwen3:") ? Color.orange : Color.green)
             Button("试听当前音色") {
                 let sample = Message(role: "assistant", content: "下午好，我在这里陪着你。", spokenJapanese: "こんにちは。今日は何を話しましょうか。")
                 speech.speak(sample, preferences: draft, remote: store.archive.settings.services?.tts)
