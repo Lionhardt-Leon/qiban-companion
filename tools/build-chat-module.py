@@ -221,11 +221,11 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
 async function qibanOriginalVoiceAttachment(text, character) {""")
 files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
 files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
-files['src/js/roundtable.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
+files['src/js/roundtable.js']=b"import {loadAppStore as qibanLoadAppStore} from './storage.js';\nimport {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
 patch('src/js/chat_engine.js',"    const reply = typeof result === 'string' ? result : result.text;",'''    const rawReply = typeof result === 'string' ? result : result.text;
     const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawReply, character) : { text: rawReply, expressionId: null };
     const stickerParsed = applyCharacterStickerReply(galExpr.text, character);
-    const reply = stickerParsed.text || galExpr.text;
+    const reply = stickerParsed.matchedSticker ? stickerParsed.text : (stickerParsed.text || galExpr.text);
     const galExprMeta = galExpr.expressionId ? { qibanGalExpression: galExpr.expressionId } : {};''')
 patch('src/js/chat_engine.js',"    const baseMeta = {\n      modelReplySucceeded: true,","    const baseMeta = {\n      modelReplySucceeded: true,\n      ...galExprMeta,")
 patch('src/js/chat_engine.js','        const voiceAttachment = await buildVoiceReplyAttachment(reply, character);','        const voiceAttachment = reply.trim() ? await buildVoiceReplyAttachment(reply, character) : null;')
@@ -433,7 +433,7 @@ patch('src/js/chat_engine.js',
   });''')
 patch('src/js/chat_engine.js','    onStore?.(nextStore);\n    return reply;','    onStore?.(nextStore);\n    if(window.QibanNative?.available) window.QibanNative.call("recordInteraction",{cardID:character?.qibanId||"",characterName:character?.name||"",userText:text||""}).catch(()=>{});\n    void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: stickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n    return reply;')
 patch('src/js/chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true ? [] : safeItem.attachments\n        };\n      })())')
-patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawToolReply, character) : { text: rawToolReply, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.text || toolGalExpr.text;\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
+patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawToolReply, character) : { text: rawToolReply, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.matchedSticker ? toolStickerParsed.text : (toolStickerParsed.text || toolGalExpr.text);\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
 patch('src/js/tool_chat_engine.js',"    if (!trace.interrupted) {\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({","    if (!trace.interrupted) {\n      void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: toolStickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({")
 patch('src/js/tool_chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : safeItem.attachments\n        };\n      })())')
 patch('src/js/roundtable.js',
@@ -665,18 +665,20 @@ function getSharedTurnContext({ conversation, event, eventType, triggerText, his
     const provider = getDefaultChatProvider(settings);
     const currentUserId = ['player', 'mention'].includes(eventType) ? event?.triggerMessageId || '' : '';
     const tempEvent = { type: mapEventType(eventType), text: triggerText || '', sourceText: event?.sourceText || '' };
+    const attachmentIssues = [];
     const [mediaContentParts, ragMessage, intimateMessage, webReference] = await Promise.all([
-      buildRoundtableMediaContentParts(history, [], currentUserId, provider),
+      buildRoundtableMediaContentParts(history, attachmentIssues, currentUserId, provider),
       buildRoundtableRagMessage(tempEvent, history),
       buildDeepSeekIntimateUserMessage(settings),
       (settings.deepseekWebSearch || settings.deepseekReadUrl) && ['player', 'mention'].includes(eventType)
         ? buildDeepSeekWebReference({ settings, userText: triggerText, history })
         : Promise.resolve(null)
     ]);
-    return { mediaContentParts, ragMessage, intimateMessage, webReference };
+    return { mediaContentParts, attachmentIssues, ragMessage, intimateMessage, webReference };
   })();
   if (key) {
     sharedTurnContextCache.set(key, promise);
+    promise.catch(() => { if (sharedTurnContextCache.get(key) === promise) sharedTurnContextCache.delete(key); });
     if (sharedTurnContextCache.size > 16) {
       const oldest = sharedTurnContextCache.keys().next().value;
       sharedTurnContextCache.delete(oldest);
@@ -686,14 +688,17 @@ function getSharedTurnContext({ conversation, event, eventType, triggerText, his
 }
 
 async function processRoundtableQueue({ store, conversationId, characters, onStore }) {
+  // Always update active onStore callback so barge-in turns in group calls still deliver captions & TTS!
+  if (onStore) roundtableState.activeOnStore = onStore;
   if (roundtableState.processing) return store;
   roundtableState.processing = true;
   let nextStore = store;
   let processed = 0;
   const successfulTriggers = new Set();
   const commitStore = updater => {
-    nextStore = updater(nextStore);
-    onStore?.(nextStore);
+    const fresh = (typeof qibanLoadAppStore === 'function' ? qibanLoadAppStore() : null) || nextStore;
+    nextStore = updater(fresh);
+    (roundtableState.activeOnStore || onStore)?.(nextStore);
     return nextStore;
   };
   try {
@@ -813,6 +818,8 @@ async function processRoundtableQueue({ store, conversationId, characters, onSto
   } finally {
     roundtableState.processing = false;
     roundtableState.activeSpeakerId = '';
+    roundtableState.activeOnStore = null;
+    sharedTurnContextCache.clear();
   }
 }''')
 patch('src/js/roundtable.js',
@@ -932,7 +939,7 @@ patch('src/js/roundtable.js',
     status,
     ...(status === 'sent' && toolResult?.attachments?.length ? { attachments: toolResult.attachments } : {}),''',
 '''  const rtSticker = status === 'sent' ? applyCharacterStickerReply(finalText, speaker) : { text: finalText, matchedSticker: null };
-  finalText = rtSticker.text || finalText;
+  finalText = rtSticker.matchedSticker ? rtSticker.text : (rtSticker.text || finalText);
   const applyFinal = targetStore => replaceMessage(targetStore, conversation.id, typingId, {
     role: 'assistant',
     speakerId: speaker.id,
@@ -953,8 +960,10 @@ patch('src/js/roundtable.js',
   nextStore = commitStore ? commitStore(applyFinal) : applyFinal(nextStore);
   if (status === 'sent') {
     if (event.triggerMessageId) successfulTriggers.add(event.triggerMessageId);
-    if (!commitStore) onStore?.(nextStore);
-    void dispatchFollowUpSticker({ store: nextStore, conversation, character: speaker, userText: event?.triggerText || event?.userText || '', assistantText: finalText, presetSticker: rtSticker.matchedSticker, chatSettings: currentSettings, onStore }).catch(()=>{});''')
+    if (!commitStore) (roundtableState.activeOnStore || onStore)?.(nextStore);
+    if (!event?.callContext?.inCall) {
+      void dispatchFollowUpSticker({ store: nextStore, conversation, character: speaker, userText: event?.triggerText || event?.userText || '', assistantText: finalText, presetSticker: rtSticker.matchedSticker, chatSettings: currentSettings, onStore: roundtableState.activeOnStore || onStore }).catch(()=>{});
+    }''')
 patch('src/js/roundtable.js',
 '''async function requestRoundtableCompletion({ settings, body, attachmentIssues, conversationId, reasoningEffort }) {
   const selected = /(?:^|\\/)grok-/i.test(settings.model) ? getSelectedMcpClientIds(conversationId) : [];

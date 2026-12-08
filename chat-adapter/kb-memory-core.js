@@ -1,8 +1,11 @@
 /* Pure logic for Qiban Smart Structured Knowledge Base & Long-Term Memory.
  * Zero DOM dependencies so it can be thoroughly unit-tested in Node.js. */
 
-export const KB_STORAGE_KEY = 'qiban_structured_kb_v1';
-export const MEM_STORAGE_KEY = 'qiban_structured_memory_v1';
+export const KB_STORAGE_KEY = 'fritia_qiban_structured_kb_v1';
+export const MEM_STORAGE_KEY = 'fritia_qiban_structured_memory_v1';
+const LEGACY_KB_KEY = 'qiban_structured_kb_v1';
+const LEGACY_MEM_KEY = 'qiban_structured_memory_v1';
+const _loadCache = new Map(); // key -> { raw, items }
 
 export const KB_CATEGORIES = [
   { id: 'body', label: '身体与外貌', defaultMapping: '描写角色外貌、体态、服饰与身体细节时参考' },
@@ -102,10 +105,28 @@ export function normalizeItem(raw = {}, kind = 'kb') {
 
 export function loadStructuredItems(kind = 'kb', storage = globalThis.localStorage) {
   const key = kind === 'memory' ? MEM_STORAGE_KEY : KB_STORAGE_KEY;
+  const legacyKey = kind === 'memory' ? LEGACY_MEM_KEY : LEGACY_KB_KEY;
   try {
-    const raw = JSON.parse(storage?.getItem(key) || '[]');
+    let rawText = storage?.getItem(key);
+    // One-time transparent migration from legacy non-fritia_* keys into native-persisted fritia_qiban_* keys!
+    if (!rawText) {
+      const legacyText = storage?.getItem(legacyKey);
+      if (legacyText) {
+        rawText = legacyText;
+        try {
+          storage?.setItem(key, legacyText);
+          storage?.removeItem(legacyKey);
+        } catch {}
+      }
+    }
+    if (!rawText) return [];
+    const hit = _loadCache.get(key);
+    if (hit && hit.raw === rawText && storage === globalThis.localStorage) return hit.items;
+    const raw = JSON.parse(rawText);
     if (!Array.isArray(raw)) return [];
-    return raw.map(item => normalizeItem(item, kind)).filter(Boolean);
+    const items = raw.map(item => normalizeItem(item, kind)).filter(Boolean);
+    if (storage === globalThis.localStorage) _loadCache.set(key, { raw: rawText, items });
+    return items;
   } catch {
     return [];
   }
@@ -114,7 +135,9 @@ export function loadStructuredItems(kind = 'kb', storage = globalThis.localStora
 export function saveStructuredItems(items, kind = 'kb', storage = globalThis.localStorage) {
   const key = kind === 'memory' ? MEM_STORAGE_KEY : KB_STORAGE_KEY;
   const clean = (Array.isArray(items) ? items : []).map(item => normalizeItem(item, kind)).filter(Boolean).slice(0, 1000);
-  storage?.setItem(key, JSON.stringify(clean));
+  const serialized = JSON.stringify(clean);
+  storage?.setItem(key, serialized);
+  if (storage === globalThis.localStorage) _loadCache.set(key, { raw: serialized, items: clean });
   return clean;
 }
 
@@ -303,11 +326,15 @@ export function parseAiOrganizedItems(rawText, { kind = 'kb', scope = 'global', 
   for (const cand of candidates) {
     try {
       const parsed = JSON.parse(cand);
-      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
-      if (list.length) {
-        return list.map(entry => normalizeItem({ ...entry, scope, source }, kind)).filter(Boolean);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed?.items) ? parsed.items : (parsed && typeof parsed === 'object' && (parsed.title || parsed.content || parsed.text) ? [parsed] : null));
+      if (Array.isArray(list)) {
+        if (list.length) {
+          return list.map(entry => normalizeItem({ ...entry, scope, source }, kind)).filter(Boolean);
+        }
+        return [];
       }
-      if (Array.isArray(list)) return [];
     } catch {}
   }
   // Recover completed JSON objects even if the model response was truncated mid-stream
@@ -505,9 +532,12 @@ export function mergeOrganizedItems(existing, incoming, kind = 'kb') {
     const key = `${norm.scope}::${norm.category}::${norm.title}`;
     if (map.has(key)) {
       const prev = map.get(key);
+      const nextContent = norm.content.length >= prev.content.length
+        ? norm.content
+        : (prev.content.includes(norm.content) ? prev.content : `${prev.content}\n${norm.content}`.slice(0, 6000));
       map.set(key, {
         ...prev,
-        content: norm.content.length >= prev.content.length ? norm.content : `${prev.content}\n${norm.content}`.slice(0, 6000),
+        content: nextContent,
         keywords: [...new Set([...(prev.keywords || []), ...(norm.keywords || [])])].slice(0, 20),
         weight: Math.max(prev.weight, norm.weight),
         promptMapping: norm.promptMapping || prev.promptMapping,
@@ -528,32 +558,78 @@ export function mergeOrganizedItems(existing, incoming, kind = 'kb') {
 
 const TEXT_EXT_RE = /\.(txt|md|markdown|json|csv|yaml|yml|log)$/i;
 
+const MAX_ZIP_ENTRY_BYTES = 5 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 256;
+
+async function boundedInflateRaw(rawSlice, maxBytes) {
+  const ds = new DecompressionStream('deflate-raw');
+  const reader = new Blob([rawSlice]).stream().pipeThrough(ds).getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('ZIP 条目解压超过大小限制');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.byteLength; }
+  return out;
+}
+
 export async function extractTextsFromZipBuffer(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
   for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
-    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (view.getUint32(i, true) === 0x06054b50 && i + 22 + view.getUint16(i + 20, true) === bytes.length) {
+      eocd = i;
+      break;
+    }
   }
   if (eocd < 0) throw new Error('ZIP 文件目录损坏或不受支持。');
   const count = view.getUint16(eocd + 10, true);
   let offset = view.getUint32(eocd + 16, true);
-  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+  const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+  let gbkDecoder = null;
+  try { gbkDecoder = new TextDecoder('gb18030', { fatal: false }); } catch {}
+  const decodeName = (slice, utf8Flag) => {
+    if (utf8Flag) return utf8Decoder.decode(slice);
+    try { return utf8Strict.decode(slice); } catch { return (gbkDecoder || utf8Decoder).decode(slice); }
+  };
   const results = [];
+  let cumulativeBytes = 0;
 
-  for (let i = 0; i < count && offset + 46 <= bytes.length; i++) {
+  for (let i = 0; i < count && i < MAX_ZIP_ENTRIES && offset + 46 <= bytes.length; i++) {
     if (view.getUint32(offset, true) !== 0x02014b50) break;
+    const flags = view.getUint16(offset + 8, true);
     const method = view.getUint16(offset + 10, true);
     const compSize = view.getUint32(offset + 20, true);
+    const uncompSize = view.getUint32(offset + 24, true);
     const nameLen = view.getUint16(offset + 28, true);
     const extraLen = view.getUint16(offset + 30, true);
     const commentLen = view.getUint16(offset + 32, true);
     const localOffset = view.getUint32(offset + 42, true);
-    const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen));
+    if (offset + 46 + nameLen + extraLen + commentLen > bytes.length) break;
+    const name = decodeName(bytes.subarray(offset + 46, offset + 46 + nameLen), Boolean(flags & 0x0800));
     offset += 46 + nameLen + extraLen + commentLen;
 
+    if ((flags & 0x0001) !== 0) continue; // skip encrypted
     if (name.endsWith('/') || name.includes('__MACOSX/') || !TEXT_EXT_RE.test(name)) continue;
-    if (compSize === 0 || compSize > 20 * 1024 * 1024) continue;
+    if (compSize === 0 || compSize > MAX_ZIP_ENTRY_BYTES || uncompSize > MAX_ZIP_ENTRY_BYTES) continue;
+    if (cumulativeBytes >= MAX_ZIP_TOTAL_BYTES) break;
     if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) continue;
     const lNameLen = view.getUint16(localOffset + 26, true);
     const lExtraLen = view.getUint16(localOffset + 28, true);
@@ -562,20 +638,19 @@ export async function extractTextsFromZipBuffer(arrayBuffer) {
     const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
 
     let unpacked = null;
+    const budget = Math.min(MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES - cumulativeBytes);
     if (method === 0) {
-      unpacked = rawSlice;
+      if (rawSlice.byteLength <= budget) unpacked = rawSlice;
     } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
       try {
-        const ds = new DecompressionStream('deflate-raw');
-        const stream = new Blob([rawSlice]).stream().pipeThrough(ds);
-        const ab = await new Response(stream).arrayBuffer();
-        unpacked = new Uint8Array(ab);
+        unpacked = await boundedInflateRaw(rawSlice, budget);
       } catch {
         continue;
       }
     }
     if (!unpacked) continue;
-    const text = decoder.decode(unpacked).trim();
+    cumulativeBytes += unpacked.byteLength;
+    const text = utf8Decoder.decode(unpacked).trim();
     if (text) results.push({ name: name.split('/').pop() || name, text });
   }
   return results;

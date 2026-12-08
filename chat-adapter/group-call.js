@@ -29,6 +29,9 @@ let aiBanterMaxRounds = 3;
 let cameraStream = null;
 let cameraFacing = 'user';
 let cameraOn = true;
+let cameraTicket = 0;
+let openingCall = false;
+let openingModalTicket = 0;
 let recognition = null;
 let listening = false;
 let handsFree = false;
@@ -147,22 +150,30 @@ async function startCamera() {
   if (!cameraOn) return;
   const video = root.querySelector('.qgc-self-video');
   if (!video || !navigator.mediaDevices?.getUserMedia) return;
+  const ticket = ++cameraTicket;
   try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: cameraFacing, width: { ideal: 640 }, height: { ideal: 480 } },
       audio: false
     });
-    video.srcObject = cameraStream;
+    if (ticket !== cameraTicket || !root || !cameraOn || callMode !== 'video') {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    cameraStream = stream;
+    video.srcObject = stream;
     video.hidden = false;
     root.querySelector('.qgc-self-fallback')?.setAttribute('hidden', '');
     await video.play().catch(() => {});
   } catch {
+    if (ticket !== cameraTicket || !root) return;
     video.hidden = true;
     root.querySelector('.qgc-self-fallback')?.removeAttribute('hidden');
   }
 }
 
 function stopCamera() {
+  cameraTicket += 1;
   if (cameraStream) {
     for (const track of cameraStream.getTracks()) track.stop();
     cameraStream = null;
@@ -396,11 +407,11 @@ async function sendCallTurn(text, { isAiContinue = false } = {}) {
     onStore: handleStoreProgress
   });
 
-  // Reset any idle tiles still showing "思考中…"
+  // Reset any idle tiles still showing "思考中…" or "正在听…"
   if (ticket === callTicket) {
     for (const m of members) {
       const st = tileState.get(m.id);
-      if (st?.status === '思考中…') setTile(m.id, { status: '在线' });
+      if (st?.status === '思考中…' || st?.status?.startsWith('正在听')) setTile(m.id, { status: '在线' });
     }
   }
 
@@ -411,8 +422,10 @@ async function sendCallTurn(text, { isAiContinue = false } = {}) {
 }
 
 async function openTtsSettingsModal() {
-  if (ttsModal) ttsModal.remove();
+  const modalTicket = ++openingModalTicket;
+  if (ttsModal) { ttsModal.remove(); ttsModal = null; }
   await ttsEngine.refreshNativeVoices();
+  if (modalTicket !== openingModalTicket) return;
   const cfg = loadGroupTtsConfig();
   const ctx = activeGroup();
   const members = ctx ? groupParticipants(ctx.store, ctx.conv) : [];
@@ -500,10 +513,17 @@ async function openTtsSettingsModal() {
     </div>
   `;
 
+  const closeTtsModal = () => {
+    ttsModal?.remove();
+    ttsModal = null;
+    if (!root) {
+      ttsEngine.stopAll();
+      void syncAudioRoute(false);
+    }
+  };
   ttsModal.addEventListener('click', e => {
     if (e.target === ttsModal || e.target.closest('.qgp-close')) {
-      ttsModal.remove();
-      ttsModal = null;
+      closeTtsModal();
     }
   });
 
@@ -515,11 +535,13 @@ async function openTtsSettingsModal() {
       const member = members.find(m => m.id === cid);
       nextVoices[cid] = { ...(nextVoices[cid] || {}), source: sel.value, voiceId: vid, name: member?.name || nextVoices[cid]?.name || '' };
     });
+    const rawOverlap = ttsModal.querySelector('#qgtts-overlap')?.value;
+    const overlapMs = rawOverlap === '' || rawOverlap == null ? 160 : Number(rawOverlap);
     const saved = saveGroupTtsConfig({
       playbackMode: ttsModal.querySelector('#qgtts-mode')?.value || 'pipeline',
       audioOutputMode: ttsModal.querySelector('#qgtts-bt-only')?.checked ? 'bluetooth-only' : 'speaker',
       maxConcurrentSynth: Number(ttsModal.querySelector('#qgtts-conc')?.value) || 3,
-      overlapMs: Number(ttsModal.querySelector('#qgtts-overlap')?.value) || 160,
+      overlapMs: Number.isFinite(overlapMs) ? overlapMs : 160,
       spatialStereo: Boolean(ttsModal.querySelector('#qgtts-stereo')?.checked),
       extraTtsEndpointsText: ttsModal.querySelector('#qgtts-endpoints')?.value || '',
       characterVoices: nextVoices
@@ -554,15 +576,14 @@ async function openTtsSettingsModal() {
     void syncAudioRoute(Boolean(root));
     updateStatusBar();
     hooks?.notice?.('群聊本地多音色并发 TTS 设置已保存。');
-    ttsModal.remove();
-    ttsModal = null;
+    closeTtsModal();
   });
 
   document.body.appendChild(ttsModal);
 }
 
 async function openGroupCall(mode = 'voice') {
-  if (root) return;
+  if (root || openingCall) return;
   const ctx = activeGroup();
   if (!ctx) {
     hooks?.notice?.('请先进入一个群聊，再开启群组语音/视频通话。');
@@ -574,18 +595,22 @@ async function openGroupCall(mode = 'voice') {
     return;
   }
 
-  callMode = mode === 'video' ? 'video' : 'voice';
-  callConvId = ctx.conv.id;
-  callStartedAt = Date.now();
-  callTicket += 1;
-  cameraOn = callMode === 'video';
-  tileState.clear();
-  seenCallMsgIds = new Set((ctx.store.messages?.[ctx.conv.id] || []).map(m => m.id));
-  for (const m of members) tileState.set(m.id, { status: '在线', subtitle: '', level: 0 });
+  openingCall = true;
+  const openTicket = ++callTicket;
+  try {
+    callMode = mode === 'video' ? 'video' : 'voice';
+    callConvId = ctx.conv.id;
+    callStartedAt = Date.now();
+    cameraOn = callMode === 'video';
+    tileState.clear();
+    seenCallMsgIds = new Set((ctx.store.messages?.[ctx.conv.id] || []).map(m => m.id));
+    for (const m of members) tileState.set(m.id, { status: '在线', subtitle: '', level: 0 });
 
-  await window.QibanNative?.stopAllSpeech?.().catch(() => {});
-  ttsEngine.ensureAudioContext();
-  await ttsEngine.refreshNativeVoices();
+    await window.QibanNative?.stopAllSpeech?.().catch(() => {});
+    if (openTicket !== callTicket) return;
+    ttsEngine.ensureAudioContext();
+    await ttsEngine.refreshNativeVoices();
+    if (openTicket !== callTicket) return;
   // Prewarm all group members' local offline TTS engines in parallel on-device!
   if (window.QibanNative?.available) {
     const cfg = loadGroupTtsConfig();
@@ -720,6 +745,7 @@ async function openGroupCall(mode = 'voice') {
 
   document.body.appendChild(root);
   await syncAudioRoute(true);
+  if (!root || openTicket !== callTicket) return;
   routeListener = e => {
     const d = e.detail || {};
     const cfg = loadGroupTtsConfig();
@@ -746,10 +772,14 @@ async function openGroupCall(mode = 'voice') {
   if (callMode === 'video') {
     void startCamera();
   }
+  } finally {
+    openingCall = false;
+  }
 }
 
 export function closeGroupCall() {
   callTicket += 1;
+  openingCall = false;
   clearInterval(timerId);
   timerId = 0;
   handsFree = false;
@@ -762,6 +792,7 @@ export function closeGroupCall() {
   void syncAudioRoute(false);
   ttsEngine.setOutputBlocked(false);
   ttsEngine.stopAll();
+  ttsEngine.suspendAudio();
   ttsEngine.onStats = null;
   if (ttsModal) { ttsModal.remove(); ttsModal = null; }
   if (root) { root.remove(); root = null; }

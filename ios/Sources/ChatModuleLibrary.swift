@@ -4,7 +4,7 @@ import CryptoKit
 enum ChatModuleInfo {
     static let source = "https://github.com/QingchenWait/Fritia_Online_CHAT"
     static let revision = "7dfa8044dfef79c6c2876f69607c079218e723fb"
-    static let packageSHA256 = "2f4f110ba3ee72dcf59d79dc326b6c649fb9e139f0bcfe62d7bb391b2bafba19"
+    static let packageSHA256 = "e5d2b085ee9fe6b9a9e489b984f3d742e453da91d628cf3490acd3e411de73ed"
 }
 
 struct ChatModuleManifest:Decodable {
@@ -108,25 +108,37 @@ struct ChatModuleLibrary {
     }
     func install(_ url:URL) throws {
         let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}}
-        let input=try FileHandle(forReadingFrom:url);defer{try? input.close()}
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        let privateCopy=directory.appendingPathComponent("import-"+UUID().uuidString+".qchat")
+        defer{try? FileManager.default.removeItem(at:privateCopy)}
+        var coordErr:NSError?, copyErr:Error?
+        NSFileCoordinator().coordinate(readingItemAt:url,options:[],error:&coordErr) { coordinatedURL in
+            do {
+                let sz=(try? coordinatedURL.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
+                guard sz <= 200*1024*1024 else { throw CompanionError.message("对话模块超过200MB。") }
+                try FileManager.default.copyItem(at:coordinatedURL,to:privateCopy)
+            } catch { copyErr = error }
+        }
+        if let err=coordErr { throw err }
+        if let err=copyErr { throw err }
+        let input=try FileHandle(forReadingFrom:privateCopy);defer{try? input.close()}
         var hash=SHA256(),bytes=0
         while let data=try input.read(upToCount:1024*1024),!data.isEmpty {
             bytes+=data.count;guard bytes<=200*1024*1024 else{throw CompanionError.message("对话模块超过200MB。")};hash.update(data:data)
         }
         let digest=hash.finalize().map{String(format:"%02x",$0)}.joined()
         guard digest==ChatModuleInfo.packageSHA256 else {throw CompanionError.message("请导入随本版 App 提供的 .qchat 模块，文件摘要不匹配，原模块未改变。")}
-        let archive=try StoredVoiceArchive(url:url)
+        let archive=try StoredVoiceArchive(url:privateCopy)
         let manifest=try JSONDecoder().decode(ChatModuleManifest.self,from:archive.read("module.json",limit:1_000_000))
         guard manifest.schema=="qiban-chat-module/1",manifest.revision==ChatModuleInfo.revision,
               manifest.files.count+1==archive.entries.count,manifest.files["site/index.html"] != nil else {throw CompanionError.message("对话模块索引无效。")}
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
         let stage=directory.appendingPathComponent("staging-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:stage,withIntermediateDirectories:true)
         defer{try? FileManager.default.removeItem(at:stage)}
         for entry in archive.entries where entry.path != "module.json" {
             guard VoiceManifest.safePath(entry.path),let expected=manifest.files[entry.path],entry.size<=64*1024*1024 else {throw CompanionError.message("对话模块文件索引无效。")}
             let target=stage.appendingPathComponent(entry.path);try FileManager.default.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
-            FileManager.default.createFile(atPath:target.path,contents:nil)
+            guard FileManager.default.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法写入对话模块文件，请检查储存空间。")}
             let output=try FileHandle(forWritingTo:target);var partHash=SHA256()
             do {try archive.stream(entry){data in try output.write(contentsOf:data);partHash.update(data:data)};try output.close()}
             catch {try? output.close();throw error}

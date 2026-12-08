@@ -94,6 +94,12 @@ enum SpokenDialogue {
         }
         return value
     }
+    private static func matchesClosing(_ item:Character,_ expected:Character)->Bool {
+        if item == expected { return true }
+        // LLMs frequently emit mismatched full-width/half-width parentheses: "（微笑)" or "(微笑）".
+        if (expected == "）" && item == ")") || (expected == ")" && item == "）") { return true }
+        return false
+    }
     private static func stripBracketPairs(_ text:String,closing:[Character:Character])->String {
         var result="",index=text.startIndex
         while index<text.endIndex {
@@ -103,7 +109,7 @@ enum SpokenDialogue {
             while scan<text.endIndex {
                 let item=text[scan]
                 if let close=closing[item]{stack.append(close);if stack.count>32{return result}}
-                else if item==stack.last {stack.removeLast();if stack.isEmpty{break}}
+                else if let top=stack.last,matchesClosing(item,top) {stack.removeLast();if stack.isEmpty{break}}
                 scan=text.index(after:scan)
             }
             guard scan<text.endIndex else{break}
@@ -148,7 +154,7 @@ enum SpokenDialogue {
             var stack=[end],scan=text.index(after:index);let begin=scan
             while scan<text.endIndex {
                 let item=text[scan]
-                if let close=closing[item]{stack.append(close);if stack.count>32{return result}}else if item==stack.last {stack.removeLast();if stack.isEmpty{break}}
+                if let close=closing[item]{stack.append(close);if stack.count>32{return result}}else if let top=stack.last,matchesClosing(item,top) {stack.removeLast();if stack.isEmpty{break}}
                 scan=text.index(after:scan)
             }
             // An unfinished direction is not a reason to read its contents.

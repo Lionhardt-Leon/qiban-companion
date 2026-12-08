@@ -35,6 +35,8 @@ struct CompanionHome: View {
     @State private var photoPicker = false
     @State private var imageFilePicker = false
     @State private var attachedImage:CameraFrame?
+    @State private var attachedThumbnail:UIImage?
+    @State private var wasBackgrounded=false
     @State private var localVisionBusy=false
     @State private var localVisionResult=""
     @State private var showingLocalVision=false
@@ -84,6 +86,7 @@ struct CompanionHome: View {
     private func resumeStage() {
         guard scenePhase == .active, sheet == nil else { return }
         if isPortrait {
+            if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
             stage.stop()
             snowbreak.pause()
             portrait.refresh()
@@ -96,7 +99,10 @@ struct CompanionHome: View {
             store.activateCompanion(modelKey)
             portrait.pause()
             if isSnowbreak { stage.stop(); snowbreak.resume(); ar.resumeSessionIfActive(); greetIfReady() }
-            else { ar.stop(); snowbreak.pause(); stage.resume() }
+            else {
+                if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
+                snowbreak.pause(); stage.resume()
+            }
         }
     }
 
@@ -436,27 +442,24 @@ struct CompanionHome: View {
             DailyInteractionTracker.shared.autoGenerateIfDue(store: store)
         }
         .onDisappear { localVisionTicket=UUID();localVisionBusy=false;waitingBodyAction=nil;clearTouches();camera.stop();ar.stop();senses.suspend();speech.stop();stage.stop();snowbreak.pause();portrait.pause() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            guard sheet == nil else { return }
-            resumeStage()
-            if isSnowbreak {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 180_000_000)
-                    guard sheet == nil, scenePhase == .active else { return }
-                    snowbreak.ensureRunning()
-                }
-            }
+        .onChange(of: attachedImage?.jpeg) { _, data in
+            attachedThumbnail = data.flatMap { UIImage(data: $0) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            guard sheet == nil else { return }
-            resumeStage()
+        .onChange(of: ar.active) { _, active in
+            snowbreak.setARMode(active, hideRoom: ar.roomHidden)
+            arPlacementMode = active
+            if !active { arVisionAttach = false }
         }
         .onChange(of: scenePhase) { _, phase in
-            callManager.handleScenePhase(phase)
+            if sheet == nil { callManager.handleScenePhase(phase) }
             switch phase {
             case .active:
+                let returningFromBg = wasBackgrounded
+                wasBackgrounded = false
                 if sheet == nil {
-                    resumeStage()
+                    if returningFromBg || !isSnowbreak {
+                        resumeStage()
+                    }
                     if isSnowbreak {
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 180_000_000)
@@ -468,9 +471,10 @@ struct CompanionHome: View {
                 }
             case .inactive:
                 // Pulling down Notification Center / Control Center triggers .inactive while app stays visible;
-                // do NOT pause the 3D WebGL renderer so dismissing the shade never freezes the character!
+                // do NOT pause the 3D WebGL renderer or reset AR so dismissing the shade never freezes the character!
                 clearTouches()
             case .background:
+                wasBackgrounded = true
                 clearTouches();camera.stop();ar.pauseSession();senses.suspend()
                 if !(callManager.active && callManager.mode == .fullPhone) { speech.stop() }
                 stage.stop();snowbreak.pause();portrait.pause()
@@ -507,8 +511,6 @@ struct CompanionHome: View {
                 snowbreak?.pushARFrame(proj: proj, mv: mv, exposure: exposure, warmth: warmth)
             }
             ar.start()
-            snowbreak.setARMode(true, hideRoom: ar.roomHidden)
-            arPlacementMode = true
         }
     }
     private func setProportion(_ mode: String) {
@@ -758,7 +760,7 @@ struct CompanionHome: View {
     private var composer: some View {
         VStack(spacing: 10) {
             if store.archive.settings.services?.search.enabled==true {SearchToggle(enabled:$useSearch).foregroundStyle(.white).padding(.horizontal)}
-            if let image = attachedImage,let thumbnail = UIImage(data:image.jpeg) {
+            if let image = attachedImage,let thumbnail = attachedThumbnail {
                 HStack(spacing:12){Image(uiImage:thumbnail).resizable().scaledToFit().frame(width:64,height:64);Text(image.source.label+"\n发送时交给当前识图 API，不写入备份").font(.caption);Spacer();Button("移除"){attachedImage = nil}}
                     .padding(10).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:16)).padding(.horizontal,18).accessibilityIdentifier("pendingChatImage")
             }
@@ -912,11 +914,11 @@ struct CompanionHome: View {
         pendingTouches.append(message);scheduleTouches()
     }
     private func scheduleTouches(){
-        guard !pendingTouches.isEmpty,!store.busy,!speech.busy,!modelEditing,!snowbreak.isInteracting,sheet == nil,scenePhase == .active else{return}
+        guard !pendingTouches.isEmpty,!store.busy,!preparingSend,!speech.busy,!modelEditing,!snowbreak.isInteracting,sheet == nil,scenePhase == .active else{return}
         let ticket=UUID(),conversation=store.conversationID;touchTicket=ticket
         Task{@MainActor in
             try? await Task.sleep(nanoseconds:400_000_000)
-            guard ticket==touchTicket,conversation==store.conversationID,!store.busy,!snowbreak.isInteracting,sheet == nil,scenePhase == .active,touchAI,!pendingTouches.isEmpty else{return}
+            guard ticket==touchTicket,conversation==store.conversationID,!store.busy,!preparingSend,!snowbreak.isInteracting,sheet == nil,scenePhase == .active,touchAI,!pendingTouches.isEmpty else{return}
             let batch=pendingTouches.drain(chatBusy:store.busy,speechBusy:speech.busy,editing:modelEditing || snowbreak.isInteracting);guard !batch.isEmpty else{return};let records=batch.joined(separator:"\n")
             store.send(records,actions:availableActions,context:companionContext("屏幕触碰事件，已合并连续触碰"));pendingMotionRevision=currentRevision
         }

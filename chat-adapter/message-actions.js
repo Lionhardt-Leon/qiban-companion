@@ -45,7 +45,7 @@ export function decorateQibanMessage(row,message,conversation){
   row.addEventListener('pointerdown',event=>{
     if(document.getElementById('app')?.classList.contains('is-conversation-management') || event.button>0)return;
     if(event.target.closest('a,input,textarea,summary,.qiban-message-controls'))return;
-    start={x:event.clientX,y:event.clientY};cancel();timer=setTimeout(()=>{suppress=true;openActions(conversation.id,message.id);},500);
+    start={x:event.clientX,y:event.clientY};cancel();timer=setTimeout(()=>{if(!row.isConnected)return;suppress=true;openActions(conversation.id,message.id);},500);
   });
   row.addEventListener('pointermove',event=>{if(start && Math.hypot(event.clientX-start.x,event.clientY-start.y)>10)cancel();});
   for(const name of ['pointerup','pointercancel','pointerleave'])row.addEventListener(name,cancel);
@@ -67,7 +67,7 @@ function openActions(conversationID,messageID){
   const panel=makeModal('消息操作');
   panel.append(button('编辑消息',()=>openEditor(conversationID,messageID)),button('删除这条消息',async()=>{
     assertIdle();await window.QibanNative.stopAllSpeech();
-    const latest=hooks.getStore();window.QibanNative.markMessageRemoved?.(conversationID,messageID);invalidate([messageID]);persist(deleteMessage(latest,conversationID,messageID));closeModal();notify('已删除这条消息。');
+    const latest=hooks.getStore();invalidate([messageID]);window.QibanNative.markMessageRemoved?.(conversationID,messageID);persist(deleteMessage(latest,conversationID,messageID));closeModal();notify('已删除这条消息。');
   },'is-destructive'),button('取消',closeModal));
 }
 function openEditor(conversationID,messageID){
@@ -83,18 +83,20 @@ function openEditor(conversationID,messageID){
 async function regenerate(conversationID,messageID){
   assertIdle();const originalStore=hooks.getStore(),plan=regenerationPlan(originalStore,conversationID,messageID);
   const character=originalStore.characters.find(item=>item.id===plan.speakerID);if(!character)throw new Error('找不到这条回复对应的角色。');
-  const id=plan.target?.id || createId('msg'),base=clearSpeech(plan.target || {id,role:'assistant',speakerId:character.id,speakerName:character.name,text:'',attachments:[],createdAt:plan.user.createdAt+0.1,status:'sent'});
+  const originalTarget=plan.target;
+  const id=originalTarget?.id || createId('msg'),base=clearSpeech(originalTarget || {id,role:'assistant',speakerId:character.id,speakerName:character.name,text:'',attachments:[],createdAt:plan.user.createdAt+0.1,status:'sent'});
   const draft=createDraft(originalStore,conversationID,plan.history);let completed=false;
   active=true;hooks.changeBusy(1);
-  const effectivePlan={...plan,target:plan.target || {id}};
+  const effectivePlan={...plan,target:originalTarget || {id}};
   try{
-    await window.QibanNative.stopAllSpeech();invalidate(plan.target ? [plan.target.id]:[]);
+    await window.QibanNative.stopAllSpeech();
     const placeholder={...base,meta:{...base.meta,qibanRegenerating:true}};
     persist(applyRegenerated(hooks.getStore(),conversationID,plan,placeholder));
     const runtime=hooks.chatSettings(plan.conversation.type==='group' ? 'group:'+conversationID:character.id);
     const accept=generated=>{
       if(completed || generated?.status!=='sent')return;
       completed=true;
+      if(originalTarget)try{invalidate([originalTarget.id]);}catch{}
       const reply={...generated,id,createdAt:base.createdAt,meta:{...base.meta,...generated.meta,qibanRegenerating:false,qibanRevision:(base.meta?.qibanRevision || 0)+1,qibanRepliedTo:plan.user.id}};
       persist(applyRegenerated(hooks.getStore(),conversationID,effectivePlan,reply));
       recordLongTermMemoryTurn({source:plan.conversation.type==='group' ? 'roundtable':'private',publicScope:plan.conversation.type==='group',characterId:character.id,characterName:character.name,userText:plan.user.text,assistantText:reply.text,sourceMessageIds:[plan.user.id,id]});
@@ -113,7 +115,7 @@ async function regenerate(conversationID,messageID){
     if(!completed)throw new Error('重新生成未完成，已保留原回复。');
   }catch(error){
     if(!completed){
-      const latest=hooks.getStore();persist(plan.target ? applyRegenerated(latest,conversationID,effectivePlan,base):deleteMessage(latest,conversationID,id));
+      const latest=hooks.getStore();persist(originalTarget ? applyRegenerated(latest,conversationID,effectivePlan,originalTarget):deleteMessage(latest,conversationID,id));
     }
     throw error;
   }finally{endDraft(draft);active=false;hooks.changeBusy(-1);hooks.refresh();}

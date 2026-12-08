@@ -56,13 +56,13 @@ enum APIPresetStore {
             temperature: min(max(temperature, 0), 2),
             updatedAt: Date()
         )
-        try APIKeyStore.writePresetKey(apiKey, id: presetID)
         if let idx = list.firstIndex(where: { $0.id == presetID }) {
             list[idx] = record
         } else {
             guard list.count < 60 else { throw CompanionError.message("最多保存 60 套 API 配置。") }
             list.insert(record, at: 0)
         }
+        try APIKeyStore.writePresetKey(apiKey, id: presetID)
         try save(list)
         return list.sorted { $0.updatedAt > $1.updatedAt }
     }

@@ -71,9 +71,21 @@
         if (item) commitPersist(key, item.value, item.revision);
       }
       await Promise.allSettled([...pending.values()]);
-      if (failures.size) {const retry=[...failures.values()];for(const item of retry) {const rev=(revisions.get(item.key)||0)+1;revisions.set(item.key,rev);commitPersist(item.key,item.value,rev);}await Promise.allSettled([...pending.values()]);}
+      if (failures.size) {const retry=[...failures.values()];for(const item of retry) {const latestVal=deleted.has(item.key)?null:(cache.has(item.key)?cache.get(item.key):item.value);const rev=(revisions.get(item.key)||0)+1;revisions.set(item.key,rev);commitPersist(item.key,latestVal,rev);}await Promise.allSettled([...pending.values()]);}
       if (failures.size) throw [...failures.values()][0].error;
     };
+  }
+  function cleanupStream(id) {
+    const state = streams.get(id);
+    if (!state) return null;
+    streams.delete(id);
+    if (state.signal && state.onAbort) {
+      try { state.signal.removeEventListener('abort', state.onAbort); } catch {}
+    }
+    const resume = state.resume;
+    state.resume = null;
+    resume?.();
+    return state;
   }
   async function nativeFetch(input, init = {}) {
     const req = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), location.href), init);
@@ -85,10 +97,19 @@
     if (body?.length > 32*1024*1024) throw new Error('单次上传超过32MB，请缩小附件或分批同步。');
     const id = crypto.randomUUID();
     return new Promise((resolve,reject) => {
-      const state = {resolve,reject,controller:null,ended:false};streams.set(id,state);
-      req.signal.addEventListener('abort',()=>{call('abort',{id}).catch(()=>{});state.resume?.();try{state.controller?.error(new DOMException('Aborted','AbortError'));}catch{}if(!state.controller) reject(new DOMException('Aborted','AbortError'));streams.delete(id);},{once:true});
+      const state = {resolve,reject,controller:null,ended:false,signal:req.signal,onAbort:null};
+      const onAbort = () => {
+        const s = cleanupStream(id);
+        if (!s) return;
+        call('abort',{id}).catch(()=>{});
+        try{s.controller?.error(new DOMException('Aborted','AbortError'));}catch{}
+        if(!s.controller) reject(new DOMException('Aborted','AbortError'));
+      };
+      state.onAbort = onAbort;
+      streams.set(id,state);
+      req.signal.addEventListener('abort',onAbort,{once:true});
       call('fetch',{id,url:req.url,method:req.method,headers:Object.fromEntries(req.headers),body:body ? base64(body) : ''})
-        .catch(error=>{streams.delete(id);reject(error);});
+        .catch(error=>{cleanupStream(id);reject(error);});
     });
   }
   async function receive(event) {
@@ -108,15 +129,15 @@
     if(event.type==='ttsMode'){localStorage.setItem('fritia_qiban_use_app_tts',event.enabled ? 'true':'false');notice(event.enabled ? '通讯使用 App 全局配音。':'通讯使用原项目 MiMO 参考音色，需在通讯设置中配置提供商并开启语音回复。');return;}
     const state=streams.get(event.id);if(!state) return;
     if(event.type==='fetchHeaders') {
-      const stream=new ReadableStream({start(controller){state.controller=controller;},pull(){state.resume?.();state.resume=null;},cancel(){state.resume?.();call('abort',{id:event.id}).catch(()=>{});streams.delete(event.id);}},{highWaterMark:512*1024,size:chunk=>chunk.byteLength});
+      const stream=new ReadableStream({start(controller){state.controller=controller;},pull(){const r=state.resume;state.resume=null;r?.();},cancel(){cleanupStream(event.id);call('abort',{id:event.id}).catch(()=>{});}},{highWaterMark:512*1024,size:chunk=>chunk.byteLength});
       const empty=[204,205,304].includes(event.status);
       state.resolve(new Response(empty ? null:stream,{status:event.status,headers:event.headers}));
     } else if(event.type==='fetchChunk') {
       const drained=new Promise(resolve=>{state.resume=resolve;});state.controller?.enqueue(bytes(event.data));
       if(state.controller?.desiredSize<=0) await drained;else state.resume=null;
     }
-    else if(event.type==='fetchEnd') {state.controller?.close();streams.delete(event.id);}
-    else if(event.type==='fetchError') {const error=new Error(event.error);if(state.controller)state.controller.error(error);else state.reject(error);streams.delete(event.id);}
+    else if(event.type==='fetchEnd') {cleanupStream(event.id);try{state.controller?.close();}catch{}}
+    else if(event.type==='fetchError') {cleanupStream(event.id);const error=new Error(event.error);if(state.controller)try{state.controller.error(error);}catch{}else state.reject(error);}
   }
   async function saveBlob(name,mime,blob) {
     const opened=await call('beginFile',{name,mime,size:blob.size});

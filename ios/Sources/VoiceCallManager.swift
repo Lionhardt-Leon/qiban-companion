@@ -139,15 +139,27 @@ enum VoiceCallMediaStore {
     @Published var showingThemeSheet = false
     @Published var theme: VoiceCallTheme = VoiceCallTheme.load() {
         didSet {
+            if theme.bluetoothOnly && theme.speakerphone {
+                theme.speakerphone = false
+                return
+            }
             theme.save()
-            if active {
+            guard active else { return }
+            let audioChanged = oldValue.speakerphone != theme.speakerphone || oldValue.bluetoothOnly != theme.bluetoothOnly
+            if audioChanged {
                 senses.configureCallAudio(speakerphone: theme.speakerphone, bluetoothOnly: theme.bluetoothOnly, keepSessionActive: mode == .fullPhone)
+                refreshAudioRoute()
+                if theme.bluetoothOnly && !bluetoothConnected {
+                    speech?.stop()
+                    phase = "未连接蓝牙耳机，已防外放"
+                }
+            }
+            if oldValue.preferEnhancedRecognition != theme.preferEnhancedRecognition || oldValue.silenceSeconds != theme.silenceSeconds {
                 senses.updateRecognitionOptions(
                     preferEnhanced: theme.isEnhancedRecognitionEnabled,
                     silenceSeconds: theme.effectiveSilenceSeconds,
                     contextualStrings: buildContextualStrings()
                 )
-                refreshAudioRoute()
             }
         }
     }
@@ -170,6 +182,10 @@ enum VoiceCallMediaStore {
     private var startedAt: Date?
     private var turnTask: Task<Void, Never>?
     private var callTicket = UUID()
+    private var keepAlivePlayer: AVAudioPlayer?
+    private var cachedMainKey: String?
+    private var cachedTTSKey: String?
+    private var cachedASRKey: String?
 
     var usesRemoteASR: Bool { store?.archive.settings.services?.asr.enabled == true }
 
@@ -227,14 +243,41 @@ enum VoiceCallMediaStore {
         return String(format: "%02d:%02d", m, s)
     }
 
+    private func startSilentKeepAlive() {
+        guard mode == .fullPhone, active, keepAlivePlayer == nil else { return }
+        let silence = SpeechWAV.encode([Float](repeating: 0, count: 8000), rate: 8000, leadSilenceMs: 0)
+        if let p = try? AVAudioPlayer(data: silence) {
+            p.numberOfLoops = -1
+            p.volume = 0.0
+            p.prepareToPlay()
+            p.play()
+            keepAlivePlayer = p
+        }
+    }
+
+    private func stopSilentKeepAlive() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+    }
+
     func refreshAudioRoute() {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let bt = outputs.first { [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones, .usbAudio, .carAudio].contains($0.portType) }
+        let wasConnected = bluetoothConnected
         bluetoothConnected = bt != nil
         if let bt = bt {
             routeLabel = "蓝牙/耳机 · \(bt.portName)"
         } else if theme.bluetoothOnly {
             routeLabel = "未连蓝牙（已防外放）"
+            // Enforce anti-speakerphone guard IMMEDIATELY if headphones disconnect mid-playback!
+            if active && (wasConnected || speech?.busy == true) {
+                speech?.stop()
+                if busy {
+                    busy = false
+                    phase = "耳机已断开，已立即防外放"
+                    if !muted { senses.resumeAfterPlayback() }
+                }
+            }
         } else {
             routeLabel = theme.speakerphone ? "免提扬声器" : "听筒"
         }
@@ -272,6 +315,19 @@ enum VoiceCallMediaStore {
         self.onHomeAction = onHomeAction
         self.onChatTurn = onChatTurn
         self.callTicket = UUID()
+        // Cache unlocked credentials in RAM strictly for active .fullPhone call lifetime so lock-screen
+        // turns do not fail with errSecInteractionNotAllowed after 10s of screen lock; wiped in hangUp().
+        if mode == .fullPhone {
+            cachedMainKey = try? store.mainKey()
+            if let tts = store.archive.settings.services?.tts, tts.enabled {
+                cachedTTSKey = try? ServiceClient.readKey(.tts, tts)
+            }
+            if let asr = store.archive.settings.services?.asr, asr.enabled {
+                cachedASRKey = try? ServiceClient.readKey(.asr, asr)
+            }
+        } else {
+            cachedMainKey = nil; cachedTTSKey = nil; cachedASRKey = nil
+        }
         self.active = true
         self.muted = false
         self.busy = false
@@ -310,6 +366,8 @@ enum VoiceCallMediaStore {
             DailyInteractionTracker.shared.recordCall(cardID: cardID, characterName: characterName, seconds: elapsedSeconds)
         }
         callTicket = UUID()
+        stopSilentKeepAlive()
+        cachedMainKey = nil; cachedTTSKey = nil; cachedASRKey = nil
         turnTask?.cancel()
         turnTask = nil
         timer?.invalidate()
@@ -374,6 +432,9 @@ enum VoiceCallMediaStore {
 
     func interruptAndListen() {
         guard active else { return }
+        // Rotate ticket so any cancelled prior turn / speech callback can NEVER clobber the new turn!
+        callTicket = UUID()
+        stopSilentKeepAlive()
         turnTask?.cancel()
         turnTask = nil
         busy = false
@@ -393,14 +454,16 @@ enum VoiceCallMediaStore {
 
     func handleScenePhase(_ scenePhase: ScenePhase) {
         guard active else { return }
-        if scenePhase != .active {
+        if scenePhase == .background {
             if mode == .inAppLite {
                 hangUp()
             } else {
                 // Full phone mode stays alive in background / lock screen via audio background mode.
                 if camera.enabled { camera.stop() }
+                if busy { startSilentKeepAlive() }
             }
-        } else {
+        } else if scenePhase == .active {
+            stopSilentKeepAlive()
             refreshAudioRoute()
         }
     }
@@ -413,6 +476,7 @@ enum VoiceCallMediaStore {
         lastUserText = spoken
         errorMessage = nil
         senses.prepareReply()
+        if mode == .fullPhone { startSilentKeepAlive() }
         phase = "对方正在思考…"
 
         turnTask = Task { @MainActor [weak self] in
@@ -447,7 +511,7 @@ enum VoiceCallMediaStore {
 
                 let historySlice = store.voiceCallHistory(for: self.cardID)
                 let userMessage = Message(role: "user", content: spoken)
-                let key = try store.mainKey()
+                let key = (try? store.mainKey()) ?? self.cachedMainKey ?? ""
                 let reply = try await APIClient.reply(
                     settings: settings,
                     key: key,
@@ -492,6 +556,7 @@ enum VoiceCallMediaStore {
                 }
 
                 self.senses.preparePlayback()
+                self.stopSilentKeepAlive()
                 self.phase = "对方正在说话…"
                 var callPrefs = speechPrefs
                 callPrefs.enabled = true
@@ -502,10 +567,13 @@ enum VoiceCallMediaStore {
                     inCall: true,
                     speakerphone: self.theme.speakerphone,
                     bluetoothOnly: self.theme.bluetoothOnly
-                ) { [weak self] _ in
+                ) { [weak self] success in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.active, self.callTicket == ticket else { return }
                         self.busy = false
+                        if !success, let err = self.speech?.error, !err.isEmpty {
+                            self.errorMessage = err
+                        }
                         if !self.muted {
                             self.phase = "正在聆听…"
                             self.senses.resumeAfterPlayback()
@@ -513,9 +581,12 @@ enum VoiceCallMediaStore {
                     }
                 }
             } catch is CancellationError {
+                guard self.callTicket == ticket else { return }
+                self.stopSilentKeepAlive()
                 self.busy = false
             } catch {
                 guard self.active, self.callTicket == ticket else { return }
+                self.stopSilentKeepAlive()
                 self.busy = false
                 self.errorMessage = error.localizedDescription
                 self.phase = "本轮回复失败，可继续说话重试"

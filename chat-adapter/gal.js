@@ -1,6 +1,7 @@
 import {PortraitPlayer} from '../../stage2d/player.mjs';
 import {readWorld,saveWorld,matchingModel,localLocation,visit,addNote,notesFor,messageMood,ZONES,describePortraitAction,buildGalActionPrompt,extractGalExpression} from './qiban_gal_state.js';
-let hooks=null,root=null,player=null,world=null,catalog={models:[],scenes:[]},current=null,lastSignature='',seen=new Set(),auto=true,dialog=null,loadTicket=0,typingTimer=0,autoTimer=0,selectedMessage=null,landscape=false,lastStageWidth=0,viewportHandler=null;
+let hooks=null,root=null,player=null,world=null,catalog={models:[],scenes:[]},current=null,lastSignature='',seen=new Set(),auto=true,dialog=null,loadTicket=0,typingTimer=0,autoTimer=0,selectedMessage=null,landscape=false,lastStageWidth=0,viewportHandler=null,orientHandler=null,openingGal=false;
+const sameOriginAsset=(path,base=location.href)=>{try{const u=new URL(path,base);return u.origin===location.origin?u.href:'';}catch{return '';}};
 const native=()=>window.QibanNative;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date=t=>new Date(t).toLocaleString();
@@ -12,7 +13,7 @@ function persist(next=world){saveWorld(next);world=next;}
 function avatar(c){const raw=c?.avatar;return typeof raw==='string'?raw:raw?.dataUrl||'';}
 function scene(zone){return catalog.scenes.find(s=>s.id.endsWith('/'+zone)||s.id===zone);}
 function activeModel(){return current?.character ? matchingModel(current.character,catalog.models,world) : null;}
-function setScene(zone){if(!root)return;root.dataset.roomTheme=zone==='quarters'?(world.dorms[current.character.id]?.theme||'day'):'day';const s=scene(zone);$('.qgal-background').style.backgroundImage=s?'url('+JSON.stringify(new URL(s.path,location.href).href)+')':'';$('.qgal-scene').textContent=ZONES.find(z=>z[0]===zone)?.[2]||s?.name||'面对面';}
+function setScene(zone){if(!root)return;root.dataset.roomTheme=zone==='quarters'?(world.dorms[current.character.id]?.theme||'day'):'day';const s=scene(zone),href=s?sameOriginAsset(s.path):'';$('.qgal-background').style.backgroundImage=href?'url('+JSON.stringify(href)+')':'';$('.qgal-scene').textContent=ZONES.find(z=>z[0]===zone)?.[2]||s?.name||'面对面';}
 function lockStageHeight(force=false){
   if(!root)return;
   const w=Math.round(window.innerWidth||0);
@@ -93,14 +94,19 @@ async function toggleLandscape(){
   },180);
 }
 async function open(){
-  if(root)return;const s=state();if(s.conversation?.type!=='private'||!s.character)throw Error('请先打开一个角色的私聊，再进入面对面。');
-  await native().stopAllSpeech();current=s;world=readWorld();catalog=await call('presentationCatalog');seen=new Set((s.store.messages[s.conversation.id]||[]).filter(m=>m.status!=='typing').map(m=>m.id));lastSignature='';landscape=false;lastStageWidth=0;
+  if(root||openingGal)return;const s=state();if(s.conversation?.type!=='private'||!s.character)throw Error('请先打开一个角色的私聊，再进入面对面。');
+  openingGal=true;
+  try{
+  await native().stopAllSpeech();current=s;world=readWorld();catalog=await call('presentationCatalog');
+  if(root)return;
+  seen=new Set((s.store.messages[s.conversation.id]||[]).filter(m=>m.status!=='typing').map(m=>m.id));lastSignature='';landscape=false;lastStageWidth=0;
   root=document.createElement('section');root.className='qiban-gal';root.setAttribute('aria-label','面对面对话');root.innerHTML=`<div class="qgal-background"></div><div class="qgal-shade"></div><div class="qgal-actor"><canvas aria-label="2D 动态角色"></canvas><img class="qgal-static" alt="角色静态立绘" hidden><p class="qgal-load" role="status"></p></div><header class="qgal-top"><button class="qgal-identity"><span class="qgal-avatar"></span><span><b></b><small class="qgal-model-name"></small></span></button><nav></nav></header><button class="qgal-scene"></button><main class="qgal-dialogue"><header><b class="qgal-speaker"></b><span class="qgal-voice-status" role="status"></span><button class="qgal-save">☆ 记住</button></header><div class="qgal-lines" tabindex="0"><p class="qgal-narration"></p><p class="qgal-speech"></p></div><div class="qgal-controls"></div><form class="qgal-compose"><button type="button" class="qgal-action" aria-label="选择动作">动作</button><textarea rows="1" aria-label="面对面对话输入" placeholder="说些什么，也可以只写动作……"></textarea><button class="qgal-send" type="submit">发送</button></form></main><button class="qgal-restore" hidden>显示对话</button>`;
   document.body.append(root);document.body.classList.add('qiban-gal-open');
   lockStageHeight(true);
   viewportHandler=()=>lockStageHeight(false);
+  orientHandler=()=>setTimeout(()=>lockStageHeight(true),220);
   window.visualViewport?.addEventListener('resize',viewportHandler);
-  window.addEventListener('orientationchange',()=>setTimeout(()=>lockStageHeight(true),220));
+  window.addEventListener('orientationchange',orientHandler);
   $('.qgal-identity').onclick=chooseModel;$('.qgal-identity b').textContent=s.character.name;
   const img=avatar(s.character);if(img)$('.qgal-avatar').innerHTML='<img alt="" src="'+esc(img)+'">';else $('.qgal-avatar').textContent=s.character.name.slice(0,1);
   const nav=$('.qgal-top nav');
@@ -122,20 +128,23 @@ async function open(){
   $('.qgal-compose textarea').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}};
   player=new PortraitPlayer($('canvas'),{onStatus:text=>{if(root)$('.qgal-load').textContent=text;}});
   const loc=world.scenes[s.conversation.id]||localLocation(s.character,world).zone;setScene(loc);await showModel();refresh();
+  }finally{openingGal=false;}
 }
 let closeTask=null;
 function close(){
   if(closeTask)return closeTask;if(!root)return Promise.resolve();
   const wasLandscape=landscape;landscape=false;
   if(viewportHandler){window.visualViewport?.removeEventListener('resize',viewportHandler);viewportHandler=null;}
+  if(orientHandler){window.removeEventListener('orientationchange',orientHandler);orientHandler=null;}
   const oldRoot=root,oldPlayer=player;closeDialog();root=null;player=null;current=null;selectedMessage=null;++loadTicket;clearTimeout(typingTimer);clearTimeout(autoTimer);oldPlayer?.dispose();oldRoot.remove();document.body.classList.remove('qiban-gal-open');
   const resetOrient=wasLandscape?call('setOrientation',{landscape:false}).catch(()=>{}):Promise.resolve();
   closeTask=Promise.all([resetOrient,native().stopAllSpeech()]).finally(()=>{closeTask=null;});return closeTask;
 }
 async function showModel(){
+  if(!root||!current)return;
   const ticket=++loadTicket,model=matchingModel(current.character,catalog.models,world);$('canvas').hidden=!model;$('.qgal-static').hidden=Boolean(model);
-  if(model){$('.qgal-model-name').textContent='官方动态立绘 · '+model.name;try{await player.load({...model,fit:landscape?{zoom:1.05,y:0.08}:{zoom:1.14,y:.04}},new URL(model.base,location.href).href);player.pause(document.hidden);}catch(e){if(ticket===loadTicket&&root)$('.qgal-load').append(button('重新加载',showModel));}}
-  else {player.pause();$('.qgal-model-name').textContent='静态头像 · 点击选择动态立绘';const src=avatar(current.character);$('.qgal-static').src=src;$('.qgal-static').hidden=!src;$('.qgal-load').textContent=catalog.models.length?'点击左上角，为此角色选择 2D 形象':'导入官方 2D .qstage 素材包即可显示动态角色。';}
+  if(model){$('.qgal-model-name').textContent='官方动态立绘 · '+model.name;try{await player.load({...model,fit:landscape?{zoom:1.05,y:0.08}:{zoom:1.14,y:.04}},sameOriginAsset(model.base));if(ticket!==loadTicket||!player||!root)return;player.pause(document.hidden);}catch(e){if(ticket===loadTicket&&root)$('.qgal-load').append(button('重新加载',showModel));}}
+  else {player?.pause();$('.qgal-model-name').textContent='静态头像 · 点击选择动态立绘';const src=avatar(current.character);$('.qgal-static').src=src;$('.qgal-static').hidden=!src;$('.qgal-load').textContent=catalog.models.length?'点击左上角，为此角色选择 2D 形象':'导入官方 2D .qstage 素材包即可显示动态角色。';}
 }
 function refresh(){
   if(!root)return;const s=state();if(s.conversation?.id!==current.conversation.id){close().catch(e=>native().notice(e.message));return;}current=s;
@@ -166,15 +175,15 @@ function closeDialog(){dialog?.remove();dialog=null;}
 function panel(title){closeDialog();dialog=document.createElement('div');dialog.className='qgal-modal';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.setAttribute('aria-label',title);const section=document.createElement('section'),header=document.createElement('header'),h=document.createElement('h2');h.textContent=title;header.append(h,button('关闭',closeDialog));section.append(header);dialog.append(section);root.append(dialog);dialog.onclick=e=>{if(e.target===dialog)closeDialog();};return section;}
 async function chooseModel(){const p=panel('选择面对面形象');const help=document.createElement('p');help.className='qgal-hint';help.textContent='形象与角色人设分别保存；更换立绘会保留当前角色和这段对话。';p.append(help,button('导入 2D .qstage 素材包',()=>call('importPortraits')));
   const list=document.createElement('div');list.className='qgal-model-grid';p.append(list);
-  for(const m of catalog.models){const b=button('',async()=>{persist({...world,bindings:{...world.bindings,[current.character.id]:m.id}});closeDialog();player.pause(false);await showModel();});if(m.poster){const img=document.createElement('img');img.alt='';img.loading='lazy';img.src=new URL(m.poster,new URL(m.base,location.href)).href;b.append(img);}const name=document.createElement('b');name.textContent=m.name;b.append(name);const count=document.createElement('small');count.textContent=m.animations.length+' 段原作动画';b.append(count);list.append(b);}
+  for(const m of catalog.models){const b=button('',async()=>{persist({...world,bindings:{...world.bindings,[current.character.id]:m.id}});closeDialog();player.pause(false);await showModel();});const posterHref=m.poster?sameOriginAsset(m.poster,sameOriginAsset(m.base)):'';if(posterHref){const img=document.createElement('img');img.alt='';img.loading='lazy';img.src=posterHref;b.append(img);}const name=document.createElement('b');name.textContent=m.name;b.append(name);const count=document.createElement('small');count.textContent=m.animations.length+' 段原作动画';b.append(count);list.append(b);}
 }
-function scenes(){const p=panel('切换背景');for(const z of ZONES){const s=scene(z[0]);if(!s)continue;const b=button('',()=>{persist({...world,scenes:{...world.scenes,[current.conversation.id]:z[0]}});setScene(z[0]);closeDialog();});b.className='qgal-scene-choice';const img=document.createElement('img');img.alt='';img.loading='lazy';img.src=new URL(s.path,location.href).href;b.append(img,document.createTextNode(z[2]));p.append(b);}}
+function scenes(){const p=panel('切换背景');for(const z of ZONES){const s=scene(z[0]),href=s?sameOriginAsset(s.path):'';if(!href)continue;const b=button('',()=>{persist({...world,scenes:{...world.scenes,[current.conversation.id]:z[0]}});setScene(z[0]);closeDialog();});b.className='qgal-scene-choice';const img=document.createElement('img');img.alt='';img.loading='lazy';img.src=href;b.append(img,document.createTextNode(z[2]));p.append(b);}}
 function actions(){const p=panel('动作与表情');for(const text of ['（向她挥挥手）','（在她身旁坐下）','（递给她一杯热饮）','（安静地陪着她）'])p.append(button(text,()=>{$('.qgal-compose textarea').value=text;closeDialog();$('.qgal-compose textarea').focus();}));const m=matchingModel(current.character,catalog.models,world);if(m){const label=document.createElement('h3');label.textContent='原作表情与动作预览';p.append(label);for(const id of m.animations){const info=describePortraitAction(id);p.append(button(info?info.shortLabel:id,()=>player.expression(id,!id.includes('_stand_'))));}}}
 function map(){const p=panel('基地地图');const hint=document.createElement('p');hint.className='qgal-hint';hint.textContent='本机日程与已保存的位置。选择角色后可前往面对面，不会自动发送消息。';p.append(hint);const grid=document.createElement('div');grid.className='qgal-map';p.append(grid);
   for(const [zone,code,name] of ZONES){const room=document.createElement('section');room.className='qgal-map-room';room.dataset.zone=zone;room.innerHTML='<small>'+code+'</small><b>'+name+'</b>';const people=current.store.characters.filter(c=>localLocation(c,world).zone===zone);for(const c of people){const b=button(c.name,()=>visitCharacter(c,zone));const img=avatar(c);if(img)b.innerHTML='<img alt="" src="'+esc(img)+'"><span>'+esc(c.name)+'</span>';b.title=localLocation(c,world).activity;room.append(b);}if(!people.length){const empty=document.createElement('span');empty.className='qgal-hint';empty.textContent='暂无本机安排';room.append(empty);}grid.append(room);}
 }
 async function visitCharacter(c,zone){
-  const p=panel('去见'+c.name),text=document.createElement('p');text.textContent=ZONES.find(z=>z[0]===zone)[2]+' · '+localLocation(c,world).activity;p.append(text,button('前往面对面',async()=>{if(hooks.isBusy())throw Error('请先等待当前回复完成。');if(c.id!==current.character.id){const next=hooks.selectCharacter(c.id);await close();await native().flush();await open();}persist(visit(world,c,zone,current.conversation.id));setScene(zone);closeDialog();}));
+  const p=panel('去见'+c.name),text=document.createElement('p');text.textContent=ZONES.find(z=>z[0]===zone)[2]+' · '+localLocation(c,world).activity;p.append(text,button('前往面对面',async()=>{if(hooks.isBusy())throw Error('请先等待当前回复完成。');if(c.id!==current.character.id){await close();hooks.selectCharacter(c.id);await native().flush();await open();}if(!root||!current)return;persist(visit(world,c,zone,current.conversation.id));setScene(zone);closeDialog();}));
 }
 function daily(){
   const p=panel('日常 · '+current.character.name),day=new Date().toLocaleDateString('sv-SE'),c=current.character,conversationId=current.conversation.id;
@@ -187,7 +196,7 @@ function daily(){
 }
 function dorm(){
   const p=panel(current.character.name+'的房间'),hint=document.createElement('p');hint.textContent='为她保留一个熟悉的房间，布置与背景保存在本机。';p.append(hint);
-  const s=scene('quarters');if(s){const img=document.createElement('img');img.src=new URL(s.path,location.href).href;img.alt='宿舍';img.style.cssText='width:100%;max-height:240px;object-fit:cover;border-radius:16px';p.append(img);}
+  const s=scene('quarters'),qHref=s?sameOriginAsset(s.path):'';if(qHref){const img=document.createElement('img');img.src=qHref;img.alt='宿舍';img.style.cssText='width:100%;max-height:240px;object-fit:cover;border-radius:16px';p.append(img);}
   for(const [theme,label] of [['day','日光'],['warm','暖灯'],['night','夜色']])p.append(button(label,()=>{const next=structuredClone(world);next.dorms[current.character.id]={...(next.dorms[current.character.id]||{}),theme};persist(next);root.dataset.roomTheme=theme;persist(visit(world,current.character,'quarters',current.conversation.id));setScene('quarters');closeDialog();}));
   p.append(button('去她的房间',()=>{persist(visit(world,current.character,'quarters',current.conversation.id));setScene('quarters');root.dataset.roomTheme=world.dorms[current.character.id]?.theme||'day';closeDialog();}));
 }

@@ -15,15 +15,30 @@ public class Qwen3Tokenizer {
     // These are sorted by length (longest first) to match greedily
     private var specialTokens: [String] = []
 
-    // JSON structures for decoding
-    private struct TokenizerJSON: Codable {
+    private enum MergeEntry: Decodable {
+        case pair([String])
+        case joined(String)
+        init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let pair = try? c.decode([String].self) { self = .pair(pair); return }
+            self = .joined(try c.decode(String.self))
+        }
+        var key: String? {
+            switch self {
+            case .pair(let p): return p.count == 2 ? (p[0] + " " + p[1]) : nil
+            case .joined(let s): return s.isEmpty ? nil : s
+            }
+        }
+    }
+
+    private struct TokenizerJSON: Decodable {
         let model: ModelJSON
         let added_tokens: [AddedToken]?
     }
 
-    private struct ModelJSON: Codable {
+    private struct ModelJSON: Decodable {
         let vocab: [String: Int]
-        let merges: [[String]]
+        let merges: [MergeEntry]
     }
 
     private struct AddedToken: Codable {
@@ -80,11 +95,9 @@ public class Qwen3Tokenizer {
             self.vocab = tokenizerData.model.vocab
             self.tokens = Dictionary(uniqueKeysWithValues: self.vocab.map { ($1, $0) })
 
-            // Parse merges
-            // Merges are lists of pairs ["a", "b"] -> "a b"
-            for (i, pair) in tokenizerData.model.merges.enumerated() {
-                if pair.count == 2 {
-                    let mergeKey = pair[0] + " " + pair[1]
+            // Parse merges (supports both [["a", "b"], ...] and ["a b", ...])
+            for (i, entry) in tokenizerData.model.merges.enumerated() {
+                if let mergeKey = entry.key {
                     self.merges[mergeKey] = i
                 }
             }

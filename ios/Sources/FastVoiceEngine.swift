@@ -125,7 +125,7 @@ struct FastVoicePackageLibrary {
             }
             let target = staging.appendingPathComponent(path)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard fm.createFile(atPath: target.path, contents: nil, attributes: [.protectionKey: FileProtectionType.complete]) else {
+            guard fm.createFile(atPath: target.path, contents: nil, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
                 throw CompanionError.message("无法写入极速语音文件，请检查储存空间。")
             }
             let output = try FileHandle(forWritingTo: target)
@@ -143,7 +143,7 @@ struct FastVoicePackageLibrary {
                 throw CompanionError.message("极速语音文件校验失败：\(path)。")
             }
         }
-        try bytes.write(to: staging.appendingPathComponent("manifest.json"), options: [.atomic, .completeFileProtection])
+        try bytes.write(to: staging.appendingPathComponent("manifest.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         let hadCurrent = fm.fileExists(atPath: current.path)
         if hadCurrent { try fm.moveItem(at: current, to: prior) }
         do { try fm.moveItem(at: staging, to: current) } catch {
@@ -153,6 +153,13 @@ struct FastVoicePackageLibrary {
         installed = true
         progress(1)
         return manifest
+    }
+
+    func sweepStaleTemporaries() {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent.hasPrefix("staging-") || item.lastPathComponent.hasPrefix("prior-") {
+            cleanTemporary(item)
+        }
     }
 
     private func cleanTemporary(_ url: URL) {
@@ -175,38 +182,57 @@ final class FastVoiceEngine {
     private let session: AcceleratedVoiceSession
     private let lexicon: [String: ([Int64], [Int64]?)]?
     private let punctuationIds: [Character: Int64]
+    private let g2pResourcesPath: String?
+    private let g2pConfigPath: String?
 
     init(root: URL, voice: FastVoiceManifest.Voice, computeMode: VoiceComputeMode = .automatic, sharedResourcesRoot: URL? = nil) throws {
         self.voice = voice
         self.computeMode = computeMode
         let path = root.appendingPathComponent(voice.directory, isDirectory: true)
-        let configData = try Data(contentsOf: path.appendingPathComponent("fast_config.json"))
+        let cfgURL = path.appendingPathComponent("fast_config.json")
+        guard (try cfgURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 256 * 1024 else {
+            throw CompanionError.message("极速语音配置文件过大。")
+        }
+        let configData = try Data(contentsOf: cfgURL)
         guard configData.count <= 256 * 1024 else { throw CompanionError.message("极速语音配置文件过大。") }
         let decoded = try JSONDecoder().decode(FastVoiceConfig.self, from: configData)
         try decoded.validate()
         self.config = decoded
         self.sampleRate = decoded.sampleRate
+        let vocab = Int64(decoded.vocabSize ?? 732)
 
         if decoded.frontend == "qiban_g2p" {
+            guard OfflineVoiceEngine.frontendSafetyRevision >= 3 else {
+                throw CompanionError.message("本机文字前端版本过旧，请更新 App。")
+            }
             let localResources = root.appendingPathComponent("resources", isDirectory: true)
             let resourcesDir = FileManager.default.fileExists(atPath: localResources.path) ? localResources : sharedResourcesRoot
             guard let resDir = resourcesDir else {
                 throw CompanionError.message("极速语音包缺少文字前端字典（resources）。")
             }
             let g2pConfig = path.appendingPathComponent("config.json").path
-            let ok: Int32 = {
+            let ok: Bool = {
                 QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
-                return resDir.path.withCString { r in g2pConfig.withCString { c in qiban_g2p_initialize(r, c) } }
+                return QibanG2PLock.ensureInitializedLocked(resources: resDir.path, config: g2pConfig)
             }()
-            guard ok == 1 else { throw CompanionError.message("极速语音文字前端初始化失败。") }
+            guard ok else { throw CompanionError.message("极速语音文字前端初始化失败。") }
+            self.g2pResourcesPath = resDir.path
+            self.g2pConfigPath = g2pConfig
             self.lexicon = nil
             self.punctuationIds = [:]
         } else if decoded.frontend == "melo_lexicon" {
-            let (entries, punct) = try Self.loadMeloLexicon(directory: path)
+            self.g2pResourcesPath = nil
+            self.g2pConfigPath = nil
+            let (entries, punct) = try Self.loadMeloLexicon(directory: path, vocabSize: vocab)
             self.lexicon = entries
             self.punctuationIds = punct
         } else {
+            self.g2pResourcesPath = nil
+            self.g2pConfigPath = nil
             let lexURL = path.appendingPathComponent("lexicon.json")
+            guard (try lexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 16 * 1024 * 1024 else {
+                throw CompanionError.message("极速语音词典过大。")
+            }
             let lexData = try Data(contentsOf: lexURL)
             guard lexData.count <= 16 * 1024 * 1024 else { throw CompanionError.message("极速语音词典过大。") }
             struct LexiconFile: Decodable {
@@ -216,40 +242,52 @@ final class FastVoiceEngine {
             let parsed = try JSONDecoder().decode(LexiconFile.self, from: lexData)
             var entries: [String: ([Int64], [Int64]?)] = [:]
             entries.reserveCapacity(parsed.entries.count)
-            for (k, v) in parsed.entries { entries[k] = (v, nil) }
+            for (k, v) in parsed.entries {
+                let safe = v.filter { $0 >= 0 && $0 < vocab }
+                if !safe.isEmpty { entries[k] = (safe, nil) }
+            }
             self.lexicon = entries
             var punct: [Character: Int64] = [:]
-            for (k, v) in parsed.punctuation ?? [:] {
+            for (k, v) in parsed.punctuation ?? [:] where v >= 0 && v < vocab {
                 if let ch = k.first { punct[ch] = v }
             }
             self.punctuationIds = punct
         }
 
-        self.env = try ORTEnv(loggingLevel: .warning)
+        self.env = try SharedORTEnv.shared()
         let cacheRoot = try AcceleratedVoiceSession.cacheDirectory(root: root)
         let modelURL = path.appendingPathComponent("model.onnx")
+        let safeVoiceNS = String(voice.id.map { ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" })
         self.session = try AcceleratedVoiceSession(
             env: env,
             model: modelURL,
             module: "vits_lite",
             mode: computeMode,
-            cache: cacheRoot.appendingPathComponent("fast-" + voice.id)
+            cache: cacheRoot.appendingPathComponent("fast-" + (safeVoiceNS.isEmpty ? voice.language : safeVoiceNS))
         )
     }
 
-    private static func loadMeloLexicon(directory: URL) throws -> ([String: ([Int64], [Int64]?)], [Character: Int64]) {
-        let tokData = try Data(contentsOf: directory.appendingPathComponent("tokens.txt"))
+    private static func loadMeloLexicon(directory: URL, vocabSize: Int64) throws -> ([String: ([Int64], [Int64]?)], [Character: Int64]) {
+        let tokURL = directory.appendingPathComponent("tokens.txt")
+        guard (try tokURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 256 * 1024 else {
+            throw CompanionError.message("极速语音 tokens.txt 过大。")
+        }
+        let tokData = try Data(contentsOf: tokURL)
         guard tokData.count <= 256 * 1024, let tokText = String(data: tokData, encoding: .utf8) else {
             throw CompanionError.message("极速语音 tokens.txt 无效。")
         }
         var tokenMap: [String: Int64] = [:]
         for line in tokText.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ")
-            if parts.count == 2, let id = Int64(parts[1]) {
+            if parts.count == 2, let id = Int64(parts[1]), id >= 0, id < vocabSize {
                 tokenMap[String(parts[0])] = id
             }
         }
-        let lexData = try Data(contentsOf: directory.appendingPathComponent("lexicon.txt"))
+        let lexURL = directory.appendingPathComponent("lexicon.txt")
+        guard (try lexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 16 * 1024 * 1024 else {
+            throw CompanionError.message("极速语音 lexicon.txt 过大。")
+        }
+        let lexData = try Data(contentsOf: lexURL)
         guard lexData.count <= 16 * 1024 * 1024, let lexText = String(data: lexData, encoding: .utf8) else {
             throw CompanionError.message("极速语音 lexicon.txt 无效。")
         }
@@ -293,6 +331,9 @@ final class FastVoiceEngine {
         session.resetMetrics()
 
         var (ids, tones) = try textToPhonesAndTones(text)
+        guard !ids.isEmpty else {
+            throw CompanionError.message("极速语音音素为空，请检查台词或词典。")
+        }
         if config.addBlank ?? true {
             let blank = config.blankId ?? 0
             var interleavedPhones: [Int64] = [blank]
@@ -367,6 +408,11 @@ final class FastVoiceEngine {
         if config.frontend == "qiban_g2p" {
             let data: Data = try {
                 QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+                if let r = g2pResourcesPath, let c = g2pConfigPath {
+                    guard QibanG2PLock.ensureInitializedLocked(resources: r, config: c) else {
+                        throw CompanionError.message("极速语音文字前端未就绪。")
+                    }
+                }
                 return try text.withCString { tp in
                     try voice.language.withCString { lp -> Data in
                         guard let res = qiban_g2p_process(tp, lp) else { throw CompanionError.message("极速文字转音素失败。") }

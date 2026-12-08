@@ -39,6 +39,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var exportContinuation:CheckedContinuation<[String:Any],Error>?
     private struct WriteSession {let handle:FileHandle;let url:URL;let expected:Int;var written:Int}
     private var writes:[String:WriteSession]=[:]
+    private var activeExportURL:URL?
+    private var closing=false
+    private var mouthEmitInFlight=false
+    private var pendingMouthLevel:Float?
+    private let persistQueue=DispatchQueue(label:"qiban.chat.persist")
     private var speechQueue:[(Message,String,String?)]=[]
     private var currentSpeechID=""
     private var speechRevision=UUID()
@@ -71,7 +76,19 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             observation=speech.$busy.combineLatest(speech.$status).sink{[weak self] busy,status in
                 Task{@MainActor [weak self] in try? await self?.emit(["type":"speech","busy":busy,"status":status,"id":self?.currentSpeechID ?? ""])}
             }
-            mouthObservation=speech.$mouthLevel.sink{[weak self] level in Task{@MainActor [weak self] in try? await self?.emit(["type":"level","value":level])}}
+            mouthObservation=speech.$mouthLevel.sink{[weak self] level in
+                Task{@MainActor [weak self] in
+                    guard let self=self,!self.suspended else{return}
+                    self.pendingMouthLevel=level
+                    guard !self.mouthEmitInFlight else{return}
+                    self.mouthEmitInFlight=true
+                    defer{self.mouthEmitInFlight=false}
+                    while let next=self.pendingMouthLevel,!self.suspended {
+                        self.pendingMouthLevel=nil
+                        try? await self.emit(["type":"level","value":next])
+                    }
+                }
+            }
             routeObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification,object:nil,queue:.main){[weak self] _ in
                 Task{@MainActor [weak self] in
                     guard let self=self else{return}
@@ -124,11 +141,22 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func stopSpeech(){speechRevision=UUID();speechQueue=[];currentSpeechID="";speech.stop();Task{try? await emit(["type":"stopWebSpeech"])}}
     func setSpeechEnabled(_ enabled:Bool){do{try store.setSpeechEnabled(enabled);speechEnabled=enabled;if !enabled{stopSpeech()}}catch{self.error=error.localizedDescription}}
     func close() {
+        guard !closing else { return }
+        closing = true
         Task {
-            do {
-                if let view=webView {_=try await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();",arguments:[:],in:nil,contentWorld:.page)}
-                dispose();onClose?()
-            }catch{self.error="通讯资料尚未写入完成："+error.localizedDescription}
+            defer { closing = false }
+            if let view=webView, !contentProcessTerminated {
+                let flushTask = Task {
+                    _ = try? await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();",arguments:[:],in:nil,contentWorld:.page)
+                }
+                let timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    flushTask.cancel()
+                }
+                await flushTask.value
+                timeoutTask.cancel()
+            }
+            dispose();onClose?()
         }
     }
     func dispose() {
@@ -181,6 +209,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage,replyHandler:@escaping(Any?,String?)->Void) {
         guard message.frameInfo.isMainFrame,let address=message.frameInfo.request.url,let server=server,
+              address.scheme?.lowercased()=="http",
               address.host=="127.0.0.1",address.port==Int(ChatModuleServer.port),address.path.hasPrefix("/"+server.token+"/"),
               let body=message.body as? [String:Any],let command=body["command"] as? String else {replyHandler(nil,"通讯桥只接受已验证的本地主页面请求。");return}
         let ticket=sessionID
@@ -200,7 +229,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             result["appearance"]=appearance
             let storage: [String:String]
             do { storage=try await Task.detached{try library.state()}.value; canRecoverState=false }
-            catch let error as ChatModuleLibrary.CapacityError {
+            catch {
                 canRecoverState=true; self.error=error.localizedDescription; throw error
             }
             result["storage"]=storage;appTTSMode=storage["fritia_qiban_use_app_tts"] != "false"
@@ -208,7 +237,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "persist":
             let key=body["key"] as? String ?? "",library=self.library
             let value=body["value"] as? String
-            let saved=try await Task.detached{try library.persist(key:key,value:value)}.value
+            let saved:String? = try await withCheckedThrowingContinuation { continuation in
+                persistQueue.async {
+                    do { continuation.resume(returning: try library.persist(key:key,value:value)) }
+                    catch { continuation.resume(throwing: error) }
+                }
+            }
             return ["saved":true,"value":saved as Any? ?? NSNull()]
         case "nativeArchive":return ["archive":String(decoding:try store.archiveData(),as:UTF8.self)]
         case "restoreNativeArchive":
@@ -216,7 +250,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             cancelRequests();stopSpeech();try store.restore(Data(text.utf8));return ["restored":true]
         case "messages":return store.chatMessages(cardID:body["id"] as? String ?? "",offset:body["offset"] as? Int ?? 0,sessionID:body["sessionID"] as? String)
         case "syncContact":
-            let data=try JSONSerialization.data(withJSONObject:body["contact"] ?? [:]);guard data.count<=16*1024*1024 else{throw CompanionError.message("单次人设同步超过16MB。")}
+            guard let contact = body["contact"] as? [String:Any], JSONSerialization.isValidJSONObject(contact) else {
+                throw CompanionError.message("人设同步数据格式无效。")
+            }
+            let data=try JSONSerialization.data(withJSONObject:contact);guard data.count<=16*1024*1024 else{throw CompanionError.message("单次人设同步超过16MB。")}
             let result=try store.syncChatContact(JSONDecoder().decode(ChatContactChange.self,from:data),active:body["active"] as? Bool ?? false)
             if body["active"] as? Bool==true,let id=result["qibanId"] as? String{selectedCardID=UUID(uuidString:id)}
             return result
@@ -284,21 +321,39 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         for offset in stride(from:0,to:data.count,by:64*1024){try Task.checkCancellation();try await emit(["type":"fetchChunk","id":id,"data":data.subdata(in:offset..<min(data.count,offset+64*1024)).base64EncodedString()])}
         try await emit(["type":"fetchEnd","id":id])
     }
+    private static func isBlockedLoopbackHost(_ rawHost:String) -> Bool {
+        let h=rawHost.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:"[]"))
+        if h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h.hasSuffix(".localhost") { return true }
+        if h.hasPrefix("127.") || h.hasPrefix("169.254.") { return true }
+        return false
+    }
     private func fetch(_ input:[String:Any],id:String) async throws {
-        guard let raw=input["url"] as? String,raw.count<=8192,let url=URL(string:raw),["http","https"].contains(url.scheme ?? ""),url.user==nil,url.password==nil else{throw CompanionError.message("通讯网络地址无效。")}
+        guard let raw=input["url"] as? String,raw.count<=8192,let url=URL(string:raw),
+              let scheme=url.scheme?.lowercased(),["http","https"].contains(scheme),
+              let host=url.host?.lowercased(),!host.isEmpty,
+              url.user==nil,url.password==nil else{throw CompanionError.message("通讯网络地址无效。")}
+        guard !Self.isBlockedLoopbackHost(host) else {
+            throw CompanionError.message("不允许访问本机回环地址，请填写远程服务地址。")
+        }
         let method=(input["method"] as? String ?? "GET").uppercased()
         guard ["GET","POST","PUT","DELETE","OPTIONS","PROPFIND","MKCOL","HEAD","PATCH"].contains(method) else{throw CompanionError.message("通讯网络方法不支持。")}
-        let body=Data(base64Encoded:input["body"] as? String ?? "") ?? Data()
+        let rawBodyB64=input["body"] as? String ?? ""
+        guard rawBodyB64.utf8.count <= (32*1024*1024*4/3) + 64 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
+        let body=Data(base64Encoded:rawBodyB64) ?? Data()
         guard body.count<=32*1024*1024 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
+        let isManagedHost = (host == "qiban.app" && scheme == "https")
+        let rawHeaders=input["headers"] as? [String:String] ?? [:]
+        guard rawHeaders.count <= 64 else{throw CompanionError.message("请求头数量过多。")}
+        let resolvedHeaders=try ChatModuleVault.headers(rawHeaders,url:url)
         var request=URLRequest(url:url);request.httpMethod=method;request.timeoutInterval=120
-        let resolvedHeaders=try ChatModuleVault.headers(input["headers"] as? [String:String] ?? [:],url:url)
         for (key,value) in resolvedHeaders where !["host","cookie","connection","content-length","origin","referer"].contains(key.lowercased()) {
+            if !isManagedHost && key.lowercased() == "x-qiban-api-key" { continue }
             guard key.count<=200,value.count<=16384,!key.contains("\r"),!key.contains("\n"),!value.contains("\r"),!value.contains("\n") else{throw CompanionError.message("请求头无效。")};request.setValue(value,forHTTPHeaderField:key)
         }
         if !body.isEmpty {request.httpBody=body}
         httpSessionCreated = true
         let session = httpSession
-        if url.host=="qiban.app" {
+        if isManagedHost {
             if url.path.hasSuffix("/tools/search") {
                 guard let profile=store.archive.settings.services?.search,profile.enabled else{throw CompanionError.message("请在 App 独立接口中启用联网搜索。")}
                 let object=(try JSONSerialization.jsonObject(with:body)) as? [String:Any] ?? [:]
@@ -309,6 +364,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             request=try await managedRequest(request,session:session)
         }
         let (stream,response)=try await session.bytes(for:request)
+        var completed = false
+        defer { if !completed { stream.task.cancel() } }
         guard let http=response as? HTTPURLResponse else{throw CompanionError.message("接口未返回 HTTP 响应。")}
         let sse=(http.value(forHTTPHeaderField:"Content-Type") ?? "").contains("text/event-stream")
         let limit=sse ? 64*1024*1024:32*1024*1024
@@ -320,6 +377,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             guard let self=self else{throw CancellationError()}
             try await self.emit(["type":"fetchChunk","id":id,"data":data.base64EncodedString()])
         }
+        completed = true
         try await emit(["type":"fetchEnd","id":id])
     }
     /// Byte iteration stays off the main actor; only bounded chunks cross the
@@ -343,11 +401,15 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private func managedRequest(_ original:URLRequest,session:URLSession) async throws -> URLRequest {
         var object=(try JSONSerialization.jsonObject(with:original.httpBody ?? Data())) as? [String:Any] ?? [:]
         let settings=store.archive.settings
-        var request=original;request.url=try APIClient.endpoint(settings.endpoint)
+        // Rebuild clean URLRequest so no extraneous/sensitive headers leak to the managed main endpoint.
+        var request=URLRequest(url:try APIClient.endpoint(settings.endpoint))
+        request.httpMethod=original.httpMethod ?? "POST"
+        request.timeoutInterval=original.timeoutInterval
+        request.setValue(original.value(forHTTPHeaderField:"Content-Type") ?? "application/json",forHTTPHeaderField:"Content-Type")
+        if let accept=original.value(forHTTPHeaderField:"Accept") { request.setValue(accept,forHTTPHeaderField:"Accept") }
         let overrideKey=(original.value(forHTTPHeaderField:"X-Qiban-Api-Key") ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
-        request.setValue(nil,forHTTPHeaderField:"X-Qiban-Api-Key")
         let mainKey=overrideKey.isEmpty ? (try store.mainKey()) : overrideKey
-        request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization");request.setValue(nil,forHTTPHeaderField:"api-key")
+        request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization")
         object["model"]=settings.model
         if let profile=settings.services?.vision,profile.enabled,var turns=object["messages"] as? [[String:Any]] {
             var images:[CameraFrame]=[],question=""
@@ -357,7 +419,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 var clean:[[String:Any]]=[]
                 for part in parts {
                     if part["type"] as? String=="image_url" {
-                        if index==lastUser,let image=part["image_url"] as? [String:Any],let value=image["url"] as? String,value.hasPrefix("data:image/"),let comma=value.firstIndex(of:","),let data=Data(base64Encoded:String(value[value.index(after:comma)...])) {images.append(try ChatImage.prepare(data))}
+                        if index==lastUser,images.count<3,let image=part["image_url"] as? [String:Any],let value=image["url"] as? String,value.hasPrefix("data:image/"),value.utf8.count<=28*1024*1024,let comma=value.firstIndex(of:","),let data=Data(base64Encoded:String(value[value.index(after:comma)...])) {images.append(try ChatImage.prepare(data))}
                     }else{clean.append(part);if index==lastUser{question+=(part["text"] as? String ?? "")}}
                 }
                 if clean.isEmpty {turns[index]["content"]="[历史图片未重复发送]"}else{turns[index]["content"]=clean}
@@ -388,6 +450,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             originalName = loaded.item.originalName
             currentLabel = label.isEmpty ? loaded.item.label : label
         } else if let dataUrl = body["dataUrl"] as? String,
+                  dataUrl.utf8.count <= (CharacterStickerLibrary.maxImageBytes * 4 / 3) + 128,
                   let comma = dataUrl.firstIndex(of: ","),
                   let decoded = Data(base64Encoded: String(dataUrl[dataUrl.index(after: comma)...])),
                   decoded.count <= CharacterStickerLibrary.maxImageBytes {
@@ -526,8 +589,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let prefs=resolvedPreferences(voiceIDOverride:voiceIDOverride)
         let raw=voiceIDOverride ?? ""
         let forceLocal=raw.hasPrefix("hq:") || raw.hasPrefix("qwen3:") || raw.hasPrefix("fast:")
-        speech.speak(message,preferences:prefs,remote:forceLocal ? nil : store.archive.settings.services?.tts){[weak self] _ in
-            guard let self=self,!self.suspended,!self.speechQueue.isEmpty else{return}
+        speech.speak(message,preferences:prefs,remote:forceLocal ? nil : store.archive.settings.services?.tts){[weak self] finished in
+            guard finished,let self=self,!self.suspended,!self.speechQueue.isEmpty else{return}
             let next=self.speechQueue.removeFirst();self.play(next.0,id:next.1,voiceIDOverride:next.2)
         }
     }
@@ -550,7 +613,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let text=try dialogueText(body)
         guard !text.isEmpty else{return ["skipped":true]}
         let voiceID=(body["voiceID"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
-        let speed=max(0.5,min(2.0,Float(body["speed"] as? Double ?? Double(prefs.speed))))
+        let rawSpeed=Float(body["speed"] as? Double ?? Double(prefs.speed))
+        let speed=max(0.7,min(1.3,rawSpeed.isFinite ? rawSpeed : 1.0))
         let lang=(body["language"] as? String).flatMap{$0.isEmpty ? nil:$0} ?? prefs.language
         let forceLocal=voiceID.hasPrefix("qwen3:") || voiceID.hasPrefix("fast:") || voiceID.hasPrefix("hq:")
         if !forceLocal, let remote=store.archive.settings.services?.tts, remote.enabled {
@@ -559,7 +623,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             try overrideProfile.validate(for:.tts)
             let key=try APIKeyStore.read(kind:.tts,profile:remote)
             httpSessionCreated=true
-            let wav=try await ServiceClient.speech(overrideProfile,key:key,text:String(text.prefix(600)),speed:speed,session:httpSession)
+            let wav=try await ServiceClient.speech(overrideProfile,key:key,text:String(text.prefix(500)),speed:speed,session:httpSession)
             return ["audioBase64":wav.base64EncodedString(),"mime":"audio/wav","source":"remote"]
         }
         let wav=try await speech.synthesizeOfflineWav(text:String(text.prefix(600)),voiceID:voiceID,speed:speed,language:lang,preferences:prefs)
@@ -575,11 +639,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 let opts:AVAudioSession.CategoryOptions=(!bluetoothOnly && speakerphone)
                     ? [.defaultToSpeaker,.allowBluetooth,.allowBluetoothA2DP]
                     : [.allowBluetooth,.allowBluetoothA2DP]
-                try session.setCategory(.playAndRecord,mode:.voiceChat,options:opts)
+                try session.setCategory(.playAndRecord,mode:.default,options:opts)
                 try session.setActive(true)
                 try? session.overrideOutputAudioPort((!bluetoothOnly && speakerphone) ? .speaker : .none)
             } else {
-                try session.setCategory(.playback,mode:.spokenAudio,options:[.allowBluetooth,.allowBluetoothA2DP])
+                // .allowBluetooth is illegal with .playback (OSStatus -50); use empty options for clean A2DP/speaker playback.
+                try session.setCategory(.playback,mode:.spokenAudio,options:[])
                 try? session.overrideOutputAudioPort(.none)
             }
         } catch {}
@@ -591,16 +656,23 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         guard writes.count<2,let size=body["size"] as? Int,(1...256*1024*1024).contains(size),let name=body["name"] as? String,name.count<=180 else {throw CompanionError.message("导出文件无效或超过256MB。")}
         let safe=URL(fileURLWithPath:name).lastPathComponent;guard !safe.isEmpty,safe != ".",safe != ".." else{throw CompanionError.message("导出文件名无效。")}
         let id=UUID().uuidString,folder=temp.appendingPathComponent(id,isDirectory:true);try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-        let url=folder.appendingPathComponent(safe);FileManager.default.createFile(atPath:url.path,contents:nil)
+        let url=folder.appendingPathComponent(safe)
+        guard FileManager.default.createFile(atPath:url.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法创建导出临时文件。")}
         writes[id]=WriteSession(handle:try FileHandle(forWritingTo:url),url:url,expected:size,written:0);return ["id":id,"chunkBytes":65536]
     }
     private func writeChunk(_ body:[String:Any]) throws -> [String:Any] {
-        guard let id=body["id"] as? String,var write=writes[id],let data=Data(base64Encoded:body["data"] as? String ?? ""),data.count<=128*1024,body["offset"] as? Int==write.written,write.written+data.count<=write.expected else{throw CompanionError.message("导出分块顺序或大小不一致。")}
+        guard let id=body["id"] as? String,var write=writes[id],let rawB64=body["data"] as? String,rawB64.utf8.count <= (128*1024*4/3) + 16,let data=Data(base64Encoded:rawB64),data.count<=128*1024,body["offset"] as? Int==write.written,write.written+data.count<=write.expected else{throw CompanionError.message("导出分块顺序或大小不一致。")}
         try write.handle.write(contentsOf:data);write.written+=data.count;writes[id]=write;return ["written":write.written]
     }
     private func finishFile(_ body:[String:Any]) async throws -> [String:Any] {
-        guard !recoveringState,exportFile==nil,exportContinuation==nil,let id=body["id"] as? String,let write=writes.removeValue(forKey:id),write.written==write.expected else{throw CompanionError.message("导出文件未完整写入。")}
+        guard !recoveringState,exportFile==nil,exportContinuation==nil,let id=body["id"] as? String,let write=writes.removeValue(forKey:id) else{throw CompanionError.message("导出文件未完整写入。")}
+        guard write.written==write.expected else {
+            try? write.handle.close()
+            try? FileManager.default.removeItem(at:write.url.deletingLastPathComponent())
+            throw CompanionError.message("导出文件未完整写入。")
+        }
         try write.handle.close()
+        activeExportURL=write.url.deletingLastPathComponent()
         return try await withCheckedThrowingContinuation{continuation in exportContinuation=continuation;exportFile=ChatFileExport(url:write.url)}
     }
     func finishExport(saved:Bool) {
@@ -608,13 +680,17 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             recoveryDirectory=nil
             try? FileManager.default.removeItem(at:folder)
         }
+        if let exportFolder=activeExportURL {
+            activeExportURL=nil
+            try? FileManager.default.removeItem(at:exportFolder)
+        }
         let continuation=exportContinuation;exportContinuation=nil;exportFile=nil
         if saved{continuation?.resume(returning:["saved":true])}else{continuation?.resume(throwing:CompanionError.message("已取消保存文件。"))}
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationAction:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let url=navigationAction.request.url else{decisionHandler(.cancel);return}
-        if let server=server,url.host=="127.0.0.1",url.port==Int(ChatModuleServer.port),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
-        if navigationAction.navigationType == .linkActivated,["http","https"].contains(url.scheme ?? ""){UIApplication.shared.open(url)}
+        if let server=server,url.scheme?.lowercased()=="http",url.host=="127.0.0.1",url.port==Int(ChatModuleServer.port),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
+        if navigationAction.navigationType == .linkActivated,["http","https"].contains(url.scheme?.lowercased() ?? ""){UIApplication.shared.open(url)}
         decisionHandler(.cancel)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -635,7 +711,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     @available(iOS 15.0, *)
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        if origin.host == "127.0.0.1" && origin.port == Int(ChatModuleServer.port) {
+        if frame.isMainFrame,
+           origin.protocol.lowercased() == "http",
+           origin.host == "127.0.0.1",
+           origin.port == Int(ChatModuleServer.port),
+           let server = server,
+           frame.request.url?.path.hasPrefix("/" + server.token + "/") == true {
             decisionHandler(.grant)
         } else {
             decisionHandler(.deny)

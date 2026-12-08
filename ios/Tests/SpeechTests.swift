@@ -2,7 +2,7 @@ import XCTest
 import CryptoKit
 import zlib
 import OnnxRuntimeBindings
-@testable import QibanCompanion
+@testable import AnimatesLocal
 
 final class SpeechTests:XCTestCase {
     @MainActor func testSpeechPreferencesPersistAcrossResetAndReload() throws {
@@ -178,7 +178,7 @@ final class SpeechTests:XCTestCase {
         XCTAssertEqual(try library.importPackage(url).id,"fixture")
         payload["voices/zh/sovits.onnx"]=Data("corrupted".utf8);try zip(payload).write(to:url)
         XCTAssertThrowsError(try library.importPackage(url));XCTAssertEqual(try library.manifest().id,"fixture")
-        XCTAssertEqual(try Data(contentsOf:library.current.appendingPathComponent("voices/zh/sovits.onnx")),Data("synthetic".utf8))
+        XCTAssertEqual(try Data(contentsOf:library.rootForVoice("test.zh").appendingPathComponent("voices/zh/sovits.onnx")),Data("synthetic".utf8))
         var corrupt=zip(["test":Data("data".utf8)]);corrupt[34] ^= 1;try corrupt.write(to:url)
         let reader=try StoredVoiceArchive(url:url);XCTAssertThrowsError(try reader.read("test",limit:10))
         try zip(["../outside":Data()]).write(to:url);XCTAssertThrowsError(try StoredVoiceArchive(url:url))

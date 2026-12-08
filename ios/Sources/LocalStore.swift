@@ -177,7 +177,8 @@ enum APIKeyStore {
         }
         try next.validate()
         let data = try JSONEncoder().encode(next)
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        try Self.checkBackupSize(data.count)
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         archive = next
     }
 
@@ -246,12 +247,20 @@ enum APIKeyStore {
             "longyan":("胧嫣 · 珠光曳影","胧嫣","你通过屏幕上的胧嫣（珠光曳影）3D 模型陪伴用户。当前服饰、姿势和动作结果以应用每轮提供的身体状态为准。不要把其他角色的身份、服饰或经历当作自己的。"),
             "nerida":("奈莉德 · 热沙激浪","奈莉德","你通过屏幕上的奈莉德（冥河代理人·热沙激浪）3D 模型陪伴用户。当前服饰、姿势和动作结果以应用每轮提供的身体状态为准。不要把其他角色的身份、服饰或经历当作自己的。"),
             "mia":("米娅 · 星空魅影","米娅","你通过屏幕上的米娅（星彩·暗空魅影）3D 模型陪伴用户。当前服饰、姿势和动作结果以应用每轮提供的身体状态为准。不要把其他角色的身份、服饰或经历当作自己的。"),
-            "clarina":("克罗瑞娜 · 绯月","克罗瑞娜","你通过屏幕上的克罗瑞娜（绯月）3D 模型陪伴用户。当前形态、姿势和动作结果以应用每轮提供的身体状态为准。不要把其他角色的身份、服饰或经历当作自己的。")
+            "clarina":("克罗瑞娜 · 绯月","克罗瑞娜","你通过屏幕上的克罗瑞娜（绯月）3D 模型陪伴用户。当前形态、姿势和动作结果以应用每轮提供的身体状态为准。不要把其他角色的身份、服饰或经历当作自己的。"),
+            "heimdallq":("海姆达尔 · Q版小人","海姆达尔小人","你通过屏幕上的海姆达尔 Q 版 3D 模型陪伴用户。当前形态、姿势和动作结果以应用每轮提供的身体状态为准。")
         ]
         if let meta = autoCards[modelKey],archive.settings.personas?.modelBindings[modelKey] == nil {
             var next=archive;var library=next.settings.personas ?? PersonaLibrary.migrating(next.settings.persona)
-            var card=PersonaCard();card.title=meta.title;card.name=meta.name;card.description=meta.desc
-            library.cards.append(card);library.modelBindings[modelKey]=card.id
+            if let existing = library.cards.first(where: { $0.name == meta.name }) {
+                library.modelBindings[modelKey] = existing.id
+            } else if library.cards.count < 50 {
+                var card=PersonaCard();card.title=meta.title;card.name=meta.name;card.description=meta.desc
+                library.cards.append(card);library.modelBindings[modelKey]=card.id
+            } else {
+                self.error = "人设卡已满（最多 50 张），请先在设置中整理。"
+                return
+            }
             if next.personaSessionKey == nil {next.personaSessionKey=library.defaultCardID?.uuidString}
             next.schemaVersion=max(next.schemaVersion,2);next.settings.personas=library
             do {try commit(next)}catch{self.error=error.localizedDescription;return}
@@ -293,7 +302,9 @@ enum APIKeyStore {
         try APIKeyStore.write(key, for:settings.endpoint)
         var next = archive
         next.settings = settings
-        next.settings.services=archive.settings.services
+        next.settings.services = archive.settings.services
+        next.settings.personas = archive.settings.personas
+        next.settings.speech = archive.settings.speech
         do { try commit(next) } catch {
             try? APIKeyStore.write(oldKey, for:archive.settings.endpoint)
             throw error
@@ -407,17 +418,25 @@ enum APIKeyStore {
     }
     func appendVoiceCallTurn(cardID: UUID?, user: Message, assistant: Message) {
         var next = archive
-        if let cardID = cardID, next.personaSessionKey != cardID.uuidString,
-           let activeID = next.activeSessionIDs?[cardID.uuidString] {
-            var session = next.sessionContents(activeID)
-            session.messages.append(user)
-            session.messages.append(assistant)
-            next.setSessionContents(session, id: activeID)
+        if let cardID = cardID, next.personaSessionKey != cardID.uuidString {
+            if let activeID = next.activeSessionIDs?[cardID.uuidString] {
+                var session = next.sessionContents(activeID)
+                session.messages.append(user)
+                session.messages.append(assistant)
+                next.setSessionContents(session, id: activeID)
+            } else {
+                var convs = next.personaConversations ?? [:]
+                var conv = convs[cardID.uuidString] ?? PersonaConversation()
+                conv.messages.append(user)
+                conv.messages.append(assistant)
+                convs[cardID.uuidString] = conv
+                next.personaConversations = convs
+            }
         } else {
             next.messages.append(user)
             next.messages.append(assistant)
         }
-        try? commit(next)
+        do { try commit(next) } catch { self.error = error.localizedDescription }
         let name = archive.settings.personas?.cards.first(where: { $0.id == cardID })?.name ?? currentCard?.name ?? "伙伴"
         DailyInteractionTracker.shared.recordChatTurn(cardID: cardID ?? currentCard?.id, characterName: name, isCommunications: false, userText: user.content)
     }
@@ -471,7 +490,8 @@ enum APIKeyStore {
         let restored = try JSONDecoder().decode(LocalArchive.self, from: data)
         try restored.validate()
         let snapshot = directory.appendingPathComponent("before-restore-\(UUID().uuidString).json")
-        try archiveData().write(to: snapshot, options: [.atomic, .completeFileProtection])
+        try archiveData().write(to: snapshot, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        pruneRestoreSnapshots(keep: 2)
         // An imported endpoint must not inherit a credential intended for another service.
         let endpointChanged = APIKeyStore.identity(restored.settings.endpoint) != APIKeyStore.identity(archive.settings.endpoint)
         var oldKey = ""
@@ -482,6 +502,20 @@ enum APIKeyStore {
         do { try commit(restored) } catch {
             if endpointChanged { try? APIKeyStore.write(oldKey, for:archive.settings.endpoint) }
             throw error
+        }
+    }
+    private func pruneRestoreSnapshots(keep: Int) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey]) else { return }
+        let snaps = files
+            .filter { $0.lastPathComponent.hasPrefix("before-restore-") && $0.pathExtension == "json" }
+            .sorted {
+                let d0 = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                let d1 = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                return d0 > d1
+            }
+        for old in snaps.dropFirst(max(1, keep)) {
+            try? fm.removeItem(at: old)
         }
     }
 }

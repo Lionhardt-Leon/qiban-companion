@@ -75,7 +75,7 @@ struct Qwen3VoiceManifest:Codable {
             throw CompanionError.message("Qwen3 语音包缺少分词器文件。")
         }
         for v in voices {
-            guard !v.id.isEmpty,v.id.count<=120,v.title.count<=120,VoiceManifest.safePath(v.refAudio),files[v.refAudio] != nil else {
+            guard !v.id.isEmpty,v.id.count<=120,v.title.count<=120,["zh","ja"].contains(v.language),VoiceManifest.safePath(v.refAudio),files[v.refAudio] != nil else {
                 throw CompanionError.message("Qwen3 角色参考音频索引无效：\(v.title)。")
             }
         }
@@ -130,7 +130,7 @@ struct Qwen3VoiceLibrary {
         }
         list.removeAll{$0.id==id}
         if let encoded=try? JSONEncoder().encode(list) {
-            try? encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtection])
+            try? encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
         }
     }
     func importPackage(_ url:URL,progress:(Double)->Void = {_ in}) throws -> Qwen3VoiceManifest {
@@ -144,12 +144,17 @@ struct Qwen3VoiceLibrary {
         try fm.createDirectory(at:staging,withIntermediateDirectories:false)
         var installed=false
         defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
-        var done:Int64=0;let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        if let avail = try? directory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           avail > 0, avail < total + 64 * 1024 * 1024 {
+            throw CompanionError.message("设备可用储存空间不足，导入该 Qwen3 语音包需至少 \(Int((total + 64*1024*1024) / (1024*1024))) MB。")
+        }
+        var done:Int64=0
         for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
             try Task.checkCancellation()
             guard let entry=archive.entries.first(where:{$0.path==path}),entry.size==record.bytes else {throw CompanionError.message("Qwen3 语音包大小索引错误。")}
             let target=staging.appendingPathComponent(path);try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
-            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法写入 Qwen3 离线语音文件，请检查储存空间。")}
+            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication]) else {throw CompanionError.message("无法写入 Qwen3 离线语音文件，请检查储存空间。")}
             let output=try FileHandle(forWritingTo:target);defer{try? output.close()}
             var hash=SHA256()
             try archive.stream(entry) {data in
@@ -158,7 +163,7 @@ struct Qwen3VoiceLibrary {
             }
             guard hash.finalize().map({String(format:"%02x",$0)}).joined()==record.sha256.lowercased() else {throw CompanionError.message("Qwen3 语音文件校验失败：\(path)。原语音包未替换。")}
         }
-        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtection])
+        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
         let hadCurrent=fm.fileExists(atPath:current.path)
         if hadCurrent {try fm.moveItem(at:current,to:prior)}
         do {try fm.moveItem(at:staging,to:current)} catch {
@@ -166,6 +171,12 @@ struct Qwen3VoiceLibrary {
             throw error
         }
         installed=true;progress(1);return manifest
+    }
+    func sweepStaleTemporaries() {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent.hasPrefix("staging-") || item.lastPathComponent.hasPrefix("prior-") {
+            cleanTemporary(item)
+        }
     }
     private func cleanTemporary(_ url:URL) {
         let root=directory.resolvingSymlinksInPath().standardizedFileURL.path+"/"
@@ -256,12 +267,17 @@ struct VoicePackageLibrary {
         try fm.createDirectory(at:staging,withIntermediateDirectories:false)
         var installed=false
         defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
-        var done:Int64=0;let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        if let avail = try? directory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           avail > 0, avail < total + 64 * 1024 * 1024 {
+            throw CompanionError.message("设备可用储存空间不足，导入该语音包需至少 \(Int((total + 64*1024*1024) / (1024*1024))) MB。")
+        }
+        var done:Int64=0
         for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
             try Task.checkCancellation()
             guard let entry=archive.entries.first(where:{$0.path==path}),entry.size==record.bytes else {throw CompanionError.message("语音包大小索引错误。")}
             let target=staging.appendingPathComponent(path);try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
-            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法写入离线语音文件，请检查储存空间。")}
+            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication]) else {throw CompanionError.message("无法写入离线语音文件，请检查储存空间。")}
             let output=try FileHandle(forWritingTo:target);defer{try? output.close()}
             var hash=SHA256()
             try archive.stream(entry) {data in
@@ -270,7 +286,7 @@ struct VoicePackageLibrary {
             }
             guard hash.finalize().map({String(format:"%02x",$0)}).joined()==record.sha256.lowercased() else {throw CompanionError.message("语音文件校验失败：\(path)。原语音包未替换。")}
         }
-        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtection])
+        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
         let hadExisting=fm.fileExists(atPath:targetPack.path)
         if hadExisting {try fm.moveItem(at:targetPack,to:prior)}
         do {try fm.moveItem(at:staging,to:targetPack)} catch {
@@ -278,6 +294,12 @@ struct VoicePackageLibrary {
             throw error
         }
         installed=true;progress(1);return manifest
+    }
+    func sweepStaleTemporaries() {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent.hasPrefix("staging-") || item.lastPathComponent.hasPrefix("prior-") {
+            cleanTemporary(item)
+        }
     }
     private func cleanTemporary(_ url:URL) {
         let root=directory.resolvingSymlinksInPath().standardizedFileURL.path+"/"

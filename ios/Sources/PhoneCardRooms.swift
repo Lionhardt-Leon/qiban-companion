@@ -56,6 +56,7 @@ private final class PhoneCardEngine {
     }
     func request(_ input:[String:Any]) throws -> [String:Any] {
         context.exception=nil
+        guard JSONSerialization.isValidJSONObject(input) else { throw CompanionError.message("本机房间请求格式无效。") }
         let bytes=try JSONSerialization.data(withJSONObject:input)
         guard let value=runtime.invokeMethod("request",withArguments:[String(decoding:bytes,as:UTF8.self)])?.toString(),context.exception==nil,
               let data=value.data(using:.utf8),let result=try JSONSerialization.jsonObject(with:data) as? [String:Any] else{throw CompanionError.message("本机房间响应无效。")}
@@ -73,6 +74,8 @@ final class PhoneCardRoomServer:@unchecked Sendable {
     private var engine:PhoneCardEngine?
     private var timer:DispatchSourceTimer?
     private var clients:[UUID:NWConnection]=[:]
+    private var startTimeout:DispatchWorkItem?
+    private var pendingStart:CheckedContinuation<[String:Any],Error>?
     private var credential:[String:Any]?
     private var roomCode=""
     private var hostName=""
@@ -95,18 +98,27 @@ final class PhoneCardRoomServer:@unchecked Sendable {
                 let listener=try NWListener(using:parameters,on:NWEndpoint.Port(rawValue:requestedPort)!)
                 if advertise{listener.service=NWListener.Service(name:"Qiban-"+code+"-"+String(self.instance.prefix(8)),type:Self.serviceType,domain:nil,txtRecord:NWTXTRecord(["id":self.instance,"room":code,"name":self.hostName,"version":"1"]))}
                 self.listener=listener
-                var answered=false
+                self.pendingStart=done
+                let finishStart:(Result<[String:Any],Error>)->Void = { [weak self] outcome in
+                    guard let self=self, let cont=self.pendingStart else { return }
+                    self.pendingStart=nil
+                    self.startTimeout?.cancel(); self.startTimeout=nil
+                    if case .failure = outcome { self.stopValue() }
+                    cont.resume(with: outcome)
+                }
                 listener.stateUpdateHandler={[weak self] state in
                     guard let self=self else{return}
-                    if case .ready=state,!answered {
-                        answered=true;self.port=listener.port?.rawValue ?? requestedPort
-                        self.startTimer();var result=result;result["hostInfo"]=self.infoValue();done.resume(returning:result)
-                    }else if case .failed(let error)=state,!answered{answered=true;self.stopValue();done.resume(throwing:error)}
-                    else if case .cancelled=state,!answered{answered=true;self.stopValue();done.resume(throwing:CancellationError())}
+                    if case .ready=state {
+                        self.port=listener.port?.rawValue ?? requestedPort
+                        self.startTimer();var result=result;result["hostInfo"]=self.infoValue();finishStart(.success(result))
+                    }else if case .failed(let error)=state{finishStart(.failure(error))}
+                    else if case .cancelled=state{finishStart(.failure(CancellationError()))}
                 }
                 listener.newConnectionHandler={[weak self] client in self?.accept(client)}
                 listener.start(queue:self.queue)
-                self.queue.asyncAfter(deadline:.now()+10){if !answered{answered=true;self.stopValue();done.resume(throwing:CompanionError.message("手机开房超时，请允许本地网络权限后重试。"))}}
+                let timeout=DispatchWorkItem { finishStart(.failure(CompanionError.message("手机开房超时，请允许本地网络权限后重试。"))) }
+                self.startTimeout=timeout
+                self.queue.asyncAfter(deadline:.now()+10,execute:timeout)
             }catch{self.stopValue();done.resume(throwing:error)}
         }}
     }
@@ -122,7 +134,11 @@ final class PhoneCardRoomServer:@unchecked Sendable {
         "addresses":Self.addresses(port:port),"localAddress":"http://127.0.0.1:\(port)"
     ]}
     func stop() async {await withCheckedContinuation{done in queue.async{self.stopValue();done.resume()}}}
-    private func stopValue(){listener?.stateUpdateHandler=nil;listener?.cancel();listener=nil;timer?.cancel();timer=nil;clients.values.forEach{$0.cancel()};clients.removeAll();engine=nil;credential=nil;roomCode="";port=0}
+    private func stopValue(){
+        startTimeout?.cancel();startTimeout=nil
+        if let cont=pendingStart { pendingStart=nil; cont.resume(throwing:CancellationError()) }
+        listener?.stateUpdateHandler=nil;listener?.cancel();listener=nil;timer?.cancel();timer=nil;clients.values.forEach{$0.cancel()};clients.removeAll();engine=nil;credential=nil;roomCode="";port=0
+    }
     private func startTimer(){let timer=DispatchSource.makeTimerSource(queue:queue);timer.schedule(deadline:.now()+0.2,repeating:0.2);timer.setEventHandler{[weak self] in self?.engine?.tick()};self.timer=timer;timer.resume()}
     private func accept(_ client:NWConnection){
         guard clients.count<24 else{client.cancel();return};let id=UUID();clients[id]=client;client.start(queue:queue)
@@ -146,7 +162,17 @@ final class PhoneCardRoomServer:@unchecked Sendable {
         }
     }
     private static func headers(_ lines:[String])->[String:String]{
-        var result:[String:String]=[:];for line in lines.dropFirst(){let pair=line.split(separator:":",maxSplits:1);if pair.count==2{result[pair[0].lowercased()]=pair[1].trimmingCharacters(in:.whitespaces)}};return result
+        var result:[String:String]=[:]
+        for line in lines.dropFirst() {
+            let pair=line.split(separator:":",maxSplits:1)
+            if pair.count==2 {
+                let key=pair[0].lowercased()
+                let val=pair[1].trimmingCharacters(in:.whitespaces)
+                if key == "content-length", result[key] != nil { result[key] = "-1" }
+                else { result[key] = val }
+            }
+        }
+        return result
     }
     private func respond(_ client:NWConnection,id:UUID,lines:[String],headers:[String:String],body:Data){
         let first=(lines.first ?? "").split(separator:" ")
@@ -246,6 +272,7 @@ final class PhoneCardRoomRequest:@unchecked Sendable {
     private let queue=DispatchQueue(label:"qiban.cards.peer-request")
     private var client:NWConnection?
     private var completion:CheckedContinuation<[String:Any],Error>?
+    private var timeoutItem:DispatchWorkItem?
     private var received=Data()
     private var cancelled=false
     func run(endpoint:NWEndpoint,body:Data) async throws -> [String:Any] {
@@ -258,13 +285,22 @@ final class PhoneCardRoomRequest:@unchecked Sendable {
                 guard let self=self else{return}
                 if case .ready=state {
                     var request=Data("POST /api HTTP/1.1\r\nHost: qiban-phone\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8);request.append(body)
-                    client.send(content:request,completion:.contentProcessed{error in if let error=error{self.finish(.failure(error))}else{self.read()}})
+                    client.send(content:request,completion:.contentProcessed{[weak self] error in if let error=error{self?.finish(.failure(error))}else{self?.read()}})
                 }else if case .failed(let error)=state{self.finish(.failure(error))}
+                else if case .waiting(let error)=state{self.finish(.failure(error))}
             }
-            client.start(queue:self.queue);self.queue.asyncAfter(deadline:.now()+12){self.finish(.failure(CompanionError.message("手机房间连接超时，请确认房主仍在 App 前台。")))}
+            let item=DispatchWorkItem{[weak self] in self?.finish(.failure(CompanionError.message("手机房间连接超时，请确认房主仍在 App 前台。")))}
+            self.timeoutItem=item
+            client.start(queue:self.queue);self.queue.asyncAfter(deadline:.now()+12,execute:item)
         }}},onCancel:{self.queue.async{self.cancelled=true;self.finish(.failure(CancellationError()))}})
     }
-    private func finish(_ result:Result<[String:Any],Error>){guard let done=completion else{return};completion=nil;client?.stateUpdateHandler=nil;client?.cancel();client=nil;done.resume(with:result)}
+    private func finish(_ result:Result<[String:Any],Error>){
+        timeoutItem?.cancel();timeoutItem=nil
+        guard let done=completion else{return};completion=nil
+        client?.stateUpdateHandler=nil;client?.cancel();client=nil
+        received.removeAll(keepingCapacity:false)
+        done.resume(with:result)
+    }
     private func read(){client?.receive(minimumIncompleteLength:1,maximumLength:65536){[weak self] data,_,complete,error in
         guard let self=self else{return};if let data=data{self.received.append(data)}
         if let error=error{self.finish(.failure(error));return}

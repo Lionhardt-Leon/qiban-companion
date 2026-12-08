@@ -24,7 +24,8 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
 
     static var isSupportedOnDevice: Bool {
         #if canImport(MLX) && !targetEnvironment(simulator)
-        return true
+        // Require >= 6GB RAM device to prevent Jetsam OOM kills during MLX Metal allocation.
+        return ProcessInfo.processInfo.physicalMemory >= 5_500_000_000
         #else
         return false
         #endif
@@ -72,11 +73,12 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
 
         // Bound maxTokens tightly relative to utterance length (~12Hz: 12 frames/sec, ~3-5 chars/sec)
         let estFrames = max(48, min(320, cleaned.count * 7 + 36))
+        let cancelCheck: () -> Bool = { cancellation.isCancelled }
         let samples: [Float]
         if let spkName = voice.builtinSpeaker, !spkName.isEmpty,
            pipe.availableSpeakers.contains(where: { $0.caseInsensitiveCompare(spkName) == .orderedSame }) {
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "generate_builtin", state: "running")
-            samples = try pipe.generateChecked(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames, onStage: stageRecorder)
+            samples = try pipe.generateChecked(text: cleaned, speaker: spkName, temperature: 0.78, maxTokens: estFrames, onStage: stageRecorder, isCancelled: cancelCheck)
         } else {
             VoiceBreadcrumb.record(voice: "qwen3:" + voice.id, stage: "resolve_embedding", state: "running")
             let emb = try resolveEmbeddingLocked(for: voice, packRoot: packRoot, customRoot: customRoot, pipeline: pipe)
@@ -92,7 +94,8 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
                 nonStreamingMode: true,
                 temperature: 0.85,
                 maxTokens: estFrames,
-                onStage: stageRecorder
+                onStage: stageRecorder,
+                isCancelled: cancelCheck
             )
         }
         try cancellation.check()
@@ -109,6 +112,15 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         return samples
         #else
         throw CompanionError.message("当前运行环境不支持 MLX Metal GPU（需在 iOS 17+ Apple Silicon 真机运行）。")
+        #endif
+    }
+
+    func synchronizeForBackground() {
+        #if canImport(MLX) && !targetEnvironment(simulator)
+        lock.lock()
+        defer { lock.unlock() }
+        Stream.defaultStream(.gpu).synchronize()
+        Memory.clearCache()
         #endif
     }
 
@@ -163,14 +175,21 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     ) throws -> [Float] {
         if let cached = embeddingCache[voice.id] { return cached }
 
+        guard VoiceManifest.safePath(voice.refAudio) else {
+            throw CompanionError.message("角色 \(voice.title) 的参考音频路径无效。")
+        }
         let baseDir = voice.isCustom == true ? customRoot : packRoot
         let audioURL = baseDir.appendingPathComponent(voice.refAudio)
         let embCacheURL = audioURL.deletingPathExtension().appendingPathExtension("emb.bin")
 
         if let data = try? Data(contentsOf: embCacheURL), data.count == 1024 * MemoryLayout<Float>.size {
-            let cachedVec = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-            embeddingCache[voice.id] = cachedVec
-            return cachedVec
+            let cachedVec: [Float] = data.withUnsafeBytes { bytes in
+                stride(from: 0, to: bytes.count, by: 4).map { bytes.loadUnaligned(fromByteOffset: $0, as: Float.self) }
+            }
+            if cachedVec.allSatisfy(\.isFinite) {
+                embeddingCache[voice.id] = cachedVec
+                return cachedVec
+            }
         }
 
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
@@ -188,7 +207,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         embeddingCache[voice.id] = extracted
         // Persist 4KB speaker vector on disk so next app launch switches voices in <1ms.
         let bytes = extracted.withUnsafeBufferPointer { Data(buffer: $0) }
-        try? bytes.write(to: embCacheURL, options: [.atomic, .completeFileProtection])
+        try? bytes.write(to: embCacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return extracted
     }
 
@@ -203,6 +222,7 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         guard let refText = voice.refText, !refText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
+        guard VoiceManifest.safePath(voice.refAudio) else { return nil }
         let baseDir = voice.isCustom == true ? customRoot : packRoot
         let audioURL = baseDir.appendingPathComponent(voice.refAudio)
         let codesURL = audioURL.deletingPathExtension().appendingPathExtension("codes.bin")
@@ -213,11 +233,16 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         }
         let totalInts = data.count / MemoryLayout<Int32>.size
         let frameCount = totalInts / 16
+        // Cap reference ICL frames to 150 (~12.5s) so KV-cache window trimming never evicts the prompt prefix.
         guard frameCount >= 4 && frameCount <= 300 else { return nil }
-        let flat: [Int32] = data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)) }
+        let usableFrames = min(frameCount, 150)
+        let flat: [Int32] = data.withUnsafeBytes { bytes in
+            stride(from: 0, to: usableFrames * 16 * 4, by: 4).map { bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self) }
+        }
+        guard flat.allSatisfy({ $0 >= 0 && $0 < 2048 }) else { return nil }
         var frames: [[Int32]] = []
-        frames.reserveCapacity(frameCount)
-        for t in 0..<frameCount {
+        frames.reserveCapacity(usableFrames)
+        for t in 0..<usableFrames {
             let start = t * 16
             frames.append(Array(flat[start..<(start + 16)]))
         }
@@ -229,9 +254,14 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
     /// Loads any iOS-supported audio file (.wav/.m4a/.mp3/.caf) and resamples to 24kHz mono Float32.
     static func loadMono24kSamples(from url: URL) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false) else {
+            throw CompanionError.message("无法初始化 24kHz 音频格式。")
+        }
+        let maxSamples = 240_000 * 3 // 30s ceiling
+        let totalLength = max(Int64(0), file.length)
         if file.processingFormat.sampleRate == 24000 && file.processingFormat.channelCount == 1 && file.processingFormat.commonFormat == .pcmFormatFloat32 {
-            let count = AVAudioFrameCount(min(file.length, 240_000 * 3))
+            guard totalLength > 0 else { return [] }
+            let count = AVAudioFrameCount(min(totalLength, Int64(maxSamples)))
             guard let buf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: count) else {
                 throw CompanionError.message("音频缓冲分配失败。")
             }
@@ -243,41 +273,59 @@ final class Qwen3VoiceEngine: @unchecked Sendable {
         guard let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat) else {
             throw CompanionError.message("无法转换参考音频格式，请尝试导入 WAV 或 M4A 文件。")
         }
-        let ratio = 24000.0 / max(1.0, file.processingFormat.sampleRate)
-        let outCap = AVAudioFrameCount(min(Double(file.length) * ratio + 4096, 240_000 * 3))
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
+        let chunkFrames: AVAudioFrameCount = 4096
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkFrames) else {
             throw CompanionError.message("音频缓冲分配失败。")
         }
 
-        var done = false
+        var result: [Float] = []
+        var eof = false
         var readErr: Error?
         var convErr: NSError?
-        let status = converter.convert(to: outBuf, error: &convErr) { inPacketCount, outStatus in
-            if done {
-                outStatus.pointee = .endOfStream
-                return nil
-            }
-            let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: inPacketCount)!
-            do {
-                try file.read(into: inBuf, frameCount: inPacketCount)
-                if inBuf.frameLength == 0 {
-                    done = true
+        while result.count < maxSamples {
+            outBuf.frameLength = 0
+            let status = converter.convert(to: outBuf, error: &convErr) { inPacketCount, outStatus in
+                if eof || (totalLength > 0 && file.framePosition >= totalLength) {
+                    eof = true
                     outStatus.pointee = .endOfStream
                     return nil
                 }
-                outStatus.pointee = .haveData
-                return inBuf
-            } catch {
-                readErr = error
-                done = true
-                outStatus.pointee = .endOfStream
-                return nil
+                let req = max(AVAudioFrameCount(1), min(inPacketCount, 8192))
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: req) else {
+                    eof = true
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                do {
+                    try file.read(into: inBuf, frameCount: req)
+                    if inBuf.frameLength == 0 {
+                        eof = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return inBuf
+                } catch {
+                    if totalLength > 0 && file.framePosition >= totalLength {
+                        eof = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    readErr = error
+                    eof = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
             }
+            if outBuf.frameLength > 0, let ptr = outBuf.floatChannelData?[0] {
+                let take = min(Int(outBuf.frameLength), maxSamples - result.count)
+                result.append(contentsOf: UnsafeBufferPointer(start: ptr, count: take))
+            }
+            if let readErr = readErr { throw readErr }
+            if status == .error, let convErr = convErr { throw convErr }
+            if status == .endOfStream || status == .inputRanDry || (eof && outBuf.frameLength == 0) { break }
         }
-        if let readErr = readErr { throw readErr }
-        if status == .error, let convErr = convErr { throw convErr }
-        guard let ptr = outBuf.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: ptr, count: Int(outBuf.frameLength)))
+        return result
     }
 }
 
@@ -298,7 +346,7 @@ extension Qwen3VoiceLibrary {
         let id = "custom_" + UUID().uuidString.prefix(8).lowercased()
         let fileName = "\(id).wav"
         let outURL = customDirectory.appendingPathComponent(fileName)
-        try wavData.write(to: outURL, options: [.atomic, .completeFileProtection])
+        try wavData.write(to: outURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         let voice = Qwen3VoiceManifest.Voice(
             id: id,
             title: trimmed + "（克隆）",
@@ -311,7 +359,7 @@ extension Qwen3VoiceLibrary {
         var list = customVoices()
         list.append(voice)
         let encoded = try JSONEncoder().encode(list)
-        try encoded.write(to: customIndexURL, options: [.atomic, .completeFileProtection])
+        try encoded.write(to: customIndexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return voice
     }
 }

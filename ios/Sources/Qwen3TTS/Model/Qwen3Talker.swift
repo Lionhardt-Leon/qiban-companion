@@ -387,7 +387,8 @@ nonisolated public class Qwen3Talker: Module {
         code0TopK: Int = 50,
         code0RepetitionPenalty: Float = 1.05,
         maxTokens: Int = 1200,
-        onStage: ((String) -> Void)? = nil
+        onStage: ((String) -> Void)? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) -> [[Int32]] {
         // Detail codes (1-15) use slightly lower temperature for clean acoustic timbre;
         // code0 (semantic/prosodic) keeps user-specified temperature for natural inflection.
@@ -581,7 +582,7 @@ nonisolated public class Qwen3Talker: Module {
         let minNewTokens = isNonStreamingEffective ? 4 : totalTextTokens
 
         for step in 0..<maxTokens {
-            if Task.isCancelled { break }
+            if Task.isCancelled || isCancelled?() == true { break }
             var shouldBreak = false
             autoreleasepool {
                 if debugGen && (step < 3 || step % 50 == 0) {
@@ -724,7 +725,8 @@ nonisolated public class Qwen3Talker: Module {
         code0TopK: Int = 50,
         code0RepetitionPenalty: Float = 1.05,
         maxTokens: Int = 1200,
-        onStage: ((String) -> Void)? = nil
+        onStage: ((String) -> Void)? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) -> [Float] {
         let generatedCodes = generateCodes(
             prompt: prompt,
@@ -741,10 +743,11 @@ nonisolated public class Qwen3Talker: Module {
             code0TopK: code0TopK,
             code0RepetitionPenalty: code0RepetitionPenalty,
             maxTokens: maxTokens,
-            onStage: onStage
+            onStage: onStage,
+            isCancelled: isCancelled
         )
 
-        guard !generatedCodes.isEmpty else {
+        guard !generatedCodes.isEmpty, !(Task.isCancelled || isCancelled?() == true) else {
             return []
         }
 
@@ -760,6 +763,7 @@ nonisolated public class Qwen3Talker: Module {
         var leftContext: [[Int32]] = (referenceAudioCodes?.suffix(leftContextSize)).map(Array.init) ?? []
         var pos = 0
         while pos < generatedCodes.count {
+            if Task.isCancelled || isCancelled?() == true { return [] }
             autoreleasepool {
                 let endPos = min(pos + decodeChunkSize, generatedCodes.count)
                 let batchCodes = leftContext + Array(generatedCodes[pos..<endPos])

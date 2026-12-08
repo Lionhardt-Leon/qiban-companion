@@ -16,19 +16,34 @@ final class ChatModuleServer:@unchecked Sendable {
     let token=UUID().uuidString
     static let port:UInt16=49157
     var pageURL:URL {URL(string:"http://127.0.0.1:\(bindPort)/\(token)/index.html")!}
-    init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil){self.root=root.standardizedFileURL;self.bindPort=port;self.artRoot=artRoot?.standardizedFileURL;self.presentationRoot=presentationRoot?.standardizedFileURL;self.stickerRoot=stickerRoot?.standardizedFileURL}
+    init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil){
+        self.root=root.resolvingSymlinksInPath().standardizedFileURL
+        self.bindPort=port
+        self.artRoot=artRoot?.resolvingSymlinksInPath().standardizedFileURL
+        self.presentationRoot=presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
+        self.stickerRoot=stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
+    }
     func start() async throws {
         try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
             queue.async {
                 do {
                     let parameters=NWParameters(tls:nil,tcp:NWProtocolTCP.Options())
+                    parameters.allowLocalEndpointReuse = true
                     parameters.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:self.bindPort)!)
                     let listener=try NWListener(using:parameters);self.listener=listener
                     var answered=false
+                    let timeout=DispatchWorkItem { [weak self] in
+                        guard !answered else { return }
+                        answered=true
+                        self?.listener?.cancel(); self?.listener=nil
+                        continuation.resume(throwing: CompanionError.message("本地静态服务启动超时，请重试。"))
+                    }
+                    self.queue.asyncAfter(deadline: .now() + 5, execute: timeout)
                     listener.stateUpdateHandler={state in
-                        if case .ready=state,!answered {answered=true;continuation.resume()}
-                        else if case .failed(let error)=state,!answered {answered=true;continuation.resume(throwing:error)}
-                        else if case .cancelled=state,!answered {answered=true;continuation.resume(throwing:CancellationError())}
+                        if case .ready=state,!answered {answered=true;timeout.cancel();continuation.resume()}
+                        else if case .failed(let error)=state,!answered {answered=true;timeout.cancel();continuation.resume(throwing:error)}
+                        else if case .waiting(let error)=state,!answered {answered=true;timeout.cancel();listener.cancel();continuation.resume(throwing:error)}
+                        else if case .cancelled=state,!answered {answered=true;timeout.cancel();continuation.resume(throwing:CancellationError())}
                     }
                     listener.newConnectionHandler={[weak self] connection in self?.accept(connection)}
                     listener.start(queue:self.queue)
@@ -38,7 +53,9 @@ final class ChatModuleServer:@unchecked Sendable {
     }
     func stop(){queue.async{self.listener?.cancel();self.listener=nil;for client in self.clients.values{client.cancel()};self.clients.removeAll()}}
     private func accept(_ client:NWConnection) {
+        guard clients.count < 32 else { client.cancel(); return }
         let id=UUID();clients[id]=client;client.start(queue:queue)
+        queue.asyncAfter(deadline:.now()+15){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
         read(client,id:id,header:Data())
     }
     private func read(_ client:NWConnection,id:UUID,header:Data) {
@@ -62,11 +79,31 @@ final class ChatModuleServer:@unchecked Sendable {
             if VoiceManifest.safePath(relative) {
                 let isPresentation=relative.hasPrefix("presentation-data/") && presentationRoot != nil
                 let isSticker=relative.hasPrefix("qiban-stickers/") && stickerRoot != nil
-                let base=isPresentation ? presentationRoot! : isSticker ? stickerRoot! : relative.hasPrefix("art/") ? (artRoot ?? root):root
-                let name=isPresentation ? String(relative.dropFirst(18)) : isSticker ? String(relative.dropFirst(15)) : relative.hasPrefix("art/") && artRoot != nil ? String(relative.dropFirst(4)):relative
-                let file=base.appendingPathComponent(name).standardizedFileURL
-                if file.path.hasPrefix(base.path+"/"),let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=64*1024*1024,
-                   let data=try? Data(contentsOf:file,options:.mappedIfSafe) {body=data;status="200 OK";mime=Self.mime(file.pathExtension)}
+                let isArt=relative.hasPrefix("art/") && artRoot != nil
+                let base=isPresentation ? presentationRoot! : isSticker ? stickerRoot! : isArt ? artRoot! : root
+                let name=isPresentation ? String(relative.dropFirst(18)) : isSticker ? String(relative.dropFirst(15)) : isArt ? String(relative.dropFirst(4)) : relative
+                let ext=URL(fileURLWithPath:name).pathExtension.lowercased()
+                let subRootAllowed:Bool
+                if isPresentation {
+                    subRootAllowed = !name.hasSuffix(".html") && !name.hasSuffix(".js") && !name.hasSuffix(".mjs") && !name.hasSuffix(".svg")
+                } else if isSticker {
+                    subRootAllowed = ["png","jpg","jpeg","webp","gif"].contains(ext)
+                } else if isArt {
+                    subRootAllowed = ["png","jpg","jpeg","webp","gif","mp3","m4a","wav","json"].contains(ext)
+                } else {
+                    subRootAllowed = true
+                }
+                if subRootAllowed {
+                    let rawFile=base.appendingPathComponent(name)
+                    let file=rawFile.resolvingSymlinksInPath().standardizedFileURL
+                    if file.path.hasPrefix(base.path+"/"),
+                       let vals=try? rawFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+                       vals.isRegularFile == true, vals.isSymbolicLink == false,
+                       let size=vals.fileSize, size<=64*1024*1024,
+                       let data=try? Data(contentsOf:file,options:.mappedIfSafe) {
+                        body=data;status="200 OK";mime=Self.mime(ext)
+                    }
+                }
             }
         }
         // WebKit asks for byte ranges before it will play/seek local AAC media.
@@ -83,7 +120,7 @@ final class ChatModuleServer:@unchecked Sendable {
                 rangeHeader="Content-Range: bytes \(start)-\(size-1)/\(size)\r\n"
             } else {body=Data();status="416 Range Not Satisfiable";rangeHeader="Content-Range: bytes */\(size)\r\n"}
         }
-        let csp="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'"
+        let csp="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'"
         var response=Data("HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\n\(rangeHeader)Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: \(csp)\r\n\r\n".utf8)
         if request.first != "HEAD" {response.append(body)}
         client.send(content:response,completion:.contentProcessed{[weak self] _ in self?.close(client,id)})

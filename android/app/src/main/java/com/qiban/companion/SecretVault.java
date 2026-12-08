@@ -45,15 +45,17 @@ final class SecretVault {
         }
         if (!(value instanceof JSONObject)) return value;
         JSONObject input=(JSONObject)value,out=new JSONObject();
-        String base=headers ? owner : input.optString("baseUrl",input.optString("url",input.optString("serverUrl",owner)));
+        String base=headers ? owner : firstNonEmpty(input,owner,"baseUrl","url","serverUrl");
         for (Iterator<String> keys=input.keys();keys.hasNext();) {
             String key=keys.next();
             Object item=input.get(key);
             if ((headers || SENSITIVE.contains(key.toLowerCase(Locale.ROOT))) && item instanceof String) {
                 String secret=(String)item;
                 if (!secret.isEmpty() && !secret.startsWith("qiban-vault:")) {
-                    java.net.URI endpoint=java.net.URI.create(base);
-                    if (endpoint.getHost()==null || !("https".equalsIgnoreCase(endpoint.getScheme()) || "http".equalsIgnoreCase(endpoint.getScheme())))
+                    java.net.URI endpoint;
+                    try { endpoint=java.net.URI.create(base.trim()); }
+                    catch (IllegalArgumentException error) { throw new java.io.IOException("保存接口凭据需要有效的服务地址。"); }
+                    if (endpoint.getHost()==null || endpoint.getUserInfo()!=null || endpoint.getFragment()!=null || !("https".equalsIgnoreCase(endpoint.getScheme()) || "http".equalsIgnoreCase(endpoint.getScheme())))
                         throw new java.io.IOException("保存接口凭据需要有效的服务地址。");
                     if (!("qiban-app-managed".equals(secret) && "qiban.app".equalsIgnoreCase(endpoint.getHost()))) {
                         String reference=RoomEngine.hex(java.security.MessageDigest.getInstance("SHA-256")
@@ -62,10 +64,13 @@ final class SecretVault {
                         item="qiban-vault:"+reference;
                     }
                 }
-            } else if (item instanceof String && ((String)item).trim().startsWith("{")) {
-                JSONObject nested;
-                try { nested=new JSONObject((String)item); }
-                catch(JSONException error) {
+            } else if (item instanceof String && (((String)item).trim().startsWith("{") || ((String)item).trim().startsWith("["))) {
+                Object nested;
+                try {
+                    JSONTokener tok=new JSONTokener((String)item);
+                    nested=tok.nextValue();
+                    if (!(nested instanceof JSONObject || nested instanceof JSONArray) || tok.nextClean()!=0) throw new JSONException("trailing");
+                } catch(JSONException error) {
                     if ("configJson".equals(key)) throw new java.io.IOException("通讯工具配置格式无效。");
                     out.put(key,item);
                     continue;
@@ -78,6 +83,20 @@ final class SecretVault {
         }
         return out;
     }
-    String resolve(String value,String target)throws Exception {if(!value.startsWith("qiban-vault:"))return value;String raw=get("ref:"+value.substring(12));if(raw.isEmpty())throw new java.io.IOException("该接口密钥不在本设备，请重新填写。");JSONObject record=new JSONObject(raw);String base=record.getString("base").replaceAll("/+$","");if(!target.equals(base)&&!target.startsWith(base+"/")&&!target.startsWith(base+"?"))throw new java.io.IOException("密钥与目标地址不匹配，请重新填写该地址的密钥。");return record.getString("value");}
+    private static String firstNonEmpty(JSONObject input,String fallback,String...keys){for(String k:keys){String v=FilesSupport.string(input,k).trim();if(!v.isEmpty())return v;}return fallback;}
+    private static boolean uriMatchesBase(String targetRaw,String baseRaw){
+        try{
+            java.net.URI b=java.net.URI.create(baseRaw.trim()).normalize(),t=java.net.URI.create(targetRaw.trim()).normalize();
+            String bs=b.getScheme()==null?"":b.getScheme().toLowerCase(Locale.ROOT),ts=t.getScheme()==null?"":t.getScheme().toLowerCase(Locale.ROOT);
+            if(!bs.equals(ts)||(!bs.equals("http")&&!bs.equals("https")))return false;
+            if(b.getHost()==null||t.getHost()==null||!b.getHost().equalsIgnoreCase(t.getHost()))return false;
+            int bp=b.getPort()==-1?(bs.equals("https")?443:80):b.getPort(),tp=t.getPort()==-1?(ts.equals("https")?443:80):t.getPort();
+            if(bp!=tp)return false;
+            String bpth=(b.getPath()==null?"":b.getPath()).replaceAll("/+$",""),tpth=(t.getPath()==null?"":t.getPath()).replaceAll("/+$","");
+            if(bpth.contains("..")||tpth.contains(".."))return false;
+            return bpth.isEmpty()||tpth.equals(bpth)||tpth.startsWith(bpth+"/");
+        }catch(IllegalArgumentException e){return false;}
+    }
+    String resolve(String value,String target)throws Exception {if(!value.startsWith("qiban-vault:"))return value;String raw=get("ref:"+value.substring(12));if(raw.isEmpty())throw new java.io.IOException("该接口密钥不在本设备，请重新填写。");JSONObject record=new JSONObject(raw);String base=record.getString("base");if(!uriMatchesBase(target,base))throw new java.io.IOException("密钥与目标地址不匹配，请重新填写该地址的密钥。");return record.getString("value");}
     String header(String value,String target)throws Exception {if(value.startsWith("Bearer qiban-vault:"))return "Bearer "+resolve(value.substring(7),target);if(value.startsWith("Basic ")){String decoded=new String(Base64.decode(value.substring(6),Base64.DEFAULT),StandardCharsets.UTF_8);int split=decoded.indexOf(':');if(split>=0&&decoded.substring(split+1).startsWith("qiban-vault:"))return "Basic "+Base64.encodeToString((decoded.substring(0,split+1)+resolve(decoded.substring(split+1),target)).getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);}return resolve(value,target);}
 }

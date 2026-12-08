@@ -180,6 +180,7 @@ export class Skeleton {
     const controls=a.closed?[...points.slice(1),points[0],points[1]]:points.slice(1,-1);if(controls.length<4)return;
     const samples=[];let length=0,prev=null;
     for(let start=0;start+3<controls.length;start+=3){const p=controls.slice(start,start+4);for(let k=0;k<=32;k++){if(start&&k===0)continue;const t=k/32,u=1-t,x=u*u*u*p[0][0]+3*u*u*t*p[1][0]+3*u*t*t*p[2][0]+t*t*t*p[3][0],y=u*u*u*p[0][1]+3*u*u*t*p[1][1]+3*u*t*t*p[2][1]+t*t*t*p[3][1];if(prev)length+=Math.hypot(x-prev.x,y-prev.y);const dx=3*u*u*(p[1][0]-p[0][0])+6*u*t*(p[2][0]-p[1][0])+3*t*t*(p[3][0]-p[2][0]),dy=3*u*u*(p[1][1]-p[0][1])+6*u*t*(p[2][1]-p[1][1])+3*t*t*(p[3][1]-p[2][1]);prev={x,y,d:length,angle:Math.atan2(dy,dx)};samples.push(prev);}}
+    if(!samples.length||length<=EPS)return;
     const at=distance=>{if(a.closed)distance=((distance%length)+length)%length;if(distance<=0){const p=samples[0];return {...p,x:p.x+Math.cos(p.angle)*distance,y:p.y+Math.sin(p.angle)*distance};}if(distance>=length){const p=samples.at(-1);return {...p,x:p.x+Math.cos(p.angle)*(distance-length),y:p.y+Math.sin(p.angle)*(distance-length)};}let lo=0,hi=samples.length-1;while(lo+1<hi){const m=(lo+hi)>>1;if(samples[m].d<distance)lo=m;else hi=m;}const p=samples[lo],q=samples[hi],mix=(distance-p.d)/(q.d-p.d||1);return {x:p.x+(q.x-p.x)*mix,y:p.y+(q.y-p.y)*mix,angle:p.angle+wrap(q.angle-p.angle)*mix};};
     let position=value(s,'position')*(s.positionMode==='fixed'?1:length);
     for(const name of s.bones){const b=this.byBone.get(name);if(!b)continue;const p=at(position),nlen=Math.hypot(b.a,b.c)*value(b.s,'length'),spacing=value(s,'spacing')*(s.spacingMode==='percent'?length:1)+(s.spacingMode===undefined||s.spacingMode==='length'?nlen:0),q=at(position+spacing),mix=value(s,'translateMix',1),rot=value(s,'rotateMix',1);
@@ -190,15 +191,15 @@ export class Skeleton {
     }
   }
   meshes(){
-    const result=[];let clip=null,end=null;
-    for(const sl of this.order){const a=this.attachment(sl);if(a){const type=a.type||'region';if(type==='clipping'){if(!clip){clip=this.vertices(sl,a);end=a.end;} }
+    const result=[];let clip=null,clipTris=null,end=null;
+    for(const sl of this.order){const a=this.attachment(sl);if(a){const type=a.type||'region';if(type==='clipping'){if(!clip){clip=this.vertices(sl,a);clipTris=triangulatePolygon(clip);end=a.end;} }
       else if(type==='mesh'||type==='linkedmesh'||type==='region'){
         const path=a.path||sl.attachment,r=this.atlas.regions.get(path);if(!r)throw Error('图集缺少区域：'+path);
         let positions,uvs,triangles;if(type==='region'){const w=value(a,'width',r.orig[0]),h=value(a,'height',r.orig[1]),sx=value(a,'scaleX',1),sy=value(a,'scaleY',1),angle=value(a,'rotation')*RAD,co=Math.cos(angle),si=Math.sin(angle);positions=[];for(const [u,v] of [[0,1],[0,0],[1,0],[1,1]]){const x=(u-.5)*w*sx,y=(.5-v)*h*sy;positions.push(...transform(sl.bone,co*x-si*y+value(a,'x'),si*x+co*y+value(a,'y')));}uvs=[0,1,0,0,1,0,1,1];triangles=[0,1,2,2,3,0];}
         else {const g=this.geometry(sl,a);positions=this.vertices(sl,a);uvs=g.source.uvs;triangles=g.source.triangles;}
-        if(sl.color[3]>0.001)result.push({slot:sl.name,positions,uvs:this.mapUVs(uvs,r),triangles,region:r,color:sl.color,dark:sl.dark,blend:sl.s.blend||'normal',clip});
+        if(sl.color[3]>0.001)result.push({slot:sl.name,positions,uvs:this.mapUVs(uvs,r),triangles,region:r,color:sl.color,dark:sl.dark,blend:sl.s.blend||'normal',clip,clipTris});
       }else if(!['path','boundingbox','point'].includes(type))throw Error('尚不支持附件：'+type);
-    }if(sl.name===end){clip=null;end=null;}}
+    }if(sl.name===end){clip=null;clipTris=null;end=null;}}
     return result;
   }
   mapUVs(uvs,r){const out=[],[w,h]=r.size,[ow,oh]=r.orig,[ox,oy]=r.offset,[x,y]=r.xy;for(let i=0;i<uvs.length;i+=2){const u=(uvs[i]*ow-ox)/w,v=(uvs[i+1]*oh-(oh-h-oy))/h;let px,py;switch((r.rotate%360+360)%360){case 90:px=x+v*h;py=y+(1-u)*w;break;case 180:px=x+(1-u)*w;py=y+(1-v)*h;break;case 270:px=x+(1-v)*h;py=y+u*w;break;default:px=x+u*w;py=y+v*h;}out.push(px/r.page.width,py/r.page.height);}return out;}
@@ -213,7 +214,7 @@ export function triangulatePolygon(points){
   if(indices.length===3)out.push(indices.map(i=>p[i]));return out;
 }
 export function clipMesh(mesh){
-  if(!mesh.clip)return mesh;const tris=triangulatePolygon(mesh.clip),positions=[],uvs=[],triangles=[];
+  if(!mesh.clip)return mesh;const tris=mesh.clipTris||triangulatePolygon(mesh.clip),positions=[],uvs=[],triangles=[];
   for(let n=0;n<mesh.triangles.length;n+=3){const source=mesh.triangles.slice(n,n+3).map(i=>[mesh.positions[i*2],mesh.positions[i*2+1],mesh.uvs[i*2],mesh.uvs[i*2+1]]);
     for(const clip of tris){let poly=source;for(let k=0;k<3&&poly.length;k++){const a=clip[k],b=clip[(k+1)%3],side=p=>(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]),next=[];let prev=poly.at(-1),pd=side(prev);for(const curr of poly){const d=side(curr);if((d>=-EPS)!==(pd>=-EPS)){const t=pd/(pd-d);next.push(prev.map((v,i)=>v+(curr[i]-v)*t));}if(d>=-EPS)next.push(curr);prev=curr;pd=d;}poly=next;}
       if(poly.length>=3){const base=positions.length/2;for(const p of poly){positions.push(p[0],p[1]);uvs.push(p[2],p[3]);}for(let j=1;j+1<poly.length;j++)triangles.push(base,base+j,base+j+1);}

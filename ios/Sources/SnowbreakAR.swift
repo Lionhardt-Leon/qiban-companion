@@ -167,11 +167,11 @@ private final class ARFrameGate: @unchecked Sendable {
     }
 
     func resumeSessionIfActive() {
-        guard active else { return }
-        runSession()
+        guard active, !sessionRunning else { return }
+        runSession(reset: false)
     }
 
-    private func runSession() {
+    private func runSession(reset: Bool = true) {
         guard let view = arView, ARWorldTrackingConfiguration.isSupported else { return }
         let config = ARWorldTrackingConfiguration()
         config.planeDetection = [.horizontal]
@@ -179,7 +179,7 @@ private final class ARFrameGate: @unchecked Sendable {
         config.environmentTexturing = .automatic
         // Do not hijack AVAudioSession so Voice Call and TTS continue smoothly in AR.
         config.providesAudioData = false
-        view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        view.session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
         sessionRunning = true
     }
 

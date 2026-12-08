@@ -28,10 +28,11 @@ export function normalizeGroupPoolConfig(raw = {}) {
   const autoParallelCount = Math.max(2, Math.min(4, Math.round(Number(raw?.autoParallelCount) || DEFAULT_GROUP_POOL_CONFIG.autoParallelCount)));
   const includeAllProviders = raw?.includeAllProviders !== false;
   const extraKeysText = typeof raw?.extraKeysText === 'string' ? raw.extraKeysText.slice(0, 20000) : '';
-  const characterBindings = {};
+  const characterBindings = Object.create(null);
   if (raw?.characterBindings && typeof raw.characterBindings === 'object') {
     for (const [k, v] of Object.entries(raw.characterBindings)) {
-      if (k && typeof v === 'string' && v.trim()) characterBindings[String(k)] = v.trim();
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (typeof v === 'string' && v.trim()) characterBindings[String(k)] = v.trim();
     }
   }
   return {
@@ -80,12 +81,12 @@ export function parseExtraKeyLines(text = '', baseProvider = {}) {
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-    const parts = line.split(/\s*[|｜,，]\s*/).map(s => s.trim()).filter(Boolean);
-    if (!parts.length) continue;
-    const apiKey = parts[0];
+    const parts = line.split(/\s*[|｜,，]\s*/).map(s => s.trim());
+    const apiKey = parts[0] || '';
     if (!apiKey || apiKey.length < 4) continue;
-    const customUrl = (parts[1] || '').replace(/\/+$/, '');
-    const customModel = parts[2] || '';
+    const rawUrl = (parts[1] || '').replace(/\/+$/, '');
+    const customUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+    const customModel = (customUrl ? parts[2] : (parts[2] || (!rawUrl ? '' : rawUrl))) || '';
     idx += 1;
     const usesManagedEndpoint = !customUrl && defaultId === 'qiban-app';
     out.push({
@@ -152,7 +153,7 @@ export function buildGroupChannelPool(settings = {}, config = loadGroupPoolConfi
 
   if (config.includeAllProviders) {
     for (const p of providers) {
-      if (!p || p.id === primary.id || p.id === 'qiban-app-vision') continue;
+      if (!p || p.id === primary.id || p.id === 'qiban-app-vision' || p.id === settings?.defaultImageCaptionProviderId) continue;
       if (!p.apiKey && !/localhost|127\.0\.0\.1|\[::1\]/i.test(String(p.baseUrl || ''))) continue;
       pushChannel({
         id: p.id,
@@ -315,7 +316,8 @@ export function extractStreamingJsonText(raw = '') {
       if (next === 'r') { i += 2; continue; }
       if (next === 't') { out += ' '; i += 2; continue; }
       if (next === '"' || next === '\\' || next === '/') { out += next; i += 2; continue; }
-      if (next === 'u' && i + 5 < s.length) {
+      if (next === 'u') {
+        if (i + 5 >= s.length) break;
         const hex = s.slice(i + 2, i + 6);
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
           out += String.fromCharCode(parseInt(hex, 16));

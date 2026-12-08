@@ -228,6 +228,13 @@ function migrateLegacyMemories() {
       return;
     }
     const ch = activeCharacter();
+    const resolveLegacyScope = m => {
+      const s = String(m?.scope || '').trim();
+      if (s === 'public' || s === 'global') return 'global';
+      if (s.startsWith('private:')) return s.slice('private:'.length) || ch?.qibanId || ch?.id || 'global';
+      if (m?.characterId) return String(m.characterId);
+      return ch?.qibanId || ch?.id || 'global';
+    };
     const incoming = list.map(m => ({
       title: String(m.text || '').slice(0, 20) || '旧版记忆',
       category: 'experience',
@@ -235,7 +242,7 @@ function migrateLegacyMemories() {
       keywords: Array.isArray(m.keywords) ? m.keywords : [],
       weight: 65,
       activation: 'keyword',
-      scope: ch?.qibanId || ch?.id || 'global',
+      scope: resolveLegacyScope(m),
       source: 'migrated'
     }));
     const existing = loadStructuredItems('memory');
@@ -397,7 +404,44 @@ function renderModal() {
   });
   overlay.querySelector('.qkb-search')?.addEventListener('input', e => {
     searchText = e.target.value;
-    renderModal();
+    // Update only the list & count in place so mobile virtual keyboard and Chinese IME stay intact!
+    const q = searchText.trim().toLowerCase();
+    const curAll = loadStructuredItems(kind);
+    const filtered = curAll.filter(item => {
+      if (filterCategory !== 'all' && item.category !== filterCategory) return false;
+      if (filterScope === 'current' && ch) {
+        if (item.scope !== 'global' && item.scope !== ch.id && item.scope !== ch.qibanId) return false;
+      }
+      if (q) {
+        const hay = `${item.title} ${item.content} ${(item.keywords || []).join(' ')} ${item.promptMapping}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }).sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
+    const allChip = overlay.querySelector('[data-cat="all"]');
+    if (allChip) allChip.textContent = `全部 (${filtered.length})`;
+    const listBox = overlay.querySelector('.qkb-list');
+    if (listBox) {
+      listBox.innerHTML = filtered.length ? filtered.map(item => {
+        const cat = categoryMeta(item.category, kind);
+        const scopeLabel = item.scope === 'global' ? '全局' : (item.scope === ch?.id || item.scope === ch?.qibanId ? charName : '指定角色');
+        return `<article class="qkb-card ${item.enabled ? '' : 'is-off'}"><div class="qkb-card-top"><span class="qkb-badge qkb-badge-cat">${esc(cat.label)}</span><span class="qkb-badge ${item.activation === 'always' ? 'qkb-badge-always' : 'qkb-badge-kw'}">${item.activation === 'always' ? '常驻激活' : '关键词触发'}</span><span class="qkb-badge">权重 ${item.weight}</span><span class="qkb-badge">${esc(scopeLabel)}</span></div><h4 class="qkb-card-title">${esc(item.title)}</h4><p class="qkb-card-body">${esc(item.content)}</p><div class="qkb-card-meta"><div><b>提示词映射：</b>${esc(item.promptMapping)}</div>${item.keywords?.length ? `<div><b>触发词：</b>${esc(item.keywords.join('、'))}</div>` : ''}</div><div class="qkb-card-foot"><button type="button" class="qkb-mini" data-toggle="${esc(item.id)}">${item.enabled ? '已启用' : '已停用'}</button><button type="button" class="qkb-mini" data-edit="${esc(item.id)}">编辑</button><button type="button" class="qkb-mini is-danger" data-del="${esc(item.id)}">删除</button></div></article>`;
+      }).join('') : `<div class="qkb-empty">未找到匹配「${esc(searchText)}」的条目。</div>`;
+      listBox.querySelectorAll('[data-toggle]').forEach(btn => btn.addEventListener('click', () => {
+        const next = loadStructuredItems(kind).map(x => x.id === btn.dataset.toggle ? { ...x, enabled: !x.enabled, updatedAt: Date.now() } : x);
+        saveStructuredItems(next, kind);
+        renderModal();
+      }));
+      listBox.querySelectorAll('[data-edit]').forEach(btn => btn.addEventListener('click', () => {
+        editingId = btn.dataset.edit;
+        renderModal();
+      }));
+      listBox.querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', () => {
+        const next = loadStructuredItems(kind).filter(x => x.id !== btn.dataset.del);
+        saveStructuredItems(next, kind);
+        renderModal();
+      }));
+    }
   });
   overlay.querySelector('.qkb-scope-filter')?.addEventListener('change', e => {
     filterScope = e.target.value;
@@ -498,7 +542,8 @@ function renderEditorHtml(item, kind, charScope, charName) {
       <div class="qkb-row">
         <label>权重(1-100): <input type="number" name="weight" min="1" max="100" value="${v.weight}"></label>
         <select name="scope">
-          <option value="${esc(charScope)}" ${v.scope !== 'global' ? 'selected' : ''}>绑定：${esc(charName)}</option>
+          ${v.scope && v.scope !== 'global' && v.scope !== charScope ? `<option value="${esc(v.scope)}" selected>保留原绑定角色 (${esc(v.scope.slice(0, 16))})</option>` : ''}
+          <option value="${esc(charScope)}" ${v.scope === charScope || (!v.scope && charScope !== 'global') ? 'selected' : ''}>绑定：${esc(charName)}</option>
           <option value="global" ${v.scope === 'global' ? 'selected' : ''}>全局生效</option>
         </select>
       </div>
@@ -552,16 +597,17 @@ export function initQibanKbMemory(context) {
     window.QibanNative.openSmartKB = () => openManager('kb');
     window.QibanNative.openSmartMemory = () => openManager('memory');
   }
-  let scheduled = false;
-  const obs = new MutationObserver(() => {
-    if (scheduled) return;
-    scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
+  let timer = 0;
+  const schedule = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = 0;
       injectEntryButtons();
-    });
-  });
+    }, 120);
+  };
+  const obs = new MutationObserver(schedule);
   obs.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('fritia-next-chat-store-updated', schedule);
   injectEntryButtons();
 }
 

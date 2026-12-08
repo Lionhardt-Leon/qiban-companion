@@ -138,7 +138,6 @@ export async function dispatchFollowUpSticker({
       qibanStickerId: chosen.id
     }
   });
-  saveAppStore(updated);
   onStore?.(updated);
   return chosen;
 }
@@ -217,8 +216,7 @@ async function ingestFilesIntoList(files, currentList = [], onProgress = null) {
     const ext = extensionOf(file.name);
     if (ext === 'zip' || file.type === 'application/zip' || file.type === 'application/x-zip-compressed') {
       const readRange = async (start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer());
-      const inflateRaw = (payload, expectedSize) =>
-        inflateSync(payload, expectedSize > 0 ? { out: new Uint8Array(expectedSize) } : undefined);
+      const inflateRaw = payload => inflateSync(payload);
       const summary = await streamZipImageEntries(file.size, readRange, inflateRaw, async (entry, index, total) => {
         onProgress?.(`正在流式解压 ${index}/${total}…`);
         return appendImage(entry.name, entry.mime, entry.data);
@@ -284,8 +282,16 @@ async function resolveStickerDataUrl(sticker) {
   }
   if (sticker.dataUrl) return sticker.dataUrl;
   if (sticker.url) {
-    const response = await fetch(sticker.url);
-    if (response.ok) return blobToDataUrl(await response.blob());
+    try {
+      const rawUrl = String(sticker.url);
+      if (rawUrl.startsWith('data:image/')) return rawUrl;
+      const parsed = new URL(rawUrl, location.href);
+      // Restrict fetches to same-origin local sticker store to prevent SSRF via imported archive metadata!
+      if (parsed.origin === location.origin && parsed.pathname.includes('/qiban-stickers/')) {
+        const response = await fetch(parsed.href);
+        if (response.ok) return blobToDataUrl(await response.blob());
+      }
+    } catch {}
   }
   return '';
 }
@@ -568,7 +574,9 @@ function renderStickerManager(container, options) {
       } else if (firstError) {
         notify(`AI 识图打标失败：${firstError}`);
       }
-      renderStickerManager(container, options);
+      if (container.isConnected) {
+        renderStickerManager(container, options);
+      }
       onChanged?.();
     };
 
@@ -620,6 +628,22 @@ function renderStickerManager(container, options) {
   const grid = document.createElement('div');
   grid.className = 'qiban-sticker-grid';
 
+  // Lazy-load thumbnails only as cards enter viewport so 500-sticker packs never spike WKWebView Jetsam RAM!
+  const thumbObserver = typeof IntersectionObserver !== 'undefined'
+    ? new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const imgNode = entry.target;
+          thumbObserver.unobserve(imgNode);
+          const item = imgNode._qibanSticker;
+          if (item) {
+            delete imgNode._qibanSticker;
+            void loadThumbSrc(imgNode, item);
+          }
+        }
+      }, { rootMargin: '200px' })
+    : null;
+
   for (const sticker of resolved.stickers) {
     const card = document.createElement('div');
     card.className = 'qiban-sticker-card';
@@ -628,8 +652,14 @@ function renderStickerManager(container, options) {
     const img = document.createElement('img');
     img.className = 'qiban-sticker-thumb';
     img.alt = sticker.label;
+    img.loading = 'lazy';
     img.src = 'src/_logo/emoji/chat.svg';
-    loadThumbSrc(img, sticker);
+    if (thumbObserver) {
+      img._qibanSticker = sticker;
+      thumbObserver.observe(img);
+    } else {
+      loadThumbSrc(img, sticker);
+    }
 
     const meta = document.createElement('div');
     meta.className = 'qiban-sticker-meta';
@@ -751,7 +781,11 @@ export function commitStagedStickersToCharacter(character) {
 }
 
 export function resetStagedStickers() {
+  const toDelete = stagedCreatePack.stickers || [];
   stagedCreatePack = { enabled: true, stickers: [] };
+  for (const item of toDelete) {
+    if (item?.dataRef) void deleteMedia(item.dataRef).catch(() => {});
+  }
   const createMount = document.getElementById('qiban-char-create-stickers');
   if (createMount) renderStickerManager(createMount, { staged: true });
 }

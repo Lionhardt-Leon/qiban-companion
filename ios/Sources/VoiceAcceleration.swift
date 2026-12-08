@@ -69,7 +69,9 @@ final class AcceleratedVoiceSession {
     func resetMetrics(){calls=0;milliseconds=0}
     var summary:String {backend+(fallback ? " · 已回退":"")+String(format:" · %.0f ms / %d次",milliseconds,calls)}
     static func cacheDirectory(root:URL) throws -> URL {
-        let manifest=try Data(contentsOf:root.appendingPathComponent("manifest.json"));guard manifest.count<=512*1024 else{throw CompanionError.message("语音索引过大。")}
+        let manifestURL=root.appendingPathComponent("manifest.json")
+        guard (try manifestURL.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=512*1024 else{throw CompanionError.message("语音索引过大。")}
+        let manifest=try Data(contentsOf:manifestURL);guard manifest.count<=512*1024 else{throw CompanionError.message("语音索引过大。")}
         let digest=SHA256.hash(data:manifest).map{String(format:"%02x",$0)}.joined()
         return FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("VoiceCoreML-1.24.2/"+digest,isDirectory:true)
     }

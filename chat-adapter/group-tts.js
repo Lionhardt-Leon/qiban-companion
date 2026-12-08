@@ -79,10 +79,11 @@ export function normalizeGroupTtsConfig(raw = {}) {
   const speed = Math.max(0.6, Math.min(1.8, Number(raw?.speed) || 1.0));
   const volume = Math.max(0.1, Math.min(1.0, Number(raw?.volume) || 1.0));
   const extraTtsEndpointsText = typeof raw?.extraTtsEndpointsText === 'string' ? raw.extraTtsEndpointsText.slice(0, 16000) : '';
-  const characterVoices = {};
+  const characterVoices = Object.create(null);
   if (raw?.characterVoices && typeof raw.characterVoices === 'object') {
     for (const [k, v] of Object.entries(raw.characterVoices)) {
       if (!k || !v || typeof v !== 'object') continue;
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       characterVoices[String(k)] = {
         source: ['auto', 'native', 'mimo', 'cloud', 'webspeech'].includes(v.source) ? v.source : 'auto',
         voiceId: String(v.voiceId || '').trim().slice(0, 160),
@@ -282,7 +283,7 @@ export class GroupTtsEngine {
     this.generation = 0;
     this.activeTracks = new Map(); // id -> { source, gain, analyser, stop }
     this.playbackChain = Promise.resolve();
-    this.pendingItems = [];
+    this.pendingItems = new Set();
     this.semaphore = new AsyncSemaphore(3);
     this.meterRaf = 0;
     this.onStats = null;
@@ -312,6 +313,12 @@ export class GroupTtsEngine {
       this.audioCtx.resume().catch(() => {});
     }
     return this.audioCtx;
+  }
+
+  suspendAudio() {
+    if (this.audioCtx && this.audioCtx.state === 'running') {
+      this.audioCtx.suspend().catch(() => {});
+    }
   }
 
   async refreshNativeVoices() {
@@ -466,19 +473,32 @@ export class GroupTtsEngine {
         return { kind: 'buffer', arrayBuffer: buf, source: 'cloud' };
       }
 
+      const raceAbort = promise => {
+        if (!signal) return promise;
+        if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          promise.then(
+            val => { signal.removeEventListener('abort', onAbort); resolve(val); },
+            err => { signal.removeEventListener('abort', onAbort); reject(err); }
+          );
+        });
+      };
+
       if (voice.kind === 'mimo' && this.synthesizeMimo) {
-        const result = await this.synthesizeMimo({ text: clean, voiceSample: voice.voiceSample });
+        const result = await raceAbort(this.synthesizeMimo({ text: clean, voiceSample: voice.voiceSample }));
         this.stats.totalSynthesized += 1;
         return { kind: 'buffer', arrayBuffer: dataUrlToArrayBuffer(result.dataUrl), source: 'mimo' };
       }
 
       if (voice.kind === 'native' && window.QibanNative?.available) {
-        const res = await window.QibanNative.call('synthesizeVoice', {
+        const res = await raceAbort(window.QibanNative.call('synthesizeVoice', {
           text: clean,
           voiceID: voice.voiceId || '',
           speed: config.speed,
           language: this.nativeVoices?.language || 'zh'
-        });
+        }));
         if (res?.skipped || !res?.audioBase64) return { skipped: true };
         this.stats.totalSynthesized += 1;
         return { kind: 'buffer', arrayBuffer: base64ToArrayBuffer(res.audioBase64), source: res.source || 'native' };
@@ -521,7 +541,7 @@ export class GroupTtsEngine {
     const config = loadGroupTtsConfig();
     const controller = new AbortController();
     const entry = { id, ticket, controller, cancelled: false };
-    this.pendingItems.push(entry);
+    this.pendingItems.add(entry);
 
     onSynthStart?.();
     const synthPromise = this.synthesizeClip({
@@ -533,33 +553,37 @@ export class GroupTtsEngine {
     });
 
     const playTask = async () => {
-      let clip;
       try {
-        clip = await synthPromise;
-      } catch {
-        onPlayEnd?.(false);
-        return;
+        let clip;
+        try {
+          clip = await synthPromise;
+        } catch {
+          onPlayEnd?.(false);
+          return;
+        }
+        if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
+          onPlayEnd?.(false);
+          return;
+        }
+        await this._playClip({
+          id,
+          clip,
+          ticket,
+          pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
+          volume: config.volume,
+          onPlayStart,
+          onLevel,
+          onPlayEnd
+        });
+      } finally {
+        this.pendingItems.delete(entry);
       }
-      if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
-        onPlayEnd?.(false);
-        return;
-      }
-      await this._playClip({
-        id,
-        clip,
-        ticket,
-        pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
-        volume: config.volume,
-        onPlayStart,
-        onLevel,
-        onPlayEnd
-      });
     };
 
     if (config.playbackMode === 'simultaneous') {
       // True multi-track simultaneous playback!
       const p = playTask();
-      return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); } };
+      return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); this.pendingItems.delete(entry); } };
     }
 
     // Parallel pre-synthesis + seamless pipelined playback (with optional natural overlap)
@@ -569,45 +593,49 @@ export class GroupTtsEngine {
     this.playbackChain = nextReady;
 
     const p = (async () => {
-      // Wait for previous track AND wait for our OWN pre-synthesis (which already ran in parallel!)
-      const [clip] = await Promise.all([
-        synthPromise.catch(() => ({ skipped: true })),
-        prevChain.catch(() => {})
-      ]);
-      if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
-        releaseNext();
-        onPlayEnd?.(false);
-        return;
-      }
       let overlapTimer = 0;
-      const done = this._playClip({
-        id,
-        clip,
-        ticket,
-        pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
-        volume: config.volume,
-        onPlayStart: durationSec => {
-          onPlayStart?.(durationSec);
-          if (config.overlapMs > 0 && durationSec > 0.6) {
-            const cueMs = Math.max(250, Math.round(durationSec * 1000) - config.overlapMs);
-            overlapTimer = setTimeout(() => releaseNext(), cueMs);
-          }
-        },
-        onLevel,
-        onPlayEnd: ok => {
-          clearTimeout(overlapTimer);
-          releaseNext();
-          onPlayEnd?.(ok);
+      try {
+        // Wait for previous track AND wait for our OWN pre-synthesis (which already ran in parallel!)
+        const [clip] = await Promise.all([
+          synthPromise.catch(() => ({ skipped: true })),
+          prevChain.catch(() => {})
+        ]);
+        if (entry.cancelled || ticket !== this.generation || !clip || clip.skipped) {
+          onPlayEnd?.(false);
+          return;
         }
-      });
-      await done;
+        await this._playClip({
+          id,
+          clip,
+          ticket,
+          pan: config.spatialStereo ? computeSpatialPan(speakerIndex, totalSpeakers) : 0,
+          volume: config.volume,
+          onPlayStart: durationSec => {
+            onPlayStart?.(durationSec);
+            if (config.overlapMs > 0 && durationSec > 0.6) {
+              const cueMs = Math.max(250, Math.round(durationSec * 1000) - config.overlapMs);
+              overlapTimer = setTimeout(() => releaseNext?.(), cueMs);
+            }
+          },
+          onLevel,
+          onPlayEnd: ok => {
+            clearTimeout(overlapTimer);
+            releaseNext?.();
+            onPlayEnd?.(ok);
+          }
+        });
+      } finally {
+        clearTimeout(overlapTimer);
+        releaseNext?.();
+        this.pendingItems.delete(entry);
+      }
     })();
 
-    return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); releaseNext?.(); } };
+    return { synthPromise, playPromise: p, cancel: () => { entry.cancelled = true; controller.abort(); releaseNext?.(); this.pendingItems.delete(entry); } };
   }
 
   async _playClip({ id, clip, ticket, pan, volume, onPlayStart, onLevel, onPlayEnd }) {
-    if (this.outputBlocked) {
+    if (this.outputBlocked || ticket !== this.generation) {
       onPlayEnd?.(false);
       return;
     }
@@ -615,17 +643,26 @@ export class GroupTtsEngine {
       const ctx = this.ensureAudioContext();
       if (ctx) {
         try {
+          if (ctx.state === 'suspended') {
+            await ctx.resume().catch(() => {});
+          }
           const decoded = await ctx.decodeAudioData(clip.arrayBuffer.slice(0));
-          if (ticket !== this.generation) { onPlayEnd?.(false); return; }
+          // Re-check outputBlocked AFTER async decode so headphone disconnect never blasts out of speaker!
+          if (this.outputBlocked || ticket !== this.generation) { onPlayEnd?.(false); return; }
+          if (ctx.state === 'suspended') {
+            await ctx.resume().catch(() => {});
+          }
+          if (this.outputBlocked || ticket !== this.generation) { onPlayEnd?.(false); return; }
           const source = ctx.createBufferSource();
           source.buffer = decoded;
           const gain = ctx.createGain();
           gain.gain.value = volume;
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 256;
+          let panner = null;
           source.connect(analyser);
           if (typeof ctx.createStereoPanner === 'function') {
-            const panner = ctx.createStereoPanner();
+            panner = ctx.createStereoPanner();
             panner.pan.value = pan;
             analyser.connect(panner);
             panner.connect(gain);
@@ -636,9 +673,16 @@ export class GroupTtsEngine {
 
           return await new Promise(resolve => {
             let finished = false;
+            const safetyMs = Math.max(4000, Math.ceil((decoded.duration + 6) * 1000));
+            const safetyTimer = setTimeout(() => cleanup(false), safetyMs);
             const cleanup = ok => {
               if (finished) return;
               finished = true;
+              clearTimeout(safetyTimer);
+              try { source.disconnect(); } catch {}
+              try { analyser.disconnect(); } catch {}
+              try { panner?.disconnect(); } catch {}
+              try { gain.disconnect(); } catch {}
               this.activeTracks.delete(id);
               this.stats.playing = this.activeTracks.size;
               this._emitStats();
@@ -650,6 +694,7 @@ export class GroupTtsEngine {
               try { source.stop(); } catch {}
               cleanup(false);
             };
+            this.activeTracks.get(id)?.stop?.();
             source.onended = () => cleanup(true);
             this.activeTracks.set(id, { source, analyser, stop, onLevel, bins: new Uint8Array(analyser.frequencyBinCount) });
             this.stats.playing = this.activeTracks.size;
@@ -659,9 +704,11 @@ export class GroupTtsEngine {
             source.start(0);
           });
         } catch {
+          if (this.outputBlocked || ticket !== this.generation) { onPlayEnd?.(false); return; }
           // Fall through to HTMLAudioElement if decodeAudioData fails on a codec
         }
       }
+      if (this.outputBlocked || ticket !== this.generation) { onPlayEnd?.(false); return; }
       // HTMLAudioElement fallback
       const blob = new Blob([clip.arrayBuffer], { type: 'audio/wav' });
       const url = URL.createObjectURL(blob);
@@ -681,18 +728,23 @@ export class GroupTtsEngine {
           resolve();
         };
         const stop = () => { audio.pause(); cleanup(false); };
+        this.activeTracks.get(id)?.stop?.();
         audio.onended = () => cleanup(true);
         audio.onerror = () => cleanup(false);
         this.activeTracks.set(id, { stop, onLevel, fakeMeter: true });
         this.stats.playing = this.activeTracks.size;
         this._emitStats();
         this._startMeterLoop();
-        audio.play().then(() => onPlayStart?.(audio.duration || 2.0)).catch(() => cleanup(false));
+        audio.play().then(() => {
+          if (this.outputBlocked || ticket !== this.generation) { audio.pause(); cleanup(false); return; }
+          onPlayStart?.(audio.duration || 2.0);
+        }).catch(() => cleanup(false));
       });
     }
 
     // WebSpeech API fallback (distinct pitch/rate per character)
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      if (this.outputBlocked || ticket !== this.generation) { onPlayEnd?.(false); return; }
       return await new Promise(resolve => {
         let finished = false;
         const utter = new SpeechSynthesisUtterance(clip.text);
@@ -717,6 +769,7 @@ export class GroupTtsEngine {
           try { window.speechSynthesis.cancel(); } catch {}
           cleanup(false);
         };
+        this.activeTracks.get(id)?.stop?.();
         utter.onstart = () => onPlayStart?.(estSec);
         utter.onend = () => cleanup(true);
         utter.onerror = () => cleanup(false);
@@ -725,6 +778,7 @@ export class GroupTtsEngine {
         this._emitStats();
         this._startMeterLoop();
         try {
+          if (this.outputBlocked || ticket !== this.generation) { cleanup(false); return; }
           window.speechSynthesis.speak(utter);
         } catch {
           cleanup(false);
@@ -769,11 +823,11 @@ export class GroupTtsEngine {
 
   stopAll() {
     this.generation += 1;
-    for (const item of this.pendingItems) {
+    for (const item of [...this.pendingItems]) {
       item.cancelled = true;
       try { item.controller.abort(); } catch {}
     }
-    this.pendingItems = [];
+    this.pendingItems.clear();
     for (const track of [...this.activeTracks.values()]) {
       track.stop?.();
     }

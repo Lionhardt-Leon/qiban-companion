@@ -164,7 +164,12 @@ export async function streamZipImageEntries(size, readRange, inflateRaw, onEntry
       data = payload;
     } else {
       if (typeof inflateRaw !== 'function') throw new Error('当前环境缺少 ZIP 解压函数。');
-      data = inflateRaw(payload, item.uncompressedSize);
+      try {
+        data = inflateRaw(payload, item.uncompressedSize);
+      } catch {
+        skipped++;
+        continue;
+      }
     }
     if (!data || !data.byteLength || data.byteLength > MAX_STICKER_IMAGE_BYTES) {
       skipped++;
@@ -590,10 +595,10 @@ export function parseStickerDecision(rawText, stickers = []) {
     try {
       const obj = JSON.parse(unfenced.slice(start, end + 1));
       if (obj && typeof obj === 'object') {
-        if (obj.send === false) return { send: false, sticker: null, attachment: null };
+        if (obj.send === false || String(obj.send).toLowerCase() === 'false') return { send: false, sticker: null, attachment: null };
         const rawId = obj.stickerId || obj.sticker_id || obj.id || obj.sticker || '';
         const matched = matchStickerInList(rawId, stickers);
-        if (matched && obj.send !== false) {
+        if (matched && (obj.send === true || obj.send === undefined)) {
           return { send: true, sticker: matched, attachment: stickerToAttachment(matched) };
         }
         return { send: false, sticker: null, attachment: null };

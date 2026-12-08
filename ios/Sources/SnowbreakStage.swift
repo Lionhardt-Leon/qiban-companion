@@ -286,6 +286,14 @@ struct SnowbreakTouchEvent {
     }
 }
 
+private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 @MainActor final class SnowbreakStage: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     static func displayName(for id:String) -> String {
         switch id {
@@ -424,7 +432,7 @@ struct SnowbreakTouchEvent {
         let handler = SnowbreakScheme(library:library)
         schemeHandler = handler
         configuration.setURLSchemeHandler(handler,forURLScheme:"companion-snowbreak")
-        configuration.userContentController.add(self,name:"snowbreak")
+        configuration.userContentController.add(WeakSnowbreakMessageProxy(self),name:"snowbreak")
         configuration.allowsInlineMediaPlayback = true
         // User-initiated native menu actions should be able to play local original WAVs.
         configuration.mediaTypesRequiringUserActionForPlayback = []

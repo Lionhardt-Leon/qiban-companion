@@ -6,7 +6,7 @@ import {repairContactBindings,recoveredContactID} from './qiban_contact_repair.j
 import {resolveChatVoiceForCharacter} from './qiban_group_tts.js';
 
 const KEY='fritia_qiban_mirrors',HIDDEN='fritia_qiban_hidden_contacts',NATIVE='fritia_qiban_native_archive';
-let profile=null,seen=new Set(),timer=0,syncing=null,dirty=false,applyingIdentities=false,nativeVoicesCache=null;
+let profile=null,seen=new Set(),timer=0,syncing=null,dirty=false,applyingIdentities=false,nativeVoicesCache=null,speechQueue=Promise.resolve();
 const playKey=message=>message.id+':'+(message.meta?.qibanRevision || 0);
 const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key)) || fallback;}catch{return fallback;}};
 
@@ -91,18 +91,26 @@ export async function initQibanChat() {
         localStorage.setItem('fritia_long_term_memory',JSON.stringify(memory));
       }
     }
+    const byId=new Map(),byNativeId=new Map();
+    for(const item of list){byId.set(item.id,item);if(item.meta?.qibanNativeId)byNativeId.set(item.meta.qibanNativeId,item);}
+    const deletedSet=new Set(mirrors[conversation.id]?.deletedNativeIDs || []);
     let offset=0,more=true;
     while(more) {
       const result=await window.QibanNative.call('messages',{id:contact.qibanId,sessionID:session.id,offset});
       for(const message of result.messages) {
-        if((mirrors[conversation.id]?.deletedNativeIDs || []).includes(message.id))continue;
-        const existing=list.find(item=>item.id===message.id || item.meta?.qibanNativeId===message.id);
+        if(deletedSet.has(message.id))continue;
+        const existing=byId.get(message.id) || byNativeId.get(message.id);
         if(existing) {
           const local=JSON.stringify([existing.text,existing.meta?.qibanSpokenJapanese,existing.meta?.qibanSpokenChinese]);
           if(!signatures[existing.id] || signatures[existing.id]===local)Object.assign(existing,{text:message.text,meta:{...existing.meta,...message.meta,qibanNativeId:message.id}});
           if(existing.text===message.text)signatures[existing.id]=JSON.stringify([existing.text,existing.meta?.qibanSpokenJapanese,existing.meta?.qibanSpokenChinese]);
-        }else {list.push({...message,meta:{...message.meta,qibanNativeId:message.id}});signatures[message.id]=JSON.stringify([message.text,message.meta?.qibanSpokenJapanese,message.meta?.qibanSpokenChinese]);}
+        }else {
+          const inserted={...message,meta:{...message.meta,qibanNativeId:message.id}};
+          list.push(inserted);byId.set(inserted.id,inserted);byNativeId.set(message.id,inserted);
+          signatures[message.id]=JSON.stringify([message.text,message.meta?.qibanSpokenJapanese,message.meta?.qibanSpokenChinese]);
+        }
       }
+      if(!result.more || typeof result.next!=='number' || result.next<=offset)break;
       offset=result.next;more=result.more;
     }
     list.sort((a,b)=>a.createdAt-b.createdAt);store.messages[conversation.id]=list;
@@ -121,14 +129,18 @@ export async function initQibanChat() {
   document.addEventListener('qiban-tts-state',()=>{void refreshNativeVoicesCache();});
   document.addEventListener('fritia-next-chat-store-updated',onStore);
   document.addEventListener('qiban-speech-translated',event=>{
+    const detailId=String(event.detail?.id || '');if(!detailId)return;
     let store=loadAppStore(),changed=false;
     for(const list of Object.values(store.messages))for(const message of list) {
-      if(message.id===event.detail.id || event.detail.id.startsWith(message.id+':')) {
+      if(message.id===detailId || detailId.startsWith(message.id+':')) {
         message.meta={...message.meta};
         if(event.detail.spokenJapanese)message.meta.qibanSpokenJapanese=event.detail.spokenJapanese;
         if(typeof event.detail.spokenChinese==='string')message.meta.qibanSpokenChinese=event.detail.spokenChinese;
         changed=true;
-        for(const item of message.attachments || [])if(item.path?.startsWith('qiban-speech:'))item.path='qiban-speech:'+encodeURIComponent(JSON.stringify({text:message.text,spokenJapanese:event.detail.spokenJapanese,spokenChinese:event.detail.spokenChinese}));
+        for(const item of message.attachments || [])if(item.path?.startsWith('qiban-speech:')){
+          let prev={};try{prev=JSON.parse(decodeURIComponent(item.path.slice('qiban-speech:'.length)));}catch{}
+          item.path='qiban-speech:'+encodeURIComponent(JSON.stringify({...prev,text:message.text,spokenJapanese:event.detail.spokenJapanese,spokenChinese:event.detail.spokenChinese}));
+        }
       }
     }
     if(changed)saveAppStore(store);
@@ -161,6 +173,8 @@ export async function initQibanChat() {
   window.QibanNative.markDeletedContact=id=>{const hidden=new Set(read(HIDDEN,[]));hidden.add(id);localStorage.setItem(HIDDEN,JSON.stringify([...hidden]));};
   window.QibanNative.flush=flush;
   window.QibanNative.restoreSnapshot=async()=>{
+    const latest=loadAppStore();
+    for(const list of Object.values(latest.messages || {}))for(const m of list || [])seen.add(playKey(m));
     const archive=localStorage.getItem(NATIVE);if(archive)await window.QibanNative.call('restoreNativeArchive',{archive});
     await synchronize();await window.QibanNative.flushStorage();
   };
@@ -178,19 +192,25 @@ function configureProviders() {
 }
 
 function onStore(event) {
-  const store=event.detail || loadAppStore(),toSpeak=[];
-  for(const [conversationID,list] of Object.entries(store.messages)) {
+  const store=event.detail || loadAppStore(),toSpeak=[],nowMs=Date.now();
+  let unseenCount=0;
+  for(const list of Object.values(store.messages || {}))for(const message of list || []){if(!seen.has(playKey(message)))unseenCount++;}
+  // Bulk restore/import guard: if >6 unseen messages land in one update, seed seen without triggering an auto-TTS storm!
+  const bulkRestore=unseenCount>6;
+  let stopTriggered=false;
+  for(const [conversationID,list] of Object.entries(store.messages || {})) {
     const conversation=(store.conversations || []).find(item=>item.id===conversationID) || null;
-    for(const message of list) {
-      if(!seen.has(playKey(message)) && message.role==='user')window.QibanNative.stopAllSpeech().catch(()=>{});
-      if(!window.QibanNative.galOwnsSpeech?.(conversationID) && !window.QibanNative.groupCallOwnsSpeech?.(conversationID) && window.QibanNative.appSpeechEnabled() && !seen.has(playKey(message)) && message.role==='assistant' && message.status==='sent' && !message.meta?.qibanRegenerating && message.text && !message.meta?.qibanSpokenJapanese)toSpeak.push({message,conversation});
+    const isActiveConv=!store.activeConversationId || conversationID===store.activeConversationId;
+    for(const message of list || []) {
+      const isFresh=!message.createdAt || (nowMs - Number(message.createdAt)) < 30000;
+      if(!bulkRestore && isActiveConv && isFresh && !stopTriggered && !seen.has(playKey(message)) && message.role==='user'){stopTriggered=true;window.QibanNative.stopAllSpeech().catch(()=>{});}
+      if(!bulkRestore && isActiveConv && isFresh && !window.QibanNative.galOwnsSpeech?.(conversationID) && !window.QibanNative.groupCallOwnsSpeech?.(conversationID) && window.QibanNative.appSpeechEnabled() && !seen.has(playKey(message)) && message.role==='assistant' && message.status==='sent' && !message.meta?.qibanRegenerating && message.text && !message.meta?.qibanSpokenJapanese)toSpeak.push({message,conversation});
       if(message.status!=='typing')seen.add(playKey(message));
     }
   }
-  let queue=Promise.resolve();
   for(const {message,conversation} of toSpeak) {
     const voiceID=resolveVoiceForMessage(message,conversation,store);
-    queue=queue.then(()=>window.QibanNative.speak({id:message.id,text:message.text,spokenJapanese:message.meta?.qibanSpokenJapanese || '',spokenChinese:message.meta?.qibanSpokenChinese,voiceID,automatic:true})).catch(error=>window.QibanNative.notice('App 配音：'+error.message));
+    speechQueue=speechQueue.then(()=>window.QibanNative.speak({id:message.id,text:message.text,spokenJapanese:message.meta?.qibanSpokenJapanese || '',spokenChinese:message.meta?.qibanSpokenChinese,voiceID,automatic:true})).catch(error=>window.QibanNative.notice('App 配音：'+error.message));
   }
   if(applyingIdentities)return;
   dirty=true;clearTimeout(timer);timer=setTimeout(()=>synchronize().catch(error=>window.QibanNative.notice('本体同步：'+error.message)),1200);
@@ -199,8 +219,9 @@ function onStore(event) {
 async function synchronize() {
   dirty=true;
   if(syncing)return syncing;
-  syncing=(async()=>{do{dirty=false;await syncPass();}while(dirty);})();
-  try{await syncing;}finally{syncing=null;}
+  syncing=(async()=>{try{do{dirty=false;await syncPass();}while(dirty);}finally{syncing=null;}})();
+  await syncing;
+  if(dirty)return synchronize();
 }
 async function syncPass() {
   const store=loadAppStore(),mirrors=read(KEY,{});let linkedAny=false;

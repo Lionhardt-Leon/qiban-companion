@@ -31,7 +31,26 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private var autoRestartInCall = false
     private var forceOnDeviceFallback = false
     private var latestPartialText = ""
-    override init(){super.init()}
+    private var configChangeObserver: NSObjectProtocol?
+    override init(){
+        super.init()
+        configChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.listening, self.conversation, self.autoRestartInCall else { return }
+                self.stopAudio(deactivateSession: false)
+                let restartTicket = self.generation
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.conversation, self.generation == restartTicket else { return }
+                        await self.startAudio(ambient: false)
+                    }
+                }
+            }
+        }
+    }
+    deinit {
+        if let obs = configChangeObserver { NotificationCenter.default.removeObserver(obs) }
+    }
     func configureCallAudio(speakerphone:Bool,bluetoothOnly:Bool,keepSessionActive:Bool) {
         self.speakerphone=speakerphone;self.bluetoothOnly=bluetoothOnly;self.keepSessionActive=keepSessionActive
         if conversation || listening {
@@ -188,13 +207,43 @@ struct SenseTextEvent { let id=UUID();let text:String }
         guard ticket==generation,conversation,let profile=remoteProfile else{return}
         do {
             let wav=try capture.wav(),key=try ServiceClient.readKey(.asr,profile)
-            stopAudio();let ticket=generation;status="正在通过独立 ASR 识别…"
+            stopAudio(deactivateSession:false);let ticket=generation;status="正在通过独立 ASR 识别…"
             remoteTask=Task {
                 let session=ServiceClient.session();defer{session.invalidateAndCancel();if self.generation==ticket{self.remoteTask=nil}}
                 do {let text=try await ServiceClient.transcribe(profile,key:key,wav:wav,session:session);try Task.checkCancellation();guard self.generation==ticket,self.conversation else{return};self.utterance=SenseTextEvent(text:text);self.status="等待回复…"}
-                catch {if self.generation==ticket,!Task.isCancelled {self.stop();self.status=error.localizedDescription}}
+                catch {
+                    guard self.generation==ticket,!Task.isCancelled else { return }
+                    if self.autoRestartInCall && self.conversation {
+                        self.stopAudio(deactivateSession:false)
+                        let restartTicket=self.generation
+                        self.status="独立 ASR 识别重试中…"
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.45){[weak self] in
+                            Task{@MainActor [weak self] in
+                                guard let self=self,self.conversation,self.generation==restartTicket else{return}
+                                await self.startAudio(ambient:false)
+                            }
+                        }
+                    } else {
+                        self.stop();self.status=error.localizedDescription
+                    }
+                }
             }
-        }catch{stop();status=error.localizedDescription}
+        }catch{
+            // During active calls, 8s silence throws "未检测到清晰语音" — restart listening instead of killing the mic!
+            if autoRestartInCall && conversation {
+                stopAudio(deactivateSession:false)
+                let restartTicket=generation
+                status="正在聆听，说完后会自动发送"
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.35){[weak self] in
+                    Task{@MainActor [weak self] in
+                        guard let self=self,self.conversation,self.generation==restartTicket else{return}
+                        await self.startAudio(ambient:false)
+                    }
+                }
+            } else {
+                stop();status=error.localizedDescription
+            }
+        }
     }
     private func stopAudio(deactivateSession:Bool=false){generation+=1;remoteTask?.cancel();remoteTask=nil;remoteCapture=nil;silence?.cancel();silence=nil;engine?.stop();if tapInstalled{engine?.inputNode.removeTap(onBus:0);tapInstalled=false};engine=nil;request?.endAudio();speechTask?.cancel();speechTask=nil;request=nil;analyzer?.removeAllRequests();analyzer=nil;listening=false;environment=false;if deactivateSession || !keepSessionActive {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)}}
     func prepareReply(){if conversation{stopAudio(deactivateSession:false);status="等待回复…"}}

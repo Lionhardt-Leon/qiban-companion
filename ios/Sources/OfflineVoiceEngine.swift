@@ -4,8 +4,9 @@ import QibanG2P
 
 final class SpeechCancellation:@unchecked Sendable {
     private let lock=NSLock();private var stopped=false
+    var isCancelled:Bool {lock.lock();defer{lock.unlock()};return stopped}
     func cancel(){lock.lock();stopped=true;lock.unlock()}
-    func check() throws {lock.lock();let value=stopped;lock.unlock();if value {throw CancellationError()}}
+    func check() throws {if isCancelled {throw CancellationError()}}
 }
 
 struct VoiceConditioning:Codable {
@@ -67,10 +68,43 @@ final class VoiceWordPiece {
     }
 }
 
+// Process-wide singleton ORTEnv (ONNX Runtime requires one OrtEnv per process).
+enum SharedORTEnv {
+    private static let lock = NSLock()
+    private static var instance: ORTEnv?
+    static func shared() throws -> ORTEnv {
+        lock.lock(); defer { lock.unlock() }
+        if let existing = instance { return existing }
+        let created = try ORTEnv(loggingLevel: .warning)
+        instance = created
+        return created
+    }
+}
+
 // Global lock guarding the lightweight (~1ms) C G2P frontend so multiple
-// OfflineVoiceEngine / FastVoiceEngine instances can run heavy ONNX inference concurrently.
+// OfflineVoiceEngine / FastVoiceEngine instances can safely coexist across packs.
 enum QibanG2PLock {
     static let lock = NSLock()
+    private static var lastResources = ""
+    private static var lastConfig = ""
+
+    static func ensureInitializedLocked(resources: String, config: String) -> Bool {
+        if lastResources == resources && lastConfig == config { return true }
+        let ok = resources.withCString { r in config.withCString { c in qiban_g2p_initialize(r, c) } }
+        if ok == 1 {
+            lastResources = resources
+            lastConfig = config
+            return true
+        }
+        return false
+    }
+
+    static func invalidate() {
+        lock.lock()
+        lastResources = ""
+        lastConfig = ""
+        lock.unlock()
+    }
 }
 
 /// Process-wide shared BERT session cache: all GPT-SoVITS characters (恩雅/芬妮/凯茜娅/琴诺)
@@ -129,7 +163,9 @@ final class OfflineVoiceEngine {
     let skipChineseBert:Bool
     private(set) var diagnostics=""
     private let env:ORTEnv
-    private let modelRoot:URL,cacheRoot:URL
+    private let packRoot:URL,modelRoot:URL,cacheRoot:URL
+    private let resourcesPath:String,configPath:String
+    private let sessionLock=NSLock()
     private var cachedSessions:[String:AcceleratedVoiceSession]=[:]
     private var stageMetrics:[String]=[]
     private let tokenizer:VoiceWordPiece?
@@ -140,19 +176,20 @@ final class OfflineVoiceEngine {
     init(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode = .automatic,residentCache:Bool = true,skipChineseBert:Bool = false) throws {
         guard Self.frontendSafetyRevision >= 3 else {throw CompanionError.message("本机文字前端版本过旧，请更新 App。语音包可以保留。")}
         self.voice=voice;self.computeMode=computeMode;self.residentCache=residentCache;self.skipChineseBert=skipChineseBert
+        self.packRoot=root
         let path=root.appendingPathComponent(voice.directory);modelRoot=path
         guard (try path.appendingPathComponent("conditioning.json").resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=128*1024 else{throw CompanionError.message("语音参考索引过大。")};let data=try Data(contentsOf:path.appendingPathComponent("conditioning.json"));guard data.count<=128*1024 else {throw CompanionError.message("语音参考索引过大。")}
         condition=try JSONDecoder().decode(VoiceConditioning.self,from:data);try condition.validate()
         referenceBert=try Self.floats(Self.feature(path.appendingPathComponent("reference_bert.bin"),bytes:1024*condition.referencePhones.count*4))
         prompt=try Self.tensor(Self.feature(path.appendingPathComponent("prompt_semantic.bin"),bytes:condition.promptShape[1]*8),.int64,condition.promptShape)
         spectrogram=try Self.tensor(Self.feature(path.appendingPathComponent("refer_spec.bin"),bytes:1025*condition.spectrogramShape[2]*4),.float,condition.spectrogramShape)
-        let resources=root.appendingPathComponent("resources").path,config=path.appendingPathComponent("config.json").path
-        let g2pOK: Int32 = {
+        resourcesPath=root.appendingPathComponent("resources").path;configPath=path.appendingPathComponent("config.json").path
+        let g2pOK: Bool = {
             QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
-            return resources.withCString({resource in config.withCString{qiban_g2p_initialize(resource,$0)}})
+            return QibanG2PLock.ensureInitializedLocked(resources: resourcesPath, config: configPath)
         }()
-        guard g2pOK==1 else {throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")}
-        env=try ORTEnv(loggingLevel:.warning)
+        guard g2pOK else {throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")}
+        env=try SharedORTEnv.shared()
         cacheRoot=try AcceleratedVoiceSession.cacheDirectory(root:root)
         if voice.language=="zh" {tokenizer=try VoiceWordPiece(url:root.appendingPathComponent("shared/tokenizer.json"))}else{tokenizer=nil}
     }
@@ -163,19 +200,29 @@ final class OfflineVoiceEngine {
         return ram >= 3_500_000_000
     }
     private func modelURL(for module:String)->URL {
-        module=="bert" ? modelRoot.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("shared/bert.onnx")
+        module=="bert" ? packRoot.appendingPathComponent("shared/bert.onnx")
             : modelRoot.appendingPathComponent(module=="encoder" ? "gpt_encoder.onnx" : module=="step" ? "gpt_step.onnx" : "sovits.onnx")
     }
     private var cacheNamespace:String {
         let cleaned=voice.id.map{($0.isLetter || $0.isNumber || $0=="-" || $0=="_") ? $0 : "_"}
         return cleaned.isEmpty ? voice.language : String(cleaned)
     }
-    func clearSessionCache() {cachedSessions.removeAll()}
+    func clearSessionCache() {
+        sessionLock.lock()
+        cachedSessions.removeAll()
+        sessionLock.unlock()
+    }
     func prewarm() {
         guard residentCache else {return}
-        for module in ["encoder","step","sovits"] where canCacheModule(module) && cachedSessions[module] == nil {
+        for module in ["encoder","step","sovits"] where canCacheModule(module) {
+            sessionLock.lock()
+            let already = cachedSessions[module] != nil
+            sessionLock.unlock()
+            guard !already else { continue }
             if let s = try? AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(cacheNamespace+"-"+module)) {
-                cachedSessions[module] = s
+                sessionLock.lock()
+                if cachedSessions[module] == nil { cachedSessions[module] = s }
+                sessionLock.unlock()
             }
         }
     }
@@ -197,12 +244,21 @@ final class OfflineVoiceEngine {
             }
             let session:AcceleratedVoiceSession
             let reused:Bool
-            if canCacheModule(module), let existing = cachedSessions[module] {
+            let existing:AcceleratedVoiceSession? = {
+                guard canCacheModule(module) else { return nil }
+                sessionLock.lock(); defer { sessionLock.unlock() }
+                return cachedSessions[module]
+            }()
+            if let existing = existing {
                 existing.resetMetrics();session=existing;reused=true
             } else {
                 VoiceBreadcrumb.record(voice:voice.id,stage:module+"-load",state:"running")
                 session=try AcceleratedVoiceSession(env:env,model:modelURL(for:module),module:module,mode:computeMode,cache:cacheRoot.appendingPathComponent(cacheNamespace+"-"+module))
-                if canCacheModule(module) {cachedSessions[module]=session}
+                if canCacheModule(module) {
+                    sessionLock.lock()
+                    cachedSessions[module]=session
+                    sessionLock.unlock()
+                }
                 reused=false
             }
             defer{stageMetrics.append(module+"（"+(reused ? "常驻":"加载")+"）："+session.summary)}
@@ -232,6 +288,9 @@ final class OfflineVoiceEngine {
         try cancellation.check();VoiceBreadcrumb.record(voice:voice.id,stage:"g2p-text",state:"running")
         let data:Data = try {
             QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
+            guard QibanG2PLock.ensureInitializedLocked(resources: resourcesPath, config: configPath) else {
+                throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")
+            }
             return try text.withCString {textPointer in try voice.language.withCString {languagePointer -> Data in
                 guard let result=qiban_g2p_process(textPointer,languagePointer) else {throw CompanionError.message("文字转音素失败。")};defer{qiban_g2p_free(result)};return Data(String(cString:result).utf8)
             }}
@@ -297,8 +356,9 @@ final class OfflineVoiceEngine {
             if current==1024{ended=true}
             guard ended,tokens.count>=5 else{throw CompanionError.message("这一句的语音生成未正常结束，请缩短后重试。")};return tokens
         }
+        let clampedSpeed = max(0.7, min(1.3, speed.isFinite ? speed : 1.0))
         let samples:[Float]=try stage("sovits",cancellation:cancellation) {vocoder in
-            let pcm=try run(vocoder,["pred_semantic":Self.tensor(tokens,[1,1,tokens.count]),"text_seq":Self.tensor(target.ids,[1,n]),"refer_spec":spectrogram,"speed":Self.tensor([speed],[1])],["audio"])
+            let pcm=try run(vocoder,["pred_semantic":Self.tensor(tokens,[1,1,tokens.count]),"text_seq":Self.tensor(target.ids,[1,n]),"refer_spec":spectrogram,"speed":Self.tensor([clampedSpeed],[1])],["audio"])
             guard let value=pcm["audio"] else{throw CompanionError.message("声码器没有输出声音。")}
             let audio=try Self.floats(value.tensorData() as Data)
             guard !audio.isEmpty,audio.count<=32000*20,audio.allSatisfy(\.isFinite),audio.contains(where:{abs($0)>0.0001}) else{throw CompanionError.message("生成的音频无效。")};return audio

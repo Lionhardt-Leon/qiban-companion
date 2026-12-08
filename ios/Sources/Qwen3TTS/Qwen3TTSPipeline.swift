@@ -233,7 +233,8 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
         speaker: String,
         temperature: Float? = nil,
         maxTokens: Int? = nil,
-        onStage: ((String) -> Void)? = nil
+        onStage: ((String) -> Void)? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) throws -> [Float] {
         let temp = temperature ?? pipelineConfig.defaultTemperature
         let tokens = maxTokens ?? pipelineConfig.defaultMaxTokens
@@ -253,7 +254,8 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
                     decoder: decoder,
                     temperature: temp,
                     maxTokens: tokens,
-                    onStage: onStage
+                    onStage: onStage,
+                    isCancelled: isCancelled
                 )
             }
         }
@@ -279,7 +281,8 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
         nonStreamingMode: Bool = true,
         temperature: Float? = nil,
         maxTokens: Int? = nil,
-        onStage: ((String) -> Void)? = nil
+        onStage: ((String) -> Void)? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) throws -> [Float] {
         let temp = temperature ?? pipelineConfig.defaultTemperature
         let tokens = maxTokens ?? pipelineConfig.defaultMaxTokens
@@ -306,7 +309,8 @@ public final class Qwen3TTSPipeline: @unchecked Sendable {
                     nonStreamingMode: nonStreamingMode,
                     temperature: temp,
                     maxTokens: tokens,
-                    onStage: onStage
+                    onStage: onStage,
+                    isCancelled: isCancelled
                 )
             }
         }

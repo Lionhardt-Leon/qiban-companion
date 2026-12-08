@@ -60,8 +60,9 @@ final class LocalOrigin {
                 if (e.isDirectory()) continue;
                 String en = e.getName();
                 if (!en.equals("manifest.json") && !en.matches("assets/[a-f0-9]{64}")) throw new IOException("包内路径非法");
+                long sz = e.getSize();
+                if (sz < 0) throw new IOException("包内文件长度无效");
                 names.put(en);
-                long sz = Math.max(0, e.getSize());
                 total += sz;
                 if (total > MAX_DECODED_BYTES) throw new IOException("解压总大小超限");
             }
@@ -102,29 +103,33 @@ final class LocalOrigin {
         headers.put("Cache-Control", "no-store");
         headers.put("X-Content-Type-Options", "nosniff");
         headers.put("Referrer-Policy", "no-referrer");
-        return new WebResourceResponse("application/octet-stream", "utf-8", 200, "OK", headers, new ByteArrayInputStream(data));
+        return new WebResourceResponse("application/octet-stream", null, 200, "OK", headers, new ByteArrayInputStream(data));
     }
 
     WebResourceResponse open(String surface,String raw)throws Exception {
         String path=raw.startsWith("/")?raw.substring(1):raw;if(path.isEmpty())path="index.html";if(!FilesSupport.safe(path))return error(403,"路径无效");
-        if(path.startsWith("pkg-index/"))return streamIndex(path.substring(10));
+        if(path.startsWith("pkg-index/")){if(!surface.equals("home"))return error(403,"无权访问");return streamIndex(path.substring(10));}
         if(path.startsWith("pkg-entry/")){
+            if(!surface.equals("home"))return error(403,"无权访问");
             String rest=path.substring(10);int slash=rest.indexOf('/');
             if(slash<=0||slash>=rest.length()-1)return error(403,"资产路径无效");
             return streamEntry(rest.substring(0,slash),rest.substring(slash+1));
         }
         InputStream input;String filename=path;
         if(path.equals("android-bridge.js"))input=context.getAssets().open("mobile/android-bridge.js");
-        else if(path.startsWith("presentation-data/")){File f=FilesSupport.child(new PortraitLibrary(packs.root).root,path.substring(18));if(!PortraitLibrary.dataPath(path.substring(18)))return error(403,"2D 路径无效");input=new FileInputStream(f);}
-        else if(path.startsWith("presentation/")){input=context.getAssets().open("stage2d/"+path.substring(13));}
+        else if(path.startsWith("presentation-data/")){if(!surface.equals("home")&&!surface.equals("chat"))return error(403,"无权访问");File f=FilesSupport.child(new PortraitLibrary(packs.root).root,path.substring(18));if(!PortraitLibrary.dataPath(path.substring(18)))return error(403,"2D 路径无效");input=new FileInputStream(f);}
+        else if(path.startsWith("presentation/")){if(!surface.equals("home")&&!surface.equals("chat"))return error(403,"无权访问");input=context.getAssets().open("stage2d/"+path.substring(13));}
         else if(surface.equals("chat")){if(!packs.hasChat())return error(409,"请导入随本版 App 提供的通讯 .qchat 模块。");File f=FilesSupport.child(new File(packs.chat,"site"),path);if(!f.isFile())return error(404,"资源不存在："+path);input=new FileInputStream(f);}
-        else if(surface.equals("game")){if(path.startsWith("tycoon/art/")){File f=FilesSupport.child(packs.art,path.substring(11));input=new FileInputStream(f);}else input=context.getAssets().open(path.startsWith("tycoon/")?path:"tycoon/"+path);}
-        else if(path.startsWith("package/")){String name=path.substring(8);if(!name.equals("generic.json")&&!name.matches("staged-[a-f0-9-]+\\.json")&&!validSnowbreakName(name))return error(403,"模型路径无效");input=new FileInputStream(FilesSupport.child(packs.models,name));}
-        else if(path.startsWith("stage/")){input=context.getAssets().open(path.substring(6));}
+        else if(surface.equals("game")){if(path.startsWith("tycoon/art/")){String rel=path.substring(11);if(!rel.matches("[A-Za-z0-9_-]+/(?:images/.+\\.(?:png|jpe?g|webp)|audio/.+\\.m4a)"))return error(403,"立绘路径无效");File f=FilesSupport.child(packs.art,rel);input=new FileInputStream(f);}else input=context.getAssets().open(path.startsWith("tycoon/")?path:"tycoon/"+path);}
+        else if(path.startsWith("package/")){if(!surface.equals("home"))return error(403,"无权访问");String name=path.substring(8);if(!name.equals("generic.json")&&!name.matches("staged-[a-f0-9-]+\\.json")&&!validSnowbreakName(name))return error(403,"模型路径无效");input=new FileInputStream(FilesSupport.child(packs.models,name));}
+        else if(path.startsWith("stage/")){if(!surface.equals("home"))return error(403,"无权访问");input=context.getAssets().open(path.substring(6));}
         else input=context.getAssets().open("mobile/"+path);
         String mime=filename.endsWith(".mjs")||filename.endsWith(".js")?"application/javascript":filename.endsWith(".html")?"text/html":filename.endsWith(".css")?"text/css":filename.endsWith(".json")?"application/json":filename.endsWith(".svg")?"image/svg+xml":filename.endsWith(".m4a")?"audio/mp4":filename.endsWith(".snowbreak")?"application/octet-stream":URLConnection.guessContentTypeFromName(filename);if(mime==null)mime="application/octet-stream";
         if(mime.equals("text/html")){try(InputStream htmlInput=input){String html=new String(FilesSupportBytes.read(htmlInput,3*1024*1024),StandardCharsets.UTF_8);String stageStyle=surface.equals("home")&&path.startsWith("stage/")?"<style>:root{color-scheme:dark}</style>":"";html=html.replace("<head>","<head>"+stageStyle+"<script src=\"/android-bridge.js\"></script>");html=html.replace("companion-snowbreak:","https:");input=new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8));}}
-        Map<String,String> headers=new HashMap<>();headers.put("Cache-Control","no-store");headers.put("X-Content-Type-Options","nosniff");headers.put("Referrer-Policy","no-referrer");return new WebResourceResponse(mime,"utf-8",200,"OK",headers,input);
+        String csp=surface.equals("chat")?"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'self'":"default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self'; base-uri 'self'";
+        Map<String,String> headers=new HashMap<>();headers.put("Cache-Control","no-store");headers.put("X-Content-Type-Options","nosniff");headers.put("Referrer-Policy","no-referrer");headers.put("Content-Security-Policy",csp);
+        String encoding=(mime.startsWith("text/")||mime.equals("application/javascript")||mime.equals("application/json")||mime.equals("image/svg+xml"))?"utf-8":null;
+        return new WebResourceResponse(mime,encoding,200,"OK",headers,input);
     }
     static WebResourceResponse error(int code,String message){return new WebResourceResponse("text/plain","utf-8",code,"Unavailable",Map.of("Cache-Control","no-store"),new ByteArrayInputStream(message.getBytes(StandardCharsets.UTF_8)));}
 }

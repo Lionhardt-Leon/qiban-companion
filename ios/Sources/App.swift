@@ -420,6 +420,7 @@ struct SettingsView: View {
             .onChange(of: settings.persona) { _ in saved = false }
             .onChange(of: settings.temperature) { _ in saved = false }
             .fileExporter(isPresented: $exporting, document: backup, contentType: .json, defaultFilename: "companion-backup") { result in
+                backup = BackupDocument(data: Data())
                 if case .failure(let error) = result { store.error = error.localizedDescription }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in

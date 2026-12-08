@@ -90,8 +90,10 @@ struct SpeechSettingsView: View {
             if id.hasPrefix("qwen3:") {
                 draft.engineMode = VoiceEngineMode.qwen3MLX.rawValue
             } else if !id.hasPrefix("system."), speech.voices.contains(where: { $0.id == id }) {
-                // Picking a 32kHz fine-tuned GPT-SoVITS voice ALWAYS switches engineMode to .highQuality so Qwen3 never hijacks it!
-                draft.engineMode = VoiceEngineMode.highQuality.rawValue
+                // Only switch away from .qwen3MLX so user's .autoCallFast / .fastLite dual-track mode is preserved!
+                if draft.effectiveEngineMode == .qwen3MLX {
+                    draft.engineMode = VoiceEngineMode.highQuality.rawValue
+                }
             }
         }
         .onChange(of: speech.importing) { value in
@@ -181,8 +183,12 @@ struct SpeechSettingsView: View {
                         draft.voiceID = first.id
                         draft.language = first.language
                         draft.engineMode = VoiceEngineMode.highQuality.rawValue
-                        save()
+                    } else {
+                        draft.voiceID = "system.zh"
+                        draft.language = "zh"
+                        draft.engineMode = VoiceEngineMode.highQuality.rawValue
                     }
+                    save()
                 }
                 .disabled(speech.importing || store.busy)
                 VStack(alignment: .leading, spacing: 8) {
