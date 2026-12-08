@@ -183,10 +183,11 @@ final class OfflineVoiceEngine {
         referenceBert=try Self.floats(Self.feature(path.appendingPathComponent("reference_bert.bin"),bytes:1024*condition.referencePhones.count*4))
         prompt=try Self.tensor(Self.feature(path.appendingPathComponent("prompt_semantic.bin"),bytes:condition.promptShape[1]*8),.int64,condition.promptShape)
         spectrogram=try Self.tensor(Self.feature(path.appendingPathComponent("refer_spec.bin"),bytes:1025*condition.spectrogramShape[2]*4),.float,condition.spectrogramShape)
-        resourcesPath=root.appendingPathComponent("resources").path;configPath=path.appendingPathComponent("config.json").path
+        let resPath=root.appendingPathComponent("resources").path,cfgPath=path.appendingPathComponent("config.json").path
+        resourcesPath=resPath;configPath=cfgPath
         let g2pOK: Bool = {
             QibanG2PLock.lock.lock(); defer { QibanG2PLock.lock.unlock() }
-            return QibanG2PLock.ensureInitializedLocked(resources: resourcesPath, config: configPath)
+            return QibanG2PLock.ensureInitializedLocked(resources: resPath, config: cfgPath)
         }()
         guard g2pOK else {throw CompanionError.message("中／日语音字典未就绪，请重新导入完整语音包。")}
         env=try SharedORTEnv.shared()
