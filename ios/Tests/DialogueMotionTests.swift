@@ -180,7 +180,7 @@ final class DialogueMotionTests: XCTestCase {
             let messages = try XCTUnwrap(wire["messages"] as? [[String:String]])
             XCTAssertTrue(messages.last?["content"]?.contains("轻抚了你的额头") == true)
             XCTAssertTrue(messages[0]["content"]!.contains("leftHand"))
-            XCTAssertEqual(wire["max_tokens"] as? Int,2048)
+            XCTAssertEqual(wire["max_tokens"] as? Int,2560)
             return DialogueReply(text:"轻一点哦。",action:"procedural",motion:plan)
         }
         defer { try? FileManager.default.removeItem(at:directory) }

@@ -57,7 +57,7 @@ final class CompanionBehaviorTests:XCTestCase {
             calls+=1
             let body=try XCTUnwrap(JSONSerialization.jsonObject(with:request.httpBody!) as? [String:Any])
             let turns=try XCTUnwrap(body["messages"] as? [[String:Any]])
-            if calls==1 {XCTAssertEqual(body["max_tokens"] as? Int,3072)}
+            if calls==1 {XCTAssertEqual(body["max_tokens"] as? Int,4096)}
             if calls==2 {
                 XCTAssertEqual(turns.count,2);XCTAssertEqual(body["max_tokens"] as? Int,2048)
                 XCTAssertEqual(request.timeoutInterval,15);XCTAssertFalse(String(describing:turns).contains("older-private-turn"))
