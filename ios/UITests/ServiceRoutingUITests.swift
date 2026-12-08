@@ -37,7 +37,12 @@ final class ServiceRoutingUITests:XCTestCase {
         XCTAssertTrue(services.waitForExistence(timeout:10));reveal(services,in:app);services.tap()
         XCTAssertTrue(app.buttons["service-vision"].waitForExistence(timeout:10));app.buttons["service-vision"].tap()
         XCTAssertTrue(app.buttons["serviceDeepSeekPreset"].waitForExistence(timeout:5));app.buttons["serviceDeepSeekPreset"].tap()
-        let enabled=app.switches["serviceEnabled"];if enabled.value as? String != "1" {enabled.tap()}
+        let enabled=app.switches["serviceEnabled"]
+        if enabled.value as? String != "1" {
+            let inner=enabled.switches.firstMatch
+            if inner.exists && inner.isHittable {inner.tap()}
+            else {enabled.coordinate(withNormalizedOffset:CGVector(dx:0.9,dy:0.5)).tap()}
+        }
         let save=app.buttons["saveService"];reveal(save,in:app);save.tap()
         XCTAssertTrue(app.staticTexts["serviceNotice"].waitForExistence(timeout:5));XCTAssertTrue(app.staticTexts["serviceNotice"].label.contains("已保存"))
         let shot=XCTAttachment(screenshot:app.screenshot());shot.name="Independent-vision-service-saved";shot.lifetime = .keepAlways;add(shot)
