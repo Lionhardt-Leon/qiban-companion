@@ -2,7 +2,7 @@ import XCTest
 import CryptoKit
 import zlib
 import OnnxRuntimeBindings
-@testable import AnimatesLocal
+@testable import QibanCompanion
 
 final class SpeechTests:XCTestCase {
     @MainActor func testSpeechPreferencesPersistAcrossResetAndReload() throws {
