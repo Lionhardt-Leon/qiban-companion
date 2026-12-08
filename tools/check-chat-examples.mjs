@@ -16,7 +16,7 @@ try {
       export const reconcileMessages=async messages=>({messages,nativeIDs:{}});
       export const decorateIdentities=x=>x;`,
     'qiban_contact_repair.js': 'export const repairContactBindings=()=>({changed:false}); export const recoveredContactID="recovered";',
-    'qiban_group_tts.js': 'export const resolveSpeakerLocalVoiceID=()=>"";',
+    'qiban_group_tts.js': 'export const resolveChatVoiceForCharacter=()=>"";',
     'native.js': await readFile(new URL('../chat-adapter/native.js', import.meta.url)),
   };
   await Promise.all(Object.entries(modules).map(([name, source])=>writeFile(join(fixture,name),source)));
