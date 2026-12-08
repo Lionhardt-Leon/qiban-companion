@@ -145,9 +145,11 @@ struct Qwen3VoiceLibrary {
         var installed=false
         defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
         let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        let needBytes: Int64 = total + 64 * 1024 * 1024
         if let avail = try? directory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           avail > 0, avail < total + 64 * 1024 * 1024 {
-            throw CompanionError.message("设备可用储存空间不足，导入该 Qwen3 语音包需至少 \(Int((total + 64*1024*1024) / (1024*1024))) MB。")
+           avail > 0, avail < needBytes {
+            let needMB = Int(needBytes / 1_048_576)
+            throw CompanionError.message("设备可用储存空间不足，导入该 Qwen3 语音包需至少 \(needMB) MB。")
         }
         var done:Int64=0
         for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
@@ -268,9 +270,11 @@ struct VoicePackageLibrary {
         var installed=false
         defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
         let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
+        let needBytes: Int64 = total + 64 * 1024 * 1024
         if let avail = try? directory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           avail > 0, avail < total + 64 * 1024 * 1024 {
-            throw CompanionError.message("设备可用储存空间不足，导入该语音包需至少 \(Int((total + 64*1024*1024) / (1024*1024))) MB。")
+           avail > 0, avail < needBytes {
+            let needMB = Int(needBytes / 1_048_576)
+            throw CompanionError.message("设备可用储存空间不足，导入该语音包需至少 \(needMB) MB。")
         }
         var done:Int64=0
         for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
