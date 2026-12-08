@@ -338,7 +338,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let method=(input["method"] as? String ?? "GET").uppercased()
         guard ["GET","POST","PUT","DELETE","OPTIONS","PROPFIND","MKCOL","HEAD","PATCH"].contains(method) else{throw CompanionError.message("通讯网络方法不支持。")}
         let rawBodyB64=input["body"] as? String ?? ""
-        guard rawBodyB64.utf8.count <= (32*1024*1024*4/3) + 64 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
+        guard rawBodyB64.utf8.count <= 44_739_310 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
         let body=Data(base64Encoded:rawBodyB64) ?? Data()
         guard body.count<=32*1024*1024 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
         let isManagedHost = (host == "qiban.app" && scheme == "https")
@@ -661,7 +661,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         writes[id]=WriteSession(handle:try FileHandle(forWritingTo:url),url:url,expected:size,written:0);return ["id":id,"chunkBytes":65536]
     }
     private func writeChunk(_ body:[String:Any]) throws -> [String:Any] {
-        guard let id=body["id"] as? String,var write=writes[id],let rawB64=body["data"] as? String,rawB64.utf8.count <= (128*1024*4/3) + 16,let data=Data(base64Encoded:rawB64),data.count<=128*1024,body["offset"] as? Int==write.written,write.written+data.count<=write.expected else{throw CompanionError.message("导出分块顺序或大小不一致。")}
+        guard let id=body["id"] as? String,var write=writes[id],let rawB64=body["data"] as? String,rawB64.utf8.count <= 174_780,let data=Data(base64Encoded:rawB64),data.count<=128*1024,body["offset"] as? Int==write.written,write.written+data.count<=write.expected else{throw CompanionError.message("导出分块顺序或大小不一致。")}
         try write.handle.write(contentsOf:data);write.written+=data.count;writes[id]=write;return ["written":write.written]
     }
     private func finishFile(_ body:[String:Any]) async throws -> [String:Any] {
