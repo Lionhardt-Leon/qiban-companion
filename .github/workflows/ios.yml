@@ -68,7 +68,7 @@ jobs:
           DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for a in d["devices"].values() for x in a if "iPhone" in x["name"]))')
           echo "QIBAN_TEST_DEVICE=$DEVICE_ID" >> "$GITHUB_ENV"
           xcrun simctl bootstatus "$DEVICE_ID" -b
-          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$DEVICE_ID" -only-testing:QibanCompanionTests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath CoreTests.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGNING_ALLOWED=NO
+          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$DEVICE_ID" -only-testing:QibanCompanionTests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath CoreTests.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
       - name: Run UI tests in fresh simulator process
         if: inputs.run_tests
         working-directory: ios
@@ -76,7 +76,7 @@ jobs:
           set -euo pipefail
           xcrun simctl shutdown all
           xcrun simctl bootstatus "$QIBAN_TEST_DEVICE" -b
-          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$QIBAN_TEST_DEVICE" -only-testing:QibanCompanionUITests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath UITestResults.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGNING_ALLOWED=NO
+          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$QIBAN_TEST_DEVICE" -only-testing:QibanCompanionUITests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath UITestResults.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
       - name: Build unsigned device app
         working-directory: ios
         run: |
