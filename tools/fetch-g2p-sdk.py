@@ -5,9 +5,21 @@ import hashlib,io,json,os,shutil,subprocess,sys,tempfile,urllib.request,urllib.e
 root=Path(__file__).resolve().parents[1];generated=root/'ios/Generated';target=generated/'QibanG2P.xcframework'
 def notices():
     parts=[(target/'THIRD-PARTY-NOTICES.txt').read_text(encoding='utf-8')]
-    url='https://raw.githubusercontent.com/xieanranya/onnxruntime-swift-package-manager/1.24.2/LICENSE'
-    with urllib.request.urlopen(url,timeout=60) as response:
-        parts.append('\nMicrosoft ONNX Runtime 1.24.2 / LICENSE\n'+response.read().decode('utf-8'))
+    urls=[
+        'https://raw.githubusercontent.com/microsoft/onnxruntime/v1.24.2/LICENSE',
+        'https://raw.githubusercontent.com/Dnado/onnxruntime-swift-package-manager/1.24.2/LICENSE',
+    ]
+    license_text=None
+    for url in urls:
+        try:
+            with urllib.request.urlopen(url,timeout=60) as response:
+                license_text=response.read().decode('utf-8')
+                break
+        except urllib.error.URLError:
+            continue
+    if license_text is None:
+        raise RuntimeError('Failed to fetch Microsoft ONNX Runtime 1.24.2 LICENSE')
+    parts.append('\nMicrosoft ONNX Runtime 1.24.2 / LICENSE\n'+license_text)
     (generated/'SPEECH-LICENSES.txt').write_text('\n\n'.join(parts),encoding='utf-8')
 if target.exists():
     metadata=target/'BUILD-INFO.json'
