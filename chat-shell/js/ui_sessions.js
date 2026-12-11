@@ -33,7 +33,7 @@ export function renderConversationList(listEl, { store, searchQuery = '', convCh
   listEl.innerHTML = filtered.length ? '' : `<p class="hint-text" style="padding:12px">${q ? '没有匹配的会话' : '点击右上角 ＋ 新建角色开始对话'}</p>`;
   for (const conv of filtered) {
     const ch = convChar(conv), last = getConversationMessages(store, conv.id).at(-1);
-    const preview = last?.text || (last?.attachments?.length ? '[图片/附件]' : (conv.type === 'group' ? '群聊将在 Phase 3 接入' : '暂无消息'));
+    const preview = last?.text || (last?.attachments?.length ? '[图片/附件]' : (conv.type === 'group' ? `圆桌群聊 · ${(conv.memberIds || []).length} 位成员` : '暂无消息'));
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = `conv-item ${conv.id === store.activeConversationId ? 'is-active' : ''}`; btn.setAttribute('role', 'listitem');
     const av = document.createElement('div'); av.className = 'avatar'; setAvatar(av, ch?.avatar || conv.avatar, ch?.name || conv.title);

@@ -8,6 +8,7 @@ import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } 
 import { getSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
+import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
 
 const MIRROR_KEY = 'fritia_qiban_mirrors';
 const HIDDEN_KEY = 'fritia_qiban_hidden_contacts';
@@ -15,12 +16,19 @@ const NATIVE_KEY = 'fritia_qiban_native_archive';
 const CONFIGURED_KEY = 'fritia_qiban_configured';
 
 const seen = new Set();
+const suspendListeners = new Set();
 let syncTimer = 0, syncing = null, dirty = false, speechQueue = Promise.resolve();
 let hooks = {
   onStoreChanged: null, onOpenThreads: null, onOpenGal: null,
   onOpenSmartKB: null, onOpenSmartMemory: null, onPresentationChanged: null,
-  onPlayGalExpression: null, onSuspend: null
+  onPlayGalExpression: null, onSuspend: null,
+  onOpenGroupPool: null, onOpenGroupCall: null, onOpenGroupTts: null
 };
+
+export function onAppSuspend(fn) {
+  if (typeof fn === 'function') suspendListeners.add(fn);
+  return () => suspendListeners.delete(fn);
+}
 
 const playKey = m => `${m.id}:${m.meta?.qibanRevision || 0}`;
 const readJson = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };
@@ -42,6 +50,10 @@ export function installSafeNativeHooks(callbacks = {}) {
   api.openGal = async () => (hooks.onOpenGal ? hooks.onOpenGal() : toast('面对面 2D 舞台未就绪。'));
   api.openSmartKB = () => (hooks.onOpenSmartKB ? hooks.onOpenSmartKB() : toast('智能知识库面板未就绪。'));
   api.openSmartMemory = () => (hooks.onOpenSmartMemory ? hooks.onOpenSmartMemory() : toast('智能长期记忆面板未就绪。'));
+  api.openGroupPoolSettings = () => (hooks.onOpenGroupPool ? hooks.onOpenGroupPool() : toast('群聊多通道并发池未就绪。'));
+  api.openGroupCall = mode => (hooks.onOpenGroupCall ? hooks.onOpenGroupCall(mode) : toast('群组通话未就绪。'));
+  api.openGroupTtsSettings = () => (hooks.onOpenGroupTts ? hooks.onOpenGroupTts() : toast('群聊多音色设置未就绪。'));
+  api.groupCallOwnsSpeech = id => isGroupCallActiveFor(id);
   api.startCall = async (opts = {}) => {
     if (!canStartNativeCall()) throw new Error('当前平台暂不支持单人语音通话。');
     const store = loadAppStore();
@@ -128,7 +140,7 @@ function handleStoreUpdated(storeOrEvent) {
     const activeMatch = !store.activeConversationId || cid === store.activeConversationId;
     for (const m of list || []) {
       const fresh = !m.createdAt || (nowMs - Number(m.createdAt)) < 30_000;
-      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && !isGalActiveFor(cid) && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
+      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && !isGalActiveFor(cid) && !isGroupCallActiveFor(cid) && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
       if (m.status !== 'typing') seen.add(playKey(m));
     }
   }
@@ -199,7 +211,9 @@ export function handleCallTurnDetail(detail = {}, userName = globalThis.window?.
 }
 
 export function handleSuspend() {
+  suspendGroupCall();
   hooks.onSuspend?.();
+  for (const fn of suspendListeners) { try { fn(); } catch {} }
   void globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
 }
 

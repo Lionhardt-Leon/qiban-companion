@@ -1,11 +1,16 @@
-/* Kelivo minimalist mobile-first UI coordinator (Phase 2B: native KB/Memory, Stickers, 2D Gal, Voice Call). */
+/* Kelivo minimalist mobile-first UI coordinator (Phase 3: Roundtable, Group Call & Single-Turn Pro). */
 
 import { cycleDepth0Slot, dispatchAssistantActions, loadDepth0Config, stripAssistantTags } from '../adapter/kv-cache.js';
 import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, normalizeCharacterRecord, now, saveAppStore } from './storage.js';
-import { getDefaultChatProvider, getSettings, saveSettings } from './settings.js';
+import {
+  getDefaultChatProvider, getProOverrideConfig, getSettings, isProOnceArmed,
+  isProOverrideConfigured, resolveEffectiveChatSettings, saveSettings, setProOnceArmed
+} from './settings.js';
 import { saveBlobAsMedia } from './media_store.js';
 import { THINKING_LABELS, THINKING_LEVELS } from './llm_request.js';
 import { completePrivateMessageReply, continuePrivateMessageReply, requestCharacterReply } from './chat_engine.js';
+import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
+import { suspendGroupCall } from './group_call_service.js';
 import { initNativeSync } from './native_sync.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { applyCharacterStickerReply, stickerToAttachment } from './sticker_service.js';
@@ -22,8 +27,13 @@ import { openRegexModal } from './ui_regex.js';
 import { openKbMemoryModal } from './ui_kb_memory.js';
 import { openStickersModal } from './ui_stickers.js';
 import { openGalStage, playGalExpression, refreshGalStage, reloadGalCatalog } from './ui_gal.js';
+import { createAtMentionPicker, openGroupModal } from './ui_group.js';
+import { getGroupPoolChannelCount, openRoundtablePoolModal } from './ui_roundtable_pool.js';
+import { openGroupCallOverlay } from './ui_group_call.js';
+import { openGroupTtsModal } from './ui_group_tts.js';
 
 const state = { store: null, searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
+let mentionPicker = null;
 const $ = id => document.getElementById(id);
 
 function showToast(msg) {
@@ -34,27 +44,38 @@ function showToast(msg) {
 
 const activeConv = () => (state.store?.conversations || []).find(c => c.id === state.store?.activeConversationId) || null;
 const convChar = c => (c?.type === 'private' ? (state.store?.characters || []).find(x => x.id === c.memberIds?.[0]) || null : null);
+const groupMembers = c => (c?.type === 'group' ? (c.memberIds || []).map(id => (state.store?.characters || []).find(x => x.id === id)).filter(Boolean) : []);
 const toggleDrawer = open => { $('sidebar')?.classList.toggle('is-open', open); const bd = $('drawer-backdrop'); if (bd) bd.hidden = !open; };
+const setHidden = (id, hide) => { const el = $(id); if (el) el.hidden = hide; };
 
 function renderHeaderAndToolbar() {
   const conv = activeConv(), ch = convChar(conv), settings = getSettings(), provider = getDefaultChatProvider(settings);
-  const title = ch?.name || conv?.title || '栖伴通讯', isPriv = conv?.type === 'private', isAssist = conv?.mode === 'assistant';
+  const title = ch?.name || conv?.title || '栖伴通讯', isPriv = conv?.type === 'private', isGroup = conv?.type === 'group', isAssist = conv?.mode === 'assistant';
   $('header-title').textContent = title;
-  $('header-mode-badge').textContent = conv?.type === 'group' ? '群聊（只读）' : (isAssist ? '办公' : '伴侣');
-  $('header-subtitle').textContent = provider?.model ? `${provider.model}${conv?.qibanThreadTitle ? ' · ' + conv.qibanThreadTitle : ''}` : '点右上角 ⚙ 配置接口与模型';
+  $('header-mode-badge').textContent = isGroup ? '圆桌' : (isAssist ? '办公' : '伴侣');
+  $('header-subtitle').textContent = isGroup
+    ? `${groupMembers(conv).length} 位成员 · ${getGroupPoolChannelCount()} 路并发${provider?.model ? ' · ' + provider.model : ''}`
+    : (provider?.model ? `${provider.model}${conv?.qibanThreadTitle ? ' · ' + conv.qibanThreadTitle : ''}` : '点右上角 ⚙ 配置接口与模型');
   setAvatar($('header-avatar'), ch?.avatar || conv?.avatar, title);
 
-  const galBtn = $('btn-gal'); if (galBtn) galBtn.hidden = !isPriv || isAssist;
-  const callBtn = $('btn-call'); if (callBtn) callBtn.hidden = !isPriv || !canStartNativeCall();
-  const kbBtn = $('btn-kb-mem'); if (kbBtn) kbBtn.hidden = !isPriv;
-  const stkBtn = $('btn-stickers'); if (stkBtn) stkBtn.hidden = !isPriv || isAssist;
+  setHidden('btn-gal', !isPriv || isAssist); setHidden('btn-call', !isPriv || !canStartNativeCall());
+  setHidden('btn-kb-mem', !isPriv); setHidden('btn-threads', !isPriv); setHidden('btn-stickers', !isPriv || isAssist);
+  setHidden('btn-group-voice', !isGroup); setHidden('btn-group-video', !isGroup); setHidden('btn-group-pool', !isGroup);
 
   const effort = settings.reasoningEffort || 'disabled';
   const tb = $('pill-thinking'); tb.textContent = `思考: ${THINKING_LABELS[effort] || '关闭'}`; tb.classList.toggle('is-active', effort !== 'disabled');
   const d0 = loadDepth0Config(), slot = d0.slots.find(s => s.id === d0.activeSlot && String(s.content || '').trim());
   const db = $('pill-depth0'); db.textContent = isAssist ? '特写: 办公跳过' : (slot ? `特写: ${slot.name}` : '特写: 关');
   db.classList.toggle('is-active', !isAssist && Boolean(slot)); db.classList.toggle('is-muted', isAssist);
-  const mb = $('pill-mode'); mb.textContent = isAssist ? '办公模式' : '伴侣模式'; mb.classList.toggle('is-active', isAssist);
+
+  const proOn = isProOnceArmed(), proCfg = getProOverrideConfig(), proReady = isProOverrideConfigured(proCfg, settings);
+  const proRes = proReady ? resolveEffectiveChatSettings(settings, { proOnce: true, proConfig: proCfg }) : null;
+  const pb = $('pill-pro');
+  if (pb) {
+    pb.textContent = proOn && proRes?.proLabel ? `本轮 Pro: ${proRes.proLabel}` : (proOn ? '本轮 Pro: 开' : '本轮 Pro: 关');
+    pb.classList.toggle('is-active', proOn); pb.classList.toggle('is-muted', !proOn && !proReady);
+  }
+  const mb = $('pill-mode'); mb.hidden = isGroup; mb.textContent = isAssist ? '办公模式' : '伴侣模式'; mb.classList.toggle('is-active', isAssist);
   const lastMsg = conv ? getConversationMessages(state.store, conv.id).at(-1) : null;
   const canContinue = Boolean(isPriv && !state.busy && lastMsg?.role === 'assistant' && lastMsg.status !== 'typing');
   const cb = $('pill-continue'); if (cb) { cb.disabled = !canContinue; cb.classList.toggle('is-muted', !canContinue); }
@@ -75,16 +96,14 @@ function renderAttachments() {
 
 const renderSidebar = () => renderConversationList($('conv-list'), {
   store: state.store, searchQuery: state.searchQuery, convChar,
-  onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); toggleDrawer(false); renderAll(); }
+  onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); toggleDrawer(false); mentionPicker?.hide(); renderAll(); }
 });
 
 const renderAll = () => {
-  renderSidebar();
-  renderHeaderAndToolbar();
+  renderSidebar(); renderHeaderAndToolbar();
   const conv = activeConv();
   renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia });
-  renderAttachments();
-  refreshGalStage();
+  renderAttachments(); refreshGalStage();
 };
 
 const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('message-list'));
@@ -92,23 +111,34 @@ const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('messag
 async function dispatchUserMessage(text, atts = []) {
   const conv = activeConv();
   if (!conv) return showToast('请先新建或选择一个角色会话');
-  if (conv.type === 'group') return showToast('群聊将在 Phase 3 接入新版通讯；可在主页设置临时切回旧版。');
-  if (!text && !atts.length) return;
-  const ch = convChar(conv);
-  const userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: {} };
-  state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg));
-  state.busy = true; state.abortCtrl = new AbortController(); renderAll();
+  if (!text && !atts.length && !(conv.type === 'group' && conv.groupSettings?.idleTalk)) return;
+  state.busy = true; state.abortCtrl = new AbortController();
   try {
-    await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta });
+    if (conv.type === 'group') {
+      let sent = { store: state.store, message: null };
+      if (text || atts.length) sent = await sendGroupPlayerMessage({ store: state.store, conversation: conv, text, attachments: atts, onStore: next => { state.store = next; renderAll(); } });
+      else renderHeaderAndToolbar();
+      await runRoundtableTurn({
+        store: sent.store, conversation: conv, characters: sent.store.characters, triggerText: text, triggerAttachments: atts,
+        triggerMessageId: sent.message?.id || '', signal: state.abortCtrl.signal,
+        onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta
+      });
+    } else {
+      const ch = convChar(conv);
+      const userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: {} };
+      state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg)); renderAll();
+      await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta });
+    }
   } catch (err) { showToast(err?.message || '发送失败'); }
-  finally { state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
+  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
 }
 
 async function sendCurrentInput() {
-  if (state.busy) { state.abortCtrl?.abort(); return; }
+  if (state.busy) { state.abortCtrl?.abort(); if (activeConv()?.type === 'group') preemptRoundtable(activeConv().id); return; }
+  mentionPicker?.hide();
   const input = $('composer-input'), text = input.value.trim();
   const atts = state.pendingAttachments.map(({ previewUrl, ...rest }) => rest);
-  if (!text && !atts.length) return;
+  if (!text && !atts.length && !(activeConv()?.type === 'group' && activeConv()?.groupSettings?.idleTalk)) return;
   input.value = ''; input.style.height = 'auto'; state.pendingAttachments = []; renderAttachments();
   await dispatchUserMessage(text, atts);
 }
@@ -120,11 +150,11 @@ async function handleContinueLast(mid = '') {
   try {
     await continuePrivateMessageReply({ store: state.store, conversation: conv, character: convChar(conv), messageId: mid, signal: state.abortCtrl.signal, onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta });
   } catch (err) { showToast(err?.message || '续写失败'); }
-  finally { state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
+  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
 }
 
 async function handleMessageAction(action, mid) {
-  const conv = activeConv(); if (!conv || conv.type !== 'private') return;
+  const conv = activeConv(); if (!conv) return;
   const msg = getConversationMessages(state.store, conv.id).find(m => m.id === mid); if (!msg) return;
   if (action === 'copy') { try { await navigator.clipboard.writeText(msg.text || ''); showToast('已复制消息'); } catch { showToast('复制失败'); } return; }
   if (action === 'del') { if (!confirm('确定删除这条消息？')) return; state.store = saveAppStore(deleteMessage(state.store, conv.id, mid)); renderAll(); return; }
@@ -133,20 +163,20 @@ async function handleMessageAction(action, mid) {
     try { state.store = saveAppStore(editMessageWithSwipe(state.store, conv.id, mid, edited)); renderAll(); } catch (e) { showToast(e.message); }
     return;
   }
-  if (action === 'fork') { try { state.store = saveAppStore(forkConversationAt(state.store, conv.id, mid)); showToast('已从此处开启新对话分支'); renderAll(); } catch (e) { showToast(e.message); } return; }
-  if (action === 'continue') { await handleContinueLast(mid); return; }
   if (action === 'speak') {
     const cleaned = applySpeechRegex(msg.text || '', { isAssistant: conv.mode === 'assistant' });
     if (!cleaned) return showToast('清洗后无可朗读正文');
-    const ch = convChar(conv);
     if (typeof window.QibanNative?.speak === 'function') {
       try {
-        const res = await window.QibanNative.speak({ id: msg.id, text: cleaned, spokenJapanese: msg.meta?.qibanSpokenJapanese || '', spokenChinese: cleaned, speakerId: msg.speakerId || ch?.id || '', speakerName: msg.speakerName || ch?.name || '', automatic: false });
+        const res = await window.QibanNative.speak({ id: msg.id, text: cleaned, spokenJapanese: msg.meta?.qibanSpokenJapanese || '', spokenChinese: cleaned, speakerId: msg.speakerId || convChar(conv)?.id || '', speakerName: msg.speakerName || convChar(conv)?.name || '', automatic: false });
         if (res?.skipped) showToast('语音朗读未开启，请在 App 设置中启用');
       } catch (e) { showToast(e?.message || '朗读失败'); }
     } else showToast('朗读需在栖伴移动端容器中使用');
     return;
   }
+  if (conv.type !== 'private') return;
+  if (action === 'fork') { try { state.store = saveAppStore(forkConversationAt(state.store, conv.id, mid)); showToast('已从此处开启新对话分支'); renderAll(); } catch (e) { showToast(e.message); } return; }
+  if (action === 'continue') { await handleContinueLast(mid); return; }
   if (action === 'regen') {
     if (state.busy) return showToast('请等待当前回复完成');
     let prep = null;
@@ -164,35 +194,23 @@ async function handleMessageAction(action, mid) {
     } catch (e) {
       if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));
       if (e?.name !== 'AbortError') showToast(e?.message || '重生成失败');
-    } finally { state.busy = false; state.abortCtrl = null; renderAll(); }
+    } finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; renderAll(); }
   }
 }
 
-const openThreadsSheet = () => openThreadsModal($('threads-modal'), {
-  getStore: () => state.store, getActiveConv: activeConv, showToast,
-  onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); },
-  onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } },
-  onRename: (id, title) => { try { state.store = saveAppStore(renameThread(state.store, id, title)); renderAll(); } catch (e) { showToast(e.message); } },
-  onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } }
+const openPoolSheet = () => openRoundtablePoolModal($('pool-modal'), { getStore: () => state.store, getActiveConv: activeConv, onUpdated: renderHeaderAndToolbar, showToast });
+const openGroupTtsSheet = () => void openGroupTtsModal($('group-tts-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast });
+const openGroupCall = (mode = 'voice') => void openGroupCallOverlay($('group-call-overlay'), { mode, getStore: () => state.store, getActiveConv: activeConv, onStore: next => { state.store = next; renderAll(); }, onOpenPool: openPoolSheet, onOpenTts: openGroupTtsSheet, showToast });
+const openGroupSheet = (existing = null) => openGroupModal($('group-modal'), {
+  store: state.store, existing, showToast, onOpenPool: openPoolSheet, onOpenTts: openGroupTtsSheet,
+  onSave: next => { state.store = saveAppStore(next); toggleDrawer(false); renderAll(); },
+  onDelete: next => { state.store = saveAppStore(next); showToast('已删除群聊'); renderAll(); }
 });
-
-const openKbSheet = (initialTab = 'kb') => openKbMemoryModal($('kb-memory-modal'), {
-  initialTab, showToast,
-  getCharacter: () => convChar(activeConv()),
-  getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; }
-});
-
-const openStickersSheet = () => openStickersModal($('stickers-modal'), {
-  showToast, getCharacter: () => convChar(activeConv()),
-  onSendSticker: sticker => { if (!state.busy) void dispatchUserMessage('', [stickerToAttachment(sticker)]); }
-});
-
-const openGal = () => openGalStage($('gal-overlay'), {
-  getState: () => { const conversation = activeConv(); return { store: state.store, conversation, character: convChar(conversation) }; },
-  isBusy: () => state.busy, showToast, hydrateMedia,
-  sendText: text => dispatchUserMessage(text, [])
-});
-
+const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast }), onOpenInspector: () => openInspectorModal($('inspector-modal'), { showToast }) });
+const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
+const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
+const openStickersSheet = () => openStickersModal($('stickers-modal'), { showToast, getCharacter: () => convChar(activeConv()), onSendSticker: s => { if (!state.busy) void dispatchUserMessage('', [stickerToAttachment(s)]); } });
+const openGal = () => openGalStage($('gal-overlay'), { getState: () => { const c = activeConv(); return { store: state.store, conversation: c, character: convChar(c) }; }, isBusy: () => state.busy, showToast, hydrateMedia, sendText: t => dispatchUserMessage(t, []) });
 const openContactSheet = (existing = null) => openContactModal($('contact-modal'), {
   existing, showToast,
   onSave: card => {
@@ -205,28 +223,29 @@ const openContactSheet = (existing = null) => openContactModal($('contact-modal'
 });
 
 function bindEvents() {
-  $('btn-open-drawer').onclick = () => toggleDrawer(true);
-  $('drawer-backdrop').onclick = () => toggleDrawer(false);
-  $('btn-new-contact').onclick = () => openContactSheet(null);
-  $('btn-edit-contact').onclick = () => openContactSheet(convChar(activeConv()));
-  $('btn-gal').onclick = () => void openGal();
+  $('btn-open-drawer').onclick = () => toggleDrawer(true); $('drawer-backdrop').onclick = () => toggleDrawer(false);
+  $('btn-new-group').onclick = () => openGroupSheet(null); $('btn-new-contact').onclick = () => openContactSheet(null);
+  $('btn-edit-contact').onclick = () => { const c = activeConv(); if (c?.type === 'group') openGroupSheet(c); else openContactSheet(convChar(c)); };
+  $('btn-group-voice').onclick = () => openGroupCall('voice'); $('btn-group-video').onclick = () => openGroupCall('video');
+  $('btn-group-pool').onclick = openPoolSheet; $('btn-gal').onclick = () => void openGal();
   $('btn-call').onclick = () => void window.QibanNative?.startCall?.({ mode: 'full' }).catch(e => showToast(e?.message || '无法发起语音通话'));
-  $('btn-kb-mem').onclick = () => openKbSheet('kb');
-  $('btn-stickers').onclick = openStickersSheet;
-  $('btn-threads').onclick = openThreadsSheet;
+  $('btn-kb-mem').onclick = () => openKbSheet('kb'); $('btn-stickers').onclick = openStickersSheet; $('btn-threads').onclick = openThreadsSheet;
   $('btn-inspector').onclick = () => openInspectorModal($('inspector-modal'), { showToast });
   $('btn-regex').onclick = () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast });
-  const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast }), onOpenInspector: () => openInspectorModal($('inspector-modal'), { showToast }) });
-  $('btn-open-settings').onclick = openSet;
-  $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };
+  $('btn-open-settings').onclick = openSet; $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };
   $('conv-search').oninput = e => { state.searchQuery = e.target.value; renderSidebar(); };
   $('pill-thinking').onclick = () => { const cur = getSettings().reasoningEffort || 'disabled'; saveSettings({ reasoningEffort: THINKING_LEVELS[(THINKING_LEVELS.indexOf(cur) + 1) % THINKING_LEVELS.length] }); renderHeaderAndToolbar(); };
   $('pill-depth0').onclick = () => { if (activeConv()?.mode === 'assistant') return showToast('当前为纯净办公模式，已自动跳过 Depth 0 预设'); const r = cycleDepth0Slot(); if (r.notice) showToast(r.notice); renderHeaderAndToolbar(); };
+  $('pill-pro').onclick = () => {
+    if (isProOnceArmed()) { setProOnceArmed(false); renderHeaderAndToolbar(); return; }
+    if (!isProOverrideConfigured(getProOverrideConfig(), getSettings())) { showToast('请先在设置 → 模型区配置「单轮高配（Pro）覆盖模型」'); openSet(); return; }
+    setProOnceArmed(true); renderHeaderAndToolbar(); showToast('已开启本轮 Pro 临时覆盖，发送下一条后自动复位');
+  };
   $('pill-mode').onclick = () => {
     const conv = activeConv(); if (!conv || conv.type !== 'private') return;
     const nextMode = conv.mode === 'assistant' ? 'companion' : 'assistant';
     state.store = saveAppStore({ ...state.store, conversations: state.store.conversations.map(c => (c.id === conv.id ? { ...c, mode: nextMode } : c)) });
-    showToast(nextMode === 'assistant' ? '已切换至纯净办公模式（跳过伴侣知识库/记忆、表情包、Gal 与 Depth 0）' : '已切换至伴侣模式'); renderAll();
+    showToast(nextMode === 'assistant' ? '已切换至纯净办公模式' : '已切换至伴侣模式'); renderAll();
   };
   $('pill-continue').onclick = () => void handleContinueLast('');
   $('btn-attach').onclick = () => $('file-picker').click();
@@ -234,14 +253,15 @@ function bindEvents() {
     for (const f of Array.from(e.target.files || [])) {
       if (state.pendingAttachments.length >= 8) break;
       if (f.type.startsWith('image/')) { const s = await saveBlobAsMedia(f, { name: f.name, mime: f.type, category: 'attachment' }); state.pendingAttachments.push({ id: s.id, type: 'image', name: f.name, dataRef: s.dataRef, mime: f.type, size: f.size, previewUrl: s.dataUrl }); }
-      else if (/\.(txt|md|markdown|json)$/i.test(f.name)) { state.pendingAttachments.push({ id: createId('att'), type: 'file', name: f.name, mime: f.type || 'text/plain', size: f.size, textContent: (await f.text()).slice(0, 60_000) }); }
-      else showToast(`暂不支持 ${f.name}（支持图片与 .txt/.md/.json）`);
+      else if (/\.(txt|md|markdown|json)$/i.test(f.name)) state.pendingAttachments.push({ id: createId('att'), type: 'file', name: f.name, mime: f.type || 'text/plain', size: f.size, textContent: (await f.text()).slice(0, 60_000) });
+      else showToast(`暂不支持 ${f.name}`);
     }
     e.target.value = ''; renderAttachments();
   };
   const input = $('composer-input');
+  mentionPicker = createAtMentionPicker({ popoverEl: $('mention-popover'), inputEl: input, getGroupMembers: () => groupMembers(activeConv()) });
   input.oninput = () => { input.style.height = 'auto'; input.style.height = `${Math.min(132, input.scrollHeight)}px`; };
-  input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 860) { e.preventDefault(); void sendCurrentInput(); } };
+  input.onkeydown = e => { if (mentionPicker.handleKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 860) { e.preventDefault(); void sendCurrentInput(); } };
   $('composer-form').onsubmit = e => { e.preventDefault(); void sendCurrentInput(); };
   bindMessageListEvents($('message-list'), {
     onCopyCode: async (code, btn) => { try { await navigator.clipboard.writeText(code); btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); } catch { showToast('复制失败'); } },
@@ -256,10 +276,10 @@ export async function initApp() {
   await applyTheme();
   await initNativeSync({
     onStoreChanged: next => { state.store = next; renderAll(); },
-    onOpenThreads: openThreadsSheet, onOpenGal: openGal,
-    onOpenSmartKB: () => openKbSheet('kb'), onOpenSmartMemory: () => openKbSheet('memory'),
+    onOpenThreads: openThreadsSheet, onOpenGal: openGal, onOpenSmartKB: () => openKbSheet('kb'), onOpenSmartMemory: () => openKbSheet('memory'),
+    onOpenGroupPool: openPoolSheet, onOpenGroupCall: openGroupCall, onOpenGroupTts: openGroupTtsSheet,
     onPresentationChanged: reloadGalCatalog, onPlayGalExpression: playGalExpression,
-    onSuspend: () => state.abortCtrl?.abort()
+    onSuspend: () => { state.abortCtrl?.abort(); suspendGroupCall(); }
   });
   state.store = loadAppStore();
   if (!state.store.conversations.length) {

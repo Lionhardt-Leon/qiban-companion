@@ -15,6 +15,26 @@ export function createId(prefix = 'id') {
   return `${prefix}_${now().toString(36)}_${r}`;
 }
 const clamp = (v, lim) => (typeof v === 'string' ? (v.length > lim ? v.slice(0, lim) : v) : '');
+const clampInt = (v, min, max, fb) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Math.round(Number(v)))) : fb);
+
+export const DEFAULT_GROUP_SETTINGS = Object.freeze({
+  autoBotChat: true,
+  idleTalk: false,
+  botAtMentionTriggersReply: false,
+  maxParticipants: 6,
+  botChainLimit: 3
+});
+
+export function normalizeGroupSettings(raw = {}) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  return {
+    autoBotChat: s.autoBotChat !== false,
+    idleTalk: s.idleTalk === true,
+    botAtMentionTriggersReply: s.botAtMentionTriggersReply === true,
+    maxParticipants: clampInt(s.maxParticipants, 2, 20, DEFAULT_GROUP_SETTINGS.maxParticipants),
+    botChainLimit: clampInt(s.botChainLimit, 1, 6, DEFAULT_GROUP_SETTINGS.botChainLimit)
+  };
+}
 
 export function normalizeCharacterRecord(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
@@ -72,20 +92,25 @@ export function normalizeMessageRecord(raw = {}) {
 export function normalizeConversationRecord(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const type = raw.type === 'group' ? 'group' : 'private', ts = now();
+  const id = clamp(String(raw.id || createId(type)), 100);
+  const memberIds = Array.isArray(raw.memberIds) ? [...new Set(raw.memberIds.map(x => clamp(String(x || ''), 80)).filter(Boolean))] : [];
   return {
     ...raw,
-    id: clamp(String(raw.id || createId(type)), 100),
+    id,
     type,
-    title: clamp(raw.title || '新对话', 100),
+    title: clamp(raw.title || (type === 'group' ? '圆桌群聊' : '新对话'), 100),
     avatar: clamp(raw.avatar || '', 3_000_000),
-    memberIds: Array.isArray(raw.memberIds) ? raw.memberIds.map(id => clamp(String(id || ''), 80)).filter(Boolean) : [],
+    memberIds,
     mode: raw.mode === 'assistant' ? 'assistant' : 'companion',
     createdAt: Number(raw.createdAt) || ts,
     updatedAt: Number(raw.updatedAt) || ts,
     unread: Math.max(0, Math.floor(Number(raw.unread) || 0)),
     qibanSessionId: clamp(raw.qibanSessionId || '', 80),
     qibanThreadTitle: clamp(raw.qibanThreadTitle || '', 120),
-    qibanThreadRoot: clamp(raw.qibanThreadRoot || '', 100)
+    qibanThreadRoot: clamp(raw.qibanThreadRoot || '', 100),
+    ...(type === 'group'
+      ? { unique_id: clamp(String(raw.unique_id || raw.uniqueId || id), 120), groupSettings: normalizeGroupSettings(raw.groupSettings) }
+      : {})
   };
 }
 
@@ -135,4 +160,59 @@ export function ensurePrivateConversation(store, character) {
   store.conversations = [conv, ...(store.conversations || [])];
   store.messages = { ...(store.messages || {}), [conv.id]: store.messages?.[conv.id] || [] };
   return conv;
+}
+
+export function createGroupConversation(store, { title = '', memberIds = [], groupSettings = {}, avatar = '' } = {}) {
+  const existing = new Set((store?.conversations || []).map(c => c.id));
+  let id = createId('group');
+  while (existing.has(id)) id = createId('group');
+  const uniqueIds = [...new Set((memberIds || []).map(x => clamp(String(x || ''), 80)).filter(Boolean))];
+  if (!uniqueIds.length) throw new Error('请至少选择 1 位群成员。');
+  const names = uniqueIds.map(mid => (store?.characters || []).find(c => c.id === mid)?.name).filter(Boolean);
+  const ts = now();
+  const conv = normalizeConversationRecord({
+    id, type: 'group', unique_id: createId('grp_u'),
+    title: clamp(String(title || '').trim() || (names.slice(0, 3).join('、') + (names.length > 3 ? '等' : '')) || '圆桌群聊', 100),
+    avatar, memberIds: uniqueIds, mode: 'companion',
+    groupSettings: normalizeGroupSettings(groupSettings),
+    createdAt: ts, updatedAt: ts, unread: 0
+  });
+  return {
+    ...store,
+    conversations: [conv, ...(store?.conversations || [])],
+    messages: { ...(store?.messages || {}), [conv.id]: [] },
+    activeConversationId: conv.id,
+    updatedAt: ts
+  };
+}
+
+export function updateGroupConversation(store, conversationId, patch = {}) {
+  const cur = (store?.conversations || []).find(c => c.id === conversationId && c.type === 'group');
+  if (!cur) throw new Error('未找到目标群聊。');
+  const memberIds = Array.isArray(patch.memberIds)
+    ? [...new Set(patch.memberIds.map(x => clamp(String(x || ''), 80)).filter(Boolean))]
+    : cur.memberIds;
+  if (!memberIds.length) throw new Error('群聊至少需要保留 1 位成员。');
+  const ts = now();
+  const updated = normalizeConversationRecord({
+    ...cur, ...patch, id: cur.id, type: 'group', unique_id: cur.unique_id || cur.id,
+    title: patch.title === undefined ? cur.title : (clamp(String(patch.title || '').trim(), 100) || cur.title),
+    memberIds,
+    groupSettings: patch.groupSettings ? normalizeGroupSettings({ ...cur.groupSettings, ...patch.groupSettings }) : normalizeGroupSettings(cur.groupSettings),
+    updatedAt: ts
+  });
+  return {
+    ...store,
+    conversations: (store.conversations || []).map(c => (c.id === cur.id ? updated : c)),
+    messages: { ...(store.messages || {}), [cur.id]: store.messages?.[cur.id] || [] },
+    updatedAt: ts
+  };
+}
+
+export function deleteGroupConversation(store, conversationId) {
+  const conversations = (store?.conversations || []).filter(c => c.id !== conversationId);
+  const messages = { ...(store?.messages || {}) };
+  delete messages[conversationId];
+  const activeConversationId = store?.activeConversationId === conversationId ? (conversations[0]?.id || '') : (store?.activeConversationId || '');
+  return { ...store, conversations, messages, activeConversationId, updatedAt: now() };
 }

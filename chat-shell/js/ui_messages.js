@@ -5,11 +5,12 @@ import { escapeHtml } from './markdown.js';
 import { getMessageSwipes } from './message_actions.js';
 import { renderSafeDisplayHtml } from './regex_engine.js';
 
-function buildActionsHtml(msg, isLastAssistant) {
-  const items = [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
+function buildActionsHtml(msg, isLastAssistant, isGroup = false) {
+  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
   if (msg.role === 'assistant') items.push(['speak', '朗读']);
-  if (isLastAssistant) items.push(['continue', '续写']);
-  items.push(['fork', '分支'], ['del', '删除']);
+  if (!isGroup && isLastAssistant) items.push(['continue', '续写']);
+  if (!isGroup) items.push(['fork', '分支']);
+  items.push(['del', '删除']);
   const mid = escapeHtml(msg.id);
   return items.map(([k, label]) => `<button type="button" class="msg-action-btn" data-act="${k}" data-mid="${mid}">${label}</button>`).join('');
 }
@@ -43,7 +44,10 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
   }
   const msgs = getConversationMessages(store, conv.id);
   if (!msgs.length) {
-    box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(character?.name || conv.title)}</h2><p>${isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : '发送第一条消息开始对话。'}</p></div>`;
+    const membersText = conv.type === 'group'
+      ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群语音通话与多通道并发池。`
+      : (isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : '发送第一条消息开始对话。');
+    box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(character?.name || conv.title)}</h2><p>${escapeHtml(membersText)}</p></div>`;
     return;
   }
   const lastMsg = msgs.at(-1);
@@ -54,7 +58,8 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
 
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
-    meta.textContent = m.role === 'user' ? (window.QibanProfile?.userName || m.speakerName || '你') : (m.speakerName || character?.name || '助手');
+    const speakerLabel = m.role === 'user' ? (window.QibanProfile?.userName || m.speakerName || '你') : (m.speakerName || character?.name || '助手');
+    meta.textContent = m.meta?.proOverride ? `${speakerLabel} · Pro` : speakerLabel;
 
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
@@ -99,10 +104,10 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
     if (swipeBar) bubble.appendChild(swipeBar);
     row.append(meta, bubble);
 
-    if (m.status !== 'typing' && conv.type === 'private') {
+    if (m.status !== 'typing') {
       const act = document.createElement('div');
       act.className = 'msg-actions';
-      act.innerHTML = buildActionsHtml(m, m.id === lastMsg?.id && m.role === 'assistant');
+      act.innerHTML = buildActionsHtml(m, m.id === lastMsg?.id && m.role === 'assistant', conv.type === 'group');
       row.appendChild(act);
     }
     box.appendChild(row);

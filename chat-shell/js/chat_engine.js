@@ -3,7 +3,7 @@
 import { sliceCacheFriendlyHistory, attachDynamicTail, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
 import { buildStructuredPromptBlock } from '../adapter/kb-memory-core.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore, updateMessage } from './storage.js';
-import { getAdvancedSettings, getSettings } from './settings.js';
+import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
 import { getMediaDataUrl, isMediaRef } from './media_store.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
@@ -87,29 +87,33 @@ export async function buildPrivateMessages({
 
 export async function requestCharacterReply({
   store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
-  depth0Config = null, signal = null, onDelta = null, searchMemory = searchUnifiedMemory,
+  depth0Config = null, proOnce = null, proConfig = null, signal = null, onDelta = null, searchMemory = searchUnifiedMemory,
   kbBuilder = buildStructuredPromptBlock, stickerPromptBuilder = buildCharacterStickerPrompt,
-  galContextBuilder = getGalSystemContext, fetchImpl = globalThis.fetch
+  galContextBuilder = getGalSystemContext, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
-  const settings = chatSettings || getSettings();
+  const baseSettings = chatSettings || getSettings(storage);
+  const { settings, provider, proApplied } = consumeProOnce(baseSettings, { proOnce, proConfig, storage });
   const isAssistant = conversation?.mode === 'assistant';
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
-    userText, userMessage, historyLimit: getAdvancedSettings().historyLimit, searchMemory, kbBuilder,
+    userText, userMessage, historyLimit: getAdvancedSettings(storage).historyLimit, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder
   });
   let reasoning = '', reasoningProvider = '', model = '';
   const text = await requestLlmCompletion({
-    settings, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
+    settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
     depth0Config, signal, onDelta, fetchImpl,
-    body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: !isAssistant },
-    onCompletion: (msg, provider) => {
+    body: {
+      temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
+      stream: settings.stream !== false, __qibanDepth0: !isAssistant, __qibanProOverride: proApplied
+    },
+    onCompletion: (msg, usedProvider) => {
       reasoning = String(msg?.reasoning_content || '');
-      reasoningProvider = String(provider?.id || '');
-      model = String(msg?.model || provider?.model || '');
+      reasoningProvider = String(usedProvider?.id || '');
+      model = String(msg?.model || usedProvider?.model || '');
     }
   });
-  return { text, reasoning, reasoningProvider, model };
+  return { text, reasoning, reasoningProvider, model, proApplied };
 }
 
 export async function completePrivateMessageReply({
@@ -156,6 +160,7 @@ export async function completePrivateMessageReply({
         swipeIndex: 0,
         ...(galRes.expressionId ? { qibanGalExpression: galRes.expressionId } : {}),
         ...(result.model ? { model: result.model } : {}),
+        ...(result.proApplied ? { proOverride: true } : {}),
         ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
       }
     }));
@@ -207,7 +212,8 @@ export async function continuePrivateMessageReply({
   const target = messageId ? list.find(m => m.id === messageId) : list.at(-1);
   if (!target || target.role !== 'assistant' || target.status === 'typing') throw new Error('仅支持续写最后一条 AI 回复。');
   const isAssistant = conversation?.mode === 'assistant';
-  const settings = chatSettings || getSettings(storage);
+  const baseSettings = chatSettings || getSettings(storage);
+  const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
   const baseText = String(target.text || '');
   const baseReasoning = String(target.meta?.reasoning || '');
   const messages = await buildContinueContext({
@@ -216,9 +222,12 @@ export async function continuePrivateMessageReply({
   let lastTick = 0, sawText = false, extraReasoning = '';
   try {
     const rawExtra = await requestLlmCompletion({
-      settings, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
+      settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
       depth0Config, signal, fetchImpl,
-      body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: !isAssistant },
+      body: {
+        temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
+        stream: settings.stream !== false, __qibanDepth0: !isAssistant, __qibanProOverride: proApplied
+      },
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;

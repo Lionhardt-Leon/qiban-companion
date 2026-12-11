@@ -1,7 +1,10 @@
 /* Settings & Kelivo theme customization sheet (API protocols, sampling, Depth 0, theme/wallpaper, Phase 5 slots). */
 
 import { loadDepth0Config, saveDepth0Config } from '../adapter/kv-cache.js';
-import { ACCENT_PRESETS, getAdvancedSettings, getSettings, getThemeSettings, saveAdvancedSettings, saveSettings, saveThemeSettings } from './settings.js';
+import {
+  ACCENT_PRESETS, getAdvancedSettings, getProOverrideConfig, getSettings, getThemeSettings,
+  saveAdvancedSettings, saveProOverrideConfig, saveSettings, saveThemeSettings
+} from './settings.js';
 import { deleteMedia, getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { THINKING_LABELS, THINKING_LEVELS } from './llm_request.js';
 import { escapeHtml } from './markdown.js';
@@ -25,7 +28,7 @@ export async function applyTheme(theme = getThemeSettings()) {
 }
 
 export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector } = {}) {
-  let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config();
+  let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config(), proCfg = getProOverrideConfig();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
 
   const render = () => {
@@ -52,6 +55,16 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
           <label class="field-label">API Key（自动经设备钥匙串加密）<input id="p-key" type="password" value="${escapeHtml(active.apiKey || '')}" placeholder="${isManaged ? '默认复用主 App 钥匙串密钥' : 'sk-...'}" autocomplete="off"></label>
           <label class="field-label">模型名称<input id="p-model" type="text" value="${escapeHtml(active.model || '')}" placeholder="deepseek-flash / gpt-4o"></label>
           <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-save-p">保存接口配置</button></div>
+          <div style="padding-top:8px;border-top:1px solid var(--border-hairline);display:flex;flex-direction:column;gap:7px">
+            <strong style="font-size:13px">单轮高配（Pro）覆盖模型（私聊 / 群聊通用 · 可选）</strong>
+            <label class="field-label">高配提供商<select id="pro-provider">
+              <option value="" ${!proCfg.providerId ? 'selected' : ''}>沿用当前默认通道（同通道换模型）</option>
+              ${settings.chatProviders.filter(p => p.id !== 'qiban-app-vision').map(p => `<option value="${escapeHtml(p.id)}" ${proCfg.providerId === p.id ? 'selected' : ''}>${escapeHtml(p.name || p.id)} (${escapeHtml(p.model || '未填')})</option>`).join('')}
+            </select></label>
+            <label class="field-label">覆盖模型 ID（留空则用所选提供商默认模型）<input id="pro-model" type="text" value="${escapeHtml(proCfg.modelId || '')}" placeholder="如：deepseek-v4-pro / gpt-5"></label>
+            <div class="row-inline"><button type="button" class="btn" id="btn-save-pro">保存 Pro 覆盖</button><button type="button" class="btn" id="btn-clr-pro">清空</button></div>
+            <p class="hint-text">点亮输入栏「本轮 Pro」胶囊后，仅下一轮临时使用此模型，发完/中止自动复位，不改主力 Flash 配置。</p>
+          </div>
         </section>
         <section class="card-section"><h3>采样与思考参数</h3>
           <label class="field-label">温度 Temperature：<strong id="val-temp">${settings.temperature.toFixed(2)}</strong><input id="set-temp" type="range" min="0" max="2" step="0.05" value="${settings.temperature}"></label>
@@ -100,6 +113,15 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
       const upd = { ...active, name: q('#p-name').value.trim() || active.id, protocol: isManaged ? 'qiban-app' : q('#p-proto').value, baseUrl: isManaged ? active.baseUrl : q('#p-url').value.trim(), apiKey: q('#p-key').value.trim(), model: q('#p-model').value.trim() };
       const list = settings.chatProviders.some(p => p.id === upd.id) ? settings.chatProviders.map(p => (p.id === upd.id ? upd : p)) : [...settings.chatProviders, upd];
       settings = saveSettings({ chatProviders: list, defaultChatProviderId: upd.id }); editingId = upd.id; showToast?.('接口配置已保存'); render(); onUpdated?.();
+    };
+    q('#btn-save-pro').onclick = () => {
+      proCfg = saveProOverrideConfig({ providerId: q('#pro-provider').value, modelId: q('#pro-model').value });
+      showToast?.(proCfg.modelId || proCfg.providerId ? '单轮高配（Pro）覆盖模型已保存' : '已清空 Pro 覆盖配置');
+      onUpdated?.();
+    };
+    q('#btn-clr-pro').onclick = () => {
+      proCfg = saveProOverrideConfig({ providerId: '', modelId: '' });
+      render(); onUpdated?.(); showToast?.('已清空 Pro 覆盖配置');
     };
     q('#set-temp').oninput = e => { const v = Number(e.target.value); q('#val-temp').textContent = v.toFixed(2); settings = saveSettings({ temperature: v }); };
     q('#set-thinking').onchange = e => { settings = saveSettings({ reasoningEffort: e.target.value }); onUpdated?.(); };

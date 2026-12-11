@@ -1,4 +1,4 @@
-name: QibanCompanion
+name: AnimatesLocal
 options:
   deploymentTarget:
     iOS: "17.0"
@@ -11,12 +11,11 @@ settings:
     SWIFT_VERSION: "5.0"
     ENABLE_DEBUG_DYLIB: NO
     ENABLE_USER_SCRIPT_SANDBOXING: NO
-    STORAGE_NAMESPACE: QibanCompanion
-    KEYCHAIN_SERVICE: com.local.qibancompanion.api
-    COMPAT_APP_BUNDLE: com.local.qibancompanion
+    STORAGE_NAMESPACE: AnimatesLocal
+    KEYCHAIN_SERVICE: com.local.animatescompanion.api
     TARGETED_DEVICE_FAMILY: "1"
 targets:
-  QibanCompanion:
+  AnimatesLocal:
     type: application
     platform: iOS
     sources:
@@ -41,7 +40,7 @@ targets:
           DST="${SHELL_ROOT}/adapter"
           mkdir -p "$DST"
           chmod -R u+w "$DST" 2>/dev/null || true
-          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js; do
+          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js roundtable-pool.js group-tts.js; do
             rm -f "$DST/$f"
             cp -L "${SRCROOT}/../chat-adapter/$f" "$DST/$f"
           done
@@ -59,7 +58,7 @@ targets:
           fi
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.animatescompanion
         MARKETING_VERSION: "0.49.0"
         CURRENT_PROJECT_VERSION: "83"
         GENERATE_INFOPLIST_FILE: YES
@@ -128,28 +127,28 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension: [qmotion]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-  QibanCompanionTests:
+  AnimatesLocalTests:
     type: bundle.unit-test
     platform: iOS
     sources: [Tests]
     dependencies:
-      - target: QibanCompanion
+      - target: AnimatesLocal
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-  QibanCompanionUITests:
+  AnimatesLocalUITests:
     type: bundle.ui-testing
     platform: iOS
     sources: [UITests]
     dependencies:
-      - target: QibanCompanion
+      - target: AnimatesLocal
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
 schemes:
-  QibanCompanion:
+  AnimatesLocal:
     build:
       targets:
-        QibanCompanion: all
+        AnimatesLocal: all
     test:
-      targets: [QibanCompanionTests, QibanCompanionUITests]
+      targets: [AnimatesLocalTests, AnimatesLocalUITests]

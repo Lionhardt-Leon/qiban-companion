@@ -7,20 +7,33 @@ import { deflateRawSync } from 'node:zlib';
 import {
   STORAGE_KEY,
   appendMessage,
+  createGroupConversation,
+  deleteGroupConversation,
   loadAppStore,
   normalizeCharacterRecord,
+  normalizeGroupSettings,
   onStoreUpdated,
-  saveAppStore
+  saveAppStore,
+  updateGroupConversation
 } from '../chat-shell/js/storage.js';
 import {
+  PRO_OVERRIDE_KEY,
   SETTINGS_KEY,
   THEME_KEY,
+  getAdvancedSettings,
+  getDefaultChatProvider,
   getDefaultTtsProvider,
+  getProOverrideConfig,
   getSettings,
   getThemeSettings,
+  isProOnceArmed,
+  isProOverrideConfigured,
   onSettingsUpdated,
+  saveAdvancedSettings,
+  saveProOverrideConfig,
   saveSettings,
-  saveThemeSettings
+  saveThemeSettings,
+  setProOnceArmed
 } from '../chat-shell/js/settings.js';
 import { escapeHtml, renderMarkdown } from '../chat-shell/js/markdown.js';
 import {
@@ -95,6 +108,31 @@ import {
   setActiveGalSession,
   switchConversationScene
 } from '../chat-shell/js/gal_service.js';
+import {
+  collectBotMentionCandidates,
+  collectMentionedParticipants,
+  extractAtQueryAtCursor,
+  parseRoundtableJson,
+  stripLifeLogsSection
+} from '../chat-shell/js/roundtable_parser.js';
+import {
+  buildGroupMessages,
+  formatGroupMemoryScope,
+  resetRoundtableState,
+  runRoundtableTurn,
+  sendGroupPlayerMessage
+} from '../chat-shell/js/roundtable_engine.js';
+import {
+  bargeIn,
+  endGroupCall,
+  getGroupCallState,
+  registerMediaStream,
+  sendGroupCallTurn,
+  startGroupCall,
+  trackActivePlayback,
+  truncateBargeInText
+} from '../chat-shell/js/group_call_service.js';
+import { GROUP_POOL_STORAGE_KEY, resetChannelHealth, saveGroupPoolConfig } from '../chat-shell/adapter/roundtable-pool.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -126,6 +164,8 @@ for (const file of jsFiles) {
   const src = await readFile(join(SHELL, 'js', file), 'utf-8');
   check(() => assert.ok(!/\beval\s*\(|new\s+Function\s*\(/.test(src), `${file} must not use eval/new Function`));
   check(() => assert.ok(!src.includes('chenbai_character_settings'), `${file} must not reference legacy settings`));
+  check(() => assert.ok(!src.includes('tts_engine.js'), `${file} must not depend on legacy MiMO tts_engine.js`));
+  check(() => assert.ok(!src.includes('knowledge_base.js'), `${file} must not depend on legacy RAG knowledge_base.js`));
   if (file !== 'kb_memory_service.js') {
     check(() => assert.ok(!src.includes('fritia_long_term_memory'), `${file} must not reference legacy graph memory`));
   }
@@ -133,8 +173,12 @@ for (const file of jsFiles) {
 
 // Verify ios/project.yml stages all shared adapter & stage2d files without dev shims
 const projectYml = await readFile(join(ROOT, 'ios/project.yml'), 'utf-8');
-for (const reqFile of ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'player.mjs', 'skeleton.mjs']) {
+for (const reqFile of ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'roundtable-pool.js', 'group-tts.js', 'player.mjs', 'skeleton.mjs']) {
   check(() => assert.ok(projectYml.includes(reqFile), `ios/project.yml must bundle ${reqFile}`));
+}
+for (const standaloneAdapter of ['roundtable-pool.js', 'group-tts.js']) {
+  const rawAdapter = await readFile(join(ROOT, 'chat-adapter', standaloneAdapter), 'utf-8');
+  check(() => assert.ok(!/\.\.\/\.\.\//.test(rawAdapter), `${standaloneAdapter} must have no out-of-bundle ../../ imports`));
 }
 
 // 2. Lossless fritia_next_chat_store round-trip with relaxed limits & all qiban* fields
@@ -1010,5 +1054,278 @@ try {
   if (prevWin3 === undefined) delete globalThis.window; else globalThis.window = prevWin3;
   if (prevLs3 === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLs3;
 }
+
+// 16. Phase 3: Roundtable memory scope isolation (group:<id> + global ONLY, zero private memory & zero life_logs)
+const rtStorage = makeStorage();
+const rtChars = [
+  { id: 'c_enya', qibanId: 'q_enya', name: '恩雅', prompt: '你是温柔的恩雅' },
+  { id: 'c_cherno', qibanId: 'q_cherno', name: '琴诺', prompt: '你是害羞的琴诺' },
+  { id: 'c_fenny', qibanId: 'q_fenny', name: '芬妮', prompt: '你是活泼的芬妮' }
+];
+let rtStore = { version: 1, characters: rtChars, conversations: [], messages: {}, activeConversationId: '' };
+rtStore = createGroupConversation(rtStore, {
+  title: '红茶圆桌会',
+  memberIds: ['c_enya', 'c_cherno', 'c_fenny'],
+  groupSettings: { autoBotChat: true, idleTalk: false, botAtMentionTriggersReply: true, maxParticipants: 6, botChainLimit: 2 }
+});
+const rtConv = rtStore.conversations[0];
+check(() => assert.equal(rtConv.type, 'group'));
+check(() => assert.ok(Boolean(rtConv.unique_id), 'group conversation preserves unique_id'));
+check(() => assert.deepEqual(rtConv.memberIds, ['c_enya', 'c_cherno', 'c_fenny']));
+check(() => assert.equal(rtConv.groupSettings.botChainLimit, 2));
+check(() => assert.equal(formatGroupMemoryScope(rtConv), `group:${rtConv.id}`));
+check(() => assert.equal(formatGroupMemoryScope('group:legacy_99'), 'group:legacy_99', 'never double-prefixes group:'));
+
+const editedGroupStore = updateGroupConversation(rtStore, rtConv.id, { title: '傍晚茶话会', groupSettings: { botChainLimit: 3 } });
+check(() => assert.equal(editedGroupStore.conversations[0].title, '傍晚茶话会'));
+check(() => assert.equal(editedGroupStore.conversations[0].groupSettings.botChainLimit, 3));
+check(() => assert.equal(deleteGroupConversation(editedGroupStore, rtConv.id).conversations.length, 0));
+
+// Seed private, global, and group-scoped structured KB/memories to verify strict isolation
+upsertStructuredItem('memory', { id: 'm_priv', title: '私密告白', category: 'promise', content: 'PRIVATE_SECRET_ONLY_ENYA', activation: 'always', weight: 95, scope: 'q_enya' }, rtStorage);
+upsertStructuredItem('memory', { id: 'm_priv2', title: '私密习惯', category: 'preference', content: 'PRIVATE_SECRET_BY_CHAR_ID', activation: 'always', weight: 95, scope: 'c_enya' }, rtStorage);
+upsertStructuredItem('memory', { id: 'm_glob', title: '基地公告', category: 'experience', content: 'GLOBAL_SHARED_FACT', activation: 'always', weight: 80, scope: 'global' }, rtStorage);
+upsertStructuredItem('memory', { id: 'm_grp', title: '群聊约定', category: 'experience', content: 'GROUP_ONLY_MEMORY_ITEM', activation: 'always', weight: 85, scope: formatGroupMemoryScope(rtConv) }, rtStorage);
+
+const capturedMemQueries = [];
+const groupMsgs = await buildGroupMessages({
+  conversation: rtConv,
+  speaker: rtChars[0],
+  participants: rtChars,
+  history: [],
+  event: { eventType: 'player', triggerText: '今晚喝点什么茶？' },
+  storage: rtStorage,
+  searchMemory: async params => {
+    capturedMemQueries.push(params);
+    return '【本机统一记忆召回（主页／通话／通讯共享）】\n- 群内喜欢伯爵红茶\n\n【近期生活打卡（近7天）】\n- [饮水] PRIVATE_LIFE_LOG_SHOULD_STRIP';
+  }
+});
+check(() => assert.equal(capturedMemQueries.length, 1));
+check(() => assert.equal(capturedMemQueries[0].scope, `group:${rtConv.id}`, 'unified memory strictly queries group:<id>'));
+check(() => assert.equal(capturedMemQueries[0].personaId, '', 'group memory search does not pass private personaId'));
+const joinedGroupPrompt = groupMsgs.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n');
+check(() => assert.ok(joinedGroupPrompt.includes('GLOBAL_SHARED_FACT'), 'global memory allowed in group'));
+check(() => assert.ok(joinedGroupPrompt.includes('GROUP_ONLY_MEMORY_ITEM'), 'current group:<id> memory allowed'));
+check(() => assert.ok(joinedGroupPrompt.includes('群内喜欢伯爵红茶'), 'group unified memory injected in dynamic tail'));
+check(() => assert.ok(!joinedGroupPrompt.includes('PRIVATE_SECRET_ONLY_ENYA'), 'private qibanId memory must NEVER leak into group'));
+check(() => assert.ok(!joinedGroupPrompt.includes('PRIVATE_SECRET_BY_CHAR_ID'), 'private charId memory must NEVER leak into group'));
+check(() => assert.ok(!joinedGroupPrompt.includes('PRIVATE_LIFE_LOG_SHOULD_STRIP'), 'life_logs must NEVER leak into group'));
+check(() => assert.equal(stripLifeLogsSection('A\n\n【近期生活打卡（近7天）】\n- [睡眠] 23:00'), 'A'));
+
+// 17. Phase 3: @ mention parsing, tolerant JSON unwrapping, botChainLimit & multi-channel failover
+check(() => assert.deepEqual(collectMentionedParticipants('@琴诺 和 ＠恩雅 来聊', rtChars).map(c => c.id), ['c_cherno', 'c_enya']));
+check(() => assert.equal(collectMentionedParticipants('@全体 集合啦', rtChars).length, 3));
+check(() => assert.deepEqual(collectMentionedParticipants('芬妮今天去哪玩了', rtChars).map(c => c.id), ['c_fenny']));
+check(() => assert.equal(collectBotMentionCandidates('@琴诺 我同意', rtChars, rtChars[0], { botAtMentionTriggersReply: false }).length, 0, 'leading @ ignored when botAtMentionTriggersReply=false'));
+check(() => assert.deepEqual(collectBotMentionCandidates('@琴诺 我同意', rtChars, rtChars[0], { botAtMentionTriggersReply: true }).map(c => c.id), ['c_cherno']));
+check(() => assert.deepEqual(extractAtQueryAtCursor('你好 @恩', 5), { start: 3, end: 5, query: '恩' }));
+check(() => assert.equal(extractAtQueryAtCursor('hello world', 5), null));
+
+check(() => assert.equal(parseRoundtableJson('{"text":"正常JSON","intent":"answer"}').text, '正常JSON'));
+check(() => assert.equal(parseRoundtableJson('```json\n{"text":"代码块包裹","wantsFollowUp":true}\n```').text, '代码块包裹'));
+check(() => assert.equal(parseRoundtableJson('好的，输出如下：{“text”: “中文引号修复”, “intent”: “react”,}').text, '中文引号修复'));
+check(() => assert.equal(parseRoundtableJson('{"text":"流式截断一半的内').text, '流式截断一半的内'));
+check(() => assert.equal(parseRoundtableJson('直接纯文本回复也不报错').text, '直接纯文本回复也不报错'));
+
+// Verify botChainLimit (limit=2 => 1 player reply + at most 2 inter-bot follow-ups = 3 total assistant replies) & Depth 0 in text roundtable
+resetRoundtableState();
+resetChannelHealth();
+saveAdvancedSettings({ roundtableFollowUpRate: 1, roundtableCallLimit: 240, roundtableTokenHardLimit: 12_000_000 }, rtStorage);
+check(() => assert.equal(getAdvancedSettings(rtStorage).roundtableCallLimit, 240));
+check(() => assert.equal(getAdvancedSettings(rtStorage).roundtableTokenHardLimit, 12_000_000));
+saveGroupPoolConfig({ coordinationMode: 'serial', maxConcurrency: 2, includeAllProviders: false, extraKeysText: '' }, rtStorage);
+rtStorage.setItem(STORAGE_KEY, JSON.stringify(rtStore));
+const rtPayloads = [];
+let rtReplyCount = 0;
+const rtMockFetch = async (_url, init) => {
+  rtPayloads.push(JSON.parse(init.body));
+  rtReplyCount++;
+  return {
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: JSON.stringify({ text: `第${rtReplyCount}句回应`, intent: 'react', wantsFollowUp: true }) } }] })
+  };
+};
+const sentPlayer = await sendGroupPlayerMessage({ store: rtStore, conversation: rtConv, text: '@恩雅 聊聊红茶吧', storage: rtStorage });
+const afterRt = await runRoundtableTurn({
+  store: sentPlayer.store,
+  conversation: rtConv,
+  characters: rtChars,
+  triggerText: '@恩雅 聊聊红茶吧',
+  triggerMessageId: sentPlayer.message.id,
+  chatSettings: testChatSettings,
+  depth0Config: d0Config,
+  searchMemory: async () => '',
+  fetchImpl: rtMockFetch,
+  storage: rtStorage
+});
+const rtAssistantMsgs = afterRt.messages[rtConv.id].filter(m => m.role === 'assistant');
+check(() => assert.equal(rtAssistantMsgs.length, 3, '1 player reply + botChainLimit(2) inter-bot follow-ups = 3 total'));
+check(() => assert.ok(rtPayloads[0].messages.at(-1).content.includes('（自然细腻表达，不要机械套话。）'), 'text roundtable applies Depth 0 in companion mode'));
+
+// Multi-channel failover on HTTP 429
+resetRoundtableState();
+resetChannelHealth();
+saveGroupPoolConfig({ coordinationMode: 'serial', maxConcurrency: 2, includeAllProviders: true, extraKeysText: '' }, rtStorage);
+const failoverSettings = {
+  ...testChatSettings,
+  chatProviders: [
+    { id: 'ch1', protocol: 'openai-chat', baseUrl: 'https://api.ch1.test/v1', apiKey: 'sk-ch1', model: 'flash-a' },
+    { id: 'ch2', protocol: 'openai-chat', baseUrl: 'https://api.ch2.test/v1', apiKey: 'sk-ch2', model: 'flash-b' }
+  ],
+  defaultChatProviderId: 'ch1'
+};
+const failoverUrls = [];
+await runRoundtableTurn({
+  store: afterRt,
+  conversation: { ...rtConv, groupSettings: { ...rtConv.groupSettings, autoBotChat: false } },
+  characters: rtChars,
+  triggerText: '@恩雅 测试故障切换',
+  chatSettings: failoverSettings,
+  searchMemory: async () => '',
+  storage: rtStorage,
+  fetchImpl: async url => {
+    failoverUrls.push(url);
+    if (failoverUrls.length === 1) return { ok: false, status: 429, headers: new Headers(), text: async () => 'rate limit' };
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '{"text":"切换通道成功","wantsFollowUp":false}' } }] }) };
+  }
+});
+check(() => assert.equal(failoverUrls.length, 2, '429 triggers automatic channel failover'));
+check(() => assert.notEqual(failoverUrls[0], failoverUrls[1], 'failover switches to healthy backup channel'));
+
+// 18. Phase 3: Group Voice/Video Call — Depth 0 forced skip, Barge-in truncation & qiban-suspend cleanup
+check(() => assert.equal(truncateBargeInText('一二三四五六七八九十', 1.0, 2.0), '一二三四五[被打断]'));
+check(() => assert.equal(truncateBargeInText('还没说完的话', 0.01, 3.0), '[被打断]'));
+check(() => assert.equal(truncateBargeInText('几乎播完了', 1.98, 2.0), null, '98%+ completed utterance not truncated'));
+
+const callTestStorage = makeStorage();
+let callStore = createGroupConversation({ version: 1, characters: rtChars, conversations: [], messages: {}, activeConversationId: '' }, {
+  title: '语音房测试', memberIds: ['c_enya', 'c_cherno'], groupSettings: { autoBotChat: true, botChainLimit: 1 }
+});
+const callConv = callStore.conversations[0];
+callTestStorage.setItem(STORAGE_KEY, JSON.stringify(callStore));
+resetRoundtableState();
+await startGroupCall({ store: callStore, conversation: callConv, mode: 'video', storage: callTestStorage });
+check(() => assert.equal(getGroupCallState().active, true));
+check(() => assert.equal(getGroupCallState().mode, 'video'));
+
+const callPayloads = [];
+callStore = await sendGroupCallTurn({
+  text: '@恩雅 通话里你好呀',
+  store: callStore,
+  chatSettings: testChatSettings,
+  depth0Config: d0Config,
+  searchMemory: async () => '',
+  storage: callTestStorage,
+  fetchImpl: async (_url, init) => {
+    callPayloads.push(JSON.parse(init.body));
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '{"text":"我在电话里听见啦，等会儿一起喝茶吧！","wantsFollowUp":false}' } }] }) };
+  }
+});
+check(() => assert.ok(callPayloads.length >= 1));
+for (const p of callPayloads) {
+  check(() => assert.ok(!p.messages.at(-1).content.includes('自然细腻表达，不要机械套话'), 'group voice/video call MUST skip Depth 0'));
+}
+
+// Barge-in truncation writes [被打断] back to conversation message
+const callBotMsg = loadAppStore(callTestStorage).messages[callConv.id].find(m => m.role === 'assistant');
+check(() => assert.ok(Boolean(callBotMsg)));
+trackActivePlayback({ convId: callConv.id, msgId: callBotMsg.id, originalText: '一二三四五六七八九十', totalSec: 4.0, startedAt: 1000 });
+const bargeRes = bargeIn({ store: loadAppStore(callTestStorage), nowMs: 3000, storage: callTestStorage });
+check(() => assert.equal(bargeRes.truncatedCount, 1));
+check(() => assert.equal(loadAppStore(callTestStorage).messages[callConv.id].find(m => m.id === callBotMsg.id).text, '一二三四五[被打断]'));
+
+// qiban-suspend pure JS hook stops ALL getUserMedia audio/video tracks & resets call state
+let stoppedAudio = 0, stoppedVideo = 0;
+registerMediaStream({
+  getTracks: () => [
+    { kind: 'audio', stop: () => { stoppedAudio++; } },
+    { kind: 'video', stop: () => { stoppedVideo++; } }
+  ]
+});
+handleSuspend();
+check(() => assert.equal(stoppedAudio, 1, 'qiban-suspend stops getUserMedia audio tracks'));
+check(() => assert.equal(stoppedVideo, 1, 'qiban-suspend stops getUserMedia video tracks'));
+check(() => assert.equal(getGroupCallState().active, false, 'qiban-suspend resets group call active state'));
+check(() => assert.equal(getGroupCallState().conversationId, ''));
+check(() => assert.equal(getGroupCallState().cameraOn, false));
+endGroupCall();
+
+// 19. Phase 3: Single-turn temporary Pro override (private & group) + auto-reset + default Flash untouched
+const proStorage = makeStorage();
+const flashSettings = saveSettings({
+  chatProviders: [
+    { id: 'ds-flash', protocol: 'openai-chat', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-flash', model: 'deepseek-v4-flash' },
+    { id: 'oai-pro', protocol: 'openai-chat', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-pro', model: 'gpt-5-pro' }
+  ],
+  defaultChatProviderId: 'ds-flash',
+  stream: false
+}, proStorage);
+check(() => assert.equal(PRO_OVERRIDE_KEY, 'fritia_qiban_pro_override_v1'));
+check(() => assert.equal(isProOverrideConfigured(getProOverrideConfig(proStorage), flashSettings), false));
+
+// 19a. Same-channel model ID override (deepseek-v4-pro)
+saveProOverrideConfig({ providerId: '', modelId: 'deepseek-v4-pro' }, proStorage);
+check(() => assert.equal(isProOverrideConfigured(getProOverrideConfig(proStorage), flashSettings), true));
+setProOnceArmed(true);
+check(() => assert.equal(isProOnceArmed(), true));
+const proCaptured = [];
+const proFetch = async (_url, init) => {
+  proCaptured.push(JSON.parse(init.body));
+  return {
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: '{"text":"高配回复","wantsFollowUp":false}' } }], usage: { prompt_tokens: 400, completion_tokens: 50, prompt_cache_hit_tokens: 320 } })
+  };
+};
+await requestCharacterReply({
+  store: historyStore, conversation: companionConv, character: charCard,
+  userText: '深度分析一下架构', userMessage: historyStore.messages['private:c1'][0],
+  chatSettings: flashSettings, searchMemory: async () => '', kbBuilder: () => '',
+  fetchImpl: proFetch, storage: proStorage
+});
+check(() => assert.equal(proCaptured[0].model, 'deepseek-v4-pro', 'armed Pro overrides single private turn model'));
+check(() => assert.equal('__qibanProOverride' in proCaptured[0], false, 'internal Pro flag never leaked over wire'));
+check(() => assert.equal(isProOnceArmed(), false, 'Pro toggle auto-resets immediately after turn'));
+check(() => assert.equal(getDefaultChatProvider(getSettings(proStorage)).model, 'deepseek-v4-flash', 'default Flash provider never mutated'));
+const proSnap = getLastRequestSnapshot();
+check(() => assert.equal(proSnap.model, 'deepseek-v4-pro', 'Inspector snapshot shows actual Pro model'));
+check(() => assert.equal(proSnap.proOverride, true, 'Inspector snapshot flags single-turn Pro override'));
+check(() => assert.equal(proSnap.usage.cache_hit_rate, 80, 'Inspector snapshot records cache hit rate for Pro turn'));
+
+// Next turn automatically reverts to default Flash
+await requestCharacterReply({
+  store: historyStore, conversation: companionConv, character: charCard,
+  userText: '普通闲聊', userMessage: historyStore.messages['private:c1'][0],
+  chatSettings: flashSettings, searchMemory: async () => '', kbBuilder: () => '',
+  fetchImpl: proFetch, storage: proStorage
+});
+check(() => assert.equal(proCaptured[1].model, 'deepseek-v4-flash', 'subsequent turn automatically reverts to default Flash'));
+check(() => assert.equal(getLastRequestSnapshot().proOverride, false));
+
+// Failed/aborted request still resets Pro toggle
+setProOnceArmed(true);
+await assert.rejects(() => requestCharacterReply({
+  store: historyStore, conversation: companionConv, character: charCard,
+  userText: '失败测试', userMessage: historyStore.messages['private:c1'][0],
+  chatSettings: flashSettings, searchMemory: async () => '', kbBuilder: () => '',
+  fetchImpl: async () => { throw new Error('network down'); }, storage: proStorage
+}));
+checks++;
+check(() => assert.equal(isProOnceArmed(), false, 'Pro toggle auto-resets even on error/abort'));
+
+// 19b. Provider-level Pro override works in Group Roundtable too and auto-resets
+saveProOverrideConfig({ providerId: 'oai-pro', modelId: '' }, proStorage);
+resetRoundtableState();
+setProOnceArmed(true);
+const grpProUrls = [];
+await runRoundtableTurn({
+  store: rtStore, conversation: { ...rtConv, groupSettings: { ...rtConv.groupSettings, autoBotChat: false } },
+  characters: rtChars, triggerText: '@恩雅 群里切一次Pro', chatSettings: flashSettings,
+  searchMemory: async () => '', storage: proStorage,
+  fetchImpl: async (url, init) => { grpProUrls.push({ url, model: JSON.parse(init.body).model }); return proFetch(url, init); }
+});
+check(() => assert.equal(grpProUrls[0].url, 'https://api.openai.com/v1/chat/completions', 'group Pro switches to selected provider'));
+check(() => assert.equal(grpProUrls[0].model, 'gpt-5-pro', 'group Pro uses selected provider model'));
+check(() => assert.equal(isProOnceArmed(), false, 'group Pro auto-resets after turn'));
+check(() => assert.equal(getDefaultChatProvider(getSettings(proStorage)).id, 'ds-flash', 'default provider untouched after group Pro'));
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

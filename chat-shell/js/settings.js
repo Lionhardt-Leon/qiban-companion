@@ -3,7 +3,10 @@
 export const SETTINGS_KEY = 'fritia_settings';
 export const ADVANCED_SETTINGS_KEY = 'fritia_advanced_settings';
 export const THEME_KEY = 'fritia_qiban_theme_v1';
+export const PRO_OVERRIDE_KEY = 'fritia_qiban_pro_override_v1';
 export const SETTINGS_UPDATED_EVENT = 'fritia-settings-updated';
+
+let proOnceArmed = false;
 
 const settingsListeners = new Set();
 export function onSettingsUpdated(fn) {
@@ -73,13 +76,88 @@ export const getDefaultTtsProvider = (s = getSettings()) =>
 
 export const getAdvancedSettings = (storage = globalThis.localStorage) => {
   const raw = readObj(storage, ADVANCED_SETTINGS_KEY);
-  return { ...raw, historyLimit: Math.round(clampNum(raw.historyLimit, 4, 240, 80)) };
+  return {
+    ...raw,
+    historyLimit: Math.round(clampNum(raw.historyLimit, 4, 240, 80)),
+    roundtableMaxParticipants: Math.round(clampNum(raw.roundtableMaxParticipants, 2, 20, 6)),
+    roundtableFollowUpRate: Math.round(clampNum(raw.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
+    roundtableCallLimit: Math.round(clampNum(raw.roundtableCallLimit, 1, 500, 240)),
+    roundtableTokenHardLimit: Math.round(clampNum(raw.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000))
+  };
 };
 export function saveAdvancedSettings(next = {}, storage = globalThis.localStorage) {
   const prev = getAdvancedSettings(storage);
-  const clean = { ...prev, ...next, historyLimit: Math.round(clampNum(next.historyLimit ?? prev.historyLimit, 4, 240, 80)) };
+  const clean = {
+    ...prev,
+    ...next,
+    historyLimit: Math.round(clampNum(next.historyLimit ?? prev.historyLimit, 4, 240, 80)),
+    roundtableMaxParticipants: Math.round(clampNum(next.roundtableMaxParticipants ?? prev.roundtableMaxParticipants, 2, 20, 6)),
+    roundtableFollowUpRate: Math.round(clampNum(next.roundtableFollowUpRate ?? prev.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
+    roundtableCallLimit: Math.round(clampNum(next.roundtableCallLimit ?? prev.roundtableCallLimit, 1, 500, 240)),
+    roundtableTokenHardLimit: Math.round(clampNum(next.roundtableTokenHardLimit ?? prev.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000))
+  };
   storage?.setItem?.(ADVANCED_SETTINGS_KEY, JSON.stringify(clean));
   return clean;
+}
+
+export function getProOverrideConfig(storage = globalThis.localStorage) {
+  const raw = readObj(storage, PRO_OVERRIDE_KEY);
+  return {
+    providerId: String(raw.providerId || '').trim().slice(0, 80),
+    modelId: String(raw.modelId || '').trim().slice(0, 120)
+  };
+}
+
+export function saveProOverrideConfig(next = {}, storage = globalThis.localStorage) {
+  const clean = {
+    providerId: String(next?.providerId ?? '').trim().slice(0, 80),
+    modelId: String(next?.modelId ?? '').trim().slice(0, 120)
+  };
+  storage?.setItem?.(PRO_OVERRIDE_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function isProOverrideConfigured(cfg = getProOverrideConfig(), settings = getSettings()) {
+  if (cfg?.modelId) return true;
+  if (!cfg?.providerId) return false;
+  const p = (settings?.chatProviders || []).find(x => x.id === cfg.providerId);
+  return Boolean(p && p.baseUrl && p.model);
+}
+
+export function resolveEffectiveChatSettings(baseSettings = getSettings(), { proOnce = false, proConfig = null, storage = globalThis.localStorage } = {}) {
+  const fallbackProvider = getDefaultChatProvider(baseSettings);
+  if (!proOnce) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const cfg = proConfig || getProOverrideConfig(storage);
+  if (!cfg.providerId && !cfg.modelId) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const providers = Array.isArray(baseSettings?.chatProviders) ? baseSettings.chatProviders : [];
+  const baseProvider = (cfg.providerId ? providers.find(p => p.id === cfg.providerId) : null) || fallbackProvider;
+  if (!baseProvider) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const targetModel = cfg.modelId || baseProvider.model || baseSettings?.model || '';
+  if (!targetModel) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const overrideProvider = { ...baseProvider, model: targetModel };
+  const nextProviders = providers.some(p => p.id === overrideProvider.id)
+    ? providers.map(p => (p.id === overrideProvider.id ? overrideProvider : p))
+    : [overrideProvider, ...providers];
+  const overriddenSettings = {
+    ...baseSettings,
+    chatProviders: nextProviders,
+    defaultChatProviderId: overrideProvider.id,
+    baseUrl: overrideProvider.baseUrl || baseSettings.baseUrl,
+    apiKey: overrideProvider.baseUrl ? (overrideProvider.apiKey || '') : '',
+    model: overrideProvider.model
+  };
+  return { settings: overriddenSettings, provider: overrideProvider, proApplied: true, proLabel: overrideProvider.model };
+}
+
+export const isProOnceArmed = () => proOnceArmed;
+export function setProOnceArmed(armed) {
+  proOnceArmed = Boolean(armed);
+  return proOnceArmed;
+}
+export function consumeProOnce(baseSettings = getSettings(), { proOnce = null, proConfig = null, storage = globalThis.localStorage } = {}) {
+  const shouldApply = proOnce === null ? proOnceArmed : Boolean(proOnce);
+  proOnceArmed = false;
+  return resolveEffectiveChatSettings(baseSettings, { proOnce: shouldApply, proConfig, storage });
 }
 
 export function getThemeSettings(storage = globalThis.localStorage) {

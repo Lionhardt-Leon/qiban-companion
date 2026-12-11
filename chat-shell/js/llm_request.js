@@ -55,7 +55,7 @@ function recordRequestSnapshot(req, finalMessages) {
   for (const k of SAFE_PARAM_KEYS) if (req.body && req.body[k] !== undefined) params[k] = structuredClone(req.body[k]);
   lastRequestSnapshot = {
     timestamp: new Date().toISOString(), protocol: req.protocol, providerId: String(req.provider?.id || ''),
-    url: sanitizeSnapshotUrl(req.url), model: String(req.body?.model || ''), params,
+    url: sanitizeSnapshotUrl(req.url), model: String(req.body?.model || ''), proOverride: Boolean(req.proOverride), params,
     messages: cloneSnapshotMessages(finalMessages), usage: null, status: 'pending', httpStatus: null, durationMs: null
   };
   return lastRequestSnapshot;
@@ -206,11 +206,11 @@ export function buildProviderRequest({ provider, settings = getSettings(), messa
   if (!active || !active.baseUrl) throw new Error('尚未配置可用对话模型，请先打开设置配置接口。');
   const protocol = inferProtocol(active);
   const handler = PROTOCOL_TABLE[protocol] || PROTOCOL_TABLE['openai-chat'];
-  const { __qibanDepth0, ...cleanBody } = body || {};
+  const { __qibanDepth0, __qibanProOverride, ...cleanBody } = body || {};
   const finalMessages = applyDepth0Tail(messages, { enabled: __qibanDepth0 === true, config: depth0Config || undefined });
   const payload = handler.buildBody({ provider: active, settings, messages: finalMessages, cleanBody, reasoningEffort, depth0Config });
   if (!payload.model) throw new Error('请先在设置中填写模型名称。');
-  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload, _messages: finalMessages };
+  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload, proOverride: __qibanProOverride === true, _messages: finalMessages };
 }
 
 export async function parseSseStream(response, protocol = 'openai-chat', { onDelta = null } = {}) {
@@ -266,7 +266,9 @@ export async function requestLlmCompletion({
       try { detail = (await response.text()).slice(0, 220); } catch {}
       snap.status = 'error';
       snap.durationMs = Date.now() - startedAt;
-      throw new Error(`模型请求失败（HTTP ${response.status}）${detail ? '：' + detail : ''}`);
+      const httpErr = new Error(`模型请求失败（HTTP ${response.status}）${detail ? '：' + detail : ''}`);
+      httpErr.status = response.status;
+      throw httpErr;
     }
     const result = req.body.stream
       ? await parseSseStream(response, req.protocol, { onDelta })

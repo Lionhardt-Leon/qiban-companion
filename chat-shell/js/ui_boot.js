@@ -3,6 +3,7 @@
 import { onStoreUpdated, STORE_UPDATED_EVENT } from './storage.js';
 import { onSettingsUpdated, SETTINGS_UPDATED_EVENT } from './settings.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
+import { handleAudioRouteEvent } from './group_call_service.js';
 import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState, pauseGalPlayer } from './ui_gal.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
@@ -20,6 +21,7 @@ document.addEventListener('qiban-call-turn', ev => handleCallTurnDetail(ev.detai
 document.addEventListener('qiban-speech-level', ev => handleGalSpeechLevel(ev.detail?.value));
 document.addEventListener('qiban-speech-state', ev => handleGalSpeechState(ev.detail || {}));
 document.addEventListener('qiban-tts-state', ev => handleGalTtsState(Boolean(ev.detail?.enabled)));
+document.addEventListener('qiban-audio-route', ev => handleAudioRouteEvent(ev.detail || {}));
 document.addEventListener('visibilitychange', () => {
   pauseGalPlayer(document.hidden);
   if (document.visibilityState === 'visible') handleBecameVisible();

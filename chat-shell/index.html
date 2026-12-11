@@ -6,6 +6,7 @@
   <title>栖伴通讯</title>
   <link rel="stylesheet" href="styles/theme.css">
   <link rel="stylesheet" href="styles/gal.css">
+  <link rel="stylesheet" href="styles/group.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -14,8 +15,9 @@
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
     <aside id="sidebar" class="sidebar" aria-label="会话列表">
       <div class="sidebar-head">
-        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 2B</span></div>
+        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 3</span></div>
         <div class="sidebar-actions">
+          <button type="button" id="btn-new-group" class="icon-btn" title="新建圆桌群聊">👥</button>
           <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色">＋</button>
           <button type="button" id="btn-sidebar-settings" class="icon-btn" title="设置">⚙</button>
         </div>
@@ -34,11 +36,14 @@
         <div class="header-actions">
           <button type="button" id="btn-gal" class="icon-btn" title="面对面 2D Gal 舞台">✦</button>
           <button type="button" id="btn-call" class="icon-btn" title="单人语音通话" hidden>☎</button>
+          <button type="button" id="btn-group-voice" class="icon-btn" title="群语音通话" hidden>☎</button>
+          <button type="button" id="btn-group-video" class="icon-btn" title="群视频通话" hidden>📹</button>
+          <button type="button" id="btn-group-pool" class="icon-btn" title="群聊多通道并发池" hidden>⚡</button>
           <button type="button" id="btn-kb-mem" class="icon-btn" title="智能知识库与长期记忆">⌘</button>
           <button type="button" id="btn-inspector" class="icon-btn" title="发包与缓存透视">◈</button>
           <button type="button" id="btn-regex" class="icon-btn" title="展示与语音正则">ƒ</button>
           <button type="button" id="btn-threads" class="icon-btn" title="多会话历史">◷</button>
-          <button type="button" id="btn-edit-contact" class="icon-btn" title="角色人设">✎</button>
+          <button type="button" id="btn-edit-contact" class="icon-btn" title="角色人设或群设置">✎</button>
           <button type="button" id="btn-open-settings" class="icon-btn" title="设置与换肤">⚙</button>
         </div>
       </header>
@@ -47,9 +52,11 @@
         <div class="composer-toolbar">
           <button type="button" id="pill-thinking" class="tool-pill" title="切换思考强度">思考: 关</button>
           <button type="button" id="pill-depth0" class="tool-pill" title="切换 Depth 0 阅后即焚预设">特写: 关</button>
+          <button type="button" id="pill-pro" class="tool-pill is-pro" title="仅下一轮临时切换高配 Pro 模型">本轮 Pro: 关</button>
           <button type="button" id="pill-mode" class="tool-pill" title="切换伴侣或纯净办公模式">伴侣模式</button>
           <button type="button" id="pill-continue" class="tool-pill" title="续写最后一条 AI 回复" disabled>续写</button>
         </div>
+        <div id="mention-popover" class="mention-popover" hidden role="listbox" aria-label="选择要 @ 的群成员"></div>
         <div id="attach-preview" class="attach-preview" hidden></div>
         <form id="composer-form" class="composer-row">
           <input id="file-picker" type="file" accept="image/*,.txt,.md,.markdown,.json" multiple hidden>
@@ -68,7 +75,11 @@
   <div id="regex-modal" class="sheet-backdrop" hidden></div>
   <div id="kb-memory-modal" class="sheet-backdrop" hidden></div>
   <div id="stickers-modal" class="sheet-backdrop" hidden></div>
+  <div id="group-modal" class="sheet-backdrop" hidden></div>
+  <div id="pool-modal" class="sheet-backdrop" hidden></div>
+  <div id="group-tts-modal" class="sheet-backdrop" hidden></div>
   <div id="gal-overlay" class="gal-overlay" hidden></div>
+  <div id="group-call-overlay" class="qgc-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>
   <script src="adapter/bridge.js"></script>
   <script type="module" src="js/ui_boot.js"></script>

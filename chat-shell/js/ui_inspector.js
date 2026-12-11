@@ -67,7 +67,7 @@ export function openInspectorModal(modal, { showToast } = {}) {
       <div class="card-section">
         <h3>最近一次请求摘要（已脱敏 · 仅内存）</h3>
         <div class="hint-text"><strong>URL：</strong>${escapeHtml(snap.url)}</div>
-        <div class="hint-text"><strong>模型：</strong>${escapeHtml(snap.model)} · <strong>协议：</strong>${escapeHtml(snap.protocol)} · <strong>状态：</strong>${escapeHtml(snap.status)}${snap.httpStatus ? ` (${snap.httpStatus})` : ''}${snap.durationMs != null ? ` · ${snap.durationMs}ms` : ''}</div>
+        <div class="hint-text"><strong>模型：</strong>${escapeHtml(snap.model)}${snap.proOverride ? ' <span class="mode-badge">⚡ 本轮 Pro 覆盖</span>' : ''} · <strong>协议：</strong>${escapeHtml(snap.protocol)} · <strong>状态：</strong>${escapeHtml(snap.status)}${snap.httpStatus ? ` (${snap.httpStatus})` : ''}${snap.durationMs != null ? ` · ${snap.durationMs}ms` : ''}</div>
         <div class="row-inline">${paramPills || '<span class="hint-text">无额外采样参数</span>'}</div>
       </div>
       ${renderUsageSection(snap.usage)}
