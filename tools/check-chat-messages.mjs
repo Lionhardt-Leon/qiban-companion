@@ -60,24 +60,29 @@ endDraft(draft);check(()=>assert.equal(keepDraft(draft,{}),false));
 check(()=>assert.equal(attachDynamicTail('你好',[]),'你好'));
 const tailed=attachDynamicTail('今天喝什么？',['【本机统一记忆召回】\n- 喜欢草莓拿铁']);
 check(()=>assert.ok(tailed.includes('草莓拿铁')&&tailed.endsWith('今天喝什么？')));
-check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','no-location env silently skips'));
-check(()=>assert.equal(await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]),false,'no-location upsert silently skips'));
+const noLocSearch=await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'});
+check(()=>assert.equal(noLocSearch,'','no-location env silently skips'));
+const noLocUpsert=await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]);
+check(()=>assert.equal(noLocUpsert,false,'no-location upsert silently skips'));
 const prevLoc=globalThis.location,prevFetch=globalThis.fetch;
 try{
   globalThis.location={protocol:'http:'};
   globalThis.fetch=async()=>({ok:false,status:404,json:async()=>({})});
-  check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','Android 404 silently skips'));
-  check(()=>assert.equal(await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]),false,'Android 404 upsert silently skips'));
+  const s404=await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'});
+  check(()=>assert.equal(s404,'','Android 404 silently skips'));
+  const u404=await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]);
+  check(()=>assert.equal(u404,false,'Android 404 upsert silently skips'));
   globalThis.fetch=async(_u,opt)=>new Promise((_res,rej)=>{opt?.signal?.addEventListener('abort',()=>rej(new Error('aborted')));});
-  check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','300ms timeout silently skips'));
+  const sTimeout=await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'});
+  check(()=>assert.equal(sTimeout,'','300ms timeout silently skips'));
   const seen=[];
   globalThis.fetch=async(url,opt)=>{
     seen.push({url,body:JSON.parse(opt.body)});
-    if(url==='api/memory/search')return {ok:true,json:async()=>({items:[{content:'最爱草莓拿铁'}]})};
+    if(url==='api/memory/search')return {ok:true,json:async()=>({items:[{content:'最爱草莓拿铁'}],life_logs:[{category:'睡眠',detail:'1点睡'}]})};
     return {ok:true,json:async()=>({ok:true,upserted:2})};
   };
   const block=await searchUnifiedMemory({query:'咖啡',personaId:'qiban_card1',scope:'group:g1'});
-  check(()=>assert.ok(block.includes('最爱草莓拿铁')));
+  check(()=>assert.ok(block.includes('最爱草莓拿铁')&&block.includes('1点睡')));
   check(()=>assert.equal(seen[0].body.persona_id,'card1'));
   check(()=>assert.equal(seen[0].body.scope,'group:g1'));
   const okUpsert=await upsertUnifiedMemoryItems([
@@ -93,8 +98,10 @@ try{
   // Step 3 assistant tags stripping + Android 404 silent degradation for dispatch/proactive
   check(()=>assert.equal(stripAssistantTags('好的！[act:remind|买牛奶|2026-12-12 09:00] [act:log|睡眠|1点睡]'),'好的！'));
   globalThis.fetch=async()=>({ok:false,status:404,json:async()=>({})});
-  check(()=>assert.equal(await dispatchAssistantActions({text:'[act:log|运动|跑步]',personaId:'qiban_card1'}),false,'Android 404 dispatch silently skips'));
-  check(()=>assert.deepEqual(await pullProactiveMessages('qiban_card1'),[],'Android 404 proactive silently skips'));
+  const d404=await dispatchAssistantActions({text:'[act:log|运动|跑步]',personaId:'qiban_card1'});
+  check(()=>assert.equal(d404,false,'Android 404 dispatch silently skips'));
+  const p404=await pullProactiveMessages('qiban_card1');
+  check(()=>assert.deepEqual(p404,[],'Android 404 proactive silently skips'));
 }finally{
   if(prevLoc===undefined)delete globalThis.location;else globalThis.location=prevLoc;
   globalThis.fetch=prevFetch;
