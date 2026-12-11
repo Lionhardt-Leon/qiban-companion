@@ -6,6 +6,7 @@ import { pullProactiveMessages } from '../adapter/kv-cache.js';
 import { createThread } from '../adapter/session-ops.js';
 import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
 import { getSettings, saveSettings } from './settings.js';
+import { applySpeechRegex } from './regex_engine.js';
 
 const MIRROR_KEY = 'fritia_qiban_mirrors';
 const HIDDEN_KEY = 'fritia_qiban_hidden_contacts';
@@ -37,10 +38,13 @@ export function installSafeNativeHooks(callbacks = {}) {
     const active = store.conversations.find(c => c.id === store.activeConversationId);
     if (action === 'new') {
       if (!active) return toast('请先选择一个联系人。');
-      hooks.onStoreChanged?.(saveAppStore(createThread(store, active)));
-      return;
+      const saved = saveAppStore(createThread(store, active));
+      hooks.onStoreChanged?.(saved);
+      return saved;
     }
-    if (hooks.onOpenThreads) hooks.onOpenThreads(); else toast('请在左上角抽屉切换历史对话。');
+    if (hooks.onOpenThreads) { hooks.onOpenThreads(); return store; }
+    toast('请在左上角抽屉切换历史对话。');
+    return store;
   };
   api.flush = async () => {
     clearTimeout(syncTimer);
@@ -102,7 +106,12 @@ function handleStoreUpdated(storeOrEvent) {
       if (m.status !== 'typing') seen.add(playKey(m));
     }
   }
-  for (const m of toSpeak) speechQueue = speechQueue.then(() => api.speak({ id: m.id, text: m.text, spokenJapanese: m.meta?.qibanSpokenJapanese || '', spokenChinese: m.meta?.qibanSpokenChinese, automatic: true })).catch(() => {});
+  for (const m of toSpeak) {
+    const conv = (store.conversations || []).find(c => (store.messages?.[c.id] || []).some(item => item.id === m.id));
+    const spoken = applySpeechRegex(m.text, { isAssistant: conv?.mode === 'assistant' });
+    if (!spoken) continue;
+    speechQueue = speechQueue.then(() => api.speak({ id: m.id, text: spoken, spokenJapanese: m.meta?.qibanSpokenJapanese || '', spokenChinese: m.meta?.qibanSpokenChinese ?? spoken, automatic: true })).catch(() => {});
+  }
   dirty = true;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => { void synchronize().catch(() => {}); }, 1200);

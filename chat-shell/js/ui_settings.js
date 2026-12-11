@@ -24,7 +24,7 @@ export async function applyTheme(theme = getThemeSettings()) {
   document.body.classList.remove('has-bg');
 }
 
-export function openSettingsModal(container, { onUpdated, showToast } = {}) {
+export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector } = {}) {
   let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
 
@@ -80,8 +80,12 @@ export function openSettingsModal(container, { onUpdated, showToast } = {}) {
           <label class="field-label">背景遮罩透明度：<strong id="val-op">${Math.round(theme.bgOpacity * 100)}%</strong><input id="set-op" type="range" min="0.2" max="0.96" step="0.02" value="${theme.bgOpacity}"></label>
           <label class="field-label">毛玻璃模糊度：<strong id="val-blur">${theme.bgBlur}px</strong><input id="set-blur" type="range" min="0" max="28" step="1" value="${theme.bgBlur}"></label>
         </section>
-        <section class="card-section"><h3>扩展能力（Phase 5 预留）</h3>
-          <p class="hint-text">PDF 文档解析 · 远程 HTTP/SSE MCP 工具调用 · WebDAV 跨设备存档同步 — 将在后续阶段洁净接入。</p>
+        <section class="card-section"><h3>RP 净化与发包诊断</h3>
+          <div class="row-inline">
+            <button type="button" class="btn" id="btn-set-regex">展示 / 语音正则规则</button>
+            <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
+          </div>
+          <p class="hint-text">PDF 文档解析 · 远程 HTTP/SSE MCP · WebDAV 同步将于 Phase 5 接入。</p>
         </section>
       </div></div>`;
 
@@ -121,6 +125,8 @@ export function openSettingsModal(container, { onUpdated, showToast } = {}) {
     if (q('#btn-clr-bg')) q('#btn-clr-bg').onclick = async () => { const old = theme.bgMediaRef; theme = saveThemeSettings({ bgMediaRef: '' }); if (old) void deleteMedia(old); await applyTheme(theme); render(); };
     q('#set-op').oninput = e => { const v = Number(e.target.value); q('#val-op').textContent = `${Math.round(v * 100)}%`; theme = saveThemeSettings({ bgOpacity: v }); void applyTheme(theme); };
     q('#set-blur').oninput = e => { const v = Number(e.target.value); q('#val-blur').textContent = `${v}px`; theme = saveThemeSettings({ bgBlur: v }); void applyTheme(theme); };
+    if (q('#btn-set-regex')) q('#btn-set-regex').onclick = () => { container.hidden = true; onOpenRegex?.(); };
+    if (q('#btn-set-inspector')) q('#btn-set-inspector').onclick = () => { container.hidden = true; onOpenInspector?.(); };
   };
 
   container.onclick = e => { if (e.target === container) { container.hidden = true; onUpdated?.(); } };

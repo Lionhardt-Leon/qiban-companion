@@ -6,9 +6,63 @@ import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.j
 export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high'];
 export const THINKING_LABELS = { disabled: '关闭', low: '低', medium: '中', high: '高' };
 
+const SECRET_QUERY_RE = /(?:key|token|secret|auth|password|sig)/i;
+const SAFE_PARAM_KEYS = ['stream', 'temperature', 'frequency_penalty', 'presence_penalty', 'thinking', 'reasoning_effort', 'reasoning', 'max_tokens'];
+let lastRequestSnapshot = null;
+
 const clamp = (n, min, max, fb) => (Number.isFinite(Number(n)) ? Math.max(min, Math.min(max, Number(n))) : fb);
 const parseHost = (u = '') => { try { return new URL(String(u).trim()).hostname.toLowerCase(); } catch { return ''; } };
 const extractText = c => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
+
+function sanitizeSnapshotUrl(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    u.username = ''; u.password = '';
+    for (const k of [...u.searchParams.keys()]) if (SECRET_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]');
+    return u.toString();
+  } catch { return String(rawUrl || '').replace(/([?&](?:api_?key|key|token|secret|auth)=)[^&]*/gi, '$1[REDACTED]'); }
+}
+
+function cloneSnapshotMessages(messages = []) {
+  return (Array.isArray(messages) ? messages : []).map(m => {
+    if (!m || typeof m !== 'object') return m;
+    if (typeof m.content === 'string') return { role: String(m.role || ''), content: m.content };
+    if (!Array.isArray(m.content)) return { role: String(m.role || ''), content: '' };
+    return {
+      role: String(m.role || ''),
+      content: m.content.map(p => (p?.type === 'image_url' && typeof p.image_url?.url === 'string' && p.image_url.url.startsWith('data:') && p.image_url.url.length > 256
+        ? { type: 'image_url', image_url: { url: `[data-image omitted: ${p.image_url.url.length} chars]` } }
+        : (p && typeof p === 'object' ? { ...p } : p)))
+    };
+  });
+}
+
+export function extractUsageStats(raw = null) {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.floor(Number(v)) : null);
+  const prompt_tokens = num(raw.prompt_tokens ?? raw.input_tokens);
+  const completion_tokens = num(raw.completion_tokens ?? raw.output_tokens);
+  const total_tokens = num(raw.total_tokens) ?? (prompt_tokens != null && completion_tokens != null ? prompt_tokens + completion_tokens : null);
+  const cached_tokens = num(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens ?? raw.input_tokens_details?.cached_tokens ?? raw.cache_read_input_tokens);
+  const prompt_cache_miss_tokens = num(raw.prompt_cache_miss_tokens) ?? (prompt_tokens != null && cached_tokens != null ? Math.max(0, prompt_tokens - cached_tokens) : null);
+  const cache_hit_rate = prompt_tokens > 0 && cached_tokens != null ? Math.round(Math.min(100, (cached_tokens / prompt_tokens) * 100) * 10) / 10 : null;
+  if (prompt_tokens == null && completion_tokens == null && cached_tokens == null) return null;
+  return { prompt_tokens, completion_tokens, total_tokens, prompt_cache_hit_tokens: cached_tokens, cached_tokens, prompt_cache_miss_tokens, cache_hit_rate };
+}
+
+function recordRequestSnapshot(req, finalMessages) {
+  const params = {};
+  for (const k of SAFE_PARAM_KEYS) if (req.body && req.body[k] !== undefined) params[k] = structuredClone(req.body[k]);
+  lastRequestSnapshot = {
+    timestamp: new Date().toISOString(), protocol: req.protocol, providerId: String(req.provider?.id || ''),
+    url: sanitizeSnapshotUrl(req.url), model: String(req.body?.model || ''), params,
+    messages: cloneSnapshotMessages(finalMessages), usage: null, status: 'pending', httpStatus: null, durationMs: null
+  };
+  return lastRequestSnapshot;
+}
+
+export const getLastRequestSnapshot = () => (lastRequestSnapshot ? structuredClone(lastRequestSnapshot) : null);
+export const clearLastRequestSnapshot = () => { lastRequestSnapshot = null; };
 
 function joinEndpoint(baseUrl, suffix) {
   const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -80,9 +134,11 @@ function buildHeaders(provider, isManaged) {
 
 const parseChatJson = json => {
   const m = json?.choices?.[0]?.message || {};
-  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || '') };
+  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || ''), usage: extractUsageStats(json?.usage) };
 };
 const parseChatSse = (json, acc) => {
+  const usage = extractUsageStats(json?.usage);
+  if (usage) acc.usage = usage;
   const d = json?.choices?.[0]?.delta || {}, dt = extractText(d.content), dr = String(d.reasoning_content || d.reasoning || '');
   if (dt) acc.text += dt;
   if (dr) acc.reasoning += dr;
@@ -118,22 +174,26 @@ export const PROTOCOL_TABLE = {
       return body;
     },
     parseJson: json => {
-      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '' };
+      const usage = extractUsageStats(json?.usage);
+      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '', usage };
       let text = '', reasoning = '';
       for (const item of json?.output || []) {
         if (item?.type === 'reasoning') for (const s of item.summary || []) if (s?.text) reasoning += s.text;
         for (const c of item?.content || []) if (c?.type === 'output_text' && typeof c.text === 'string') text += c.text;
       }
-      return { text, reasoning };
+      return { text, reasoning, usage };
     },
     parseSseEvent: (json, acc) => {
       const t = String(json?.type || '');
+      const usage = extractUsageStats(json?.response?.usage || json?.usage);
+      if (usage) acc.usage = usage;
       if (t === 'response.output_text.delta' && typeof json.delta === 'string') { acc.text += json.delta; return true; }
       if ((t === 'response.reasoning_summary_text.delta' || t === 'response.reasoning_text.delta') && typeof json.delta === 'string') { acc.reasoning += json.delta; return true; }
       if (t === 'response.completed' && !acc.text && json.response) {
         const parsed = PROTOCOL_TABLE['openai-responses'].parseJson(json.response);
         acc.text = parsed.text;
         if (!acc.reasoning) acc.reasoning = parsed.reasoning;
+        if (parsed.usage) acc.usage = parsed.usage;
         return Boolean(acc.text || acc.reasoning);
       }
       return false;
@@ -150,7 +210,7 @@ export function buildProviderRequest({ provider, settings = getSettings(), messa
   const finalMessages = applyDepth0Tail(messages, { enabled: __qibanDepth0 === true, config: depth0Config || undefined });
   const payload = handler.buildBody({ provider: active, settings, messages: finalMessages, cleanBody, reasoningEffort, depth0Config });
   if (!payload.model) throw new Error('请先在设置中填写模型名称。');
-  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload };
+  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload, _messages: finalMessages };
 }
 
 export async function parseSseStream(response, protocol = 'openai-chat', { onDelta = null } = {}) {
@@ -159,9 +219,9 @@ export async function parseSseStream(response, protocol = 'openai-chat', { onDel
   if (!ct.includes('text/event-stream')) {
     if (!response.body) return handler.parseJson(await response.json());
     const raw = await response.text();
-    try { return handler.parseJson(JSON.parse(raw)); } catch { return { text: raw, reasoning: '' }; }
+    try { return handler.parseJson(JSON.parse(raw)); } catch { return { text: raw, reasoning: '', usage: null }; }
   }
-  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '' };
+  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '', usage: null };
   let buf = '';
   const flush = final => {
     const lines = buf.split(/\r?\n/);
@@ -196,15 +256,29 @@ export async function requestLlmCompletion({
   depth0Config = null, signal = null, onDelta = null, onCompletion = null, fetchImpl = globalThis.fetch
 } = {}) {
   const req = buildProviderRequest({ provider, settings, messages, body, reasoningEffort, depth0Config });
-  const response = await fetchImpl(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: signal || undefined });
-  if (!response.ok) {
-    let detail = '';
-    try { detail = (await response.text()).slice(0, 220); } catch {}
-    throw new Error(`模型请求失败（HTTP ${response.status}）${detail ? '：' + detail : ''}`);
+  const snap = recordRequestSnapshot(req, req._messages || messages);
+  const startedAt = Date.now();
+  try {
+    const response = await fetchImpl(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: signal || undefined });
+    snap.httpStatus = response.status;
+    if (!response.ok) {
+      let detail = '';
+      try { detail = (await response.text()).slice(0, 220); } catch {}
+      snap.status = 'error';
+      snap.durationMs = Date.now() - startedAt;
+      throw new Error(`模型请求失败（HTTP ${response.status}）${detail ? '：' + detail : ''}`);
+    }
+    const result = req.body.stream
+      ? await parseSseStream(response, req.protocol, { onDelta })
+      : (PROTOCOL_TABLE[req.protocol] || PROTOCOL_TABLE['openai-chat']).parseJson(await response.json());
+    snap.usage = result.usage || null;
+    snap.status = 'ok';
+    snap.durationMs = Date.now() - startedAt;
+    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, usage: result.usage || null, model: req.body.model }, req.provider);
+    return result.text;
+  } catch (err) {
+    snap.status = err?.name === 'AbortError' ? 'aborted' : 'error';
+    snap.durationMs = Date.now() - startedAt;
+    throw err;
   }
-  const result = req.body.stream
-    ? await parseSseStream(response, req.protocol, { onDelta })
-    : (PROTOCOL_TABLE[req.protocol] || PROTOCOL_TABLE['openai-chat']).parseJson(await response.json());
-  onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning }, req.provider);
-  return result.text;
 }

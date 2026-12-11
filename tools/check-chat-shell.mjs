@@ -24,12 +24,40 @@ import {
 import { escapeHtml, renderMarkdown } from '../chat-shell/js/markdown.js';
 import {
   buildProviderRequest,
+  clearLastRequestSnapshot,
+  extractUsageStats,
+  getLastRequestSnapshot,
   isDeepSeekEndpoint,
   parseSseStream,
   requestLlmCompletion
 } from '../chat-shell/js/llm_request.js';
-import { buildPrivateMessages, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
+import { buildContinueContext, buildPrivateMessages, continuePrivateMessageReply, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
 import { handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
+import {
+  CONTINUE_INSTRUCTION,
+  buildContinueMessages,
+  commitRegenerateSwipe,
+  deleteThread,
+  editMessageWithSwipe,
+  forkConversationAt,
+  getMessageSwipes,
+  mergeContinuedReply,
+  prepareRegenerateSwipe,
+  rollbackRegenerateSwipe,
+  switchMessageSwipe
+} from '../chat-shell/js/message_actions.js';
+import {
+  DEFAULT_REGEX_RULES,
+  REGEX_STORAGE_KEY,
+  applyDisplayRegex,
+  applySpeechRegex,
+  loadRegexRules,
+  renderSafeDisplayHtml,
+  resetRegexRules,
+  safeRegexReplace,
+  saveRegexRules,
+  validateRegexRule
+} from '../chat-shell/js/regex_engine.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -468,5 +496,244 @@ check(() => assert.ok(richHtml.includes('<table><thead><tr><th>列A</th><th>列B
 check(() => assert.ok(richHtml.includes('<span class="md-code-lang">python</span>')));
 check(() => assert.ok(richHtml.includes('data-copy-code="1"')));
 check(() => assert.ok(richHtml.includes('return &quot;&lt;ok&gt;&quot;')));
+
+// 8. Phase 2A: Swipe multi-version storage, append on regen, switch sync, edit & rollback
+let swipeStore = {
+  version: 1,
+  characters: [{ id: 'c_sw', qibanId: 'q_sw', name: '恩雅', prompt: '你是恩雅' }],
+  conversations: [{ id: 'private:c_sw', type: 'private', title: '恩雅', memberIds: ['c_sw'], mode: 'companion', qibanSessionId: 'sess-sw-1', qibanThreadTitle: '初始线程', qibanThreadRoot: '' }],
+  messages: {
+    'private:c_sw': [
+      { id: 'u_sw_1', role: 'user', speakerId: 'player', text: '讲个睡前故事', attachments: [], createdAt: 1000, status: 'sent', meta: {} },
+      { id: 'a_sw_1', role: 'assistant', speakerId: 'c_sw', speakerName: '恩雅', text: '版本一：星夜下的旧灯塔。', attachments: [], createdAt: 2000, status: 'sent', meta: { reasoning: '第一版思考', qibanSpokenChinese: '旧朗读缓存', qibanNativeId: 'NAT-SW-1' } }
+    ]
+  },
+  activeConversationId: 'private:c_sw'
+};
+check(() => assert.equal(getMessageSwipes(swipeStore.messages['private:c_sw'][1]).swipes.length, 1, 'legacy message lazily yields 1 swipe'));
+
+const prep1 = prepareRegenerateSwipe(swipeStore, 'private:c_sw', 'a_sw_1', swipeStore.characters[0]);
+check(() => assert.equal(prep1.backupSwipes.length, 1, 'regen preserves legacy reply in backupSwipes'));
+swipeStore = commitRegenerateSwipe(prep1.nextStore, 'private:c_sw', prep1.typingId, { text: '版本二：雨夜里的红茶馆。', reasoning: '第二版思考', model: 'deepseek-v4' });
+const msgAfterRegen1 = swipeStore.messages['private:c_sw'][1];
+check(() => assert.equal(msgAfterRegen1.text, '版本二：雨夜里的红茶馆。'));
+check(() => assert.equal(msgAfterRegen1.meta.swipes.length, 2));
+check(() => assert.equal(msgAfterRegen1.meta.swipeIndex, 1));
+check(() => assert.equal(msgAfterRegen1.meta.reasoning, '第二版思考'));
+check(() => assert.equal(msgAfterRegen1.meta.swipes[1].model, 'deepseek-v4'));
+check(() => assert.equal('qibanSpokenChinese' in msgAfterRegen1.meta, false, 'stale TTS cleared on new swipe'));
+
+const prep2 = prepareRegenerateSwipe(swipeStore, 'private:c_sw', 'a_sw_1', swipeStore.characters[0]);
+swipeStore = commitRegenerateSwipe(prep2.nextStore, 'private:c_sw', prep2.typingId, { text: '版本三：清晨微风。', reasoning: '', model: 'gpt-5' });
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipes.length, 3));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipeIndex, 2));
+
+// Switch back to version 1 (index 0) and verify text + reasoning sync + bounds clamp
+swipeStore = switchMessageSwipe(swipeStore, 'private:c_sw', 'a_sw_1', -2, { relative: true });
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipeIndex, 0));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].text, '版本一：星夜下的旧灯塔。'));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.reasoning, '第一版思考'));
+swipeStore = switchMessageSwipe(swipeStore, 'private:c_sw', 'a_sw_1', -5, { relative: true });
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipeIndex, 0, 'swipe lower bound clamped'));
+swipeStore = switchMessageSwipe(swipeStore, 'private:c_sw', 'a_sw_1', 1, { relative: true });
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipeIndex, 1));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].text, '版本二：雨夜里的红茶馆。'));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.reasoning, '第二版思考'));
+
+// Edit active swipe keeps other swipe versions untouched
+swipeStore = editMessageWithSwipe(swipeStore, 'private:c_sw', 'a_sw_1', '版本二（精修）：雨夜红茶馆与猫。');
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipes[1].text, '版本二（精修）：雨夜红茶馆与猫。'));
+check(() => assert.equal(swipeStore.messages['private:c_sw'][1].meta.swipes[0].text, '版本一：星夜下的旧灯塔。'));
+
+// Rollback on abort/error restores previous active swipe instead of wiping reply
+const prepAbort = prepareRegenerateSwipe(swipeStore, 'private:c_sw', 'a_sw_1', swipeStore.characters[0]);
+const rolledBack = rollbackRegenerateSwipe(prepAbort.nextStore, 'private:c_sw', prepAbort.typingId, prepAbort.backupSwipes, prepAbort.backupIndex, '已停止生成。');
+check(() => assert.equal(rolledBack.messages['private:c_sw'][1].status, 'sent'));
+check(() => assert.equal(rolledBack.messages['private:c_sw'][1].text, '版本二（精修）：雨夜红茶馆与猫。'));
+check(() => assert.equal(rolledBack.messages['private:c_sw'][1].meta.swipes.length, 3));
+
+// Round-trip swipe metadata through fritia_next_chat_store
+const swipeMem = makeStorage();
+saveAppStore(swipeStore, swipeMem);
+const swipeReloaded = loadAppStore(swipeMem);
+check(() => assert.equal(swipeReloaded.messages['private:c_sw'][1].meta.swipes.length, 3));
+check(() => assert.equal(swipeReloaded.messages['private:c_sw'][1].meta.swipeIndex, 1));
+
+// 9. Phase 2A: Fork conversation slicing, thread deletion & QibanNative.conversationSessions
+const forkBase = {
+  ...swipeStore,
+  messages: {
+    'private:c_sw': [
+      ...swipeStore.messages['private:c_sw'],
+      { id: 'u_sw_2', role: 'user', speakerId: 'player', text: '第三条消息不应进入分支', attachments: [], createdAt: 3000, status: 'sent', meta: {} }
+    ]
+  }
+};
+const forked = forkConversationAt(forkBase, 'private:c_sw', 'a_sw_1', { id: 'fork-uuid-1', now: 5000 });
+const branchId = forked.activeConversationId;
+const branchConv = forked.conversations.find(c => c.id === branchId);
+check(() => assert.equal(branchId, 'private:fork-uuid-1'));
+check(() => assert.equal(branchConv.qibanSessionId, 'fork-uuid-1'));
+check(() => assert.equal(branchConv.qibanThreadRoot, 'private:c_sw'));
+check(() => assert.ok(branchConv.qibanThreadTitle.includes('分支')));
+check(() => assert.deepEqual(branchConv.memberIds, ['c_sw']));
+check(() => assert.equal(forked.messages[branchId].length, 2, 'fork slices strictly up to target message'));
+check(() => assert.equal(forkBase.messages['private:c_sw'].length, 3, 'original thread messages untouched'));
+check(() => assert.notEqual(forked.messages[branchId][1].id, 'a_sw_1', 'forked messages get fresh IDs'));
+check(() => assert.equal('qibanNativeId' in forked.messages[branchId][1].meta, false, 'fork strips parent qibanNativeId'));
+check(() => assert.equal(forked.messages[branchId][1].meta.swipes.length, 3, 'fork preserves swipes'));
+
+const afterDelBranch = deleteThread(forked, branchId);
+check(() => assert.equal(afterDelBranch.conversations.length, 1));
+check(() => assert.equal(afterDelBranch.activeConversationId, 'private:c_sw', 'deleting active branch falls back to sibling'));
+check(() => assert.equal(branchId in afterDelBranch.messages, false));
+check(() => assert.throws(() => deleteThread(afterDelBranch, 'private:c_sw'), /至少需要保留/));
+
+// Verify QibanNative.conversationSessions('new' | 'history') integration
+const sessStorage = makeStorage({ [STORAGE_KEY]: JSON.stringify(afterDelBranch) });
+const prevWin2 = globalThis.window, prevLs = globalThis.localStorage;
+try {
+  let openedHistory = 0, changedStores = [];
+  globalThis.localStorage = sessStorage;
+  globalThis.window = { QibanNative: { available: false, notice: () => {} } };
+  installSafeNativeHooks({ onStoreChanged: s => changedStores.push(s), onOpenThreads: () => { openedHistory++; } });
+  await globalThis.window.QibanNative.conversationSessions('history');
+  check(() => assert.equal(openedHistory, 1, 'conversationSessions(history) opens threads drawer'));
+  await globalThis.window.QibanNative.conversationSessions('new');
+  check(() => assert.equal(changedStores.length, 1, 'conversationSessions(new) creates new thread'));
+  check(() => assert.equal(changedStores[0].conversations.length, 2));
+} finally {
+  if (prevWin2 === undefined) delete globalThis.window; else globalThis.window = prevWin2;
+  if (prevLs === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLs;
+}
+
+// 10. Phase 2A: Continue generation (ephemeral instruction, no extra bubble, updates active swipe)
+const origMsgs = [{ role: 'system', content: 'SYS' }, { role: 'user', content: 'hi' }, { role: 'assistant', content: '她推开门，看见' }];
+const contBuilt = buildContinueMessages(origMsgs);
+check(() => assert.equal(origMsgs.length, 3, 'buildContinueMessages never mutates source array'));
+check(() => assert.equal(contBuilt.length, 4));
+check(() => assert.equal(contBuilt[3].role, 'user'));
+check(() => assert.equal(contBuilt[3].content, CONTINUE_INSTRUCTION));
+
+const contStorage = makeStorage({ [STORAGE_KEY]: JSON.stringify(swipeStore) });
+const contPayloads = [];
+const contDeltas = [];
+const contStreamFetch = async (_url, init) => {
+  contPayloads.push(JSON.parse(init.body));
+  return makeSseResponse([
+    'data: {"choices":[{"delta":{"reasoning_content":"接着写"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"窗外飘着细雪。"}}]}\n\n',
+    'data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":1000,"completion_tokens":45,"prompt_cache_hit_tokens":880,"prompt_cache_miss_tokens":120}}\n\ndata: [DONE]\n\n'
+  ]);
+};
+const contSettings = { ...testChatSettings, stream: true };
+const contResult = await continuePrivateMessageReply({
+  store: swipeStore,
+  conversation: swipeStore.conversations[0],
+  character: swipeStore.characters[0],
+  chatSettings: contSettings,
+  depth0Config: d0Config,
+  onDelta: (_id, d) => contDeltas.push(d.text),
+  fetchImpl: contStreamFetch,
+  storage: contStorage
+});
+const contAfterStore = loadAppStore(contStorage);
+const contMsg = contAfterStore.messages['private:c_sw'][1];
+check(() => assert.equal(contAfterStore.messages['private:c_sw'].length, 2, 'continue never creates a new bubble or persists continue prompt'));
+check(() => assert.equal(contResult, '版本二（精修）：雨夜红茶馆与猫。窗外飘着细雪。'));
+check(() => assert.equal(contMsg.text, '版本二（精修）：雨夜红茶馆与猫。窗外飘着细雪。'));
+check(() => assert.equal(contMsg.meta.swipes[1].text, '版本二（精修）：雨夜红茶馆与猫。窗外飘着细雪。', 'active swipe updated in place'));
+check(() => assert.equal(contMsg.meta.swipes[0].text, '版本一：星夜下的旧灯塔。', 'inactive swipe untouched'));
+check(() => assert.ok(contDeltas.at(-1).includes('窗外飘着细雪。'), 'live delta prepends existing text'));
+check(() => assert.ok(contPayloads[0].messages.at(-1).content.includes(CONTINUE_INSTRUCTION), 'ephemeral continue instruction sent over wire'));
+check(() => assert.ok(contPayloads[0].messages.at(-1).content.includes('（自然细腻表达，不要机械套话。）'), 'companion continue applies ephemeral Depth 0'));
+const assistContMsgs = await buildContinueContext({ conversation: { ...swipeStore.conversations[0], mode: 'assistant' }, character: swipeStore.characters[0], history: swipeStore.messages['private:c_sw'] });
+check(() => assert.equal(assistContMsgs.at(-1).content, CONTINUE_INSTRUCTION));
+
+// 11. Phase 2A: Request Snapshot sanitization & KV-Cache usage statistics
+const sseSnap = getLastRequestSnapshot();
+check(() => assert.ok(sseSnap && sseSnap.status === 'ok'));
+check(() => assert.equal(sseSnap.usage.prompt_tokens, 1000));
+check(() => assert.equal(sseSnap.usage.completion_tokens, 45));
+check(() => assert.equal(sseSnap.usage.prompt_cache_hit_tokens, 880));
+check(() => assert.equal(sseSnap.usage.cache_hit_rate, 88));
+
+const secretProvider = { id: 'secret-ds', protocol: 'openai-chat', baseUrl: 'https://alice:topsecret@api.deepseek.com/v1?api_key=sk-url-leak', apiKey: 'sk-header-super-secret-999', model: 'deepseek-v4' };
+await requestLlmCompletion({
+  provider: secretProvider,
+  settings: { ...testChatSettings, stream: false },
+  messages: sampleMsgs,
+  body: { stream: false },
+  fetchImpl: async () => ({
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 800, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 600 } } })
+  })
+});
+const sanitizedSnap = getLastRequestSnapshot();
+const snapJson = JSON.stringify(sanitizedSnap);
+check(() => assert.ok(!snapJson.includes('sk-header-super-secret-999'), 'snapshot must never contain API key'));
+check(() => assert.ok(!snapJson.includes('sk-url-leak'), 'snapshot must redact secret URL query params'));
+check(() => assert.ok(!snapJson.includes('topsecret'), 'snapshot must strip URL credentials'));
+check(() => assert.ok(!snapJson.includes('Authorization'), 'snapshot must not store Authorization header'));
+check(() => assert.equal(sanitizedSnap.usage.cached_tokens, 600));
+check(() => assert.equal(sanitizedSnap.usage.cache_hit_rate, 75));
+
+// Responses API usage extraction & missing cache field safety (must be null, not 0)
+const respUsageSse = await parseSseStream(makeSseResponse([
+  'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"好"}\n\n',
+  'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":500,"output_tokens":90,"input_tokens_details":{"cached_tokens":450}}}}\n\n'
+]), 'openai-responses');
+check(() => assert.equal(respUsageSse.usage.prompt_tokens, 500));
+check(() => assert.equal(respUsageSse.usage.completion_tokens, 90));
+check(() => assert.equal(respUsageSse.usage.cached_tokens, 450));
+check(() => assert.equal(respUsageSse.usage.cache_hit_rate, 90));
+const noCacheUsage = extractUsageStats({ prompt_tokens: 300, completion_tokens: 50 });
+check(() => assert.equal(noCacheUsage.cached_tokens, null, 'missing cached_tokens stays null rather than 0'));
+check(() => assert.equal(noCacheUsage.cache_hit_rate, null));
+clearLastRequestSnapshot();
+check(() => assert.equal(getLastRequestSnapshot(), null));
+
+// 12. Phase 2A: Display / Speech dual-channel regex engine (XSS-safe, ReDoS/zero-length safe, mode isolation)
+check(() => assert.equal(REGEX_STORAGE_KEY, 'fritia_qiban_regex_v1'));
+const rxStorage = makeStorage();
+const defaultRules = loadRegexRules(rxStorage);
+check(() => assert.equal(defaultRules.length, 2, '2 built-in default rules loaded'));
+check(() => assert.equal(DEFAULT_REGEX_RULES[0].channel, 'display'));
+check(() => assert.equal(DEFAULT_REGEX_RULES[1].channel, 'speech'));
+
+// Built-in display rule folds [状态] into safe capsule card & blocks XSS inside status or custom replacement
+const rpRaw = '[状态]\n心情：开心\n危险：<script>alert(1)</script>\n[/状态]\n你好呀，欢迎回来！';
+const dispHtml = renderSafeDisplayHtml(rpRaw, { isAssistant: false, storage: rxStorage });
+check(() => assert.ok(dispHtml.includes('<details class="status-capsule">'), 'status block folded into capsule card'));
+check(() => assert.ok(dispHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && !dispHtml.includes('<script>'), 'XSS inside status block escaped'));
+check(() => assert.ok(dispHtml.includes('你好呀，欢迎回来！')));
+
+const inlineStatusHtml = renderSafeDisplayHtml('[状态：地点 书房 · 心情平静]\n坐下喝杯茶吧。', { isAssistant: false, storage: rxStorage });
+check(() => assert.ok(inlineStatusHtml.includes('status-capsule') && inlineStatusHtml.includes('坐下喝杯茶吧。')));
+
+// Custom display rule trying to inject HTML must still be escaped by Markdown pipeline
+saveRegexRules([...defaultRules, { id: 'xss_custom', name: 'XSS测试', channel: 'display', pattern: 'PING', flags: 'g', replacement: '<img src=x onerror=alert(9)>', enabled: true, companionOnly: true }], rxStorage);
+const customXssHtml = renderSafeDisplayHtml('hello PING world', { isAssistant: false, storage: rxStorage });
+check(() => assert.ok(!customXssHtml.includes('<img ') && customXssHtml.includes('&lt;img '), 'custom display regex replacement cannot inject raw HTML'));
+
+// Mode isolation: assistant office mode skips companion display & speech regex rules
+const assistDispHtml = renderSafeDisplayHtml(rpRaw, { isAssistant: true, storage: rxStorage });
+check(() => assert.ok(!assistDispHtml.includes('status-capsule'), 'assistant mode skips companion status card regex'));
+check(() => assert.ok(assistDispHtml.includes('[状态]')));
+
+// Built-in speech rule strips [状态] blocks and residual <think> tags
+const speechInput = '<think>内部推理过程</think>\n[状态：心情愉快 | 好感 90]\n晚上好呀！<think>未闭合残留';
+const cleanedSpeech = applySpeechRegex(speechInput, { isAssistant: false, storage: rxStorage });
+check(() => assert.equal(cleanedSpeech, '晚上好呀！', 'speech channel strips status block and think tags'));
+const assistSpeech = applySpeechRegex('[状态：任务进度 50%] 正在处理', { isAssistant: true, storage: rxStorage });
+check(() => assert.ok(assistSpeech.includes('[状态：任务进度 50%]'), 'assistant mode skips companion speech regex'));
+
+// Invalid syntax & zero-length infinite-loop defense
+check(() => assert.equal(validateRegexRule({ pattern: '[unclosed' }).ok, false));
+check(() => assert.equal(safeRegexReplace('abc', '[unclosed', 'g', 'x'), 'abc', 'invalid regex never throws'));
+check(() => assert.equal(safeRegexReplace('abc', 'a*', 'g', 'X'), 'XXbXcX', 'zero-length match terminates safely'));
+check(() => assert.equal(applyDisplayRegex('hello', { rules: [{ id: 'bad', channel: 'display', pattern: '(', flags: 'g', replacement: '', enabled: true }] }).text, 'hello'));
+resetRegexRules(rxStorage);
+check(() => assert.equal(loadRegexRules(rxStorage).length, 2));
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

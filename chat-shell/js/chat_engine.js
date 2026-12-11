@@ -6,6 +6,7 @@ import { appendMessage, createId, getConversationMessages, loadAppStore, now, sa
 import { getAdvancedSettings, getSettings } from './settings.js';
 import { getMediaDataUrl, isMediaRef } from './media_store.js';
 import { requestLlmCompletion } from './llm_request.js';
+import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -88,14 +89,18 @@ export async function requestCharacterReply({
     conversation, character, history: getConversationMessages(store, conversation.id),
     userText, userMessage, historyLimit: getAdvancedSettings().historyLimit, searchMemory, kbBuilder
   });
-  let reasoning = '', reasoningProvider = '';
+  let reasoning = '', reasoningProvider = '', model = '';
   const text = await requestLlmCompletion({
     settings, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
     depth0Config, signal, onDelta, fetchImpl,
     body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: !isAssistant },
-    onCompletion: (msg, provider) => { reasoning = String(msg?.reasoning_content || ''); reasoningProvider = String(provider?.id || ''); }
+    onCompletion: (msg, provider) => {
+      reasoning = String(msg?.reasoning_content || '');
+      reasoningProvider = String(provider?.id || '');
+      model = String(msg?.model || provider?.model || '');
+    }
   });
-  return { text, reasoning, reasoningProvider };
+  return { text, reasoning, reasoningProvider, model };
 }
 
 export async function completePrivateMessageReply({
@@ -110,13 +115,15 @@ export async function completePrivateMessageReply({
   }));
   onStore?.(nextStore);
   try {
-    let lastTick = 0;
+    let lastTick = 0, sawText = false;
     const result = await requestCharacterReply({
       store: nextStore, conversation, character, userText: text || userMessage?.text || '',
       userMessage, chatSettings, reasoningEffort, signal,
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        if (t - lastTick < 40) return;
+        const firstText = Boolean(delta.text) && !sawText;
+        if (!firstText && t - lastTick < 40) return;
+        if (delta.text) sawText = true;
         lastTick = t;
         onDelta?.(typingId, delta);
         globalThis.window?.QibanNative?.onStreamDelta?.(conversation.id, typingId, delta.text, delta.reasoningLen);
@@ -127,9 +134,17 @@ export async function completePrivateMessageReply({
     if (!isAssistant) {
       void dispatchAssistantActions({ text: rawReply, personaId: character?.qibanId || character?.id || '', characterName: character?.name || '' });
     }
+    const savedTs = now();
+    const replyText = finalText || '（空回复）';
     nextStore = saveAppStore(updateMessage(loadAppStore(), conversation.id, typingId, {
-      text: finalText || '（空回复）', status: 'sent', createdAt: now(),
-      meta: { modelReplySucceeded: true, ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {}) }
+      text: replyText, status: 'sent', createdAt: savedTs,
+      meta: {
+        modelReplySucceeded: true,
+        swipes: [{ text: replyText, reasoning: result.reasoning || '', model: result.model || '', createdAt: savedTs }],
+        swipeIndex: 0,
+        ...(result.model ? { model: result.model } : {}),
+        ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
+      }
     }));
     onStore?.(nextStore);
     if (!isAssistant && globalThis.window?.QibanNative?.available) {
@@ -144,5 +159,73 @@ export async function completePrivateMessageReply({
     onStore?.(nextStore);
     if (!isAbort) throw error;
     return '';
+  }
+}
+
+export async function buildContinueContext({
+  conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
+  instruction = CONTINUE_INSTRUCTION
+} = {}) {
+  const system = buildSystemPrompt({ character, conversation, kbBuilder });
+  const valid = (history || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
+  const recent = [];
+  for (const item of sliceCacheFriendlyHistory(valid, historyLimit)) {
+    const content = item.role === 'user'
+      ? await formatUserContentForModel(item.text || '', item.attachments || [], { includeImages: false })
+      : String(item.text || '');
+    if (typeof content === 'string' ? content.trim() : content.length) recent.push({ role: item.role, content });
+  }
+  return buildContinueMessages([{ role: 'system', content: system }, ...recent], instruction);
+}
+
+export async function continuePrivateMessageReply({
+  store = loadAppStore(), conversation, character, messageId = '', chatSettings = null,
+  reasoningEffort = '', depth0Config = null, signal = null, onStore = null, onDelta = null,
+  kbBuilder = buildStructuredPromptBlock, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+} = {}) {
+  const list = getConversationMessages(store, conversation.id);
+  const target = messageId ? list.find(m => m.id === messageId) : list.at(-1);
+  if (!target || target.role !== 'assistant' || target.status === 'typing') throw new Error('仅支持续写最后一条 AI 回复。');
+  const isAssistant = conversation?.mode === 'assistant';
+  const settings = chatSettings || getSettings(storage);
+  const baseText = String(target.text || '');
+  const baseReasoning = String(target.meta?.reasoning || '');
+  const messages = await buildContinueContext({
+    conversation, character, history: list, historyLimit: getAdvancedSettings(storage).historyLimit, kbBuilder
+  });
+  let lastTick = 0, sawText = false, extraReasoning = '';
+  try {
+    const rawExtra = await requestLlmCompletion({
+      settings, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
+      depth0Config, signal, fetchImpl,
+      body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: !isAssistant },
+      onDelta: delta => {
+        const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const firstText = Boolean(delta.text) && !sawText;
+        if (!firstText && t - lastTick < 40) return;
+        if (delta.text) sawText = true;
+        lastTick = t;
+        const combined = {
+          text: baseText + (delta.text || ''),
+          reasoning: baseReasoning ? (delta.reasoning ? `${baseReasoning}\n\n${delta.reasoning}` : baseReasoning) : (delta.reasoning || ''),
+          reasoningLen: baseReasoning.length + (delta.reasoningLen || 0)
+        };
+        onDelta?.(target.id, combined);
+        globalThis.window?.QibanNative?.onStreamDelta?.(conversation.id, target.id, combined.text, combined.reasoningLen);
+      },
+      onCompletion: msg => { extraReasoning = String(msg?.reasoning_content || ''); }
+    });
+    const cleanExtra = isAssistant ? String(rawExtra || '') : stripAssistantTags(String(rawExtra || ''));
+    if (!isAssistant && rawExtra) {
+      void dispatchAssistantActions({ text: rawExtra, personaId: character?.qibanId || character?.id || '', characterName: character?.name || '' });
+    }
+    const loaded = loadAppStore(storage);
+    const baseStore = getConversationMessages(loaded, conversation.id).some(m => m.id === target.id) ? loaded : store;
+    const updated = saveAppStore(updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, cleanExtra, extraReasoning)), storage);
+    onStore?.(updated);
+    return getConversationMessages(updated, conversation.id).find(m => m.id === target.id)?.text || baseText;
+  } catch (error) {
+    if (error?.name !== 'AbortError') throw error;
+    return baseText;
   }
 }
