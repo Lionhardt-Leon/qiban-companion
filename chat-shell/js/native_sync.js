@@ -1,0 +1,227 @@
+/* Lightweight native container sync, bulk-TTS guard (>6), suspend hook & safe menu stubs. */
+
+import { signature, reconcileMessages, decorateIdentities } from '../adapter/identity.js';
+import { repairContactBindings, recoveredContactID } from '../adapter/contact-repair.js';
+import { pullProactiveMessages } from '../adapter/kv-cache.js';
+import { createThread } from '../adapter/session-ops.js';
+import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
+import { getSettings, saveSettings } from './settings.js';
+
+const MIRROR_KEY = 'fritia_qiban_mirrors';
+const HIDDEN_KEY = 'fritia_qiban_hidden_contacts';
+const NATIVE_KEY = 'fritia_qiban_native_archive';
+const CONFIGURED_KEY = 'fritia_qiban_configured';
+
+const seen = new Set();
+let syncTimer = 0, syncing = null, dirty = false, speechQueue = Promise.resolve();
+let hooks = { onStoreChanged: null, onOpenThreads: null, onSuspend: null };
+
+const playKey = m => `${m.id}:${m.meta?.qibanRevision || 0}`;
+const readJson = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };
+export const shouldSuppressBulkAutoTts = count => Number(count) > 6;
+
+export function installSafeNativeHooks(callbacks = {}) {
+  hooks = { ...hooks, ...callbacks };
+  const w = globalThis.window;
+  if (!w) return;
+  if (!w.QibanNative) w.QibanNative = { available: false };
+  const api = w.QibanNative;
+  const toast = msg => (api.notice ? api.notice(msg) : console.info('[Qiban]', msg));
+
+  api.currentConversation = () => { const s = loadAppStore(); return (s.conversations || []).find(c => c.id === s.activeConversationId) || null; };
+  api.openGal = async () => toast('面对面 2D 舞台将在 Phase 2 接入新版通讯；可在主页设置临时切回旧版使用。');
+  api.openSmartKB = () => toast('智能知识库管理面板将在 Phase 2 接入（已激活条目的检索注入已在后台生效）。');
+  api.openSmartMemory = () => toast('智能长期记忆管理面板将在 Phase 2 接入（FTS5 与结构化记忆召回已在后台生效）。');
+  api.conversationSessions = async action => {
+    const store = loadAppStore();
+    const active = store.conversations.find(c => c.id === store.activeConversationId);
+    if (action === 'new') {
+      if (!active) return toast('请先选择一个联系人。');
+      hooks.onStoreChanged?.(saveAppStore(createThread(store, active)));
+      return;
+    }
+    if (hooks.onOpenThreads) hooks.onOpenThreads(); else toast('请在左上角抽屉切换历史对话。');
+  };
+  api.flush = async () => {
+    clearTimeout(syncTimer);
+    if (api.available) {
+      await synchronize();
+      if (dirty) await synchronize();
+      try { const r = await api.call('nativeArchive'); if (r?.archive) localStorage.setItem(NATIVE_KEY, r.archive); } catch {}
+    }
+    await api.flushStorage?.();
+  };
+}
+
+function configureManagedProviders(profile) {
+  const old = getSettings();
+  const managed = { id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: profile.model || 'qiban-chat' };
+  const vision = { id: 'qiban-app-vision', name: '栖伴识图托管', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/vision/v1', model: 'qiban-vision' };
+  const configured = readJson(CONFIGURED_KEY, false);
+  const others = (old.chatProviders || []).filter(p => p.id !== 'qiban-app' && p.id !== 'qiban-app-vision');
+  saveSettings({
+    ...old, chatProviders: [managed, vision, ...others],
+    defaultChatProviderId: configured && old.defaultChatProviderId ? old.defaultChatProviderId : 'qiban-app',
+    defaultImageCaptionProviderId: configured && old.defaultImageCaptionProviderId ? old.defaultImageCaptionProviderId : 'qiban-app-vision',
+    temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : old.temperature
+  });
+  localStorage.setItem(CONFIGURED_KEY, 'true');
+}
+
+async function deliverProactive() {
+  const items = await pullProactiveMessages();
+  if (!items.length) return;
+  const store = loadAppStore();
+  let changed = false;
+  for (const item of items) {
+    const ch = (store.characters || []).find(c => c.qibanId === item.persona_id || c.id === `qiban_${item.persona_id}` || c.id === item.persona_id || c.name === item.character_name);
+    const conv = ch ? (store.conversations || []).find(cv => cv.type === 'private' && cv.memberIds?.includes(ch.id)) : null;
+    if (!conv) continue;
+    const list = store.messages[conv.id] || (store.messages[conv.id] = []);
+    const mid = `proactive_${item.id}`;
+    if (list.some(m => m.id === mid)) continue;
+    const msg = { id: mid, role: 'assistant', speakerId: ch.id, speakerName: ch.name, text: String(item.content || ''), createdAt: Date.now(), status: 'sent', meta: { qibanProactive: true } };
+    list.push(msg); seen.add(playKey(msg)); changed = true;
+  }
+  if (changed) hooks.onStoreChanged?.(saveAppStore(store));
+}
+
+function handleStoreUpdated(storeOrEvent) {
+  const api = globalThis.window?.QibanNative;
+  if (!api?.available) return;
+  const store = storeOrEvent?.detail || storeOrEvent || loadAppStore(), nowMs = Date.now(), toSpeak = [];
+  let unseen = 0;
+  for (const list of Object.values(store.messages || {})) for (const m of list || []) if (!seen.has(playKey(m))) unseen++;
+  const suppress = shouldSuppressBulkAutoTts(unseen);
+  for (const [cid, list] of Object.entries(store.messages || {})) {
+    const conv = (store.conversations || []).find(c => c.id === cid);
+    const activeMatch = !store.activeConversationId || cid === store.activeConversationId;
+    for (const m of list || []) {
+      const fresh = !m.createdAt || (nowMs - Number(m.createdAt)) < 30_000;
+      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
+      if (m.status !== 'typing') seen.add(playKey(m));
+    }
+  }
+  for (const m of toSpeak) speechQueue = speechQueue.then(() => api.speak({ id: m.id, text: m.text, spokenJapanese: m.meta?.qibanSpokenJapanese || '', spokenChinese: m.meta?.qibanSpokenChinese, automatic: true })).catch(() => {});
+  dirty = true;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { void synchronize().catch(() => {}); }, 1200);
+}
+
+async function synchronize() {
+  if (!window.QibanNative?.available) return;
+  dirty = true;
+  if (syncing) return syncing;
+  syncing = (async () => { try { do { dirty = false; await syncPass(); } while (dirty); } finally { syncing = null; } })();
+  await syncing;
+}
+
+async function syncPass() {
+  const store = loadAppStore(), mirrors = readJson(MIRROR_KEY, {}), profile = window.QibanProfile;
+  for (const conv of (store.conversations || []).filter(c => c.type === 'private')) {
+    const card = (store.characters || []).find(c => c.id === conv.memberIds?.[0]);
+    if (!card) continue;
+    if (!conv.qibanSessionId) conv.qibanSessionId = crypto.randomUUID();
+    const list = store.messages[conv.id] || [], valid = list.filter(m => ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
+    const allIds = new Set(list.map(m => m.id)), old = mirrors[conv.id] || {};
+    const removed = [...new Set([...(old.ids || []).filter(id => !allIds.has(id)), ...(old.pendingRemovedIDs || [])])];
+    const changed = valid.filter(m => old.signatures?.[m.id] !== signature(m));
+    const promptEdited = old.prompt !== undefined ? old.prompt !== card.prompt : !card.qibanId;
+    const examples = card.examples || '', baseEx = old.examples ?? profile?.contacts?.find(c => c.qibanId === card.qibanId)?.examples;
+    const examplesEdited = baseEx !== undefined ? baseEx !== examples : !card.qibanId;
+    const scenario = card.scenario || '', baseSc = old.scenario ?? profile?.contacts?.find(c => c.qibanId === card.qibanId)?.scenario ?? '';
+    const scenarioEdited = old.scenario !== undefined ? old.scenario !== scenario : (baseSc !== scenario || (!card.qibanId && Boolean(scenario)));
+    if (!changed.length && !removed.length && card.name === old.name && old.active === (store.activeConversationId === conv.id) && old.sessionTitle === conv.qibanThreadTitle && !promptEdited && !examplesEdited && !scenarioEdited && old.qibanId) continue;
+    const msgs = changed.slice(0, 200).map(m => ({ id: m.id, role: m.role, text: m.text, createdAt: m.createdAt, spokenJapanese: m.meta?.qibanSpokenJapanese || null, spokenChinese: m.meta?.qibanSpokenChinese ?? null }));
+    const linked = await window.QibanNative.call('syncContact', {
+      active: store.activeConversationId === conv.id,
+      contact: { id: card.id, sessionID: conv.qibanSessionId, conversationID: conv.id, sessionTitle: conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? conv.qibanThreadTitle : (list.find(m => m.role === 'user' && m.text)?.text?.slice(0, 36) || '新对话'), qibanId: card.qibanId || old.qibanId || null, name: card.name, prompt: card.prompt || '', examples, examplesEdited, scenario, scenarioEdited, promptEdited, messages: msgs, removedIds: removed.slice(0, 200) }
+    });
+    if (linked?.linked) {
+      const signatures = { ...old.signatures }, nativeIDs = { ...old.nativeIDs };
+      for (const m of msgs) { signatures[m.id] = JSON.stringify([m.text, m.spokenJapanese || undefined, m.spokenChinese ?? undefined]); if (linked.messageIDs?.[m.id]) nativeIDs[m.id] = linked.messageIDs[m.id]; }
+      const newest = readJson(MIRROR_KEY, {});
+      newest[conv.id] = { ...newest[conv.id], qibanId: linked.qibanId, cardID: card.id, sessionID: linked.sessionID || conv.qibanSessionId, active: store.activeConversationId === conv.id, sessionTitle: conv.qibanThreadTitle, resetToken: old.resetToken || '0', prompt: card.prompt, examples, scenario, name: card.name, ids: valid.map(m => m.id), signatures, nativeIDs, pendingRemovedIDs: (newest[conv.id]?.pendingRemovedIDs || []).filter(id => !removed.includes(id)) };
+      localStorage.setItem(MIRROR_KEY, JSON.stringify(newest));
+    }
+  }
+}
+
+export function handleCallTurnDetail(detail = {}, userName = globalThis.window?.QibanProfile?.userName || '你', storage = globalThis.localStorage) {
+  const d = detail || {}; if (!d.conversationID) return null;
+  const s = loadAppStore(storage), list = s.messages[d.conversationID]; if (!Array.isArray(list)) return null;
+  const ch = s.characters.find(c => c.id === s.conversations.find(cv => cv.id === d.conversationID)?.memberIds?.[0]), ts = Date.now();
+  const push = (id, role, speakerId, speakerName, text, offset, extra) => {
+    if (!text || list.some(m => m.id === id)) return;
+    const m = { id: id || crypto.randomUUID(), role, speakerId, speakerName, text, attachments: [], createdAt: ts + offset, status: 'sent', meta: { qibanNativeId: id || '', qibanVoiceCall: true, ...extra } };
+    list.push(m); seen.add(playKey(m));
+  };
+  push(d.userID, 'user', 'player', userName || '你', d.userText, -50, {});
+  push(d.assistantID, 'assistant', ch?.id || 'assistant', ch?.name || '伙伴', d.assistantText, 0, { qibanSpokenChinese: d.spokenChinese || undefined, qibanSpokenJapanese: d.spokenJapanese || undefined });
+  const saved = saveAppStore(s, storage);
+  hooks.onStoreChanged?.(saved);
+  return saved;
+}
+
+export function handleSuspend() {
+  hooks.onSuspend?.();
+  void globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+}
+
+export function handleBecameVisible() {
+  void deliverProactive();
+}
+
+export async function initNativeSync(callbacks = {}) {
+  installSafeNativeHooks(callbacks);
+  const api = globalThis.window?.QibanNative, profile = globalThis.window?.QibanProfile;
+  if (!api?.available || !profile) return;
+  const hidden = new Set(readJson(HIDDEN_KEY, []));
+  api.reconcileStore = s => decorateIdentities(s, readJson(MIRROR_KEY, {}), profile.userName);
+  api.markDeletedContact = id => { const s = new Set(readJson(HIDDEN_KEY, [])); s.add(id); localStorage.setItem(HIDDEN_KEY, JSON.stringify([...s])); };
+  let store = loadAppStore(), mirrors = readJson(MIRROR_KEY, {});
+  const repair = repairContactBindings(store, mirrors);
+  if (repair.changed) { store = repair.store; mirrors = repair.mirrors; }
+  const prevActive = store.activeConversationId;
+  for (const contact of profile.contacts || []) {
+    if (hidden.has(contact.id)) continue;
+    const prev = store.characters.find(c => c.id === contact.id);
+    const card = normalizeCharacterRecord({ ...prev, ...contact, avatar: prev?.avatar || '', createdAt: prev?.createdAt || Date.now(), updatedAt: Date.now() });
+    const idx = store.characters.findIndex(c => c.id === card.id);
+    if (idx < 0) store.characters.unshift(card); else store.characters[idx] = card;
+    const sessions = contact.sessions?.length ? contact.sessions : [{ id: crypto.randomUUID(), title: '原有对话', active: true }];
+    for (let si = 0; si < sessions.length; si++) {
+      const ses = sessions[si];
+      let conv = store.conversations.find(c => c.type === 'private' && c.memberIds[0] === card.id && c.qibanSessionId === ses.id) || (si === 0 ? store.conversations.find(c => c.type === 'private' && c.memberIds[0] === card.id && !c.qibanSessionId) : null);
+      if (!conv) {
+        let cid = card.id === recoveredContactID ? `recovered:${ses.id}` : (ses.externalID || (si === 0 ? `private:${card.id}` : `private:${ses.id}`));
+        if (store.conversations.some(c => c.id === cid)) cid = `private:${crypto.randomUUID()}`;
+        conv = { id: cid, type: 'private', title: card.name, avatar: card.avatar, memberIds: [card.id], mode: 'companion', createdAt: ses.createdAt || Date.now(), updatedAt: ses.updatedAt || Date.now(), unread: 0, qibanSessionId: ses.id, qibanThreadTitle: ses.title || '原有对话', qibanThreadRoot: '' };
+        store.conversations.unshift(conv); store.messages[cid] = [];
+      }
+      conv.qibanSessionId = ses.id;
+      const rec = await reconcileMessages(store.messages[conv.id] || [], card.id, mirrors[conv.id]);
+      const list = rec.messages, byId = new Map(list.map(m => [m.id, m])), byNat = new Map(list.filter(m => m.meta?.qibanNativeId).map(m => [m.meta.qibanNativeId, m]));
+      const delSet = new Set(mirrors[conv.id]?.deletedNativeIDs || []);
+      for (let offset = 0; ;) {
+        const res = await api.call('messages', { id: contact.qibanId, sessionID: ses.id, offset });
+        for (const m of res.messages || []) {
+          if (delSet.has(m.id) || byId.has(m.id) || byNat.has(m.id)) continue;
+          const ins = { ...m, meta: { ...m.meta, qibanNativeId: m.id } }; list.push(ins); byId.set(ins.id, ins); byNat.set(m.id, ins);
+        }
+        if (!res.more || typeof res.next !== 'number' || res.next <= offset) break;
+        offset = res.next;
+      }
+      list.sort((a, b) => a.createdAt - b.createdAt); store.messages[conv.id] = list;
+      mirrors[conv.id] = { ...mirrors[conv.id], qibanId: contact.qibanId, cardID: card.id, sessionID: ses.id, sessionTitle: conv.qibanThreadTitle, resetToken: ses.resetToken || contact.resetToken || '0', prompt: contact.prompt, examples: card.examples || '', scenario: card.scenario || '', name: contact.name, ids: list.map(m => m.id), nativeIDs: rec.nativeIDs };
+    }
+  }
+  store.activeConversationId = store.conversations.some(c => c.id === prevActive) ? prevActive : (store.conversations.find(c => c.memberIds?.[0] === profile.activeId)?.id || store.conversations[0]?.id || '');
+  localStorage.setItem(MIRROR_KEY, JSON.stringify(mirrors));
+  if (profile.nativeArchive) localStorage.setItem(NATIVE_KEY, profile.nativeArchive);
+  configureManagedProviders(profile);
+  const saved = saveAppStore(store);
+  for (const list of Object.values(saved.messages || {})) for (const m of list || []) seen.add(playKey(m));
+  onStoreUpdated(handleStoreUpdated);
+  void deliverProactive();
+}

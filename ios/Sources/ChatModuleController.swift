@@ -18,6 +18,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var recoveryDirectory:URL?
     @Published var appTTSMode=true
     @Published private(set) var speechEnabled=true
+    @Published private(set) var usingBuiltInShell=false
     let library=ChatModuleLibrary()
     let store:LocalStore
     let speech:CompanionSpeech
@@ -61,11 +62,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
 
     init(store:LocalStore,speech:CompanionSpeech,appearance:String=""){self.store=store;self.speech=speech;self.appearance=appearance;super.init()}
     func start() async {
-        guard !Task.isCancelled,webView==nil,server==nil,library.installed else{return}
+        guard !Task.isCancelled,webView==nil,server==nil,let siteRoot=ChatShellConfig.resolveSiteRoot(library:library) else{return}
+        usingBuiltInShell = ChatShellConfig.useBuiltIn() && siteRoot == ChatShellConfig.builtInSiteURL()
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
-            let server=ChatModuleServer(root:library.site,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory,postHandler:Self.makeLoopbackAPIHandler());self.server=server;try await server.start();try Task.checkCancellation()
+            let server=ChatModuleServer(root:siteRoot,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory,postHandler:Self.makeLoopbackAPIHandler());self.server=server;try await server.start();try Task.checkCancellation()
             guard sessionID==ticket else {server.stop();return}
             let content=WKUserContentController();content.addScriptMessageHandler(self,contentWorld:.page,name:"qibanChat")
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
@@ -164,7 +166,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;mouthObservation=nil
         if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
-        webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
+        webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;usingBuiltInShell=false;server?.stop();server=nil
         finishExport(saved:false)
         if httpSessionCreated { httpSession.invalidateAndCancel(); httpSessionCreated = false }
         for write in writes.values{try? write.handle.close()};writes.removeAll()

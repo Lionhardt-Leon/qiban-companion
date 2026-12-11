@@ -17,7 +17,7 @@ import UniformTypeIdentifiers
             HStack(spacing:14) {
                 Button {controller.close()} label:{Label("陪伴",systemImage:"chevron.left")}
                 Spacer()
-                Text("通讯").font(.headline)
+                Text(controller.usingBuiltInShell ? "通讯 · 新版预览" : "通讯").font(.headline)
                 Spacer()
                 Button {controller.setSpeechEnabled(!controller.speechEnabled)} label:{
                     Label("TTS",systemImage:controller.speechEnabled ? "speaker.wave.2":"speaker.slash")

@@ -21,6 +21,7 @@ struct CompanionHome: View {
     @AppStorage("deskPetKeepAwake") private var deskPetKeepAwake = false
     @AppStorage("proportionMode") private var proportionMode = "normal"
     @AppStorage("deferredInteraction") private var deferredInteraction = true
+    @AppStorage(ChatShellConfig.useBuiltInKey) private var useBuiltInChatShell = false
     @State private var arPlacementMode = false
     @State private var arVisionAttach = false
     @State private var cleanDeskMode = false
@@ -1060,6 +1061,15 @@ struct CompanionHome: View {
                     settingsRow("模型与自定义 API", icon: "slider.horizontal.3") { sheet = .api }
                     Divider().padding(.leading,50)
                     settingsRow("通讯聊天 · 会话与群聊",icon:"bubble.left.and.bubble.right") {sheet = .messenger}
+                    Divider().padding(.leading,50)
+                    Toggle(isOn: $useBuiltInChatShell) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("使用内置新版通讯（Phase 1 预览）", systemImage: "sparkles")
+                            Text("直连 App 内置极简前端，共用聊天记录与媒体库；关闭秒回旧 .qchat")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.tint(.indigo).padding(16).accessibilityIdentifier("useBuiltInChatShellToggle")
+                    Divider().padding(.leading,50)
                     settingsRow("游戏 · 大富翁牌桌",icon:"suit.spade.fill") {sheet = .games}
                     Divider().padding(.leading,50)
                     settingsRow("人设与陪伴",icon:"person.text.rectangle") {sheet = .persona}

@@ -78,4 +78,53 @@ final class ChatModuleLibraryTests: XCTestCase {
             XCTAssertTrue(files.fileExists(atPath:unknown.path))
         }
     }
+
+    func testBuiltInChatShellBundleAndToggleRouting() throws {
+        let suite = "qiban.chatshell.test." + UUID().uuidString
+        let defs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defs.removePersistentDomain(forName: suite) }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ChatModuleLibrary(directory: root)
+
+        // Default off: resolves nil when legacy .qchat is not installed
+        XCTAssertFalse(ChatShellConfig.useBuiltIn(defaults: defs))
+        XCTAssertNil(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs))
+
+        // Verify built-in chat-shell bundle resources & CSP/Android <head> invariants
+        let builtIn = try XCTUnwrap(ChatShellConfig.builtInSiteURL())
+        let indexHTML = try String(contentsOf: builtIn.appendingPathComponent("index.html"), encoding: .utf8)
+        XCTAssertTrue(indexHTML.contains("<head>"))
+        XCTAssertTrue(indexHTML.contains("adapter/bridge.js"))
+        XCTAssertTrue(indexHTML.contains("js/ui_boot.js"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: builtIn.appendingPathComponent("js/ui_boot.js").path))
+
+        // Verify ALL 7 shared adapter files are real non-symlink copies with zero ../../chat-adapter dev shims
+        let sharedAdapters = ["bridge.js", "kv-cache.js", "identity.js", "message-ops.js", "contact-repair.js", "session-ops.js", "kb-memory-core.js"]
+        for name in sharedAdapters {
+            let fileURL = builtIn.appendingPathComponent("adapter").appendingPathComponent(name)
+            let vals = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            XCTAssertEqual(vals.isRegularFile, true, "adapter/\(name) must be a regular file in bundle")
+            XCTAssertEqual(vals.isSymbolicLink, false, "adapter/\(name) must not be a symlink")
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            XCTAssertFalse(content.contains("../../chat-adapter"), "adapter/\(name) must not keep dev shim path")
+        }
+        let bridgeJS = try String(contentsOf: builtIn.appendingPathComponent("adapter/bridge.js"), encoding: .utf8)
+        XCTAssertTrue(bridgeJS.contains("messageHandlers"), "postBuildScripts must stage real chat-adapter/bridge.js")
+        let kvCacheJS = try String(contentsOf: builtIn.appendingPathComponent("adapter/kv-cache.js"), encoding: .utf8)
+        XCTAssertTrue(kvCacheJS.contains("applyDepth0Tail"), "postBuildScripts must stage real chat-adapter/kv-cache.js")
+
+        // Toggle on -> points straight to read-only App Bundle chat-shell without needing .qchat
+        defs.set(true, forKey: ChatShellConfig.useBuiltInKey)
+        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), builtIn)
+
+        // Install legacy .qchat; toggle off -> immediately falls back to legacy library.site
+        try FileManager.default.createDirectory(at: library.site, withIntermediateDirectories: true)
+        try "<html></html>".write(to: library.site.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        try ChatModuleInfo.packageSHA256.write(to: library.current.appendingPathComponent("package.sha256"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), builtIn)
+        defs.set(false, forKey: ChatShellConfig.useBuiltInKey)
+        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), library.site)
+    }
 }

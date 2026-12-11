@@ -7,6 +7,26 @@ enum ChatModuleInfo {
     static let packageSHA256 = "b768eba4009dfc32938c2fd8517f6085644fd59632a20d10ea6b34448932d557"
 }
 
+enum ChatShellConfig {
+    static let useBuiltInKey = "qiban.chat.useBuiltInShell.v1"
+    static func useBuiltIn(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: useBuiltInKey)
+    }
+    static func builtInSiteURL(bundle: Bundle = .main) -> URL? {
+        guard let dir = bundle.url(forResource: "chat-shell", withExtension: nil),
+              FileManager.default.fileExists(atPath: dir.appendingPathComponent("index.html").path) else {
+            return nil
+        }
+        return dir
+    }
+    static func resolveSiteRoot(library: ChatModuleLibrary, defaults: UserDefaults = .standard, bundle: Bundle = .main) -> URL? {
+        if useBuiltIn(defaults: defaults), let builtIn = builtInSiteURL(bundle: bundle) {
+            return builtIn
+        }
+        return library.installed ? library.site : nil
+    }
+}
+
 struct ChatModuleManifest:Decodable {
     let schema:String
     let revision:String

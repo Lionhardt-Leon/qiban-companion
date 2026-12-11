@@ -10,6 +10,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     ENABLE_DEBUG_DYLIB: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
     STORAGE_NAMESPACE: QibanCompanion
     KEYCHAIN_SERVICE: com.local.qibancompanion.api
     COMPAT_APP_BUNDLE: com.local.qibancompanion
@@ -28,6 +29,27 @@ targets:
       - path: ../games/tycoon
         type: folder
         buildPhase: resources
+      - path: ../chat-shell
+        type: folder
+        buildPhase: resources
+    postBuildScripts:
+      - name: Stage Chat Shell Adapter Shared Files
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SHELL_ROOT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/chat-shell"
+          DST="${SHELL_ROOT}/adapter"
+          mkdir -p "$DST"
+          chmod -R u+w "$DST" 2>/dev/null || true
+          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js; do
+            rm -f "$DST/$f"
+            cp -L "${SRCROOT}/../chat-adapter/$f" "$DST/$f"
+          done
+          rm -f "${SHELL_ROOT}/RULES.md"
+          if grep -R -n '\.\./\.\./chat-adapter' "$SHELL_ROOT"; then
+            echo "error: unreplaced dev adapter shim found inside bundled chat-shell!" >&2
+            exit 1
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
