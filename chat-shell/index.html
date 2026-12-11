@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>栖伴通讯</title>
   <link rel="stylesheet" href="styles/theme.css">
+  <link rel="stylesheet" href="styles/gal.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -13,7 +14,7 @@
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
     <aside id="sidebar" class="sidebar" aria-label="会话列表">
       <div class="sidebar-head">
-        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 2A</span></div>
+        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 2B</span></div>
         <div class="sidebar-actions">
           <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色">＋</button>
           <button type="button" id="btn-sidebar-settings" class="icon-btn" title="设置">⚙</button>
@@ -31,6 +32,9 @@
           <p id="header-subtitle" class="header-subtitle">选择或新建会话开始对话</p>
         </div>
         <div class="header-actions">
+          <button type="button" id="btn-gal" class="icon-btn" title="面对面 2D Gal 舞台">✦</button>
+          <button type="button" id="btn-call" class="icon-btn" title="单人语音通话" hidden>☎</button>
+          <button type="button" id="btn-kb-mem" class="icon-btn" title="智能知识库与长期记忆">⌘</button>
           <button type="button" id="btn-inspector" class="icon-btn" title="发包与缓存透视">◈</button>
           <button type="button" id="btn-regex" class="icon-btn" title="展示与语音正则">ƒ</button>
           <button type="button" id="btn-threads" class="icon-btn" title="多会话历史">◷</button>
@@ -50,6 +54,7 @@
         <form id="composer-form" class="composer-row">
           <input id="file-picker" type="file" accept="image/*,.txt,.md,.markdown,.json" multiple hidden>
           <button type="button" id="btn-attach" class="icon-btn" title="添加图片或文本文件">＋</button>
+          <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包">☺</button>
           <textarea id="composer-input" rows="1" placeholder="输入消息…"></textarea>
           <button type="submit" id="btn-send" class="send-btn" aria-label="发送">↑</button>
         </form>
@@ -61,6 +66,9 @@
   <div id="threads-modal" class="sheet-backdrop" hidden></div>
   <div id="inspector-modal" class="sheet-backdrop" hidden></div>
   <div id="regex-modal" class="sheet-backdrop" hidden></div>
+  <div id="kb-memory-modal" class="sheet-backdrop" hidden></div>
+  <div id="stickers-modal" class="sheet-backdrop" hidden></div>
+  <div id="gal-overlay" class="gal-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>
   <script src="adapter/bridge.js"></script>
   <script type="module" src="js/ui_boot.js"></script>

@@ -7,6 +7,7 @@ import { createThread } from '../adapter/session-ops.js';
 import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
 import { getSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
+import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
 
 const MIRROR_KEY = 'fritia_qiban_mirrors';
 const HIDDEN_KEY = 'fritia_qiban_hidden_contacts';
@@ -15,7 +16,11 @@ const CONFIGURED_KEY = 'fritia_qiban_configured';
 
 const seen = new Set();
 let syncTimer = 0, syncing = null, dirty = false, speechQueue = Promise.resolve();
-let hooks = { onStoreChanged: null, onOpenThreads: null, onSuspend: null };
+let hooks = {
+  onStoreChanged: null, onOpenThreads: null, onOpenGal: null,
+  onOpenSmartKB: null, onOpenSmartMemory: null, onPresentationChanged: null,
+  onPlayGalExpression: null, onSuspend: null
+};
 
 const playKey = m => `${m.id}:${m.meta?.qibanRevision || 0}`;
 const readJson = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };
@@ -30,9 +35,30 @@ export function installSafeNativeHooks(callbacks = {}) {
   const toast = msg => (api.notice ? api.notice(msg) : console.info('[Qiban]', msg));
 
   api.currentConversation = () => { const s = loadAppStore(); return (s.conversations || []).find(c => c.id === s.activeConversationId) || null; };
-  api.openGal = async () => toast('面对面 2D 舞台将在 Phase 2 接入新版通讯；可在主页设置临时切回旧版使用。');
-  api.openSmartKB = () => toast('智能知识库管理面板将在 Phase 2 接入（已激活条目的检索注入已在后台生效）。');
-  api.openSmartMemory = () => toast('智能长期记忆管理面板将在 Phase 2 接入（FTS5 与结构化记忆召回已在后台生效）。');
+  api.galContext = ch => getGalSystemContext(ch, { isAssistant: api.currentConversation()?.mode === 'assistant' });
+  api.galOwnsSpeech = id => isGalActiveFor(id);
+  api.playGalExpression = exprId => hooks.onPlayGalExpression?.(exprId);
+  api.presentationChanged = async () => hooks.onPresentationChanged?.();
+  api.openGal = async () => (hooks.onOpenGal ? hooks.onOpenGal() : toast('面对面 2D 舞台未就绪。'));
+  api.openSmartKB = () => (hooks.onOpenSmartKB ? hooks.onOpenSmartKB() : toast('智能知识库面板未就绪。'));
+  api.openSmartMemory = () => (hooks.onOpenSmartMemory ? hooks.onOpenSmartMemory() : toast('智能长期记忆面板未就绪。'));
+  api.startCall = async (opts = {}) => {
+    if (!canStartNativeCall()) throw new Error('当前平台暂不支持单人语音通话。');
+    const store = loadAppStore();
+    const conv = opts.conversation || store.conversations.find(c => c.id === store.activeConversationId);
+    const ch = opts.character || store.characters.find(c => c.id === conv?.memberIds?.[0]);
+    if (!conv || conv.type !== 'private' || !ch) throw new Error('请先打开一个角色的私聊，再发起通话。');
+    await api.stopAllSpeech?.().catch?.(() => {});
+    await api.flush?.().catch?.(() => {});
+    return api.call('startCall', {
+      mode: opts.mode || 'full',
+      cardID: ch.qibanId || '',
+      characterName: ch.name || '',
+      conversationID: conv.id,
+      inGal: Boolean(opts.inGal),
+      animations: Array.isArray(opts.animations) ? opts.animations : []
+    });
+  };
   api.conversationSessions = async action => {
     const store = loadAppStore();
     const active = store.conversations.find(c => c.id === store.activeConversationId);
@@ -102,7 +128,7 @@ function handleStoreUpdated(storeOrEvent) {
     const activeMatch = !store.activeConversationId || cid === store.activeConversationId;
     for (const m of list || []) {
       const fresh = !m.createdAt || (nowMs - Number(m.createdAt)) < 30_000;
-      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
+      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && !isGalActiveFor(cid) && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
       if (m.status !== 'typing') seen.add(playKey(m));
     }
   }

@@ -7,6 +7,8 @@ import { getAdvancedSettings, getSettings } from './settings.js';
 import { getMediaDataUrl, isMediaRef } from './media_store.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
+import { applyCharacterStickerReply, buildCharacterStickerPrompt, dispatchFollowUpSticker, formatHistoryStickerHint } from './sticker_service.js';
+import { extractActiveGalExpression, getGalSystemContext } from './gal_service.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -35,35 +37,40 @@ export async function formatUserContentForModel(text = '', attachments = [], { i
   return parts.length ? [{ type: 'text', text: combined }, ...parts] : combined;
 }
 
-export function buildSystemPrompt({ character, conversation, kbBuilder = buildStructuredPromptBlock }) {
+export function buildSystemPrompt({ character, conversation, kbBuilder = buildStructuredPromptBlock, stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext }) {
   if (conversation?.mode === 'assistant') return String(character?.officePrompt || '').trim() || ASSISTANT_MODE_SYSTEM;
   const userName = globalThis.window?.QibanProfile?.userName || '你';
   const charName = character?.name || conversation?.title || '伙伴';
   const native = globalThis.window?.QibanNative;
-  const base = native?.available && native?.characterPrompt
+  const usesNativePrompt = Boolean(native?.available && native?.characterPrompt);
+  const base = usesNativePrompt
     ? native.characterPrompt(character)
     : (character?.prompt || `你是${charName}，请用自然细腻的口吻与用户交流。`);
   const scenario = character?.scenario?.trim()
     ? `【对话背景与开场引子】\n${replaceMacros(character.scenario.trim(), charName, userName)}\n（请沿着上述情景自然展开对话，不要机械复述设定。）`
     : '';
   const examples = character?.examples?.trim() ? `【示例对话】\n${replaceMacros(character.examples.trim(), charName, userName)}` : '';
-  return [native?.nativeMemory?.(character, 'private') || '', base, scenario, examples, kbBuilder ? kbBuilder({ character, mode: 'static' }) : '', ASSISTANT_TAG_RULE]
+  const galCtx = usesNativePrompt ? '' : (galContextBuilder ? galContextBuilder(character, { isAssistant: false }) : '');
+  const stickerCtx = stickerPromptBuilder ? stickerPromptBuilder(character, { isAssistant: false }) : '';
+  return [native?.nativeMemory?.(character, 'private') || '', base, galCtx, scenario, examples, kbBuilder ? kbBuilder({ character, mode: 'static' }) : '', stickerCtx, ASSISTANT_TAG_RULE]
     .map(s => String(s || '').trim()).filter(Boolean).join('\n\n');
 }
 
 export async function buildPrivateMessages({
   conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80,
-  searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock
+  searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
+  stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext
 } = {}) {
   const isAssistant = conversation?.mode === 'assistant';
-  const system = buildSystemPrompt({ character, conversation, kbBuilder });
+  const system = buildSystemPrompt({ character, conversation, kbBuilder, stickerPromptBuilder, galContextBuilder });
   const currentId = userMessage?.id || '';
   const prior = (history || []).filter(m => m && (!currentId || m.id !== currentId) && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
   const recent = [];
   for (const item of sliceCacheFriendlyHistory(prior, historyLimit)) {
+    const hinted = !isAssistant && item.role === 'assistant' ? formatHistoryStickerHint(item) : item;
     const content = item.role === 'user'
       ? await formatUserContentForModel(item.text || '', item.attachments || [], { includeImages: false })
-      : String(item.text || '');
+      : String(hinted.text || '');
     if (typeof content === 'string' ? content.trim() : content.length) recent.push({ role: item.role, content });
   }
   const q = userText || userMessage?.text || '';
@@ -81,13 +88,15 @@ export async function buildPrivateMessages({
 export async function requestCharacterReply({
   store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
   depth0Config = null, signal = null, onDelta = null, searchMemory = searchUnifiedMemory,
-  kbBuilder = buildStructuredPromptBlock, fetchImpl = globalThis.fetch
+  kbBuilder = buildStructuredPromptBlock, stickerPromptBuilder = buildCharacterStickerPrompt,
+  galContextBuilder = getGalSystemContext, fetchImpl = globalThis.fetch
 } = {}) {
   const settings = chatSettings || getSettings();
   const isAssistant = conversation?.mode === 'assistant';
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
-    userText, userMessage, historyLimit: getAdvancedSettings().historyLimit, searchMemory, kbBuilder
+    userText, userMessage, historyLimit: getAdvancedSettings().historyLimit, searchMemory, kbBuilder,
+    stickerPromptBuilder, galContextBuilder
   });
   let reasoning = '', reasoningProvider = '', model = '';
   const text = await requestLlmCompletion({
@@ -130,7 +139,10 @@ export async function completePrivateMessageReply({
       }
     });
     const rawReply = String(result.text || '').trim();
-    const finalText = isAssistant ? rawReply : stripAssistantTags(rawReply);
+    const afterAct = isAssistant ? rawReply : stripAssistantTags(rawReply);
+    const galRes = extractActiveGalExpression(afterAct, character, { isAssistant });
+    const stickerRes = applyCharacterStickerReply(galRes.text, character, { isAssistant });
+    const finalText = stickerRes.text;
     if (!isAssistant) {
       void dispatchAssistantActions({ text: rawReply, personaId: character?.qibanId || character?.id || '', characterName: character?.name || '' });
     }
@@ -142,11 +154,19 @@ export async function completePrivateMessageReply({
         modelReplySucceeded: true,
         swipes: [{ text: replyText, reasoning: result.reasoning || '', model: result.model || '', createdAt: savedTs }],
         swipeIndex: 0,
+        ...(galRes.expressionId ? { qibanGalExpression: galRes.expressionId } : {}),
         ...(result.model ? { model: result.model } : {}),
         ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
       }
     }));
     onStore?.(nextStore);
+    if (!isAssistant && galRes.expressionId) globalThis.window?.QibanNative?.playGalExpression?.(galRes.expressionId);
+    if (!isAssistant) {
+      void dispatchFollowUpSticker({
+        store: nextStore, conversation, character, userText: text || userMessage?.text || '',
+        assistantText: replyText, presetSticker: stickerRes.matchedSticker, chatSettings, onStore
+      });
+    }
     if (!isAssistant && globalThis.window?.QibanNative?.available) {
       globalThis.window.QibanNative.call('recordInteraction', { cardID: character?.qibanId || '', characterName: character?.name || '', userText: text || userMessage?.text || '' }).catch(() => {});
     }

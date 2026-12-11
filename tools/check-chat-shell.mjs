@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 import {
   STORAGE_KEY,
@@ -58,6 +59,42 @@ import {
   saveRegexRules,
   validateRegexRule
 } from '../chat-shell/js/regex_engine.js';
+import {
+  KB_STORAGE_KEY,
+  MEM_STORAGE_KEY,
+  deleteStructuredItem,
+  extractChatMemoryWithAi,
+  importStructuredDocs,
+  listStructuredItems,
+  loadStructuredItems,
+  migrateLegacyGraphMemories,
+  toggleStructuredItem,
+  upsertStructuredItem
+} from '../chat-shell/js/kb_memory_service.js';
+import {
+  STICKER_STORAGE_KEY,
+  applyCharacterStickerReply,
+  buildCharacterStickerPrompt,
+  dispatchFollowUpSticker,
+  getCharacterStickerPack,
+  saveWebPackForCharacter,
+  streamZipImagesAsync,
+  updateStickerMeta
+} from '../chat-shell/js/sticker_service.js';
+import {
+  WORLD_KEY,
+  bindCharacterModel,
+  canStartNativeCall,
+  clearActiveGalSession,
+  deleteGalNote,
+  extractActiveGalExpression,
+  getGalSystemContext,
+  loadGalWorld,
+  notesFor,
+  saveGalNote,
+  setActiveGalSession,
+  switchConversationScene
+} from '../chat-shell/js/gal_service.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -88,7 +125,16 @@ const jsFiles = (await readdir(join(SHELL, 'js'))).filter(f => f.endsWith('.js')
 for (const file of jsFiles) {
   const src = await readFile(join(SHELL, 'js', file), 'utf-8');
   check(() => assert.ok(!/\beval\s*\(|new\s+Function\s*\(/.test(src), `${file} must not use eval/new Function`));
-  check(() => assert.ok(!src.includes('fritia_long_term_memory') && !src.includes('chenbai_character_settings'), `${file} must not reference legacy RAG or graph memory`));
+  check(() => assert.ok(!src.includes('chenbai_character_settings'), `${file} must not reference legacy settings`));
+  if (file !== 'kb_memory_service.js') {
+    check(() => assert.ok(!src.includes('fritia_long_term_memory'), `${file} must not reference legacy graph memory`));
+  }
+}
+
+// Verify ios/project.yml stages all shared adapter & stage2d files without dev shims
+const projectYml = await readFile(join(ROOT, 'ios/project.yml'), 'utf-8');
+for (const reqFile of ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'player.mjs', 'skeleton.mjs']) {
+  check(() => assert.ok(projectYml.includes(reqFile), `ios/project.yml must bundle ${reqFile}`));
 }
 
 // 2. Lossless fritia_next_chat_store round-trip with relaxed limits & all qiban* fields
@@ -735,5 +781,234 @@ check(() => assert.equal(safeRegexReplace('abc', 'a*', 'g', 'X'), 'XXbXcX', 'zer
 check(() => assert.equal(applyDisplayRegex('hello', { rules: [{ id: 'bad', channel: 'display', pattern: '(', flags: 'g', replacement: '', enabled: true }] }).text, 'hello'));
 resetRegexRules(rxStorage);
 check(() => assert.equal(loadRegexRules(rxStorage).length, 2));
+
+// 13. Phase 2B: Smart KB & Long-Term Memory CRUD, AI organize/extract & one-time legacy graph migration
+check(() => assert.equal(KB_STORAGE_KEY, 'fritia_qiban_structured_kb_v1'));
+check(() => assert.equal(MEM_STORAGE_KEY, 'fritia_qiban_structured_memory_v1'));
+const kbStorage = makeStorage({
+  fritia_long_term_memory: JSON.stringify({
+    memories: [
+      { id: 'old_1', text: '用户喜欢在雨天喝伯爵红茶', keywords: ['红茶', '雨天'], scope: 'private:q1' },
+      { id: 'old_2', text: '全角色都知道的基地纪念日是十月三日', keywords: ['纪念日'], scope: 'public' }
+    ]
+  })
+});
+const kbChar = { id: 'c1', qibanId: 'q1', name: '恩雅' };
+upsertStructuredItem('kb', { id: 'kb_1', title: '银发与红茶习惯', category: 'body', content: '银白色长发，偏爱伯爵红茶。', keywords: ['银发', '红茶'], weight: 90, activation: 'always', scope: 'q1' }, kbStorage);
+check(() => assert.equal(loadStructuredItems('kb', kbStorage).length, 1));
+check(() => assert.equal(listStructuredItems('kb', { character: kbChar, query: '伯爵', storage: kbStorage }).length, 1));
+toggleStructuredItem('kb', 'kb_1', kbStorage);
+check(() => assert.equal(loadStructuredItems('kb', kbStorage)[0].enabled, false));
+toggleStructuredItem('kb', 'kb_1', kbStorage);
+check(() => assert.equal(loadStructuredItems('kb', kbStorage)[0].enabled, true));
+
+const fastImp = await importStructuredDocs({
+  docs: [{ name: 'lore.md', text: '# 基地日常\n傍晚常在休息区靠窗泡一壶伯爵红茶，边听雨声边整理资料。\n\n# 性格偏好\n说话温柔细腻，从不敷衍，对重要约定总是牢记于心。' }],
+  kind: 'kb', scope: 'q1', characterName: '恩雅', useAi: false, storage: kbStorage
+});
+check(() => assert.ok(fastImp.added >= 2, 'fast local import creates structured KB items'));
+
+const aiImp = await importStructuredDocs({
+  docs: [{ name: 'notes.txt', text: '恩雅总是随身带着怀表。' }],
+  kind: 'kb', scope: 'q1', characterName: '恩雅', useAi: true, settings: testChatSettings, storage: kbStorage,
+  fetchImpl: async () => ({
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: JSON.stringify({ items: [{ title: '银质怀表', category: 'story', content: '恩雅总是随身带着一枚旧怀表。', keywords: ['怀表'], weight: 78, activation: 'keyword', promptMapping: '聊到随身物品时提及' }] }) } }] })
+  })
+});
+check(() => assert.equal(aiImp.aiSucceeded, 1));
+check(() => assert.ok(loadStructuredItems('kb', kbStorage).some(x => x.title === '银质怀表')));
+
+const extractedMem = await extractChatMemoryWithAi({
+  character: kbChar, userName: '分析员', settings: testChatSettings, storage: kbStorage,
+  messages: [{ role: 'user', text: '我以后每周五晚都会来陪你喝茶' }, { role: 'assistant', text: '那我每周五都提前泡好红茶等你。' }],
+  fetchImpl: async () => ({
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: '{"items":[{"title":"周五红茶约定","category":"promise","content":"分析员约定每周五晚陪恩雅喝茶。","keywords":["周五","红茶"],"weight":85,"activation":"always","promptMapping":"提及周五或约定事项时参考"}]}' } }] })
+  })
+});
+check(() => assert.equal(extractedMem.added, 1));
+
+// One-time manual migration from fritia_long_term_memory (non-destructive, migrates into structured memory)
+const mig = migrateLegacyGraphMemories({ character: kbChar, storage: kbStorage });
+check(() => assert.equal(mig.totalLegacy, 2));
+check(() => assert.equal(mig.added, 2));
+const migratedMems = loadStructuredItems('memory', kbStorage);
+check(() => assert.ok(migratedMems.some(m => m.scope === 'q1' && m.source === 'migrated' && m.content.includes('伯爵红茶'))));
+check(() => assert.ok(migratedMems.some(m => m.scope === 'global' && m.source === 'migrated' && m.content.includes('十月三日'))));
+check(() => assert.ok(Boolean(kbStorage.getItem('fritia_long_term_memory')), 'legacy memory key left untouched'));
+deleteStructuredItem('kb', 'kb_1', kbStorage);
+check(() => assert.ok(!loadStructuredItems('kb', kbStorage).some(x => x.id === 'kb_1')));
+
+// 14. Phase 2B: Character Stickers lossless storage, native DecompressionStream ZIP, vision & office mode isolation
+check(() => assert.equal(STICKER_STORAGE_KEY, 'fritia_qiban_char_stickers'));
+const stkStorage = makeStorage();
+saveWebPackForCharacter(kbChar, {
+  enabled: true,
+  stickers: [{ id: 'w1', label: '开心', name: '01_开心.png', mime: 'image/png', size: 120, dataRef: 'idb-media:stk_w1', tags: ['微笑', '喜悦'], details: '温柔微笑眨眼', analyzed: true }]
+}, stkStorage);
+const resolvedPack = getCharacterStickerPack(kbChar, { storage: stkStorage, nativeContacts: [] });
+check(() => assert.equal(resolvedPack.stickers.length, 1));
+check(() => assert.equal(resolvedPack.stickers[0].dataRef, 'idb-media:stk_w1'));
+updateStickerMeta(kbChar, resolvedPack.stickers[0], { label: '温柔笑', tags: '微笑,红茶', details: '端着红茶微笑' }, stkStorage);
+check(() => assert.equal(getCharacterStickerPack(kbChar, { storage: stkStorage, nativeContacts: [] }).stickers[0].label, '温柔笑'));
+
+// Companion mode includes sticker prompt & strips/matches [sticker:...]; Assistant mode strictly skips both
+const compStkPrompt = buildCharacterStickerPrompt(kbChar, { isAssistant: false, storage: stkStorage, nativeContacts: [] });
+const assistStkPrompt = buildCharacterStickerPrompt(kbChar, { isAssistant: true, storage: stkStorage, nativeContacts: [] });
+check(() => assert.ok(compStkPrompt.includes('温柔笑'), 'companion sticker prompt exposes character stickers'));
+check(() => assert.equal(assistStkPrompt, '', 'assistant mode skips sticker capability prompt'));
+
+const compStkReply = applyCharacterStickerReply('太好了呢！[sticker:w1]', kbChar, { isAssistant: false, storage: stkStorage, nativeContacts: [] });
+check(() => assert.equal(compStkReply.text, '太好了呢！'));
+check(() => assert.equal(compStkReply.matchedSticker?.id, 'w1'));
+const assistStkReply = applyCharacterStickerReply('示例标签 [sticker:w1]', kbChar, { isAssistant: true, storage: stkStorage, nativeContacts: [] });
+check(() => assert.equal(assistStkReply.text, '示例标签 [sticker:w1]', 'assistant mode does not strip sticker tags'));
+check(() => assert.equal(assistStkReply.matchedSticker, null));
+
+// Follow-up sticker dispatch works in companion mode and is skipped in assistant mode
+const stkChatStore = {
+  version: 1, characters: [kbChar],
+  conversations: [
+    { id: 'private:c1', type: 'private', title: '恩雅', memberIds: ['c1'], mode: 'companion' },
+    { id: 'private:c1_office', type: 'private', title: '恩雅', memberIds: ['c1'], mode: 'assistant' }
+  ],
+  messages: { 'private:c1': [], 'private:c1_office': [] },
+  activeConversationId: 'private:c1'
+};
+stkStorage.setItem(STORAGE_KEY, JSON.stringify(stkChatStore));
+const skippedOfficeStk = await dispatchFollowUpSticker({
+  store: stkChatStore, conversation: stkChatStore.conversations[1], character: kbChar,
+  userText: '写段代码', assistantText: '好的', delayMs: 0, storage: stkStorage,
+  fetchImpl: async () => { throw new Error('must not call LLM for assistant mode sticker'); }
+});
+check(() => assert.equal(skippedOfficeStk, null, 'assistant mode skips follow-up sticker dispatch'));
+const sentCompStk = await dispatchFollowUpSticker({
+  store: stkChatStore, conversation: stkChatStore.conversations[0], character: kbChar,
+  userText: '笑一个', assistantText: '好呀', delayMs: 0, chatSettings: testChatSettings, storage: stkStorage,
+  fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '{"send":true,"stickerId":"w1"}' } }] }) })
+});
+check(() => assert.equal(sentCompStk?.id, 'w1'));
+check(() => assert.equal(loadAppStore(stkStorage).messages['private:c1'].length, 1, 'follow-up sticker appended as separate bubble'));
+check(() => assert.equal(loadAppStore(stkStorage).messages['private:c1'][0].attachments[0].dataRef, 'idb-media:stk_w1'));
+
+// Native DecompressionStream('deflate-raw') streaming ZIP test (no upstream vendor/fflate!)
+function makeTestZip(entries) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBytes = new TextEncoder().encode(e.name);
+    const raw = e.data;
+    const comp = e.deflate ? deflateRawSync(raw) : raw;
+    const method = e.deflate ? 8 : 0;
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true); lv.setUint16(8, method, true);
+    lv.setUint32(18, comp.length, true); lv.setUint32(22, raw.length, true); lv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+    locals.push(lh, comp);
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(ch.buffer);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true); cv.setUint16(10, method, true);
+    cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true); cv.setUint16(28, nameBytes.length, true); cv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+    centrals.push(ch);
+    offset += lh.length + comp.length;
+  }
+  const cdSize = centrals.reduce((a, b) => a + b.length, 0);
+  const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, entries.length, true); ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true);
+  const total = offset + cdSize + 22, out = new Uint8Array(total);
+  let p = 0;
+  for (const part of [...locals, ...centrals, eocd]) { out.set(part, p); p += part.length; }
+  return out;
+}
+const samplePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8]);
+const testZip = makeTestZip([
+  { name: '__MACOSX/._junk.png', data: samplePng, deflate: false },
+  { name: 'pack/01_开心.png', data: samplePng, deflate: true }
+]);
+const zipExtracted = [];
+const zipSummary = await streamZipImagesAsync(testZip.byteLength, async (s, e) => testZip.subarray(s, e), async entry => { zipExtracted.push(entry); return true; });
+check(() => assert.equal(zipSummary.total, 1, 'streaming ZIP filters out __MACOSX junk'));
+check(() => assert.equal(zipExtracted[0].name, '01_开心.png'));
+check(() => assert.deepEqual(Array.from(zipExtracted[0].data), Array.from(samplePng), 'deflate-raw DecompressionStream matches original bytes'));
+
+// 15. Phase 2B: Gal 2D state, expression extraction, assistant isolation, canStartNativeCall & all 5+ QibanNative hooks
+check(() => assert.equal(WORLD_KEY, 'fritia_qiban_gal_world_v1'));
+const galStorage = makeStorage();
+bindCharacterModel('c1', 'enya_2d', galStorage);
+check(() => assert.equal(loadGalWorld(galStorage).bindings.c1, 'enya_2d'));
+switchConversationScene(kbChar, 'terrace', 'private:c1', galStorage);
+check(() => assert.equal(loadGalWorld(galStorage).scenes['private:c1'], 'terrace'));
+saveGalNote({ characterId: 'c1', conversationId: 'private:c1', kind: 'promise', text: '在露台看晚霞' }, galStorage);
+const savedNotes = notesFor(loadGalWorld(galStorage), 'c1', 'private:c1');
+check(() => assert.equal(savedNotes.length, 1));
+const galModel = { id: 'enya_2d', name: '恩雅', animations: ['sp_01_stand', 'sp_01_kaixin', 'sp_01_haixiu'] };
+setActiveGalSession({ conversationId: 'private:c1', characterId: 'c1', model: galModel });
+const galCtxComp = getGalSystemContext(kbChar, { isAssistant: false, storage: galStorage });
+check(() => assert.ok(galCtxComp.includes('露台') && galCtxComp.includes('sp_01_kaixin') && galCtxComp.includes('在露台看晚霞')));
+check(() => assert.equal(getGalSystemContext(kbChar, { isAssistant: true, storage: galStorage }), '', 'assistant mode skips Gal context'));
+
+const galExprComp = extractActiveGalExpression('今天真开心！[expr:sp_01_kaixin]', kbChar, { isAssistant: false });
+check(() => assert.equal(galExprComp.text, '今天真开心！'));
+check(() => assert.equal(galExprComp.expressionId, 'sp_01_kaixin'));
+const galExprAssist = extractActiveGalExpression('代码注释 [expr:sp_01_kaixin]', kbChar, { isAssistant: true });
+check(() => assert.equal(galExprAssist.text, '代码注释 [expr:sp_01_kaixin]', 'assistant mode skips Gal expr tag stripping'));
+check(() => assert.equal(galExprAssist.expressionId, null));
+deleteGalNote(savedNotes[0].id, galStorage);
+check(() => assert.equal(notesFor(loadGalWorld(galStorage), 'c1', 'private:c1').length, 0));
+clearActiveGalSession();
+
+// Single-person voice call capability detection (iOS visible vs Android auto-hidden vs web preview hidden)
+check(() => assert.equal(canStartNativeCall({ QibanNative: { available: true } }), true, 'iOS native supports startCall'));
+check(() => assert.equal(canStartNativeCall({ QibanNative: { available: true }, QibanAndroid: {} }), false, 'Android auto-hides startCall when unsupported'));
+check(() => assert.equal(canStartNativeCall({ QibanNative: { available: false } }), false, 'browser preview hides startCall'));
+
+// All 5+ QibanNative menu hooks formally wired and verified
+const hookStorage = makeStorage({ [STORAGE_KEY]: JSON.stringify(stkChatStore) });
+const prevWin3 = globalThis.window, prevLs3 = globalThis.localStorage;
+try {
+  const fired = [];
+  const nativeCalls = [];
+  globalThis.localStorage = hookStorage;
+  globalThis.window = {
+    QibanNative: {
+      available: true,
+      notice: m => fired.push(`notice:${m}`),
+      stopAllSpeech: async () => {},
+      flushStorage: async () => { fired.push('flush'); },
+      call: async (cmd, body) => { nativeCalls.push({ cmd, body }); return { started: true }; }
+    }
+  };
+  installSafeNativeHooks({
+    onOpenGal: () => fired.push('gal'),
+    onOpenSmartKB: () => fired.push('kb'),
+    onOpenSmartMemory: () => fired.push('memory'),
+    onOpenThreads: () => fired.push('threads'),
+    onStoreChanged: () => fired.push('storeChanged')
+  });
+  await globalThis.window.QibanNative.openGal();
+  globalThis.window.QibanNative.openSmartKB();
+  globalThis.window.QibanNative.openSmartMemory();
+  await globalThis.window.QibanNative.conversationSessions('history');
+  await globalThis.window.QibanNative.conversationSessions('new');
+  await globalThis.window.QibanNative.startCall({ mode: 'full' });
+  await globalThis.window.QibanNative.flush();
+  check(() => assert.ok(fired.includes('gal'), 'QibanNative.openGal wired'));
+  check(() => assert.ok(fired.includes('kb'), 'QibanNative.openSmartKB wired'));
+  check(() => assert.ok(fired.includes('memory'), 'QibanNative.openSmartMemory wired'));
+  check(() => assert.ok(fired.includes('threads') && fired.includes('storeChanged'), 'QibanNative.conversationSessions wired'));
+  check(() => assert.ok(nativeCalls.some(c => c.cmd === 'startCall' && c.body.characterName === '恩雅'), 'QibanNative.startCall wired on iOS'));
+  check(() => assert.ok(fired.includes('flush'), 'QibanNative.flush wired'));
+  // Android without startCall rejects startCall cleanly
+  globalThis.window.QibanAndroid = {};
+  await assert.rejects(() => globalThis.window.QibanNative.startCall({ mode: 'full' }), /不支持/);
+  checks++;
+} finally {
+  if (prevWin3 === undefined) delete globalThis.window; else globalThis.window = prevWin3;
+  if (prevLs3 === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLs3;
+}
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

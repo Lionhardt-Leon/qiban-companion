@@ -41,13 +41,20 @@ targets:
           DST="${SHELL_ROOT}/adapter"
           mkdir -p "$DST"
           chmod -R u+w "$DST" 2>/dev/null || true
-          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js; do
+          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js; do
             rm -f "$DST/$f"
             cp -L "${SRCROOT}/../chat-adapter/$f" "$DST/$f"
           done
+          STAGE_DST="${SHELL_ROOT}/stage2d"
+          mkdir -p "$STAGE_DST"
+          chmod -R u+w "$STAGE_DST" 2>/dev/null || true
+          for f in player.mjs skeleton.mjs; do
+            rm -f "$STAGE_DST/$f"
+            cp -L "${SRCROOT}/../web/stage2d/$f" "$STAGE_DST/$f"
+          done
           rm -f "${SHELL_ROOT}/RULES.md"
-          if grep -R -n '\.\./\.\./chat-adapter' "$SHELL_ROOT"; then
-            echo "error: unreplaced dev adapter shim found inside bundled chat-shell!" >&2
+          if grep -R -E -n '\.\./\.\./(chat-adapter|web/stage2d)' "$SHELL_ROOT"; then
+            echo "error: unreplaced dev shim found inside bundled chat-shell!" >&2
             exit 1
           fi
     settings:

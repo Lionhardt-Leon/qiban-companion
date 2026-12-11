@@ -1,9 +1,51 @@
-/* Multi-session history drawer (new/switch/rename/delete threads) & contact card editor sheet. */
+/* Sidebar list, media avatar hydrator, multi-session history drawer & contact card editor sheet. */
 
-import { saveBlobAsMedia } from './media_store.js';
+import { getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
-import { normalizeCharacterRecord, now } from './storage.js';
+import { getConversationMessages, normalizeCharacterRecord, now } from './storage.js';
 import { listThreads, threadTitle } from './message_actions.js';
+
+const mediaCache = new Map();
+
+export function hydrateMedia(img, ref) {
+  if (!ref || !img) return;
+  if (!isMediaRef(ref)) { img.src = ref; return; }
+  if (mediaCache.has(ref)) { img.src = mediaCache.get(ref); return; }
+  void getMediaDataUrl(ref).then(url => { if (url) { mediaCache.set(ref, url); img.src = url; } });
+}
+
+export function setAvatar(el, ref, title) {
+  if (!el) return;
+  el.innerHTML = '';
+  const ch = String(title || '?').trim().slice(0, 1).toUpperCase() || '?';
+  if (ref && (ref.startsWith('data:') || ref.startsWith('http') || isMediaRef(ref))) {
+    const img = document.createElement('img'); img.alt = ''; img.onerror = () => { el.textContent = ch; };
+    el.appendChild(img); hydrateMedia(img, ref);
+  } else el.textContent = ch;
+}
+
+/* Redline #3: ONLY refresh #conv-list, never re-render #conv-search parent (protects Chinese IME). */
+export function renderConversationList(listEl, { store, searchQuery = '', convChar, onSelect }) {
+  if (!listEl || !store) return;
+  const q = searchQuery.trim().toLowerCase();
+  const sorted = [...(store.conversations || [])].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const filtered = q ? sorted.filter(c => `${c.title || ''} ${convChar(c)?.name || ''} ${c.qibanThreadTitle || ''}`.toLowerCase().includes(q)) : sorted;
+  listEl.innerHTML = filtered.length ? '' : `<p class="hint-text" style="padding:12px">${q ? '没有匹配的会话' : '点击右上角 ＋ 新建角色开始对话'}</p>`;
+  for (const conv of filtered) {
+    const ch = convChar(conv), last = getConversationMessages(store, conv.id).at(-1);
+    const preview = last?.text || (last?.attachments?.length ? '[图片/附件]' : (conv.type === 'group' ? '群聊将在 Phase 3 接入' : '暂无消息'));
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = `conv-item ${conv.id === store.activeConversationId ? 'is-active' : ''}`; btn.setAttribute('role', 'listitem');
+    const av = document.createElement('div'); av.className = 'avatar'; setAvatar(av, ch?.avatar || conv.avatar, ch?.name || conv.title);
+    const body = document.createElement('div'); body.className = 'conv-item-body';
+    const badge = conv.type === 'group' ? '群聊' : (conv.mode === 'assistant' ? '办公' : '伴侣');
+    const sub = conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? ` · ${conv.qibanThreadTitle}` : '';
+    body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml((ch?.name || conv.title || '未命名') + sub)}</span><span class="conv-item-badge">${badge}</span></div><div class="conv-item-preview">${escapeHtml(preview.slice(0, 48))}</div>`;
+    btn.append(av, body);
+    btn.onclick = () => onSelect?.(conv.id);
+    listEl.appendChild(btn);
+  }
+}
 
 function formatTime(ts) {
   if (!ts) return '';
