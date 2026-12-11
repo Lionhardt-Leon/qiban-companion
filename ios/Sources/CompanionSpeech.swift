@@ -115,7 +115,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             _ = try? self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
         }
     }
-    func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
+    func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
         let tokenID=registerCancellation(cancellation)
         poolGroup.enter()
         queue.async {
@@ -132,7 +132,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 for (partIndex,text) in parts.enumerated() {
                     try gate.acquire()
                     try cancellation.check()
-                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
+                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,emotion:emotion,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
                     try cancellation.check();chunk(audio,(partIndex==0 ? String(format:"首段可播耗时 %.2fs\n",ProcessInfo.processInfo.systemUptime-renderStarted):"")+engine.diagnostics)
                 }
                 VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:"complete");finish(nil)
@@ -186,7 +186,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             }
         }
     }
-    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
+    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             let tokenID=self.registerCancellation(cancellation)
             self.poolGroup.enter()
@@ -202,7 +202,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                     var all:[Float]=[]
                     for text in parts {
                         try cancellation.check()
-                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,cancellation:cancellation) }
+                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,emotion:emotion,cancellation:cancellation) }
                         all.append(contentsOf:seg)
                     }
                     try cancellation.check()
@@ -290,6 +290,17 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private var remoteTask:Task<Void,Never>?
     private var remotePlayback=false
     private var playerRate:Float=1
+    private var completedDuration:TimeInterval=0
+    private var totalSentencesCount=0
+    private var receivedChunksCount=0
+    var playbackProgress:(elapsed:TimeInterval,total:TimeInterval) {
+        let cur=player?.currentTime ?? 0,curDur=player?.duration ?? 0
+        let elapsed=completedDuration+cur
+        let queuedDur=queued.reduce(0.0){$0+((try? AVAudioPlayer(data:$1).duration) ?? 0)}
+        let known=completedDuration+curDur+queuedDur
+        let estTotal=(receivedChunksCount>0 && receivedChunksCount<totalSentencesCount) ? known*Double(totalSentencesCount)/Double(receivedChunksCount) : max(known,elapsed)
+        return(elapsed,estTotal)
+    }
     typealias RemoteSynthesizer = @MainActor (ServiceEndpoint,String,String,Float) async throws -> Data
     private let remoteSynthesizer:RemoteSynthesizer?
     private let serviceKeyReader:ServiceClient.KeyReader
@@ -348,6 +359,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         remoteTask?.cancel();remoteTask=nil;remotePlayback=false;playerRate=1
         meter?.invalidate();meter=nil;mouthLevel=0;speakingMessageID=nil;startedGeneration=nil
         cancellation?.cancel();cancellation=nil;generation=UUID();gate?.cancel();gate=nil;queued=[]
+        completedDuration=0;totalSentencesCount=0;receivedChunksCount=0
         player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);busy=false;status="";generationFinished=false
         pendingCompletion?(false)
     }
@@ -382,9 +394,11 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             worker.prewarmPool(fastRoot:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),fastVoices:fList,hqEntries:hList,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled)
         }
     }
-    func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences) async throws -> Data {
+    func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences,emotion:SpeechEmotion = .neutral) async throws -> Data {
         guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
-        let parts=SpeechPreferences.sentences(text)
+        let parsedEmo=SpokenDialogue.extractEmotion(text)
+        let activeEmotion = emotion != .neutral ? emotion : parsedEmo.emotion
+        let parts=SpeechPreferences.sentences(parsedEmo.cleanText)
         guard !parts.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
         let clampedSpeed=max(0.7,min(1.3,speed.isFinite ? speed : 1.0))
         let effectiveRaw=(voiceID.isEmpty || voiceID=="auto") ? preferences.voiceID : voiceID
@@ -395,14 +409,14 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         let preferHQ = effectiveRaw.hasPrefix("hq:") || (!effectiveRaw.hasPrefix("fast:") && (preferences.effectiveEngineMode == .highQuality || voices.contains(where:{$0.id==cleanID})))
         return try await withTaskCancellationHandler {
             if preferHQ, let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
-                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,emotion:activeEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
             }
             let preferFast=effectiveRaw.hasPrefix("fast:") || (!effectiveRaw.hasPrefix("hq:") && preferences.effectiveEngineMode != .highQuality)
             if preferFast, let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first(where:{$0.language==language}) ?? fastVoices.first {
                 return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,cancellation:token)
             }
             if let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
-                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,emotion:activeEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
             }
             if let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first {
                 return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,cancellation:token)
@@ -450,13 +464,16 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             [.bluetoothHFP,.bluetoothA2DP,.bluetoothLE,.headphones,.usbAudio,.carAudio].contains($0.portType)
         }
     }
-    func speak(_ message:Message,preferences:SpeechPreferences,remote:ServiceEndpoint?=nil,inCall:Bool=false,speakerphone:Bool=true,bluetoothOnly:Bool=false,completion:((Bool)->Void)?=nil) {
+    func speak(_ message:Message,preferences:SpeechPreferences,remote:ServiceEndpoint?=nil,inCall:Bool=false,speakerphone:Bool=true,bluetoothOnly:Bool=false,emotion:SpeechEmotion = .neutral,completion:((Bool)->Void)?=nil) {
         stop();speakingMessageID=message.id;error=nil
         guard preferences.isEnabled else {completion?(true);return}
         do {
             guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
             try preferences.validate();let text=try preferences.text(for:message,inCall:inCall)
             guard !text.isEmpty else {completion?(true);return};guard text.count<=6000 else{throw CompanionError.message("朗读文本过长，请分段朗读；聊天内容已保留。") }
+            let effectiveEmotion = emotion != .neutral ? emotion : SpokenDialogue.extractEmotion(message.content).emotion
+            let sentenceList = SpeechPreferences.sentences(text)
+            totalSentencesCount = max(1, sentenceList.count)
             let audio=AVAudioSession.sharedInstance()
             if inCall {
                 let opts:AVAudioSession.CategoryOptions = (speakerphone && !bluetoothOnly) ? [.defaultToSpeaker,.allowBluetooth,.allowBluetoothA2DP] : [.allowBluetooth,.allowBluetoothA2DP]
@@ -491,7 +508,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                             if let synthesize=self.remoteSynthesizer {data=try await synthesize(remote,key,part,preferences.speed)}
                             else {data=try await ServiceClient.speech(remote,key:key,text:part,speed:preferences.speed,session:session)}
                             try Task.checkCancellation();guard self.generation==ticket else{return}
-                            self.queued.append(data);self.playNext()
+                            self.receivedChunksCount+=1;self.queued.append(data);self.playNext()
                         }
                         self.generationFinished=true;if self.player==nil && self.queued.isEmpty {self.finish()}
                     }catch {if self.generation==ticket,!Task.isCancelled {self.fail(error)}}
@@ -506,8 +523,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             let safeComputeMode:VoiceComputeMode = UIApplication.shared.applicationState == .active ? preferences.acceleration : .cpu
             if let fastVoice=resolvedFastVoice(preferences:preferences,inCall:inCall) {
                 let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="极速引擎正在合成 \(fastVoice.title)…"
-                worker.renderFast(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:SpeechPreferences.sentences(text),speed:preferences.speed,computeMode:safeComputeMode,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
-                    DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.queued.append(data);self.playNext()}
+                worker.renderFast(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:sentenceList,speed:preferences.speed,computeMode:safeComputeMode,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
+                    DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()}
                 },finish:{[weak self] failure in
                     DispatchQueue.main.async {
                         guard let self=self,self.generation==ticket else{return}
@@ -520,8 +537,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             let cleanVoiceID=Self.stripVoicePrefixes(preferences.voiceID)
             guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")}
             let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="正在本机合成 \(voice.title)…"
-            worker.render(root:library.rootForVoice(voice.id),voice:voice,parts:SpeechPreferences.sentences(text),speed:preferences.speed,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
-                DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.queued.append(data);self.playNext()}
+            worker.render(root:library.rootForVoice(voice.id),voice:voice,parts:sentenceList,speed:preferences.speed,emotion:effectiveEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
+                DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()}
             },finish:{[weak self] failure in
                 DispatchQueue.main.async {
                     guard let self=self,self.generation==ticket else{return}
@@ -555,7 +572,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private func finish(){meter?.invalidate();meter=nil;mouthLevel=0;let callback=completion;completion=nil;systemUtterance=nil;busy=false;status="";cancellation=nil;callback?(true)}
     private func fail(_ failure:Error,completion fallback:((Bool)->Void)?=nil) {let callback=completion ?? fallback;stop();error=failure.localizedDescription;status="语音失败："+failure.localizedDescription;callback?(false)}
     nonisolated func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer,successfully flag:Bool) {
-        Task{@MainActor in guard self.player===player else{return};self.player=nil;self.gate?.release();if flag{self.playNext()}else{self.fail(CompanionError.message("音频播放被中断。"))}}
+        let finishedDur=player.duration
+        Task{@MainActor in guard self.player===player else{return};self.completedDuration+=finishedDur;self.player=nil;self.gate?.release();if flag{self.playNext()}else{self.fail(CompanionError.message("音频播放被中断。"))}}
     }
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer,error:Error?) {
         Task{@MainActor in guard self.player===player else{return};self.fail(error ?? CompanionError.message("音频解码失败。"))}

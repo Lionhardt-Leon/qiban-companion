@@ -40,6 +40,16 @@ let routeListener = null;
 let seenCallMsgIds = new Set();
 let spokenByWave = new Map(); // msgId -> speakerName
 let tileState = new Map(); // charId -> { status, subtitle, level }
+let activePlayback = new Map(); // msgId -> { convId, msgId, originalText, totalSec, startedAt }
+
+export function truncateBargeInText(text, elapsedSec, totalSec) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const t = Number(totalSec) || 0, e = Math.max(0, Number(elapsedSec) || 0);
+  if (t > 0.05 && e / t >= 0.98) return null;
+  const chars = [...raw], keep = e <= 0.02 ? 0 : Math.max(1, Math.min(chars.length - 1, Math.round(chars.length * (t > 0.05 ? Math.min(1, e / t) : 0))));
+  return `${chars.slice(0, keep).join('')}[被打断]`;
+}
 
 const ttsEngine = new GroupTtsEngine({
   synthesizeMimo: synthesizeMimoVoiceClone,
@@ -257,9 +267,23 @@ function toggleListening() {
 }
 
 function bargeIn() {
+  const ctx = activeGroup();
+  if (activePlayback.size) {
+    const updates = new Map();
+    const nowMs = performance.now();
+    for (const [msgId, pb] of activePlayback.entries()) {
+      const truncated = truncateBargeInText(pb.originalText, (nowMs - pb.startedAt) / 1000, pb.totalSec);
+      if (truncated) updates.set(msgId, truncated);
+    }
+    activePlayback.clear();
+    if (ctx && updates.size) {
+      const list = ctx.store.messages?.[ctx.conv.id] || [];
+      const nextList = list.map(m => (updates.has(m.id) ? { ...m, text: updates.get(m.id) } : m));
+      hooks?.replaceStore?.({ ...ctx.store, messages: { ...(ctx.store.messages || {}), [ctx.conv.id]: nextList } });
+    }
+  }
   callTicket += 1;
   ttsEngine.stopAll();
-  const ctx = activeGroup();
   if (ctx) {
     for (const member of groupParticipants(ctx.store, ctx.conv)) {
       setTile(member.id, { status: '在线', level: 0 });
@@ -359,16 +383,15 @@ async function sendCallTurn(text, { isAiContinue = false } = {}) {
             updateStatusBar();
           }
         },
-        onPlayStart: () => {
-          if (ticket === callTicket) {
-            setTile(speaker.id, { status: '正在说话' });
-            updateStatusBar();
-          }
+        onPlayStart: durationSec => {
+          activePlayback.set(msg.id, { convId: ctx.conv.id, msgId: msg.id, originalText: msg.text, totalSec: Number(durationSec) || Math.max(0.8, [...msg.text].length / 4.8), startedAt: performance.now() });
+          if (ticket === callTicket) { setTile(speaker.id, { status: '正在说话' }); updateStatusBar(); }
         },
         onLevel: level => {
           if (ticket === callTicket) setTile(speaker.id, { level });
         },
-        onPlayEnd: () => {
+        onPlayEnd: ok => {
+          if (ok) activePlayback.delete(msg.id);
           if (ticket === callTicket) {
             setTile(speaker.id, { status: '在线', level: 0 });
             updateStatusBar();
@@ -779,6 +802,7 @@ async function openGroupCall(mode = 'voice') {
 
 export function closeGroupCall() {
   callTicket += 1;
+  activePlayback.clear();
   openingCall = false;
   clearInterval(timerId);
   timerId = 0;

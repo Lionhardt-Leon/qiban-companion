@@ -196,4 +196,46 @@ final class SpeechTests:XCTestCase {
         VoicePackageLibrary.removeLegacyQwen3Directory(at: fakeLegacyDir)
         XCTAssertFalse(VoicePackageLibrary.hasLegacyQwen3Files(at: fakeLegacyDir))
     }
+    @MainActor func testEmotionTagParsingFallbackStageWhitelistAndBargeInTruncation() throws {
+        // 1. SpokenDialogue single emotion parser + DialogueMotion & Message display stripping
+        let p1 = SpokenDialogue.extractEmotion("[emo:happy] 欢迎回来！")
+        XCTAssertEqual(p1.emotion, .happy); XCTAssertEqual(p1.cleanText, "欢迎回来！")
+        let p2 = SpokenDialogue.extractEmotion("没有标签的正常回复")
+        XCTAssertEqual(p2.emotion, .neutral); XCTAssertEqual(p2.cleanText, "没有标签的正常回复")
+        let p3 = SpokenDialogue.extractEmotion("[ EMO : Tease ] 才不是呢 [emo:unknown]")
+        XCTAssertEqual(p3.emotion, .tease); XCTAssertEqual(p3.cleanText, "才不是呢")
+        let parsedJSON = try DialogueMotion.parse(#"{"reply":"[emo:shy] 别一直盯着我看啦。","speech_zh":"[emo:shy] 别一直盯着我看啦。","decision":"none","action":"none"}"#, actions: [])
+        XCTAssertEqual(parsedJSON.emotion, .shy); XCTAssertEqual(parsedJSON.text, "别一直盯着我看啦。"); XCTAssertEqual(parsedJSON.spokenChinese, "别一直盯着我看啦。")
+        XCTAssertEqual(Message(role: "assistant", content: "[emo:angry] 哼！").displayContent, "哼！")
+        XCTAssertEqual(SpokenDialogue.explicit("[emo:sad] 有点想你了。"), "有点想你了。")
+        XCTAssertTrue(try PersonaPrompt.compose(settings: APISettings(), memories: "", actions: [], hasImage: false).contains("[emo:"))
+
+        // 2. Missing emotion reference fallback + optional refs/{emotion}.wav+.txt discovery + STFT
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("emo-ref-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("refs"), withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: tmp) }
+        XCTAssertNil(OfflineVoiceEngine.resolveEmotionRefURLs(modelRoot: tmp, emotion: .happy))
+        let wavURL = tmp.appendingPathComponent("refs/happy.wav"), txtURL = tmp.appendingPathComponent("refs/happy.txt")
+        try SpeechWAV.encode([Float](repeating: 0.1, count: 4096), rate: 32000).write(to: wavURL)
+        XCTAssertNil(OfflineVoiceEngine.resolveEmotionRefURLs(modelRoot: tmp, emotion: .happy)) // missing .txt falls back
+        try "好开心呀！".write(to: txtURL, atomically: true, encoding: .utf8)
+        XCTAssertNotNil(OfflineVoiceEngine.resolveEmotionRefURLs(modelRoot: tmp, emotion: .happy))
+        let specShape = try OfflineVoiceEngine.wavSpectrogram(wavURL).tensorTypeAndShapeInfo().shape.map(\.intValue)
+        XCTAssertEqual(Array(specShape.prefix(2)), [1, 1025]); XCTAssertGreaterThanOrEqual(specShape[2], 5)
+
+        // 3. 3D & 2D stage capability whitelist mapping (silently ignores unsupported)
+        XCTAssertEqual(SnowbreakStage.resolveEmotionAction(.shy, available: ["gesture_shy"]), "gesture_shy")
+        XCTAssertNil(SnowbreakStage.resolveEmotionAction(.angry, available: ["gesture_nod"]))
+        XCTAssertEqual(PortraitStage.resolveEmotionExpression(.happy, available: ["sp_girl011_kaixin"]), "sp_girl011_kaixin")
+        XCTAssertNil(PortraitStage.resolveEmotionExpression(.tease, available: ["sp_girl011_stand"]))
+
+        // 4. Barge-in truncation math & LocalStore conversation history write-back
+        XCTAssertEqual(VoiceCallManager.truncateSpoken("一二三四五六七八九十", elapsed: 2.0, total: 4.0), "一二三四五[被打断]")
+        XCTAssertEqual(VoiceCallManager.truncateSpoken("一二三四五六七八九十", elapsed: 0.0, total: 4.0), "[被打断]")
+        XCTAssertNil(VoiceCallManager.truncateSpoken("一二三四五六七八九十", elapsed: 3.96, total: 4.0))
+        let storeDir = tmp.appendingPathComponent("store"); let store = LocalStore(directory: storeDir)
+        let uMsg = Message(role: "user", content: "讲个长故事"), aMsg = Message(role: "assistant", content: "一二三四五六七八九十")
+        store.appendVoiceCallTurn(cardID: nil, user: uMsg, assistant: aMsg)
+        store.updateVoiceCallMessage(cardID: nil, messageID: aMsg.id, content: "一二三四五[被打断]")
+        XCTAssertEqual(store.archive.messages.last?.content, "一二三四五[被打断]")
+    }
 }

@@ -6,6 +6,7 @@ struct DialogueReply {
     var motion: MotionPlan? = nil
     var spokenJapanese:String? = nil
     var spokenChinese:String? = nil
+    var emotion:SpeechEmotion = .neutral
     var affect:AffectDecision? = nil
     var hasBodyDecision=false
     var sources:[WebCitation] = []
@@ -293,21 +294,28 @@ enum DialogueMotion {
         let original = content.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = unfenced(original)
         if let envelope = replyEnvelope(in: payload) {
-            guard let reply = envelope["reply"] as? String,
-                  !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let rawReply = envelope["reply"] as? String,
+                  !rawReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw CompanionError.message("模型返回的回复格式不完整，请重试。")
             }
+            let parsedReply = SpokenDialogue.extractEmotion(rawReply)
+            guard !parsedReply.cleanText.isEmpty else { throw CompanionError.message("模型返回的回复格式不完整，请重试。") }
             var raw = (envelope["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let japanese = (envelope["speech_ja"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
-            let chinese = (envelope["speech_zh"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
-            guard (chinese?.count ?? 0) <= 8_000 else {throw CompanionError.message("中文语音台词过长，请重试。")}
-            guard (japanese?.count ?? 0) <= 8_000 else {throw CompanionError.message("日文语音台词过长，请重试。")}
-            let spoken = japanese?.isEmpty == false ? japanese:nil
+            let rawJa = (envelope["speech_ja"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+            let rawZh = (envelope["speech_zh"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard (rawZh?.count ?? 0) <= 8_000 else {throw CompanionError.message("中文语音台词过长，请重试。")}
+            guard (rawJa?.count ?? 0) <= 8_000 else {throw CompanionError.message("日文语音台词过长，请重试。")}
+            let parsedZh = rawZh.map { SpokenDialogue.extractEmotion($0) }
+            let parsedJa = rawJa.map { SpokenDialogue.extractEmotion($0) }
+            let emotion = [parsedReply.emotion, parsedZh?.emotion ?? .neutral, parsedJa?.emotion ?? .neutral].first { $0 != .neutral } ?? .neutral
+            let reply = parsedReply.cleanText
+            let chinese = parsedZh?.cleanText
+            let spoken = parsedJa?.cleanText.isEmpty == false ? parsedJa?.cleanText : nil
             let affect:AffectDecision?
             if let object=envelope["affect"],let data=try? JSONSerialization.data(withJSONObject:object),let parsed=try? JSONDecoder().decode(AffectDecision.self,from:data),(try? parsed.validate()) != nil {affect=parsed}else{affect=nil}
             let recognizedDecision=["accept","refuse","none"].contains(envelope["decision"] as? String ?? "")
             guard envelope["decision"] as? String == "accept" else {
-                return DialogueReply(text:reply.trimmingCharacters(in:.whitespacesAndNewlines),action:nil,spokenJapanese:spoken,spokenChinese:chinese,affect:affect,hasBodyDecision:recognizedDecision)
+                return DialogueReply(text:reply,action:nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
             }
             let permitted = allowed(actions)
             let intent=(envelope["intent"] as? String) ?? ((raw == nil || raw == "none") ? CompanionBehavior.inferredIntent(affect):raw) ?? ""
@@ -322,18 +330,19 @@ enum DialogueMotion {
             if id == "procedural", valid {
                 if let object = envelope["motion"], let data = try? JSONSerialization.data(withJSONObject: object),
                    let motion = try? JSONDecoder().decode(MotionPlan.self, from: data), (try? motion.validate()) != nil {
-                    return DialogueReply(text: reply.trimmingCharacters(in: .whitespacesAndNewlines), action: id, motion: motion,spokenJapanese:spoken,spokenChinese:chinese,affect:affect,hasBodyDecision:recognizedDecision)
+                    return DialogueReply(text: reply, action: id, motion: motion,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
                 }
-                return DialogueReply(text: reply.trimmingCharacters(in: .whitespacesAndNewlines), action: nil,spokenJapanese:spoken,spokenChinese:chinese,affect:affect,hasBodyDecision:recognizedDecision)
+                return DialogueReply(text: reply, action: nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
             }
-            return DialogueReply(text: reply.trimmingCharacters(in: .whitespacesAndNewlines), action: valid ? id : nil,spokenJapanese:spoken,spokenChinese:chinese,affect:affect,hasBodyDecision:recognizedDecision)
+            return DialogueReply(text: reply, action: valid ? id : nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
         }
         // A provider may ignore the JSON instruction. Plain text remains usable, with no guessed motion.
         guard !original.isEmpty else { throw CompanionError.message("没有收到有效回复。") }
         if payload.hasPrefix("{"), payload.contains("\"reply\"") || payload.contains("\"action\"") {
             throw CompanionError.message("模型返回的动作格式不完整，请重试。")
         }
-        return DialogueReply(text: original, action: nil)
+        let parsedPlain = SpokenDialogue.extractEmotion(original)
+        return DialogueReply(text: parsedPlain.cleanText.isEmpty ? original : parsedPlain.cleanText, action: nil, emotion: parsedPlain.emotion)
     }
 
     private static func unfenced(_ text:String) -> String {

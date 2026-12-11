@@ -621,6 +621,24 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     func officialTouchPoints(){send(["type":"officialTouchPoints"])}
     func sceneVisible(_ value:Bool) { send(["type":"scene","visible":value]) }
     func gaze(x:CGFloat,y:CGFloat) { if ready { send(["type":"gaze","x":Double(x),"y":Double(y)]) } }
+    static let emotionMap: [SpeechEmotion: (gaze: (CGFloat, CGFloat), actions: [String])] = [
+        .neutral: ((0.0, 0.0), []),
+        .happy:   ((0.0, 0.08), ["snowbreak_home_login", "enya_yuki_Yes", "gesture_nod"]),
+        .shy:     ((0.28, -0.18), ["snowbreak_home_shy", "gesture_shy"]),
+        .angry:   ((-0.18, 0.06), ["snowbreak_home_jealous", "gesture_shake"]),
+        .sad:     ((0.0, -0.25), ["snowbreak_home_sigh", "gesture_bow"]),
+        .tease:   ((0.22, 0.12), ["snowbreak_home_invite", "gesture_tilt_right"])
+    ]
+    static func resolveEmotionAction(_ emotion: SpeechEmotion, available: [String]) -> String? {
+        emotionMap[emotion]?.actions.first { available.contains($0) }
+    }
+    func applyEmotion(_ emotion: SpeechEmotion) {
+        guard ready, !paused, !isEditing, let spec = Self.emotionMap[emotion] else { return }
+        gaze(x: spec.gaze.0, y: spec.gaze.1)
+        if let allowed = Self.resolveEmotionAction(emotion, available: actions + bodyActions) {
+            play(allowed, withVoice: false, automatic: true)
+        }
+    }
     func selectCharacter(_ identity:String, preferredVariant:String? = nil){
         guard SnowbreakLibrary.supportedCharacters.contains(identity) else{return}
         if identity == characterID {

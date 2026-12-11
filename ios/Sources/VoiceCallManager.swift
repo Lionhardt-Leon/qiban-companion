@@ -173,7 +173,10 @@ enum VoiceCallMediaStore {
     private weak var speech: CompanionSpeech?
     private var actionsProvider: (() -> [String])?
     private var onHomeAction: ((DialogueActionEvent) -> Void)?
+    private var onHomeEmotion: ((SpeechEmotion) -> Void)?
     private var onChatTurn: ((UUID, String, UUID, String, String?, String?, String?) -> Void)?
+    private struct ActivePlayback { let messageID: UUID; let cardID: UUID?; let originalText: String; let startedAt: Date; let estimatedTotal: Double }
+    private var activePlayback: ActivePlayback?
     private var utteranceSub: AnyCancellable?
     private var sensesStatusSub: AnyCancellable?
     private var liveTranscriptSub: AnyCancellable?
@@ -297,6 +300,7 @@ enum VoiceCallMediaStore {
         conversationID: String? = nil,
         actionsProvider: (() -> [String])? = nil,
         onHomeAction: ((DialogueActionEvent) -> Void)? = nil,
+        onHomeEmotion: ((SpeechEmotion) -> Void)? = nil,
         onChatTurn: ((UUID, String, UUID, String, String?, String?, String?) -> Void)? = nil
     ) {
         if active { hangUp() }
@@ -313,7 +317,9 @@ enum VoiceCallMediaStore {
         self.conversationID = conversationID
         self.actionsProvider = actionsProvider
         self.onHomeAction = onHomeAction
+        self.onHomeEmotion = onHomeEmotion
         self.onChatTurn = onChatTurn
+        self.activePlayback = nil
         self.callTicket = UUID()
         // Cache unlocked credentials in RAM strictly for active .fullPhone call lifetime so lock-screen
         // turns do not fail with errSecInteractionNotAllowed after 10s of screen lock; wiped in hangUp().
@@ -381,8 +387,10 @@ enum VoiceCallMediaStore {
         speech?.stop()
         camera.stop()
         onHomeAction = nil
+        onHomeEmotion = nil
         onChatTurn = nil
         actionsProvider = nil
+        activePlayback = nil
     }
 
     func toggleMute() {
@@ -430,8 +438,26 @@ enum VoiceCallMediaStore {
         camera.toggle()
     }
 
+    static func truncateSpoken(_ text: String, elapsed: TimeInterval, total: TimeInterval) -> String? {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let e = max(0, elapsed.isFinite ? elapsed : 0), t = total.isFinite ? total : 0
+        if t > 0.05 && e / t >= 0.98 { return nil }
+        let chars = Array(clean), ratio = t > 0.05 ? min(1.0, e / t) : 0.0
+        let keep = e <= 0.02 ? 0 : max(1, min(chars.count - 1, Int((Double(chars.count) * ratio).rounded())))
+        return String(chars.prefix(keep)) + "[被打断]"
+    }
+    private func commitBargeInTruncation() {
+        guard let pb = activePlayback else { return }; activePlayback = nil
+        let p = speech?.playbackProgress ?? (0, 0), started = speech?.playbackStarted?.messageID == pb.messageID
+        let e = p.total > 0.05 ? p.elapsed : (started ? Date().timeIntervalSince(pb.startedAt) : 0)
+        guard let cut = Self.truncateSpoken(pb.originalText, elapsed: e, total: p.total > 0.05 ? p.total : pb.estimatedTotal) else { return }
+        store?.updateVoiceCallMessage(cardID: pb.cardID, messageID: pb.messageID, content: cut); lastReplyText = cut
+    }
+
     func interruptAndListen() {
         guard active else { return }
+        commitBargeInTruncation()
         // Rotate ticket so any cancelled prior turn / speech callback can NEVER clobber the new turn!
         callTicket = UUID()
         stopSilentKeepAlive()
@@ -470,7 +496,12 @@ enum VoiceCallMediaStore {
 
     private func handleRecognizedSpeech(_ rawText: String) {
         let spoken = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard active, !muted, !busy, !spoken.isEmpty, let store = store, let speech = speech else { return }
+        guard active, !muted, !spoken.isEmpty, let store = store, let speech = speech else { return }
+        if busy {
+            guard activePlayback != nil else { return }
+            commitBargeInTruncation()
+            callTicket = UUID(); stopSilentKeepAlive(); turnTask?.cancel(); turnTask = nil; speech.stop(); busy = false
+        }
         let ticket = callTicket
         busy = true
         lastUserText = spoken
@@ -534,6 +565,8 @@ enum VoiceCallMediaStore {
                 self.lastReplyText = assistantMessage.displayContent
                 if let action = reply.action {
                     self.onHomeAction?(DialogueActionEvent(action: action, motion: reply.motion))
+                } else if reply.emotion != .neutral {
+                    self.onHomeEmotion?(reply.emotion)
                 }
                 self.onChatTurn?(
                     userMessage.id,
@@ -560,16 +593,19 @@ enum VoiceCallMediaStore {
                 self.phase = "对方正在说话…"
                 var callPrefs = speechPrefs
                 callPrefs.enabled = true
+                self.activePlayback = ActivePlayback(messageID: assistantMessage.id, cardID: self.cardID, originalText: assistantMessage.displayContent, startedAt: Date(), estimatedTotal: max(0.8, Double(assistantMessage.displayContent.count) / 4.8))
                 speech.speak(
                     assistantMessage,
                     preferences: callPrefs,
                     remote: settings.services?.tts,
                     inCall: true,
                     speakerphone: self.theme.speakerphone,
-                    bluetoothOnly: self.theme.bluetoothOnly
+                    bluetoothOnly: self.theme.bluetoothOnly,
+                    emotion: reply.emotion
                 ) { [weak self] success in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.active, self.callTicket == ticket else { return }
+                        if self.activePlayback?.messageID == assistantMessage.id { self.activePlayback = nil }
                         self.busy = false
                         if !success, let err = self.speech?.error, !err.isEmpty {
                             self.errorMessage = err

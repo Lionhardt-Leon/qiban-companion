@@ -29,7 +29,7 @@ struct Message: Codable, Identifiable {
         guard role=="assistant",content.contains("\"reply\"") else{return nil}
         return try? DialogueMotion.parse(content,actions:[])
     }
-    var displayContent:String {recoveredReply?.text ?? content}
+    var displayContent:String {SpokenDialogue.extractEmotion(recoveredReply?.text ?? content).cleanText}
     var resolvedSpokenChinese:String? {spokenChinese ?? recoveredReply?.spokenChinese}
     var resolvedSpokenJapanese:String? {
         if let value=spokenJapanese,!value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {return value}

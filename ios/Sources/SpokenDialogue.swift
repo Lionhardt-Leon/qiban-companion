@@ -1,5 +1,9 @@
 import Foundation
 
+enum SpeechEmotion: String, CaseIterable, Codable, Equatable {
+    case neutral, happy, shy, angry, sad, tease
+}
+
 struct SpeechSymbolFilter:Codable,Equatable {
     var skipParentheses = true      // () / （）
     var skipAsterisks = true        // *...*
@@ -19,6 +23,18 @@ enum SpokenDialogue {
     private static let mental = ["心想","心里想","心中想","心里说","内心","心理","暗想","默想","腹诽","thought to herself","thought to himself","thinking to herself","thinking to himself"]
     private static let stageWords = ["微微","轻轻","缓缓","轻声","柔声","低声","脸颊","眼睛","眼神","眼眸","肩膀","指尖","双唇","唇角","嘴角","抬手","抬起","低头","转身","转过","垂下","偏过","侧过","看着","望着","笑着","笑了","说道","说着","回答道","问道","心想","心里","内心","默默","呼吸","脸红","害羞地","smile","blush","whisper","looks at","turns","nods"]
     private static let speechTags = ["台词：","台词:","对白：","对白:","对话：","对话:","说：","说:","答：","答:","speech:"]
+    private static let emotionRegex = try? NSRegularExpression(pattern:#"(?i)\[\s*emo\s*:\s*([a-z]+)\s*\]"#)
+
+    static func extractEmotion(_ input:String)->(cleanText:String,emotion:SpeechEmotion) {
+        guard let regex=emotionRegex else{return(input,.neutral)}
+        let range=NSRange(input.startIndex...,in:input)
+        var found:SpeechEmotion = .neutral
+        if let first=regex.firstMatch(in:input,range:range),let cap=Range(first.range(at:1),in:input),let parsed=SpeechEmotion(rawValue:input[cap].lowercased()) {
+            found=parsed
+        }
+        let clean=regex.stringByReplacingMatches(in:input,range:range,withTemplate:"").trimmingCharacters(in:.whitespacesAndNewlines)
+        return(clean,found)
+    }
 
     static func explicit(_ input:String)->String {finish(withoutStages(prepare(input,stageEmphasis:false)))}
     static func explicit(_ input:String,filter:SpeechSymbolFilter,strictCall:Bool=false)->String {
@@ -137,7 +153,7 @@ enum SpokenDialogue {
         return finish(pieces.joined(separator:"\n"))
     }
     private static func prepare(_ input:String,stageEmphasis:Bool=true)->String {
-        var value=input
+        var value=extractEmotion(input).cleanText
         var patterns=[#"```[\s\S]*?```"#,#"(?is)<(think|analysis|reasoning)>[\s\S]*?(?:</\1>|$)"#,#"https?://\S+"#]
         if stageEmphasis {patterns.append(#"(?s)(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"#)}
         for pattern in patterns {

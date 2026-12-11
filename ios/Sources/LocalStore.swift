@@ -124,6 +124,7 @@ enum APIKeyStore {
     @Published private(set) var behaviorStatus="等待本轮行为决定"
     @Published private(set) var dialogueAction: DialogueActionEvent?
     @Published private(set) var replyForSpeech:Message?
+    @Published private(set) var replyEmotion:SpeechEmotion = .neutral
     @Published private(set) var conversationID = UUID()
     private let directory: URL
     private let file: URL
@@ -386,6 +387,7 @@ enum APIKeyStore {
                 next.messages.append(assistant)
                 try commit(next)
                 behaviorStatus=reply.hasBodyDecision || reply.action != nil ? (reply.action.map{"已绑定行为："+$0} ?? "本轮未选择动作") : "接口未返回有效身体决定，本轮仅显示文字"
+                replyEmotion=reply.emotion
                 replyForSpeech=assistant
                 pendingImage = nil
                 pendingExtraImages = []
@@ -440,10 +442,26 @@ enum APIKeyStore {
         let name = archive.settings.personas?.cards.first(where: { $0.id == cardID })?.name ?? currentCard?.name ?? "伙伴"
         DailyInteractionTracker.shared.recordChatTurn(cardID: cardID ?? currentCard?.id, characterName: name, isCommunications: false, userText: user.content)
     }
-    func cancel() {
-        requestTask?.cancel(); requestID = nil; requestTask = nil; busy = false; dialogueAction = nil;replyForSpeech=nil; pendingImage = nil;pendingExtraImages = [];pendingSearch=false
+    func updateVoiceCallMessage(cardID: UUID?, messageID: UUID, content: String) {
+        var next = archive, changed = false
+        func patch(_ list: inout [Message]) -> Bool {
+            guard let i = list.lastIndex(where: { $0.id == messageID }) else { return false }
+            list[i].content = content; list[i].spokenChinese = content; return true
+        }
+        if let cardID = cardID, next.personaSessionKey != cardID.uuidString {
+            if let activeID = next.activeSessionIDs?[cardID.uuidString] {
+                var s = next.sessionContents(activeID); changed = patch(&s.messages)
+                if changed { next.setSessionContents(s, id: activeID) }
+            } else if var convs = next.personaConversations, var conv = convs[cardID.uuidString] {
+                changed = patch(&conv.messages); if changed { convs[cardID.uuidString] = conv; next.personaConversations = convs }
+            }
+        } else { changed = patch(&next.messages) }
+        if changed { do { try commit(next) } catch { self.error = error.localizedDescription } }
     }
-    func resetConversationIdentity(){conversationID=UUID();dialogueAction=nil;replyForSpeech=nil;error=nil}
+    func cancel() {
+        requestTask?.cancel(); requestID = nil; requestTask = nil; busy = false; dialogueAction = nil;replyForSpeech=nil;replyEmotion = .neutral; pendingImage = nil;pendingExtraImages = [];pendingSearch=false
+    }
+    func resetConversationIdentity(){conversationID=UUID();dialogueAction=nil;replyForSpeech=nil;replyEmotion = .neutral;error=nil}
     func discardCameraFrame() { if pendingImage?.source == .camera {pendingImage = nil};pendingExtraImages.removeAll{$0.source == .camera} }
     func saveSpeech(_ preferences:SpeechPreferences) throws {
         guard !busy else {throw CompanionError.message("请等待当前回复完成后切换配音。")}

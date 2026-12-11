@@ -140,6 +140,24 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
         webView.reload()
     }
     func play(_ name:String){guard actions.contains(name) else{return};interactionRevision+=1;activeAction=name;send(["type":"expression","name":name,"once":true])}
+    static let emotionIntents:[SpeechEmotion:[String]] = [
+        .neutral:["idle"],.happy:["happy","greet"],.shy:["shy"],
+        .angry:["angry"],.sad:["sad","troubled"],.tease:["wink","proud","happy"]
+    ]
+    static func resolveEmotionExpression(_ emotion:SpeechEmotion,available:[String])->String? {
+        guard let intents=emotionIntents[emotion] else{return nil}
+        let parsed=available.compactMap{id in DialogueMotion.portraitActionInfo(id).map{(id,$0)}}
+        for intent in intents {
+            if let hit=parsed.first(where:{$0.1.intent==intent && !$0.1.isStand}) ?? parsed.first(where:{$0.1.intent==intent}) {return hit.0}
+        }
+        return nil
+    }
+    func applyEmotion(_ emotion:SpeechEmotion) {
+        guard ready else{return}
+        if emotion == .neutral {send(["type":"mood","value":"neutral"]);return}
+        guard let expr=Self.resolveEmotionExpression(emotion,available:actions) else{return}
+        play(expr)
+    }
     func stop(){interactionRevision+=1;activeAction=nil;send(["type":"mood","value":"neutral"])}
     func setSpeechLevel(_ value:Float){if ready{send(["type":"speechLevel","value":value])}}
     func pause(){paused=true;send(["type":"pause","value":true])}

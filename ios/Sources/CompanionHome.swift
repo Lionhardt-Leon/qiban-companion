@@ -370,10 +370,14 @@ struct CompanionHome: View {
         }
         .onChange(of:store.replyForSpeech?.id) { _, _ in
             guard sheet == nil,scenePhase == .active,let reply=store.replyForSpeech else{return}
+            let emotion=store.replyEmotion
+            if emotion != .neutral,store.dialogueAction == nil {
+                if isPortrait {portrait.applyEmotion(emotion)} else if isSnowbreak {snowbreak.applyEmotion(emotion)}
+            }
             let preferences=store.archive.settings.speech ?? SpeechPreferences()
             if preferences.autoPlay || senses.conversation {
                 senses.preparePlayback()
-                speech.speak(reply,preferences:preferences,remote:store.archive.settings.services?.tts,inCall:senses.conversation) {success in
+                speech.speak(reply,preferences:preferences,remote:store.archive.settings.services?.tts,inCall:senses.conversation,emotion:emotion) {success in
                     if success {senses.resumeAfterPlayback()}else{senses.stop()}
                 }
             }
@@ -891,7 +895,11 @@ struct CompanionHome: View {
             cardID: store.currentCard?.id,
             characterName: store.currentCard?.name ?? modelLabel,
             actionsProvider: { availableActions },
-            onHomeAction: { event in performMotion(event) }
+            onHomeAction: { event in performMotion(event) },
+            onHomeEmotion: { emotion in
+                if isPortrait { portrait.applyEmotion(emotion) }
+                else if isSnowbreak { snowbreak.applyEmotion(emotion) }
+            }
         )
     }
     private func ownPortrait() async throws -> CameraFrame {if isPortrait{return try await portrait.portrait()};if isSnowbreak{return try await snowbreak.portrait()};return try stage.portrait()}
