@@ -27,9 +27,9 @@ final class PackLibrary {
             default -> "本地伙伴";
         };
     }
-    final File root,chat,art,voice,voicePacks,models;
+    final File root,art,voice,voicePacks,models;
     private File state,game;
-    PackLibrary(File root){this.root=root;chat=new File(root,"chat");art=new File(root,"art");voice=new File(root,"voice");voicePacks=new File(root,"voice-packs");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();voicePacks.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
+    PackLibrary(File root){this.root=root;art=new File(root,"art");voice=new File(root,"voice");voicePacks=new File(root,"voice-packs");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();voicePacks.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
     List<File> allVoicePackDirs() {
         List<File> out=new ArrayList<>();Set<String> seenIds=new HashSet<>();
         File[] folders=voicePacks.listFiles();
@@ -68,35 +68,33 @@ final class PackLibrary {
         FilesSupport.atomic(universalMotionsFile(),merged.toString());
         return merged;
     }
-    boolean hasChat(){try{return FilesSupport.text(new File(chat,"package.sha256"),100).equals(BuildConfig.CHAT_SHA256);}catch(Exception e){return false;}}
     JSONObject install(File input,String name,java.util.function.Consumer<String> progress)throws Exception {
         if(name.toLowerCase(Locale.ROOT).endsWith(".qstage"))return new PortraitLibrary(root).install(input);
         String lower=name.toLowerCase(Locale.ROOT);
+        if(lower.endsWith(".qchat"))throw new IOException("通讯前端已内置于本版 App，无需再导入 .qchat 模块。");
         if(lower.endsWith(".qmotion")){JSONObject catalog=saveUniversalMotions(input);return new JSONObject().put("type","qmotion").put("catalog",catalog);}
         if(lower.endsWith(".snowbreak")){
             if(input.length()>MAX_SNOWBREAK_BYTES||input.length()<22)throw new IOException("角色包须完整且不超过 1 GB。");
             try(ZipFile zip=new ZipFile(input)){JSONObject manifest=readJSON(zip,"manifest.json",4*1024*1024);if(!List.of("snowbreak-collection/1","snowbreak-skin/1","snowbreak-chibi-collection/1").contains(manifest.optString("schema")))throw new IOException("不支持的角色包版本。");}
             String ticket=UUID.randomUUID().toString();File staged=new File(models,"staged-"+ticket+".snowbreak");Files.copy(input.toPath(),staged.toPath());return new JSONObject().put("type","model").put("staged",staged.getName()).put("ticket",ticket);
         }
-        if(!lower.endsWith(".qchat")&&!lower.endsWith(".qcards")&&!lower.endsWith(".qvoice"))throw new IOException("请选择 .snowbreak、.qmotion、.qstage、.qcards、.qchat 或 .qvoice 包。");
-        boolean isChat=lower.endsWith(".qchat"),isArt=lower.endsWith(".qcards");long max=isChat?200L*1024*1024:isArt?500L*1024*1024:3950L*1024*1024;if(input.length()>max)throw new IOException("素材包超过大小上限。");
-        if(isChat&&!FilesSupport.sha(input).equals(BuildConfig.CHAT_SHA256))throw new IOException("请选择随本版 App 提供的 .qchat 模块；摘要不匹配，原模块已保留。");
+        if(!lower.endsWith(".qcards")&&!lower.endsWith(".qvoice"))throw new IOException("请选择 .snowbreak、.qmotion、.qstage、.qcards 或 .qvoice 包。");
+        boolean isArt=lower.endsWith(".qcards");long max=isArt?500L*1024*1024:3950L*1024*1024;if(input.length()>max)throw new IOException("素材包超过大小上限。");
         File staging=new File(root,".import-"+UUID.randomUUID());staging.mkdirs();try(ZipFile zip=new ZipFile(input)){
-            String manifestName=isChat?"module.json":isArt?"catalog.json":"manifest.json";JSONObject manifest=readJSON(zip,manifestName,2*1024*1024),files=manifest.getJSONObject("files");String schema=manifest.getString("schema");if(isChat&&!schema.equals("qiban-chat-module/1")||isArt&&!List.of("qiban-card-art/1","qiban-card-art/2").contains(schema)||!isChat&&!isArt&&!List.of("qiban-offline-voice/1","qiban-offline-voice/2").contains(schema))throw new IOException("素材包索引不兼容。");
-            Set<String> entries=new HashSet<>();long total=0;Enumeration<? extends ZipEntry> rows=zip.entries();while(rows.hasMoreElements()){ZipEntry e=rows.nextElement();if(e.isDirectory())continue;if(!FilesSupport.safe(e.getName())||!entries.add(e.getName())||e.getSize()<0)throw new IOException("包中有重复或不安全路径。");total+=e.getSize();}if(entries.size()!=files.length()+1||!entries.contains(manifestName)||files.length()>(isChat?3000:4096)||total>max*2||root.getUsableSpace()<total+64L*1024*1024)throw new IOException("包索引、大小或可用空间不足。");
-            if(isArt)validateArt(manifest);if(!isChat&&!isArt)validateVoice(manifest);
+            String manifestName=isArt?"catalog.json":"manifest.json";JSONObject manifest=readJSON(zip,manifestName,2*1024*1024),files=manifest.getJSONObject("files");String schema=manifest.getString("schema");if(isArt&&!List.of("qiban-card-art/1","qiban-card-art/2").contains(schema)||!isArt&&!List.of("qiban-offline-voice/1","qiban-offline-voice/2").contains(schema))throw new IOException("素材包索引不兼容。");
+            Set<String> entries=new HashSet<>();long total=0;Enumeration<? extends ZipEntry> rows=zip.entries();while(rows.hasMoreElements()){ZipEntry e=rows.nextElement();if(e.isDirectory())continue;if(!FilesSupport.safe(e.getName())||!entries.add(e.getName())||e.getSize()<0)throw new IOException("包中有重复或不安全路径。");total+=e.getSize();}if(entries.size()!=files.length()+1||!entries.contains(manifestName)||files.length()>4096||total>max*2||root.getUsableSpace()<total+64L*1024*1024)throw new IOException("包索引、大小或可用空间不足。");
+            if(isArt)validateArt(manifest);else validateVoice(manifest);
             Iterator<String> keys=files.keys();int done=0;while(keys.hasNext()){
-                String path=keys.next();ZipEntry entry=zip.getEntry(path);long fileMax=isChat?64L*1024*1024:isArt?20L*1024*1024:768L*1024*1024;if(entry==null||entry.getSize()>fileMax)throw new IOException("包内文件缺失或过大。");Object record=files.get(path);String expected=record instanceof String?(String)record:((JSONObject)record).getString("sha256");if(record instanceof JSONObject&&((JSONObject)record).getLong("bytes")!=entry.getSize())throw new IOException("文件长度与索引不一致。");if(!expected.matches("[a-f0-9]{64}"))throw new IOException("文件摘要格式无效。");
+                String path=keys.next();ZipEntry entry=zip.getEntry(path);long fileMax=isArt?20L*1024*1024:768L*1024*1024;if(entry==null||entry.getSize()>fileMax)throw new IOException("包内文件缺失或过大。");Object record=files.get(path);String expected=record instanceof String?(String)record:((JSONObject)record).getString("sha256");if(record instanceof JSONObject&&((JSONObject)record).getLong("bytes")!=entry.getSize())throw new IOException("文件长度与索引不一致。");if(!expected.matches("[a-f0-9]{64}"))throw new IOException("文件摘要格式无效。");
                 if(isArt&&!path.matches("(?:images/.+\\.(?:png|jpe?g|webp)|audio/.+\\.m4a)"))throw new IOException("立绘包只允许图片和 AAC 音频数据。");
                 File output=FilesSupport.child(staging,path);output.getParentFile().mkdirs();MessageDigest hash=MessageDigest.getInstance("SHA-256");CRC32 crc=new CRC32();long bytes=0;try(InputStream in=zip.getInputStream(entry);OutputStream out=new FileOutputStream(output)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1){bytes+=n;if(bytes>entry.getSize()||bytes>fileMax)throw new IOException("解压文件超过限制。");out.write(b,0,n);hash.update(b,0,n);crc.update(b,0,n);}}if(bytes!=entry.getSize()||crc.getValue()!=entry.getCrc()||!RoomEngine.hex(hash.digest()).equals(expected))throw new IOException("文件校验失败："+path);
                 if(isArt&&path.startsWith("images/")){BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;BitmapFactory.decodeFile(output.getPath(),bounds);if(bounds.outWidth<1||bounds.outHeight<1||bounds.outWidth>8192||bounds.outHeight>8192||(long)bounds.outWidth*bounds.outHeight>24L*1024*1024)throw new IOException("立绘尺寸无效或超过上限。");}
                 if(++done%25==0)progress.accept("正在校验素材 "+done+" / "+files.length());
             }
             FilesSupport.atomic(new File(staging,manifestName),manifest.toString());File target;
-            if(isChat){if(!new File(staging,"site/index.html").isFile())throw new IOException("模块缺少入口。");FilesSupport.atomic(new File(staging,"package.sha256"),BuildConfig.CHAT_SHA256);target=chat;}
-            else if(isArt){String id=manifest.getString("id");if(!id.matches("[A-Za-z0-9_-]{1,80}"))throw new IOException("立绘库标识无效。");target=new File(art,id);File old=new File(target,"catalog.json");if(old.isFile()&&!manifest.has("theme")&&FilesSupport.json(old,2*1024*1024).has("theme"))throw new IOException("已安装完整视听包，不能被旧版立绘包覆盖。");}
+            if(isArt){String id=manifest.getString("id");if(!id.matches("[A-Za-z0-9_-]{1,80}"))throw new IOException("立绘库标识无效。");target=new File(art,id);File old=new File(target,"catalog.json");if(old.isFile()&&!manifest.has("theme")&&FilesSupport.json(old,2*1024*1024).has("theme"))throw new IOException("已安装完整视听包，不能被旧版立绘包覆盖。");}
             else{String rawId=manifest.optString("id","default").replaceAll("[^A-Za-z0-9_-]","_");if(rawId.isEmpty())rawId="default";if(rawId.length()>80)rawId=rawId.substring(0,80);voicePacks.mkdirs();target=new File(voicePacks,rawId);}
-            replace(staging,target);return new JSONObject().put("type",isChat?"chat":isArt?"art":"voice").put("title",manifest.optString("title","素材包")).put("files",files.length());
+            replace(staging,target);return new JSONObject().put("type",isArt?"art":"voice").put("title",manifest.optString("title","素材包")).put("files",files.length());
         }finally{if(staging.exists())FilesSupport.deleteTree(staging,root);}
     }
     private void replace(File from,File target)throws Exception {File previous=new File(root,".previous-"+UUID.randomUUID());boolean moved=false;try{if(target.exists()){Files.move(target.toPath(),previous.toPath());moved=true;}Files.move(from.toPath(),target.toPath());}catch(Exception e){if(moved&&!target.exists())Files.move(previous.toPath(),target.toPath());throw e;}if(previous.exists())FilesSupport.deleteTree(previous,root);}

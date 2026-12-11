@@ -1,4 +1,4 @@
-/* Qiban Group Chat Multi-API Pool & Coordination Core. GPL-3.0-or-later.
+/* Qiban Group Chat Multi-API Pool & Coordination Core. Copyright (c) Qiban Companion.
  * Zero DOM dependencies so it can be unit-tested directly in Node.js. */
 
 export const GROUP_POOL_STORAGE_KEY = 'fritia_qiban_group_pool_v1';

@@ -213,11 +213,31 @@ for (const file of jsFiles) {
   }
 }
 
-// Verify ios/project.yml stages all shared adapter & stage2d files without dev shims
+// Verify ios/project.yml AND android/app/build.gradle stage all shared adapter & stage2d files without dev shims
 const projectYml = await readFile(join(ROOT, 'ios/project.yml'), 'utf-8');
-for (const reqFile of ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'roundtable-pool.js', 'group-tts.js', 'player.mjs', 'skeleton.mjs']) {
+const androidGradle = await readFile(join(ROOT, 'android/app/build.gradle'), 'utf-8');
+const requiredBundledShared = ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'roundtable-pool.js', 'group-tts.js', 'player.mjs', 'skeleton.mjs'];
+for (const reqFile of requiredBundledShared) {
   check(() => assert.ok(projectYml.includes(reqFile), `ios/project.yml must bundle ${reqFile}`));
+  check(() => assert.ok(androidGradle.includes(reqFile), `android/app/build.gradle must bundle ${reqFile}`));
 }
+check(() => assert.ok(!androidGradle.includes('packageSHA256') && !androidGradle.includes('CHAT_SHA256'), 'android/app/build.gradle must not read packageSHA256'));
+check(() => assert.ok(!projectYml.includes('com.qiban.chatmodule'), 'ios/project.yml must not declare retired .qchat UTT'));
+
+// Verify Phase 4 built-in default invariants across iOS & Android native containers
+const iosLibrarySwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleLibrary.swift'), 'utf-8');
+const iosViewSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
+const iosHomeSwift = await readFile(join(ROOT, 'ios/Sources/CompanionHome.swift'), 'utf-8');
+const iosServerSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleServer.swift'), 'utf-8');
+const androidOriginJava = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/LocalOrigin.java'), 'utf-8');
+const androidMainJava = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+check(() => assert.ok(!iosLibrarySwift.includes('packageSHA256') && !iosLibrarySwift.includes('Fritia_Online_CHAT'), 'ChatModuleLibrary.swift retired .qchat & upstream link'));
+check(() => assert.ok(!iosViewSwift.includes('Fritia_Online_CHAT') && !iosViewSwift.includes('.qchat'), 'ChatModuleView.swift retired .qchat & GPL link'));
+check(() => assert.ok(!iosHomeSwift.includes('useBuiltInChatShellToggle'), 'CompanionHome.swift removed Phase 1 preview toggle'));
+check(() => assert.ok(iosServerSwift.includes('static let port:UInt16=49157'), 'ChatModuleServer.swift keeps stable 49157 loopback origin'));
+check(() => assert.ok(androidOriginJava.includes('getAssets().open("chat-shell/"+path)') && androidOriginJava.includes('html.replace("<head>"'), 'LocalOrigin.java serves built-in chat-shell with <head> injection'));
+check(() => assert.ok(!androidMainJava.includes('Fritia-Chat-Mobile') && androidMainJava.includes('".qiban.local"'), 'MainActivity.java removed .qchat gate while preserving virtual origin'));
+
 for (const standaloneAdapter of ['roundtable-pool.js', 'group-tts.js']) {
   const rawAdapter = await readFile(join(ROOT, 'chat-adapter', standaloneAdapter), 'utf-8');
   check(() => assert.ok(!/\.\.\/\.\.\//.test(rawAdapter), `${standaloneAdapter} must have no out-of-bundle ../../ imports`));

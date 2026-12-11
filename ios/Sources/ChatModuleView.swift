@@ -1,12 +1,10 @@
 import SwiftUI
 import WebKit
-import UniformTypeIdentifiers
 
 @MainActor struct ChatModuleView:View {
     @EnvironmentObject private var callManager: VoiceCallManager
     @StateObject private var controller:ChatModuleController
     @Environment(\.scenePhase) private var scenePhase
-    @State private var importing=false
     @StateObject private var portraits=PortraitStage()
     init(store:LocalStore,speech:CompanionSpeech,appearance:String="",onClose:@escaping()->Void) {
         let controller=ChatModuleController(store:store,speech:speech,appearance:appearance);controller.onClose=onClose
@@ -17,7 +15,7 @@ import UniformTypeIdentifiers
             HStack(spacing:14) {
                 Button {controller.close()} label:{Label("陪伴",systemImage:"chevron.left")}
                 Spacer()
-                Text(controller.usingBuiltInShell ? "通讯 · 新版预览" : "通讯").font(.headline)
+                Text("通讯").font(.headline)
                 Spacer()
                 Button {controller.setSpeechEnabled(!controller.speechEnabled)} label:{
                     Label("TTS",systemImage:controller.speechEnabled ? "speaker.wave.2":"speaker.slash")
@@ -50,8 +48,6 @@ import UniformTypeIdentifiers
                     Button("停止朗读"){controller.stopSpeech()}
                     Button("重新打开页面"){controller.refresh()}.disabled(!controller.ready)
                     if controller.canRecoverState {Button("导出通讯记录恢复副本"){controller.exportRecoveryCopy()}}
-                    Button("导入／更新 .qchat 模块"){beginImport()}
-                    Link("原项目与开源授权",destination:URL(string:ChatModuleInfo.source)!)
                 } label:{Image(systemName:"ellipsis.circle").font(.title3)}
             }.padding(.horizontal,16).padding(.vertical,11)
                 .foregroundStyle(Color(red:0.25,green:0.27,blue:0.6)).background(.white)
@@ -102,10 +98,6 @@ import UniformTypeIdentifiers
             }
         }
         .overlay { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } }
-        .sheet(isPresented:$importing) {CharacterDocumentPicker {result in
-            importing=false
-            do {if let url=try result.get(){controller.install(url)}else{controller.reopen()}}catch{controller.error=error.localizedDescription}
-        }}
         .sheet(item:$controller.pane,onDismiss:{if controller.ready{controller.refresh()}}) {pane in
             Group {switch pane {
             case .portrait:PortraitImportView(stage:portraits).safeAreaInset(edge:.top){HStack{Spacer();Button("完成"){controller.pane=nil}.padding()}}
@@ -117,32 +109,14 @@ import UniformTypeIdentifiers
         .sheet(item:$controller.exportFile,onDismiss:{controller.finishExport(saved:false)}) {file in ChatExportPicker(url:file.url){controller.finishExport(saved:$0)}}
     }
     private var landing:some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:22) {
-                Image(systemName:"bubble.left.and.bubble.right.fill").font(.system(size:52)).foregroundStyle(.indigo)
-                Text("把通讯带进陪伴").font(.largeTitle.bold())
-                Text("导入本次提供的 .qchat 本地模块，打开与你截图相同的会话、角色与群聊界面。")
-                Label("角色聊天 · 群聊 · 图片与附件",systemImage:"person.3")
-                Label("知识库 · 长期记忆与关系图谱",systemImage:"point.3.connected.trianglepath.dotted")
-                Label("远程 MCP · Skills · WebDAV 与 ZIP 存档",systemImage:"externaldrive")
-                Label("共用现有人设、接口和中／日配音",systemImage:"speaker.wave.2")
-                Button {importing=true} label:{Label("导入 .qchat 对话模块",systemImage:"square.and.arrow.down").font(.headline).frame(maxWidth:.infinity).padding(14)}
-                    .buttonStyle(.borderedProminent).tint(.indigo).disabled(!controller.status.isEmpty)
-                Text("对话程序保存在本机，聊天只连接你选择的模型或工具服务。原项目 GPLv3 授权、署名及对应源码随模块提供。iOS 使用远程 HTTP／SSE MCP，不运行电脑的 stdio／npx 进程。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }.padding(26)
-        }
-    }
-    private func beginImport() {
-        Task {
-            do {
-                if let view=controller.webView {
-                    _=try await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();",arguments:[:],in:nil,contentWorld:.page)
-                    guard controller.webView === view else {return}
-                }
-                controller.dispose();importing=true
-            }catch{controller.error=error.localizedDescription}
-        }
+        VStack(spacing:16) {
+            Spacer()
+            Image(systemName:"bubble.left.and.bubble.right.fill").font(.system(size:48)).foregroundStyle(.indigo)
+            Text("正在启动本地通讯").font(.title3.bold())
+            Text("内置极简通讯前端已随 App 就绪，自动衔接现有人设、聊天记录、媒体库与密钥保险箱。")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal,32)
+            Spacer()
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 }
 

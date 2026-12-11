@@ -1,17 +1,7 @@
 import Foundation
 import CryptoKit
 
-enum ChatModuleInfo {
-    static let source = "https://github.com/QingchenWait/Fritia_Online_CHAT"
-    static let revision = "7dfa8044dfef79c6c2876f69607c079218e723fb"
-    static let packageSHA256 = "b768eba4009dfc32938c2fd8517f6085644fd59632a20d10ea6b34448932d557"
-}
-
 enum ChatShellConfig {
-    static let useBuiltInKey = "qiban.chat.useBuiltInShell.v1"
-    static func useBuiltIn(defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: useBuiltInKey)
-    }
     static func builtInSiteURL(bundle: Bundle = .main) -> URL? {
         guard let dir = bundle.url(forResource: "chat-shell", withExtension: nil),
               FileManager.default.fileExists(atPath: dir.appendingPathComponent("index.html").path) else {
@@ -19,18 +9,9 @@ enum ChatShellConfig {
         }
         return dir
     }
-    static func resolveSiteRoot(library: ChatModuleLibrary, defaults: UserDefaults = .standard, bundle: Bundle = .main) -> URL? {
-        if useBuiltIn(defaults: defaults), let builtIn = builtInSiteURL(bundle: bundle) {
-            return builtIn
-        }
-        return library.installed ? library.site : nil
+    static func resolveSiteRoot(bundle: Bundle = .main) -> URL? {
+        builtInSiteURL(bundle: bundle)
     }
-}
-
-struct ChatModuleManifest:Decodable {
-    let schema:String
-    let revision:String
-    let files:[String:String]
 }
 
 struct ChatModuleLibrary {
@@ -40,18 +21,11 @@ struct ChatModuleLibrary {
     }
     private static let stateLock = NSLock()
     private let stateLimit: Int
-    private static let publicationLock = NSLock()
 
     init(directory: URL? = nil, stateLimit: Int = 128 * 1024 * 1024) {
         self.stateLimit = stateLimit
         self.directory = directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace).appendingPathComponent("ChatModule",isDirectory:true)
-    }
-    var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
-    var site:URL {current.appendingPathComponent("site",isDirectory:true)}
-    var installed:Bool {
-        FileManager.default.fileExists(atPath:site.appendingPathComponent("index.html").path) &&
-        (try? String(contentsOf:current.appendingPathComponent("package.sha256"),encoding:.utf8))==ChatModuleInfo.packageSHA256
     }
     private var stateDirectory:URL {directory.appendingPathComponent("state",isDirectory:true)}
     private struct StateRecord: Codable { let key: String; let value: String }
@@ -124,84 +98,6 @@ struct ChatModuleLibrary {
                 if let safe { try safe.write(to:target,options:[.atomic,.completeFileProtection]) }
                 else { try FileManager.default.copyItem(at:file,to:target) }
             }
-        }
-    }
-    func install(_ url:URL) throws {
-        let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}}
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        let privateCopy=directory.appendingPathComponent("import-"+UUID().uuidString+".qchat")
-        defer{try? FileManager.default.removeItem(at:privateCopy)}
-        var coordErr:NSError?, copyErr:Error?
-        NSFileCoordinator().coordinate(readingItemAt:url,options:[],error:&coordErr) { coordinatedURL in
-            do {
-                let sz=(try? coordinatedURL.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
-                guard sz <= 200*1024*1024 else { throw CompanionError.message("对话模块超过200MB。") }
-                try FileManager.default.copyItem(at:coordinatedURL,to:privateCopy)
-            } catch { copyErr = error }
-        }
-        if let err=coordErr { throw err }
-        if let err=copyErr { throw err }
-        let input=try FileHandle(forReadingFrom:privateCopy);defer{try? input.close()}
-        var hash=SHA256(),bytes=0
-        while let data=try input.read(upToCount:1024*1024),!data.isEmpty {
-            bytes+=data.count;guard bytes<=200*1024*1024 else{throw CompanionError.message("对话模块超过200MB。")};hash.update(data:data)
-        }
-        let digest=hash.finalize().map{String(format:"%02x",$0)}.joined()
-        guard digest==ChatModuleInfo.packageSHA256 else {throw CompanionError.message("请导入随本版 App 提供的 .qchat 模块，文件摘要不匹配，原模块未改变。")}
-        let archive=try StoredVoiceArchive(url:privateCopy)
-        let manifest=try JSONDecoder().decode(ChatModuleManifest.self,from:archive.read("module.json",limit:1_000_000))
-        guard manifest.schema=="qiban-chat-module/1",manifest.revision==ChatModuleInfo.revision,
-              manifest.files.count+1==archive.entries.count,manifest.files["site/index.html"] != nil else {throw CompanionError.message("对话模块索引无效。")}
-        let stage=directory.appendingPathComponent("staging-"+UUID().uuidString,isDirectory:true)
-        try FileManager.default.createDirectory(at:stage,withIntermediateDirectories:true)
-        defer{try? FileManager.default.removeItem(at:stage)}
-        for entry in archive.entries where entry.path != "module.json" {
-            guard VoiceManifest.safePath(entry.path),let expected=manifest.files[entry.path],entry.size<=64*1024*1024 else {throw CompanionError.message("对话模块文件索引无效。")}
-            let target=stage.appendingPathComponent(entry.path);try FileManager.default.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
-            guard FileManager.default.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete]) else {throw CompanionError.message("无法写入对话模块文件，请检查储存空间。")}
-            let output=try FileHandle(forWritingTo:target);var partHash=SHA256()
-            do {try archive.stream(entry){data in try output.write(contentsOf:data);partHash.update(data:data)};try output.close()}
-            catch {try? output.close();throw error}
-            guard partHash.finalize().map({String(format:"%02x",$0)}).joined()==expected else{throw CompanionError.message("对话模块文件损坏。")}
-        }
-        try ChatModuleInfo.packageSHA256.write(to:stage.appendingPathComponent("package.sha256"),atomically:true,encoding:.utf8)
-        try replaceCurrent(with: stage)
-    }
-
-    func replaceCurrent(with stage: URL) throws {
-        Self.publicationLock.lock()
-        defer { Self.publicationLock.unlock() }
-        let files = FileManager.default
-        let previous = directory.appendingPathComponent("previous-" + UUID().uuidString, isDirectory: true)
-        let hadCurrent = files.fileExists(atPath: current.path)
-        if hadCurrent { try files.moveItem(at: current, to: previous) }
-        do { try files.moveItem(at: stage, to: current) }
-        catch {
-            if hadCurrent { try? files.moveItem(at: previous, to: current) }
-            throw error
-        }
-        prunePreviousModules(preferred: hadCurrent ? previous : nil)
-    }
-
-    private func prunePreviousModules(preferred: URL?) {
-        let files = FileManager.default
-        guard let candidates = try? files.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey]
-        ) else { return }
-        let versions = candidates.compactMap { url -> (URL, Date)? in
-            let name = url.lastPathComponent
-            guard name.hasPrefix("previous-"), UUID(uuidString: String(name.dropFirst("previous-".count))) != nil,
-                  let properties = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey]),
-                  properties.isDirectory == true, properties.isSymbolicLink == false,
-                  files.fileExists(atPath: url.appendingPathComponent("site/index.html").path),
-                  let marker = try? String(contentsOf: url.appendingPathComponent("package.sha256"), encoding: .utf8),
-                  marker.count == 64, marker.allSatisfy({ $0.isHexDigit }) else { return nil }
-            return (url, properties.creationDate ?? .distantPast)
-        }
-        let keep = versions.first(where: { $0.0 == preferred })?.0
-            ?? versions.max(by: { $0.1 < $1.1 })?.0
-        for (url, _) in versions where url != keep {
-            try? files.removeItem(at: url)
         }
     }
 }

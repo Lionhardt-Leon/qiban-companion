@@ -38,7 +38,12 @@ jobs:
       - name: Check new session persistence and native room protocol
         run: |
           python3 tools/check-mobile-native.py
+          node tools/check-chat-messages.mjs
           node tools/check-chat-contacts.mjs
+          node tools/check-chat-examples.mjs
+          node tools/check-chat-stickers.mjs
+          node tools/check-chat-shell-hygiene.mjs
+          node tools/check-chat-shell.mjs
       - name: Restore private release signing identity
         env:
           QIBAN_ANDROID_KEYSTORE: ${{ secrets.QIBAN_ANDROID_KEYSTORE }}

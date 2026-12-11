@@ -112,11 +112,6 @@ targets:
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qcards]
-          - UTTypeIdentifier: com.qiban.chatmodule
-            UTTypeDescription: 栖伴本地通讯模块
-            UTTypeConformsTo: [public.data, public.archive]
-            UTTypeTagSpecification:
-              public.filename-extension: [qchat]
           - UTTypeIdentifier: com.qiban.offlinevoice
             UTTypeDescription: 栖伴离线语音包
             UTTypeConformsTo: [public.data, public.archive]

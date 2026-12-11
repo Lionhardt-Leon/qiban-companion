@@ -20,7 +20,6 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var recoveryDirectory:URL?
     @Published var appTTSMode=true
     @Published private(set) var speechEnabled=true
-    @Published private(set) var usingBuiltInShell=false
     let library=ChatModuleLibrary()
     let store:LocalStore
     let speech:CompanionSpeech
@@ -64,8 +63,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
 
     init(store:LocalStore,speech:CompanionSpeech,appearance:String=""){self.store=store;self.speech=speech;self.appearance=appearance;super.init()}
     func start() async {
-        guard !Task.isCancelled,webView==nil,server==nil,let siteRoot=ChatShellConfig.resolveSiteRoot(library:library) else{return}
-        usingBuiltInShell = ChatShellConfig.useBuiltIn() && siteRoot == ChatShellConfig.builtInSiteURL()
+        guard !Task.isCancelled,webView==nil,server==nil else{return}
+        guard let siteRoot=ChatShellConfig.builtInSiteURL() else {
+            error="内置通讯资源缺失，请重新安装本版 App。";status="";return
+        }
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
@@ -115,13 +116,6 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let ticket=sessionID
         Task {guard sessionID==ticket else{return};await start()}
     }
-    func install(_ url:URL) {
-        guard webView==nil else{return};let ticket=sessionID;status="正在导入本地通讯模块…";error=nil
-        Task {
-            do {let library=self.library;try await Task.detached(priority:.userInitiated){try library.install(url)}.value;guard sessionID==ticket else{return};status="";await start()}
-            catch{if sessionID==ticket {self.error=error.localizedDescription;status=""}}
-        }
-    }
     func exportRecoveryCopy() {
         guard !recoveringState, exportFile == nil, exportContinuation == nil else {return}
         recoveringState = true
@@ -168,7 +162,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;mouthObservation=nil
         if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
-        webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;usingBuiltInShell=false;server?.stop();server=nil
+        webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
         if httpSessionCreated { httpSession.invalidateAndCancel(); httpSessionCreated = false }
         for write in writes.values{try? write.handle.close()};writes.removeAll()
@@ -201,10 +195,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
     }
     func setAppSpeech(_ enabled:Bool){appTTSMode=enabled;stopSpeech();Task{try? await emit(["type":"ttsMode","enabled":enabled])}}
-    func openGal(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openGal)throw Error('请导入随本版提供的通讯模块');await window.QibanNative.openGal();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
-    func openSmartKB(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartKB)throw Error('请先导入新版 v13 通讯模块');window.QibanNative.openSmartKB();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
-    func openSmartMemory(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartMemory)throw Error('请先导入新版 v13 通讯模块');window.QibanNative.openSmartMemory();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
-    func conversationMenu(new:Bool){Task{do{stopSpeech();guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.conversationSessions)throw Error('请导入新版通讯模块'); await window.QibanNative.conversationSessions(action);",arguments:["action":new ? "new":"history"],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func openGal(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openGal)throw Error('通讯页面尚未就绪，请重新打开');await window.QibanNative.openGal();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func openSmartKB(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartKB)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartKB();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func openSmartMemory(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartMemory)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartMemory();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func conversationMenu(new:Bool){Task{do{stopSpeech();guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.conversationSessions)throw Error('通讯页面尚未就绪，请重新打开'); await window.QibanNative.conversationSessions(action);",arguments:["action":new ? "new":"history"],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openPane(_ value:ChatNativePane) {
         Task {
             do {if let view=webView {_=try await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();",arguments:[:],in:nil,contentWorld:.page)};cancelRequests();stopSpeech();pane=value}

@@ -1,4 +1,4 @@
-/* Qiban KV-Cache prefix stability helpers for Fritia Online Chat. GPL-3.0-or-later. */
+/* Qiban KV-Cache prefix stability helpers. Copyright (c) Qiban Companion. */
 
 /**
  * Epoch-aligned block history trimming.

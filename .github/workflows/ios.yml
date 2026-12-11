@@ -38,6 +38,7 @@ jobs:
         if: inputs.run_tests
         run: |
           node tools/check-chat-messages.mjs
+          node tools/check-chat-contacts.mjs
           node tools/check-chat-examples.mjs
           node tools/check-chat-stickers.mjs
           node tools/check-chat-shell-hygiene.mjs

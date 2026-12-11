@@ -44,65 +44,44 @@ final class ChatModuleLibraryTests: XCTestCase {
         XCTAssertEqual(try library.state().count,1)
     }
 
-    func testRetainsOnePreviousProgramAndLeavesStateDuringUpgradeAndRollback() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory:true)
-        let files = FileManager.default
-        let library = ChatModuleLibrary(directory:root)
-        defer { try? files.removeItem(at:root) }
-
-        func program(_ url: URL, label: String) throws {
-            let site = url.appendingPathComponent("site", isDirectory:true)
-            try files.createDirectory(at:site,withIntermediateDirectories:true)
-            try label.write(to:site.appendingPathComponent("index.html"),atomically:true,encoding:.utf8)
-            try ChatModuleInfo.packageSHA256.write(to:url.appendingPathComponent("package.sha256"),atomically:true,encoding:.utf8)
+    func testVaultWhitelistProtectsAllSevenKeysAndPreservesManagedTokens() throws {
+        let vaultKeys = [
+            "fritia-settings", "fritia_archive_sync", "fritia_mcp_tool_config",
+            "fritia_settings", "fritia_archive_config", "fritia_mcp_config", "fritia_tool_config"
+        ]
+        let tokenRef = "qiban-vault:" + String(repeating: "a", count: 64)
+        for key in vaultKeys {
+            // Missing valid service baseUrl with plaintext secret must be rejected (no plaintext fallthrough).
+            XCTAssertThrowsError(try ChatModuleVault.protect(#"{"apiKey":"sk-plain-secret"}"#, key: key), "vault must reject plaintext secret without baseUrl for \(key)")
+            // Managed sentinel on qiban.app and already-tokenized vault refs pass through safely.
+            let managed = try ChatModuleVault.protect(#"{"baseUrl":"https://qiban.app/v1","apiKey":"qiban-app-managed"}"#, key: key)
+            XCTAssertTrue(managed.contains("qiban-app-managed"))
+            let tokenized = try ChatModuleVault.protect(#"{"baseUrl":"https://api.example.com/v1","apiKey":"\#(tokenRef)"}"#, key: key)
+            XCTAssertTrue(tokenized.contains(tokenRef))
         }
-
-        let unknown = root.appendingPathComponent("previous-" + UUID().uuidString, isDirectory:true)
-        try files.createDirectory(at:unknown,withIntermediateDirectories:true)
-        try library.persist(key:"fritia_test",value:"用户通讯数据")
-        try program(library.current,label:"original")
-        XCTAssertThrowsError(try library.replaceCurrent(with:root.appendingPathComponent("missing-stage")))
-        XCTAssertTrue(library.installed)
-
-        for i in 0..<3 {
-            let stage = root.appendingPathComponent("staging-" + UUID().uuidString,isDirectory:true)
-            try program(stage,label:"upgrade \(i)")
-            try library.replaceCurrent(with:stage)
-            XCTAssertTrue(library.installed)
-            let previous = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:nil).filter {
-                $0.lastPathComponent.hasPrefix("previous-") && $0.lastPathComponent != unknown.lastPathComponent
-            }
-            XCTAssertEqual(previous.count,1)
-            let backup = try XCTUnwrap(previous.first).appendingPathComponent("site/index.html")
-            XCTAssertEqual(try String(contentsOf:backup,encoding:.utf8), i == 0 ? "original" : "upgrade \(i-1)")
-            XCTAssertEqual(try library.state()["fritia_test"],"用户通讯数据")
-            XCTAssertTrue(files.fileExists(atPath:unknown.path))
-        }
+        // Non-vault fritia_ state keys pass through verbatim without parsing errors.
+        let raw = "用户通讯数据"
+        XCTAssertEqual(try ChatModuleVault.protect(raw, key: "fritia_next_chat_store"), raw)
     }
 
-    func testBuiltInChatShellBundleAndToggleRouting() throws {
-        let suite = "qiban.chatshell.test." + UUID().uuidString
-        let defs = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defs.removePersistentDomain(forName: suite) }
-
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let library = ChatModuleLibrary(directory: root)
-
-        // Default off: resolves nil when legacy .qchat is not installed
-        XCTAssertFalse(ChatShellConfig.useBuiltIn(defaults: defs))
-        XCTAssertNil(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs))
-
-        // Verify built-in chat-shell bundle resources & CSP/Android <head> invariants
+    func testBuiltInChatShellIsDefaultAndBundlesAllRealAdapters() throws {
+        // Built-in chat-shell is the sole default communications frontend with zero external import needed.
         let builtIn = try XCTUnwrap(ChatShellConfig.builtInSiteURL())
+        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(), builtIn)
+
         let indexHTML = try String(contentsOf: builtIn.appendingPathComponent("index.html"), encoding: .utf8)
         XCTAssertTrue(indexHTML.contains("<head>"))
         XCTAssertTrue(indexHTML.contains("adapter/bridge.js"))
         XCTAssertTrue(indexHTML.contains("js/ui_boot.js"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: builtIn.appendingPathComponent("js/ui_boot.js").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: builtIn.appendingPathComponent("RULES.md").path))
 
-        // Verify ALL 7 shared adapter files are real non-symlink copies with zero ../../chat-adapter dev shims
-        let sharedAdapters = ["bridge.js", "kv-cache.js", "identity.js", "message-ops.js", "contact-repair.js", "session-ops.js", "kb-memory-core.js"]
+        // Verify ALL 11 shared adapter files are real non-symlink copies with zero ../../chat-adapter dev shims.
+        let sharedAdapters = [
+            "bridge.js", "kv-cache.js", "identity.js", "message-ops.js", "contact-repair.js",
+            "session-ops.js", "kb-memory-core.js", "stickers-core.js", "gal-state.js",
+            "roundtable-pool.js", "group-tts.js"
+        ]
         for name in sharedAdapters {
             let fileURL = builtIn.appendingPathComponent("adapter").appendingPathComponent(name)
             let vals = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
@@ -110,23 +89,23 @@ final class ChatModuleLibraryTests: XCTestCase {
             XCTAssertEqual(vals.isSymbolicLink, false, "adapter/\(name) must not be a symlink")
             let content = try String(contentsOf: fileURL, encoding: .utf8)
             XCTAssertFalse(content.contains("../../chat-adapter"), "adapter/\(name) must not keep dev shim path")
+            XCTAssertFalse(content.contains("GPL-3.0"), "adapter/\(name) must not carry GPL-3.0 header")
         }
+
+        // Verify BOTH stage2d runtime files are real non-symlink copies with zero ../../web/stage2d dev shims.
+        for name in ["player.mjs", "skeleton.mjs"] {
+            let fileURL = builtIn.appendingPathComponent("stage2d").appendingPathComponent(name)
+            let vals = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            XCTAssertEqual(vals.isRegularFile, true, "stage2d/\(name) must be a regular file in bundle")
+            XCTAssertEqual(vals.isSymbolicLink, false, "stage2d/\(name) must not be a symlink")
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            XCTAssertFalse(content.contains("../../web/stage2d"), "stage2d/\(name) must not keep dev shim path")
+        }
+
         let bridgeJS = try String(contentsOf: builtIn.appendingPathComponent("adapter/bridge.js"), encoding: .utf8)
         XCTAssertTrue(bridgeJS.contains("messageHandlers"), "postBuildScripts must stage real chat-adapter/bridge.js")
         let kvCacheJS = try String(contentsOf: builtIn.appendingPathComponent("adapter/kv-cache.js"), encoding: .utf8)
         XCTAssertTrue(kvCacheJS.contains("applyDepth0Tail"), "postBuildScripts must stage real chat-adapter/kv-cache.js")
-
-        // Toggle on -> points straight to read-only App Bundle chat-shell without needing .qchat
-        defs.set(true, forKey: ChatShellConfig.useBuiltInKey)
-        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), builtIn)
-
-        // Install legacy .qchat; toggle off -> immediately falls back to legacy library.site
-        try FileManager.default.createDirectory(at: library.site, withIntermediateDirectories: true)
-        try "<html></html>".write(to: library.site.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
-        try ChatModuleInfo.packageSHA256.write(to: library.current.appendingPathComponent("package.sha256"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), builtIn)
-        defs.set(false, forKey: ChatShellConfig.useBuiltInKey)
-        XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), library.site)
     }
 
     func testExtractPdfTextRespectsLimitsAndRejectsInvalidData() throws {

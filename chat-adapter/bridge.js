@@ -1,5 +1,5 @@
-/* Qiban iOS interoperability adapter. GPL-3.0-or-later when distributed with
- * Fritia Online Chat; upstream source and notices accompany the .qchat file. */
+/* Qiban Companion mobile bridge & native interoperability adapter.
+ * Copyright (c) Qiban Companion. All rights reserved. */
 (() => {
   'use strict';
   const handler = window.webkit?.messageHandlers?.qibanChat;
@@ -126,7 +126,7 @@
       return;
     }
     if(event.type==='refresh') return;
-    if(event.type==='ttsMode'){localStorage.setItem('fritia_qiban_use_app_tts',event.enabled ? 'true':'false');notice(event.enabled ? '通讯使用 App 全局配音。':'通讯使用原项目 MiMO 参考音色，需在通讯设置中配置提供商并开启语音回复。');return;}
+    if(event.type==='ttsMode'){localStorage.setItem('fritia_qiban_use_app_tts',event.enabled ? 'true':'false');notice(event.enabled ? '通讯使用 App 全局配音。':'通讯已切换为自定义网页端语音模式。');return;}
     const state=streams.get(event.id);if(!state) return;
     if(event.type==='fetchHeaders') {
       const stream=new ReadableStream({start(controller){state.controller=controller;},pull(){const r=state.resume;state.resume=null;r?.();},cancel(){cleanupStream(event.id);call('abort',{id:event.id}).catch(()=>{});}},{highWaterMark:512*1024,size:chunk=>chunk.byteLength});

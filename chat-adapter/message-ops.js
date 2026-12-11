@@ -1,4 +1,4 @@
-/* Message operations shared by the mobile UI and focused checks. GPL-3.0-or-later. */
+/* Message operations shared by the mobile UI and focused checks. Copyright (c) Qiban Companion. */
 export function clearSpeech(message){
   const meta={...message.meta};
   for(const key of ['qibanSpokenChinese','qibanSpokenJapanese','voiceReply','ttsText','voiceReplyFailed','ttsError','reasoning'])delete meta[key];

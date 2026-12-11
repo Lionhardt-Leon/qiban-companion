@@ -1,4 +1,4 @@
-/* iOS data exchange for Fritia Online Chat. GPL-3.0-or-later. */
+/* Native data exchange and mirror synchronization helpers. Copyright (c) Qiban Companion. */
 import {loadAppStore,saveAppStore,normalizeCharacterRecord} from './storage.js';
 import {getSettings,saveSettings} from './settings.js';
 import {signature,reconcileMessages,decorateIdentities} from './qiban_identity.js';

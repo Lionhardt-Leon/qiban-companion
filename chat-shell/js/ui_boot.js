@@ -36,7 +36,7 @@ try {
   const message = error?.message || String(error);
   const el = document.createElement('div');
   el.style.cssText = 'padding:24px;font-family:-apple-system,sans-serif;color:#dc2626;line-height:1.6';
-  el.textContent = '新版通讯启动失败：' + message;
+  el.textContent = '通讯启动失败：' + message;
   document.body.replaceChildren(el);
   if (window.QibanNative?.available) window.QibanNative.call('pageError', { message }).catch(() => {});
 }
