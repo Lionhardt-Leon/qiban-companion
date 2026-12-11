@@ -134,6 +134,84 @@ export async function pullProactiveMessages(personaId = '') {
   return Array.isArray(res?.items) ? res.items : [];
 }
 
+const DEPTH0_KEY = 'fritia_qiban_depth0_v1';
+const DEFAULT_DEPTH0 = () => ({ activeSlot: 0, frequencyPenalty: 0, slots: [{ id: 1, name: '日常去八股', content: '' }, { id: 2, name: '暧昧慢热', content: '' }, { id: 3, name: '深度特写', content: '' }] });
+
+export function loadDepth0Config() {
+  const base = DEFAULT_DEPTH0();
+  try {
+    if (typeof localStorage === 'undefined') return base;
+    const raw = JSON.parse(localStorage.getItem(DEPTH0_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return base;
+    const slots = base.slots.map((d, i) => { const s = raw.slots?.[i]; return { id: d.id, name: typeof s?.name === 'string' && s.name.trim() ? s.name : d.name, content: typeof s?.content === 'string' ? s.content : '' }; });
+    const fp = Number(raw.frequencyPenalty);
+    return { activeSlot: [0, 1, 2, 3].includes(Number(raw.activeSlot)) ? Number(raw.activeSlot) : 0, frequencyPenalty: Number.isFinite(fp) ? Math.max(0, Math.min(1, fp)) : 0, slots };
+  } catch { return base; }
+}
+export function saveDepth0Config(cfg) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(DEPTH0_KEY, JSON.stringify(cfg));
+    if (typeof document !== 'undefined') document.dispatchEvent(new CustomEvent('qiban-depth0-updated', { detail: cfg }));
+  } catch {}
+}
+export function wrapDepth0Brackets(text = '') {
+  const s = String(text || '').trim();
+  return !s ? '' : (/^(?:\([\s\S]*\)|（[\s\S]*）|\[[\s\S]*\]|【[\s\S]*】)$/.test(s) ? s : `（${s}）`);
+}
+export function cycleDepth0Slot(cfg = loadDepth0Config()) {
+  const filled = cfg.slots.filter(s => String(s.content || '').trim()).map(s => s.id);
+  if (!filled.length) { saveDepth0Config({ ...cfg, activeSlot: 0 }); return { activeSlot: 0, label: '特写: 关', notice: '请先在「设置 → 高级」填写至少一个特写预设槽位。' }; }
+  const nextSlot = filled.find(id => id > cfg.activeSlot) || 0, next = { ...cfg, activeSlot: nextSlot };
+  saveDepth0Config(next);
+  return { activeSlot: nextSlot, label: nextSlot ? (next.slots.find(s => s.id === nextSlot)?.name || `槽${nextSlot}`) : '特写: 关', notice: '' };
+}
+export function applyDepth0Tail(messages, { enabled = true, config = null } = {}) {
+  if (!enabled || !Array.isArray(messages) || !messages.length) return messages;
+  const cfg = config || loadDepth0Config(), wrapped = cfg?.activeSlot ? wrapDepth0Brackets(cfg.slots?.find(s => s.id === cfg.activeSlot)?.content || '') : '';
+  if (!wrapped) return messages;
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i--) { if (messages[i]?.role === 'user') { lastUser = i; break; } }
+  if (lastUser < 0) return messages;
+  return messages.map((m, idx) => {
+    if (idx !== lastUser) return m && typeof m === 'object' ? { ...m } : m;
+    if (typeof m.content === 'string') return { ...m, content: `${m.content}\n${wrapped}` };
+    if (Array.isArray(m.content)) {
+      const parts = m.content.map(p => (p && typeof p === 'object' ? { ...p } : p));
+      let ti = -1;
+      for (let j = parts.length - 1; j >= 0; j--) if (parts[j] && (parts[j].type === 'text' || parts[j].type === 'input_text') && typeof parts[j].text === 'string') { ti = j; break; }
+      if (ti >= 0) parts[ti] = { ...parts[ti], text: `${parts[ti].text}\n${wrapped}` }; else parts.push({ type: 'text', text: wrapped });
+      return { ...m, content: parts };
+    }
+    return { ...m };
+  });
+}
+export function initDepth0UI() {
+  if (typeof document === 'undefined' || document.getElementById('qiban-depth0-btn')) return;
+  const st = document.createElement('style');
+  st.textContent = `.qiban-d0-pill{border:1px solid rgba(99,102,241,.28);background:rgba(148,163,184,.16);color:#64748b;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;white-space:nowrap;cursor:pointer}.qiban-d0-pill.is-on{background:#4f46e5;color:#fff;border-color:#4f46e5}.qiban-d0-box{margin-top:14px;padding:12px;border:1px solid rgba(148,163,184,.28);border-radius:12px}.qiban-d0-slot{margin-top:8px;display:flex;flex-direction:column;gap:5px}.qiban-d0-row{display:flex;gap:6px;align-items:center}.qiban-d0-row input{flex:1;padding:5px 8px;border:1px solid rgba(148,163,184,.35);border-radius:8px;font-size:12px}.qiban-d0-slot textarea{width:100%;min-height:84px;padding:8px;border:1px solid rgba(148,163,184,.35);border-radius:8px;font-size:12px;resize:vertical;box-sizing:border-box}`;
+  document.head.appendChild(st);
+  const btn = document.createElement('button'); btn.id = 'qiban-depth0-btn'; btn.type = 'button'; btn.className = 'qiban-d0-pill';
+  const syncBtn = () => { const c = loadDepth0Config(), s = c.slots.find(x => x.id === c.activeSlot && String(x.content || '').trim()); btn.classList.toggle('is-on', Boolean(s)); btn.textContent = s ? s.name : '特写: 关'; };
+  btn.addEventListener('click', () => { const r = cycleDepth0Slot(); syncBtn(); if (r.notice) (window.QibanNative?.notice ? window.QibanNative.notice(r.notice) : alert(r.notice)); });
+  document.querySelector('.composer-tools')?.appendChild(btn); syncBtn();
+  document.addEventListener('qiban-depth0-updated', syncBtn);
+  const adv = document.querySelector('.settings-view[data-settings-view="advanced"] .form-actions');
+  if (!adv || document.getElementById('qiban-d0-settings')) return;
+  const cfg = loadDepth0Config(), box = document.createElement('section'); box.id = 'qiban-d0-settings'; box.className = 'qiban-d0-box';
+  box.innerHTML = `<strong style="font-size:13px">Depth 0 阅后即焚预设（3 槽 · 不限字数）</strong><div class="qiban-d0-row" style="margin-top:8px"><span style="font-size:12px">频率惩罚</span><input id="qiban-d0-fp" type="range" min="0" max="1" step="0.05" value="${cfg.frequencyPenalty}" style="max-width:140px"><output id="qiban-d0-fp-val" style="font-size:12px">${cfg.frequencyPenalty.toFixed(2)}</output></div>` +
+    cfg.slots.map(s => `<div class="qiban-d0-slot"><div class="qiban-d0-row"><span style="font-size:12px;font-weight:600">槽${s.id}</span><input data-d0-name="${s.id}" type="text"><button type="button" class="btn" data-d0-clear="${s.id}" style="padding:3px 8px;font-size:11px">清空</button></div><textarea data-d0-content="${s.id}" rows="4" placeholder="粘贴长文本预设（不限字数，发包临时追加到末尾，不入历史）"></textarea></div>`).join('');
+  adv.parentElement.insertBefore(box, adv);
+  for (const s of cfg.slots) { box.querySelector(`[data-d0-name="${s.id}"]`).value = s.name; box.querySelector(`[data-d0-content="${s.id}"]`).value = s.content; }
+  const persist = () => {
+    const cur = loadDepth0Config(); cur.frequencyPenalty = Number(box.querySelector('#qiban-d0-fp').value) || 0;
+    box.querySelector('#qiban-d0-fp-val').textContent = cur.frequencyPenalty.toFixed(2);
+    cur.slots = cur.slots.map(s => ({ id: s.id, name: box.querySelector(`[data-d0-name="${s.id}"]`).value.trim() || `槽${s.id}`, content: box.querySelector(`[data-d0-content="${s.id}"]`).value }));
+    saveDepth0Config(cur);
+  };
+  box.addEventListener('input', persist);
+  box.querySelectorAll('[data-d0-clear]').forEach(b => b.addEventListener('click', () => { box.querySelector(`[data-d0-content="${b.dataset.d0Clear}"]`).value = ''; persist(); }));
+}
+
 export async function upsertUnifiedMemoryItems(items = []) {
   if (!Array.isArray(items) || !items.length) return false;
   const mapped = [];

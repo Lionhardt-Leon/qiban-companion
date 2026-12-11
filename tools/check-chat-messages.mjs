@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {nativeMessageID,reconcileMessages,decorateIdentities} from '../chat-adapter/identity.js';
 import {editMessage,deleteMessage,regenerationPlan,applyRegenerated,invalidateMessageMemory,restrictMemoryReferences,createDraft,keepDraft,endDraft} from '../chat-adapter/message-ops.js';
-import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems,stripAssistantTags,dispatchAssistantActions,pullProactiveMessages} from '../chat-adapter/kv-cache.js';
+import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems,stripAssistantTags,dispatchAssistantActions,pullProactiveMessages,wrapDepth0Brackets,cycleDepth0Slot,applyDepth0Tail} from '../chat-adapter/kv-cache.js';
 
 const card='char_test',nativeID=await nativeMessageID(card,'msg_one');
 const user={id:'msg_one',role:'user',speakerName:'分析员',text:'你好',createdAt:1,meta:{qibanSpokenChinese:'旧台词'},attachments:[{id:'pic',type:'image',dataRef:'idb-media:test'},{source:'tts-reply',type:'audio'}]};
@@ -102,6 +102,29 @@ try{
   check(()=>assert.equal(d404,false,'Android 404 dispatch silently skips'));
   const p404=await pullProactiveMessages('qiban_card1');
   check(()=>assert.deepEqual(p404,[],'Android 404 proactive silently skips'));
+  // Depth 0 3-slot cycling, deep-clone tail injection, multimodal safety, and voice-call/tool exclusion
+  const longPreset='自然细腻口语。'.repeat(180); // > 1200 chars
+  const d0Cfg={activeSlot:0,frequencyPenalty:0.35,slots:[{id:1,name:'日常去八股',content:longPreset},{id:2,name:'暧昧慢热',content:''},{id:3,name:'深度特写',content:'（低语特写）'}]};
+  check(()=>assert.equal(wrapDepth0Brackets('不要八股'),'（不要八股）'));
+  check(()=>assert.equal(wrapDepth0Brackets('（低语特写）'),'（低语特写）'));
+  const c1=cycleDepth0Slot(d0Cfg);check(()=>assert.equal(c1.activeSlot,1));
+  const c2=cycleDepth0Slot({...d0Cfg,activeSlot:1});check(()=>assert.equal(c2.activeSlot,3,'skips empty slot 2'));
+  const c3=cycleDepth0Slot({...d0Cfg,activeSlot:3});check(()=>assert.equal(c3.activeSlot,0));
+  const origMsgs=[{role:'system',content:'STATIC_SYS'},{role:'user',content:'第一句'},{role:'assistant',content:'回复'},{role:'user',content:'最后一句'}];
+  const outMsgs=applyDepth0Tail(origMsgs,{enabled:true,config:{...d0Cfg,activeSlot:1}});
+  check(()=>assert.equal(origMsgs[3].content,'最后一句','original messages never mutated'));
+  check(()=>assert.equal(outMsgs[0].content,'STATIC_SYS','system prefix untouched for KV-Cache'));
+  check(()=>assert.ok(outMsgs[3].content.startsWith('最后一句\n（')&&outMsgs[3].content.includes(longPreset)));
+  const mmOrig=[{role:'system',content:'SYS'},{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AA'}},{type:'text',text:'看图'}]}];
+  const mmOut=applyDepth0Tail(mmOrig,{enabled:true,config:{...d0Cfg,activeSlot:3}});
+  check(()=>assert.equal(mmOrig[1].content[1].text,'看图','multimodal original untouched'));
+  check(()=>assert.equal(mmOut[1].content[1].text,'看图\n（低语特写）'));
+  const imgOnly=[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AA'}}]}];
+  const imgOut=applyDepth0Tail(imgOnly,{enabled:true,config:{...d0Cfg,activeSlot:3}});
+  check(()=>assert.equal(imgOut[0].content.length,2));
+  check(()=>assert.equal(imgOut[0].content[1].text,'（低语特写）'));
+  const skipped=applyDepth0Tail(origMsgs,{enabled:false,config:{...d0Cfg,activeSlot:1}});
+  check(()=>assert.equal(skipped[3].content,'最后一句','group call and background/tool calls skip Depth 0'));
 }finally{
   if(prevLoc===undefined)delete globalThis.location;else globalThis.location=prevLoc;
   globalThis.fetch=prevFetch;

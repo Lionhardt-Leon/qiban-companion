@@ -331,6 +331,8 @@ struct SettingsView: View {
     @State private var memoryFootprintMB = AppleHardwareBudget.memoryFootprintMB
     @State private var memoryReleaseNotice = ""
     @ObservedObject private var assistant = CompanionAssistantKit.shared
+    @State private var depth0Presets = Depth0Store.loadPresets()
+    @AppStorage(Depth0Store.frequencyPenaltyKey) private var frequencyPenalty: Double = 0.0
 
     private var selectedPerformanceMode: PerformanceMode {
         PerformanceMode(rawValue: performanceModeRaw) ?? .balanced
@@ -411,6 +413,7 @@ struct SettingsView: View {
                     Text("退后台前短时预生成 1 条惦记消息，4~12 小时后送达并自动避开 0:00–8:00；日历与提醒写入均需你点击确认卡批准。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                depth0SettingsSection
                 Section {
                     Text("仅在发起对话时连接你配置的服务。最近最多 30 条消息及人设、记忆用于上下文；日记不会自动发送。没有官方登录或自动更新。")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -424,6 +427,7 @@ struct SettingsView: View {
             .onAppear {
                 settings = store.archive.settings
                 presets = APIPresetStore.load()
+                depth0Presets = Depth0Store.loadPresets()
                 memoryFootprintMB = AppleHardwareBudget.memoryFootprintMB
                 if let match = presets.first(where: { $0.endpoint == settings.endpoint && $0.model == settings.model }) {
                     selectedPresetID = match.id
@@ -553,8 +557,8 @@ struct SettingsView: View {
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             TextField("模型名称", text: $settings.model)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
-            Slider(value: $settings.temperature, in: 0...2, step: 0.1)
-            Text("温度：\(settings.temperature, specifier: "%.1f")").font(.caption)
+            Slider(value: $settings.temperature, in: 0...2, step: 0.05)
+            Text("温度：\(settings.temperature, specifier: "%.2f")").font(.caption)
         } header: { Text("主对话 API") } footer: {
             Text("支持 OpenAI 兼容的 Chat Completions。填写完整接口路径或以 /v1 结尾的地址；当前仅支持 HTTPS。密钥保存在本机钥匙串，不包含在备份中。")
         }
@@ -571,6 +575,29 @@ struct SettingsView: View {
         } header: { Text("数据") } footer: {
             Text("备份包含聊天、记忆、日记、人设和接口地址，不含密钥。恢复前自动保留当前资料快照。备份文件为明文，请妥善保管。")
         }
+    }
+
+    @ViewBuilder
+    private var depth0SettingsSection: some View {
+        Section {
+            Slider(value: $frequencyPenalty, in: 0...1, step: 0.05)
+            Text("频率惩罚 (frequency_penalty)：\(frequencyPenalty, specifier: "%.2f")（建议 DeepSeek 0.25–0.45，0 为不传）")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach($depth0Presets) { $slot in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("槽 \(slot.id)").font(.caption.bold()).foregroundStyle(.secondary)
+                        TextField("槽位短名", text: $slot.name).textFieldStyle(.roundedBorder)
+                        if !slot.content.isEmpty { Button("清空") { slot.content = "" }.font(.caption) }
+                    }
+                    TextEditor(text: $slot.content).frame(minHeight: 88, maxHeight: 160).font(.footnote)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.28)))
+                }.padding(.vertical, 4)
+            }
+        } header: { Text("Depth 0 阅后即焚预设（3 槽）") } footer: {
+            Text("仅保存在本机偏好设置，发包时临时追加到最后一条用户消息末尾，不写入历史与备份，不伤 KV-Cache；语音通话与后台任务自动跳过，不限字数。")
+        }
+        .onChange(of: depth0Presets) { _, next in Depth0Store.savePresets(next) }
     }
 
     private func applyPreset(_ preset: APIPreset) {

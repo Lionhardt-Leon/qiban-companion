@@ -99,8 +99,8 @@ patch('src/js/settings.js','    roundtableCallLimit: Math.round(clampNumber(raw.
 patch('src/js/settings.js','    roundtableTokenHardLimit: Math.round(clampNumber(raw.roundtableTokenHardLimit, 1000, 1000000, DEFAULT_ADVANCED_SETTINGS.roundtableTokenHardLimit)),','    roundtableTokenHardLimit: Math.round(clampNumber(raw.roundtableTokenHardLimit, 1000, 20000000, DEFAULT_ADVANCED_SETTINGS.roundtableTokenHardLimit)),')
 patch('src/js/settings.js','  historyLimit: 24,','  historyLimit: 80,')
 patch('src/js/settings.js','    historyLimit: clampNumber(raw.historyLimit, 4, 80, DEFAULT_ADVANCED_SETTINGS.historyLimit),','    historyLimit: clampNumber(raw.historyLimit, 4, 240, DEFAULT_ADVANCED_SETTINGS.historyLimit),')
-patch('src/js/main.js',"import { ensurePresetCharacters }", "import { initQibanChat } from './qiban_native.js';\nimport { ensurePresetCharacters }")
-patch('src/js/main.js','  initUi();','  await initQibanChat();\n  initUi();')
+patch('src/js/main.js',"import { ensurePresetCharacters }", "import { initQibanChat } from './qiban_native.js';\nimport { initDepth0UI } from './qiban_kv_cache.js';\nimport { ensurePresetCharacters }")
+patch('src/js/main.js','  initUi();','  await initQibanChat();\n  initUi();\n  initDepth0UI();')
 patch('src/js/main.js','  initOnboarding({',"  if(window.QibanNative?.available) await window.QibanNative.call('ready');\n  initOnboarding({")
 patch('src/js/main.js','autoShow: true','autoShow: !window.QibanNative?.available')
 patch('src/js/main.js',"if ('serviceWorker' in navigator", "if (!window.QibanNative?.available && 'serviceWorker' in navigator")
@@ -233,6 +233,25 @@ patch('src/js/chat_engine.js',"    const baseMeta = {\n      modelReplySucceeded
 patch('src/js/chat_engine.js','        const voiceAttachment = await buildVoiceReplyAttachment(reply, character);','        const voiceAttachment = reply.trim() ? await buildVoiceReplyAttachment(reply, character) : null;')
 patch('src/js/chat_engine.js','attachments: [voiceAttachment]','attachments: [voiceAttachment].filter(Boolean)')
 patch('src/js/chat_engine.js','voiceReply: true','voiceReply: Boolean(voiceAttachment)')
+files['src/js/llm_request.js']=b"import { applyDepth0Tail, loadDepth0Config } from './qiban_kv_cache.js';\n"+files['src/js/llm_request.js']
+patch('src/js/llm_request.js',
+'''  return applyModelReasoningBody(provider, reasoningEffort, {
+    ...body,
+    model: provider.model,
+    messages,
+    temperature: body.temperature ?? settings.temperature,
+    stream: body.stream ?? false
+  });''',
+'''  const { __qibanDepth0, ...cleanBody } = body || {};
+  const fp = Number(loadDepth0Config().frequencyPenalty) || 0;
+  return applyModelReasoningBody(provider, reasoningEffort, {
+    ...cleanBody,
+    model: provider.model,
+    messages: applyDepth0Tail(messages, { enabled: __qibanDepth0 === true }),
+    temperature: cleanBody.temperature ?? settings.temperature,
+    ...(fp > 0.001 && cleanBody.frequency_penalty == null ? { frequency_penalty: fp } : {}),
+    stream: cleanBody.stream ?? false
+  });''')
 patch('src/js/llm_request.js',
 'export async function requestLlmCompletion({ settings = getSettings(), messages = [], body = {}, reasoningEffort = \'\', onCompletion, attachmentIssues = [] } = {}) {',
 'export async function requestLlmCompletion({ settings = getSettings(), messages = [], body = {}, reasoningEffort = \'\', onCompletion, onDelta, attachmentIssues = [] } = {}) {')
@@ -436,7 +455,8 @@ patch('src/js/chat_engine.js',
     },
     body: {
       temperature: settings.temperature,
-      stream: enableStream
+      stream: enableStream,
+      __qibanDepth0: true
     }
   });''')
 patch('src/js/chat_engine.js','    onStore?.(nextStore);\n    return reply;','    onStore?.(nextStore);\n    if(window.QibanNative?.available) window.QibanNative.call("recordInteraction",{cardID:character?.qibanId||"",characterName:character?.name||"",userText:text||""}).catch(()=>{});\n    void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: stickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n    return reply;')
@@ -928,6 +948,7 @@ patch('src/js/roundtable.js',
       alreadyRepliedInWave: waveCompleted
     })].filter(Boolean).join('\\n');
     const body = buildRequestBody(settings, speakerForRequest, requestEvent, ragMessage, memoryMessage, intimateMessage, mediaContentParts, webReference, coordDirective);
+    if (!event?.callContext?.inCall) body.__qibanDepth0 = true;
     let lastStreamEmit = 0;
     toolResult = await requestRoundtableCompletion({
       settings,

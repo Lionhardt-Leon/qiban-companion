@@ -47,6 +47,9 @@ struct CompanionHome: View {
     @State private var sheet: HomeSheet?
     @State private var draft = ""
     @State private var useSearch=false
+    @State private var depth0Slot = Depth0Store.activeSlot()
+    @State private var depth0Label = Depth0Store.activeLabel()
+    @State private var depth0Notice = ""
     @State private var pendingMotionRevision: Int?
     @State private var waitingBodyAction:WaitingBodyAction?
     @State private var greetedModels=Set<String>()
@@ -331,6 +334,7 @@ struct CompanionHome: View {
             if !cleanDeskMode && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) { composer }
         }
         .fullScreenCover(item: $sheet, onDismiss: {
+            depth0Slot = Depth0Store.activeSlot(); depth0Label = Depth0Store.activeLabel()
             resumeStage()
         }) { destination in
             switch destination {
@@ -810,6 +814,21 @@ struct CompanionHome: View {
             if !speech.status.isEmpty {Text(speech.status).font(.caption).foregroundStyle(.white).lineLimit(2).padding(.horizontal)}
             if speech.busy {Button("停止朗读"){stopReading()}.font(.caption)}
             if !camera.status.isEmpty {Text(camera.status).font(.caption2).foregroundStyle(.white).lineLimit(2).padding(.horizontal)}
+            HStack(spacing: 8) {
+                Button {
+                    let res = Depth0Store.cycleSlot()
+                    depth0Slot = res.slot; depth0Label = res.label
+                    if let note = res.notice { depth0Notice = note; DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { if depth0Notice == note { depth0Notice = "" } } }
+                } label: {
+                    Text(depth0Label).font(.caption2.weight(.semibold)).lineLimit(1)
+                        .foregroundStyle(depth0Slot > 0 ? .white : .white.opacity(0.68))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(depth0Slot > 0 ? Color.indigo.opacity(0.85) : Color.white.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(depth0Slot > 0 ? Color.indigo.opacity(0.95) : .white.opacity(0.2)))
+                }.accessibilityIdentifier("homeDepth0Toggle")
+                if !depth0Notice.isEmpty { Text(depth0Notice).font(.caption2).foregroundStyle(.yellow).lineLimit(1) }
+                Spacer()
+            }.padding(.horizontal, 16)
             HStack(spacing: 8) {
                 circle("paperplane", label: "发送消息", enabled: !store.busy && !preparingSend && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil)) { send() }
                 TextField("输入消息……", text: $draft, axis: .vertical).lineLimit(1...4)

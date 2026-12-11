@@ -109,4 +109,71 @@ final class CompanionAssistantTests: XCTestCase {
         XCTAssertEqual(popped.first?.content, "忙完了吗？记得喝点热水。")
         XCTAssertTrue(CompanionAssistantKit.popDueProactive(personaID: "enya", index: index, now: now + 7200).isEmpty)
     }
+
+    func testDepth0EphemeralInjectionMultimodalExclusionsAndDeepSeekParams() throws {
+        // 1. 3-slot storage (>1200 chars, no limit), empty-slot skipping, bracket dedup
+        let suite = "qiban.depth0.test." + UUID().uuidString
+        let defs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defs.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(Depth0Store.cycleSlot(defaults: defs).slot, 0)
+        XCTAssertNotNil(Depth0Store.cycleSlot(defaults: defs).notice)
+
+        let longText = String(repeating: "去八股自然口语描写。", count: 140) // > 1200 chars
+        Depth0Store.savePresets([
+            .init(id: 1, name: "日常去八股", content: longText),
+            .init(id: 2, name: "暧昧慢热", content: "   "), // empty -> skipped
+            .init(id: 3, name: "深度特写", content: "（保持低语特写）")
+        ], defaults: defs)
+        XCTAssertEqual(Depth0Store.loadPresets(defaults: defs)[0].content.count, longText.count)
+        XCTAssertEqual(Depth0Store.cycleSlot(defaults: defs).slot, 1)
+        XCTAssertEqual(Depth0Store.cycleSlot(defaults: defs).slot, 3)
+        XCTAssertEqual(Depth0Store.cycleSlot(defaults: defs).slot, 0)
+        XCTAssertEqual(Depth0Store.wrapBrackets("不要套话"), "（不要套话）")
+        XCTAssertEqual(Depth0Store.wrapBrackets("（保持低语特写）"), "（保持低语特写）")
+
+        // 2. Plain text & multimodal injection without mutating history or static system prefix
+        var settings = APISettings()
+        settings.endpoint = "https://api.deepseek.com/v1"
+        settings.model = "deepseek-flash"
+        settings.temperature = 1.25
+        let history = [Message(role: "user", content: "早安"), Message(role: "assistant", content: "早呀"), Message(role: "user", content: "今天吃什么")]
+        let baseReq = try APIClient.makeRequest(settings: settings, key: "", history: history, memories: "固定记忆", actions: [], allowDepth0: false)
+        let d0Req = try APIClient.makeRequest(settings: settings, key: "", history: history, memories: "固定记忆", actions: [], allowDepth0: true, depth0Override: longText)
+        XCTAssertEqual(history.last?.content, "今天吃什么") // original history unpolluted
+
+        let baseJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: baseReq.httpBody!) as? [String: Any])
+        let d0JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: d0Req.httpBody!) as? [String: Any])
+        let baseMsgs = try XCTUnwrap(baseJSON["messages"] as? [[String: Any]])
+        let d0Msgs = try XCTUnwrap(d0JSON["messages"] as? [[String: Any]])
+        XCTAssertEqual(baseMsgs[0]["content"] as? String, d0Msgs[0]["content"] as? String) // KV-Cache prefix intact
+        let lastContent = try XCTUnwrap(d0Msgs.last?["content"] as? String)
+        XCTAssertTrue(lastContent.hasPrefix("今天吃什么\n（"))
+        XCTAssertTrue(lastContent.contains(longText))
+
+        // DeepSeek V4.1 Flash explicit thinking disabled + non-DeepSeek untouched
+        XCTAssertEqual((d0JSON["thinking"] as? [String: String])?["type"], "disabled")
+        XCTAssertEqual(d0JSON["temperature"] as? Double, 1.25)
+        var nonDS = settings; nonDS.endpoint = "https://api.openai.com/v1"; nonDS.model = "gpt-4o"
+        let nonDSReq = try APIClient.makeRequest(settings: nonDS, key: "", history: history, memories: "", actions: [], allowDepth0: false)
+        let nonDSJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: nonDSReq.httpBody!) as? [String: Any])
+        XCTAssertNil(nonDSJSON["thinking"])
+
+        // 3. Multimodal image turn appends safely inside text part without breaking image_url
+        let frame = try CameraFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), capturedAt: Date(), source: .user)
+        let mmReq = try APIClient.makeRequest(settings: settings, key: "", history: [Message(role: "user", content: "看这张图")], memories: "", actions: [], image: frame, allowDepth0: true, depth0Override: "细腻观察")
+        let mmJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: mmReq.httpBody!) as? [String: Any])
+        let mmParts = try XCTUnwrap((mmJSON["messages"] as? [[String: Any]])?.last?["content"] as? [[String: Any]])
+        XCTAssertEqual(mmParts.count, 2)
+        XCTAssertTrue((mmParts[0]["text"] as? String ?? "").hasSuffix("\n（细腻观察）"))
+        XCTAssertEqual(mmParts[1]["type"] as? String, "image_url")
+
+        // 4. Voice call & background/tool calls strictly skip Depth 0
+        var callSettings = settings
+        var ctx = CompanionContext(); ctx.isVoiceCall = true; callSettings.runtimeContext = ctx
+        let callReq = try APIClient.makeRequest(settings: callSettings, key: "", history: history, memories: "", actions: [], allowDepth0: true, depth0Override: "不应注入")
+        let callLast = try XCTUnwrap(((JSONSerialization.jsonObject(with: callReq.httpBody!) as? [String: Any])?["messages"] as? [[String: Any]])?.last?["content"] as? String)
+        XCTAssertFalse(callLast.contains("不应注入"))
+        let bgLast = try XCTUnwrap(baseMsgs.last?["content"] as? String)
+        XCTAssertFalse(bgLast.contains("去八股"))
+    }
 }

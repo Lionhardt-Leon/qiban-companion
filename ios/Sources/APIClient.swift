@@ -22,11 +22,14 @@ struct ChatRequest: Encodable {
             let type:String; let text:String?; let image_url:Image?
         }
     }
+    struct Thinking: Encodable { let type: String }
     let model: String
     let messages: [Turn]
     let temperature: Double
     let max_tokens: Int
     let stream = false
+    var thinking: Thinking? = nil
+    var frequency_penalty: Double? = nil
 }
 
 struct ChatResponse: Decodable {
@@ -52,7 +55,8 @@ struct APIClient {
     }
 
     static func makeRequest(settings: APISettings, key: String, history: [Message], memories: String,
-                            actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = [], lifeLogs: [LifeLogRecord] = []) throws -> URLRequest {
+                            actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = [], lifeLogs: [LifeLogRecord] = [],
+                            allowDepth0: Bool = true, depth0Override: String? = nil) throws -> URLRequest {
         guard !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CompanionError.message("请先在设置中填写模型名称。")
         }
@@ -92,9 +96,18 @@ struct APIClient {
             let tail = blocks.joined(separator: "\n\n") + "\n\n【用户本轮消息】\n"
             turns[last] = ChatRequest.Turn(role: turns[last].role, content: tail + turns[last].content, image: turns[last].image, additionalImages: turns[last].additionalImages)
         }
+        // Ephemeral Depth 0 tail injection: strictly excluded on voice calls and background/tool calls.
+        let depth0 = (allowDepth0 && !context.isVoiceCall) ? (depth0Override.map { Depth0Store.wrapBrackets($0) } ?? Depth0Store.activePrompt()) : nil
+        if let d0 = depth0, !d0.isEmpty, let last = turns.lastIndex(where: { $0.role == "user" }) {
+            turns[last] = ChatRequest.Turn(role: turns[last].role, content: turns[last].content + "\n" + d0, image: turns[last].image, additionalImages: turns[last].additionalImages)
+        }
+        let noThink = Depth0Store.isDeepSeekNoThink(endpoint: settings.endpoint, model: settings.model)
+        let fp = Depth0Store.frequencyPenalty()
+        let sendFP: Double? = (fp > 0.001 && !settings.model.lowercased().contains("grok-4")) ? fp : nil
         request.httpBody = try JSONEncoder().encode(ChatRequest(
             model: settings.model, messages: [.init(role: "system", content:system)] + turns,
-            temperature: settings.temperature, max_tokens: context.speechLanguage == "ja" ? 4096 : (actions.contains("procedural") ? 2560 : 1536)))
+            temperature: settings.temperature, max_tokens: context.speechLanguage == "ja" ? 4096 : (actions.contains("procedural") ? 2560 : 1536),
+            thinking: noThink ? .init(type: "disabled") : nil, frequency_penalty: sendFP))
         return request
     }
 
@@ -182,5 +195,45 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+struct Depth0Preset: Codable, Equatable, Identifiable { let id: Int; var name: String; var content: String }
+
+enum Depth0Store {
+    static let presetsKey = "qiban.depth0.presets.v1", activeKey = "qiban.depth0.activeSlot.v1", frequencyPenaltyKey = "qiban.sampling.frequencyPenalty.v1"
+    static let defaultPresets: [Depth0Preset] = [.init(id: 1, name: "日常去八股", content: ""), .init(id: 2, name: "暧昧慢热", content: ""), .init(id: 3, name: "深度特写", content: "")]
+    static func loadPresets(defaults: UserDefaults = .standard) -> [Depth0Preset] {
+        guard let d = defaults.data(forKey: presetsKey), let s = try? JSONDecoder().decode([Depth0Preset].self, from: d), s.count == 3 else { return defaultPresets }
+        return s
+    }
+    static func savePresets(_ p: [Depth0Preset], defaults: UserDefaults = .standard) { if let d = try? JSONEncoder().encode(Array(p.prefix(3))) { defaults.set(d, forKey: presetsKey) } }
+    static func activeSlot(defaults: UserDefaults = .standard) -> Int { let v = defaults.integer(forKey: activeKey); return (0...3).contains(v) ? v : 0 }
+    static func setActiveSlot(_ s: Int, defaults: UserDefaults = .standard) { defaults.set((0...3).contains(s) ? s : 0, forKey: activeKey) }
+    static func frequencyPenalty(defaults: UserDefaults = .standard) -> Double { let v = defaults.double(forKey: frequencyPenaltyKey); return v.isFinite ? max(0, min(1, v)) : 0 }
+    static func wrapBrackets(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !s.isEmpty else { return "" }
+        return [("(", ")"), ("（", "）"), ("[", "]"), ("【", "】")].contains { s.hasPrefix($0.0) && s.hasSuffix($0.1) } ? s : "（\(s)）"
+    }
+    static func activePrompt(defaults: UserDefaults = .standard) -> String? {
+        let slot = activeSlot(defaults: defaults); guard slot > 0, let item = loadPresets(defaults: defaults).first(where: { $0.id == slot }) else { return nil }
+        let w = wrapBrackets(item.content); return w.isEmpty ? nil : w
+    }
+    static func activeLabel(defaults: UserDefaults = .standard) -> String {
+        let slot = activeSlot(defaults: defaults); guard slot > 0, let item = loadPresets(defaults: defaults).first(where: { $0.id == slot }), !item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "特写: 关" }
+        return item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "槽\(slot)" : item.name
+    }
+    @discardableResult
+    static func cycleSlot(defaults: UserDefaults = .standard) -> (slot: Int, label: String, notice: String?) {
+        let filled = loadPresets(defaults: defaults).filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.id)
+        guard !filled.isEmpty else { setActiveSlot(0, defaults: defaults); return (0, "特写: 关", "请先到设置页填写特写预设") }
+        let next = filled.first { $0 > activeSlot(defaults: defaults) } ?? 0; setActiveSlot(next, defaults: defaults)
+        return (next, activeLabel(defaults: defaults), nil)
+    }
+    static func isDeepSeekNoThink(endpoint: String, model: String) -> Bool {
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !m.isEmpty, !m.contains("reasoner"), !m.contains("r1") else { return false }
+        return m.range(of: #"deepseek-(?:v4|flash|pro)"#, options: .regularExpression) != nil
+            || ((URL(string: endpoint)?.host?.lowercased().contains("deepseek") == true) && m.contains("flash"))
     }
 }
