@@ -89,9 +89,10 @@ import UniformTypeIdentifiers
                     }
                 )
             }
+            CompanionAssistantKit.shared.inChatModule = true
             await controller.start()
         }
-        .onDisappear{controller.dispose()}
+        .onDisappear{ CompanionAssistantKit.shared.inChatModule = false; controller.dispose() }
         .onChange(of:scenePhase){ phase in
             callManager.handleScenePhase(phase)
             if phase == .background && callManager.active && callManager.mode == .fullPhone {
@@ -100,7 +101,7 @@ import UniformTypeIdentifiers
                 controller.suspend(phase == .background)
             }
         }
-        .overlay { VoiceCallOverlay() }
+        .overlay { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } }
         .sheet(isPresented:$importing) {CharacterDocumentPicker {result in
             importing=false
             do {if let url=try result.get(){controller.install(url)}else{controller.reopen()}}catch{controller.error=error.localizedDescription}

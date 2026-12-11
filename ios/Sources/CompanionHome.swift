@@ -486,7 +486,7 @@ struct CompanionHome: View {
                 break
             }
         }
-        .overlay { if sheet == nil { VoiceCallOverlay() } }
+        .overlay { if sheet == nil { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
     }
 
     private func analyzeLocally(){

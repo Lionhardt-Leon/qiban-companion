@@ -100,9 +100,38 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
     limit: Math.max(1, Math.min(5, Number(limit) || 5))
   }, 300);
   const items = Array.isArray(data?.items) ? data.items : [];
-  if (!items.length) return '';
+  const logs = Array.isArray(data?.life_logs) ? data.life_logs : [];
+  const blocks = [];
   const bullets = items.map(it => `- ${String(it?.content || '').trim()}`).filter(s => s.length > 2);
-  return bullets.length ? `【本机统一记忆召回（主页／通话／通讯共享）】\n${bullets.join('\n')}` : '';
+  if (bullets.length) blocks.push(`【本机统一记忆召回（主页／通话／通讯共享）】\n${bullets.join('\n')}`);
+  const logLines = logs.map(it => `- [${String(it?.category || '').trim()}] ${String(it?.detail || '').trim()}`).filter(s => s.length > 5);
+  if (logLines.length) blocks.push(`【近期生活打卡（近7天）】\n${logLines.join('\n')}`);
+  return blocks.join('\n\n');
+}
+
+const ASSISTANT_ACT_RE = /\[\s*act\s*:\s*(?:remind|event|log)\s*\|[^\[\]\r\n]*\]/gi;
+
+export function stripAssistantTags(text = '') {
+  return String(text || '').replace(ASSISTANT_ACT_RE, '').trim();
+}
+
+export async function dispatchAssistantActions({ text = '', personaId = '', characterName = '' } = {}) {
+  const raw = String(text || '');
+  const pid = normalizeMemoryPersonaId(personaId);
+  if (!raw.trim() && !pid) return false;
+  const res = await postLocalMemory('api/assistant/dispatch', {
+    text: raw.slice(0, 8000),
+    persona_id: pid,
+    character_name: String(characterName || '').slice(0, 80)
+  }, 300);
+  return Boolean(res?.ok);
+}
+
+export async function pullProactiveMessages(personaId = '') {
+  const res = await postLocalMemory('api/assistant/proactive', {
+    persona_id: normalizeMemoryPersonaId(personaId)
+  }, 300);
+  return Array.isArray(res?.items) ? res.items : [];
 }
 
 export async function upsertUnifiedMemoryItems(items = []) {

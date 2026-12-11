@@ -4,6 +4,12 @@ enum SpeechEmotion: String, CaseIterable, Codable, Equatable {
     case neutral, happy, shy, angry, sad, tease
 }
 
+enum AssistantAction: Equatable, Sendable {
+    case remind(title: String, dateString: String)
+    case event(title: String, dateString: String, durationMinutes: Int)
+    case log(category: String, detail: String)
+}
+
 struct SpeechSymbolFilter:Codable,Equatable {
     var skipParentheses = true      // () / （）
     var skipAsterisks = true        // *...*
@@ -24,16 +30,39 @@ enum SpokenDialogue {
     private static let stageWords = ["微微","轻轻","缓缓","轻声","柔声","低声","脸颊","眼睛","眼神","眼眸","肩膀","指尖","双唇","唇角","嘴角","抬手","抬起","低头","转身","转过","垂下","偏过","侧过","看着","望着","笑着","笑了","说道","说着","回答道","问道","心想","心里","内心","默默","呼吸","脸红","害羞地","smile","blush","whisper","looks at","turns","nods"]
     private static let speechTags = ["台词：","台词:","对白：","对白:","对话：","对话:","说：","说:","答：","答:","speech:"]
     private static let emotionRegex = try? NSRegularExpression(pattern:#"(?i)\[\s*emo\s*:\s*([a-z]+)\s*\]"#)
+    private static let actionRegex = try? NSRegularExpression(pattern:#"(?i)\[\s*act\s*:\s*(remind|event|log)\s*\|([^\[\]\r\n]*)\]"#)
+
+    static func extractTags(_ input:String)->(cleanText:String,emotion:SpeechEmotion,actions:[AssistantAction]) {
+        var text=input, found:SpeechEmotion = .neutral, actions:[AssistantAction]=[]
+        if let regex=emotionRegex {
+            let range=NSRange(text.startIndex...,in:text)
+            if let first=regex.firstMatch(in:text,range:range),let cap=Range(first.range(at:1),in:text),let parsed=SpeechEmotion(rawValue:text[cap].lowercased()) {
+                found=parsed
+            }
+            text=regex.stringByReplacingMatches(in:text,range:range,withTemplate:"")
+        }
+        if let regex=actionRegex {
+            let range=NSRange(text.startIndex...,in:text)
+            for match in regex.matches(in:text,range:range) {
+                guard let kindR=Range(match.range(at:1),in:text),let bodyR=Range(match.range(at:2),in:text) else{continue}
+                let kind=text[kindR].lowercased(), parts=text[bodyR].split(separator:"|",omittingEmptySubsequences:false).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}
+                if kind=="remind",parts.count>=2,!parts[0].isEmpty,!parts[1].isEmpty {
+                    actions.append(.remind(title:String(parts[0].prefix(120)),dateString:String(parts[1].prefix(40))))
+                } else if kind=="event",parts.count>=2,!parts[0].isEmpty,!parts[1].isEmpty {
+                    let mins=parts.count>=3 ? max(5,min(720,Int(parts[2]) ?? 60)):60
+                    actions.append(.event(title:String(parts[0].prefix(120)),dateString:String(parts[1].prefix(40)),durationMinutes:mins))
+                } else if kind=="log",parts.count>=2,!parts[0].isEmpty {
+                    let detail=parts.dropFirst().joined(separator:"|").trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !detail.isEmpty {actions.append(.log(category:String(parts[0].prefix(32)),detail:String(detail.prefix(240))))}
+                }
+            }
+            text=regex.stringByReplacingMatches(in:text,range:range,withTemplate:"")
+        }
+        return(text.trimmingCharacters(in:.whitespacesAndNewlines),found,actions)
+    }
 
     static func extractEmotion(_ input:String)->(cleanText:String,emotion:SpeechEmotion) {
-        guard let regex=emotionRegex else{return(input,.neutral)}
-        let range=NSRange(input.startIndex...,in:input)
-        var found:SpeechEmotion = .neutral
-        if let first=regex.firstMatch(in:input,range:range),let cap=Range(first.range(at:1),in:input),let parsed=SpeechEmotion(rawValue:input[cap].lowercased()) {
-            found=parsed
-        }
-        let clean=regex.stringByReplacingMatches(in:input,range:range,withTemplate:"").trimmingCharacters(in:.whitespacesAndNewlines)
-        return(clean,found)
+        let parsed=extractTags(input); return(parsed.cleanText,parsed.emotion)
     }
 
     static func explicit(_ input:String)->String {finish(withoutStages(prepare(input,stageEmphasis:false)))}

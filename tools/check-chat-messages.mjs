@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {nativeMessageID,reconcileMessages,decorateIdentities} from '../chat-adapter/identity.js';
 import {editMessage,deleteMessage,regenerationPlan,applyRegenerated,invalidateMessageMemory,restrictMemoryReferences,createDraft,keepDraft,endDraft} from '../chat-adapter/message-ops.js';
-import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems} from '../chat-adapter/kv-cache.js';
+import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems,stripAssistantTags,dispatchAssistantActions,pullProactiveMessages} from '../chat-adapter/kv-cache.js';
 
 const card='char_test',nativeID=await nativeMessageID(card,'msg_one');
 const user={id:'msg_one',role:'user',speakerName:'分析员',text:'你好',createdAt:1,meta:{qibanSpokenChinese:'旧台词'},attachments:[{id:'pic',type:'image',dataRef:'idb-media:test'},{source:'tts-reply',type:'audio'}]};
@@ -90,6 +90,11 @@ try{
   check(()=>assert.equal(seen[1].body.items[0].persona_id,'card1'));
   check(()=>assert.equal(seen[1].body.items[0].scope,'private'));
   check(()=>assert.equal(seen[1].body.items[1].scope,'global'));
+  // Step 3 assistant tags stripping + Android 404 silent degradation for dispatch/proactive
+  check(()=>assert.equal(stripAssistantTags('好的！[act:remind|买牛奶|2026-12-12 09:00] [act:log|睡眠|1点睡]'),'好的！'));
+  globalThis.fetch=async()=>({ok:false,status:404,json:async()=>({})});
+  check(()=>assert.equal(await dispatchAssistantActions({text:'[act:log|运动|跑步]',personaId:'qiban_card1'}),false,'Android 404 dispatch silently skips'));
+  check(()=>assert.deepEqual(await pullProactiveMessages('qiban_card1'),[],'Android 404 proactive silently skips'));
 }finally{
   if(prevLoc===undefined)delete globalThis.location;else globalThis.location=prevLoc;
   globalThis.fetch=prevFetch;

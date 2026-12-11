@@ -4,7 +4,7 @@ import CryptoKit
 enum ChatModuleInfo {
     static let source = "https://github.com/QingchenWait/Fritia_Online_CHAT"
     static let revision = "7dfa8044dfef79c6c2876f69607c079218e723fb"
-    static let packageSHA256 = "c0caf2ef76413934d3da8500f2641ea24077505d6df16dbc7ce1a41d37857154"
+    static let packageSHA256 = "65fb531439fbdd7de8746ade1419f97517bc28d74730e4a03dfbe8f6c09ddfad"
 }
 
 struct ChatModuleManifest:Decodable {

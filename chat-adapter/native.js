@@ -4,6 +4,7 @@ import {getSettings,saveSettings} from './settings.js';
 import {signature,reconcileMessages,decorateIdentities} from './qiban_identity.js';
 import {repairContactBindings,recoveredContactID} from './qiban_contact_repair.js';
 import {resolveChatVoiceForCharacter} from './qiban_group_tts.js';
+import {pullProactiveMessages} from './qiban_kv_cache.js';
 
 const KEY='fritia_qiban_mirrors',HIDDEN='fritia_qiban_hidden_contacts',NATIVE='fritia_qiban_native_archive';
 let profile=null,seen=new Set(),timer=0,syncing=null,dirty=false,applyingIdentities=false,nativeVoicesCache=null,speechQueue=Promise.resolve();
@@ -181,6 +182,23 @@ export async function initQibanChat() {
   window.QibanNative.refreshNativeSnapshot=async()=>{
     const result=await window.QibanNative.call('nativeArchive');localStorage.setItem(NATIVE,result.archive);await window.QibanNative.flushStorage();
   };
+  const deliverProactive=async()=>{
+    const items=await pullProactiveMessages();if(!items.length)return;
+    const store=loadAppStore();let changed=false;
+    for(const item of items){
+      const ch=(store.characters||[]).find(c=>c.qibanId===item.persona_id||c.id==='qiban_'+item.persona_id||c.id===item.persona_id||c.name===item.character_name);
+      const conv=ch?(store.conversations||[]).find(cv=>cv.type==='private'&&cv.memberIds?.includes(ch.id)):null;
+      if(!conv)continue;
+      const list=store.messages[conv.id]||(store.messages[conv.id]=[]);
+      const mid='proactive_'+item.id;
+      if(list.some(m=>m.id===mid))continue;
+      const msg={id:mid,role:'assistant',speakerId:ch.id,speakerName:ch.name,text:String(item.content||''),createdAt:Date.now(),status:'sent',meta:{qibanProactive:true}};
+      list.push(msg);seen.add(playKey(msg));changed=true;
+    }
+    if(changed)saveAppStore(store);
+  };
+  void deliverProactive();
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void deliverProactive();});
 }
 
 function configureProviders() {

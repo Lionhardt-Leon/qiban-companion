@@ -11,6 +11,14 @@ struct MemoryRecord: Equatable {
     let createdAt: Int64
 }
 
+struct LifeLogRecord: Equatable {
+    let id: String
+    let personaID: String
+    let category: String
+    let detail: String
+    let createdAt: Int64
+}
+
 /// Local derived SQLite3 + FTS5 memory index (not stored in .qbackup / archive.json).
 final class UnifiedMemoryIndex: @unchecked Sendable {
     static let shared = UnifiedMemoryIndex()
@@ -55,7 +63,17 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             );
             CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_items(scope, persona_id);
             CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(id UNINDEXED, tokens);
+            CREATE TABLE IF NOT EXISTS life_logs (id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_life_logs ON life_logs(persona_id, created_at);
+            CREATE TABLE IF NOT EXISTS pending_proactive (id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, character_name TEXT NOT NULL, content TEXT NOT NULL, fire_at INTEGER NOT NULL, consumed INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
             """)
+    }
+
+    func withLockedDB<T>(_ body: (OpaquePointer) -> T) -> T? {
+        lock.lock(); defer { lock.unlock() }
+        openIfNeededLocked()
+        guard let db else { return nil }
+        return body(db)
     }
 
     @discardableResult
@@ -64,11 +82,11 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
     }
 
-    private static func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {
+    static func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {
         value.withCString { sqlite3_bind_text(stmt, index, $0, -1, transient) }
     }
 
-    private static func colText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
+    static func colText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
         sqlite3_column_text(stmt, index).map { String(cString: $0) } ?? ""
     }
 
@@ -166,6 +184,36 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         for (idx, line) in lines.prefix(200).enumerated() {
             upsert(id: "\(source):\(key):\(idx)", personaID: key, scope: normScope, source: source, content: line, importance: importance, createdAt: createdAt)
         }
+    }
+
+    func logLife(id: String = UUID().uuidString, personaID: String, category: String, detail: String, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
+        let cat = String(category.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        let body = String(detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+        guard !cat.isEmpty, !body.isEmpty else { return }
+        let pid = Self.normalizePersonaID(personaID.isEmpty ? "global" : personaID)
+        let ts = createdAt > 0 ? createdAt : Int64(Date().timeIntervalSince1970)
+        _ = withLockedDB { db in
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO life_logs(id,persona_id,category,detail,created_at) VALUES(?,?,?,?,?);", -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            Self.bindText(stmt, 1, String(id.prefix(120))); Self.bindText(stmt, 2, pid); Self.bindText(stmt, 3, cat); Self.bindText(stmt, 4, body)
+            sqlite3_bind_int64(stmt, 5, ts); _ = sqlite3_step(stmt)
+        }
+    }
+
+    func recentLifeLogs(personaID: String, days: Int = 7, limit: Int = 3, now: Int64 = Int64(Date().timeIntervalSince1970)) -> [LifeLogRecord] {
+        let pid = Self.normalizePersonaID(personaID), cutoff = now - Int64(max(1, days) * 86_400), cap = Int32(max(1, min(10, limit)))
+        return withLockedDB { db in
+            var stmt: OpaquePointer?, out: [LifeLogRecord] = []
+            let sql = "SELECT id,persona_id,category,detail,created_at FROM life_logs WHERE created_at >= ?1 AND created_at <= ?2 AND (persona_id = ?3 OR persona_id = 'global') ORDER BY created_at DESC LIMIT ?4;"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, cutoff); sqlite3_bind_int64(stmt, 2, now + 300); Self.bindText(stmt, 3, pid); sqlite3_bind_int(stmt, 4, cap)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(LifeLogRecord(id: Self.colText(stmt, 0), personaID: Self.colText(stmt, 1), category: Self.colText(stmt, 2), detail: Self.colText(stmt, 3), createdAt: sqlite3_column_int64(stmt, 4)))
+            }
+            return out
+        } ?? []
     }
 
     func search(query: String, personaID: String, scope: String = "private", limit: Int = 5, now: Int64 = Int64(Date().timeIntervalSince1970)) -> [MemoryRecord] {

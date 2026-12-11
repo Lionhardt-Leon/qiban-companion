@@ -52,7 +52,7 @@ struct APIClient {
     }
 
     static func makeRequest(settings: APISettings, key: String, history: [Message], memories: String,
-                            actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = []) throws -> URLRequest {
+                            actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = [], lifeLogs: [LifeLogRecord] = []) throws -> URLRequest {
         guard !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CompanionError.message("请先在设置中填写模型名称。")
         }
@@ -81,9 +81,15 @@ struct APIClient {
             turns[turns.count-1].image = image
             turns[turns.count-1].additionalImages = Array(images.dropFirst())
         }
-        if !retrievedMemories.isEmpty, let last = turns.indices.last, turns[last].role == "user" {
-            let bullets = retrievedMemories.map { "- \($0.content)" }.joined(separator: "\n")
-            let tail = "【本轮检索到的长期记忆（仅作本轮参考，不改变人设）】\n\(bullets)\n\n【用户本轮消息】\n"
+        if (!retrievedMemories.isEmpty || !lifeLogs.isEmpty), let last = turns.indices.last, turns[last].role == "user" {
+            var blocks: [String] = []
+            if !retrievedMemories.isEmpty {
+                blocks.append("【本轮检索到的长期记忆（仅作本轮参考，不改变人设）】\n" + retrievedMemories.map { "- \($0.content)" }.joined(separator: "\n"))
+            }
+            if !lifeLogs.isEmpty {
+                blocks.append("【近期生活打卡（近7天）】\n" + lifeLogs.map { "- [\($0.category)] \($0.detail)" }.joined(separator: "\n"))
+            }
+            let tail = blocks.joined(separator: "\n\n") + "\n\n【用户本轮消息】\n"
             turns[last] = ChatRequest.Turn(role: turns[last].role, content: tail + turns[last].content, image: turns[last].image, additionalImages: turns[last].additionalImages)
         }
         request.httpBody = try JSONEncoder().encode(ChatRequest(
@@ -103,7 +109,8 @@ struct APIClient {
         let question=history.last(where:{$0.role=="user"})?.content ?? ""
         let activePersonaID=settings.personas?.card(for:(settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
         let retrieved = question.isEmpty ? [] : UnifiedMemoryIndex.shared.search(query: question, personaID: activePersonaID, scope: "private", limit: 5)
-        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved)
+        let recentLogs = UnifiedMemoryIndex.shared.recentLifeLogs(personaID: activePersonaID, days: 7, limit: 3)
+        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved, lifeLogs: recentLogs)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource=120
         configuration.httpCookieStorage = nil
@@ -153,7 +160,7 @@ struct APIClient {
             let body = try await ServiceClient.data(repair, session:session, limit:256 * 1024, label:"对话补全")
             guard let result=try? JSONDecoder().decode(ChatResponse.self,from:body),let text=result.choices.first?.message.content,let supplement=try? DialogueMotion.parse(text,actions:needsBody ? actions:[]) else{return primary}
             let useBody=needsBody && supplement.hasBodyDecision
-            return DialogueReply(text:primary.text,action:useBody ? supplement.action:primary.action,motion:useBody ? supplement.motion:primary.motion,spokenJapanese:needsJapanese ? (supplement.spokenJapanese ?? primary.spokenJapanese):primary.spokenJapanese,spokenChinese:primary.spokenChinese,affect:useBody ? supplement.affect:primary.affect,hasBodyDecision:primary.hasBodyDecision || useBody,sources:primary.sources)
+            return DialogueReply(text:primary.text,action:useBody ? supplement.action:primary.action,motion:useBody ? supplement.motion:primary.motion,spokenJapanese:needsJapanese ? (supplement.spokenJapanese ?? primary.spokenJapanese):primary.spokenJapanese,spokenChinese:primary.spokenChinese,emotion:primary.emotion,affect:useBody ? supplement.affect:primary.affect,hasBodyDecision:primary.hasBodyDecision || useBody,sources:primary.sources,assistantActions:primary.assistantActions)
         }catch is CancellationError {throw CancellationError()}catch {try Task.checkCancellation();return primary}
     }
 

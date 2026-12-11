@@ -84,6 +84,13 @@ import UniformTypeIdentifiers
                 .task {
                     let snapshot = store.archive
                     await Task.detached(priority: .utility) { UnifiedMemoryIndex.shared.ensureBuilt(archive: snapshot) }.value
+                    CompanionAssistantKit.shared.deliverDueToHome(store: store)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    CompanionAssistantKit.shared.handleEnterBackground(store: store)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    CompanionAssistantKit.shared.deliverDueToHome(store: store)
                 }
         }
     }
@@ -323,6 +330,7 @@ struct SettingsView: View {
     @AppStorage(AppleHardwareBudget.modeDefaultsKey) private var performanceModeRaw = PerformanceMode.balanced.rawValue
     @State private var memoryFootprintMB = AppleHardwareBudget.memoryFootprintMB
     @State private var memoryReleaseNotice = ""
+    @ObservedObject private var assistant = CompanionAssistantKit.shared
 
     private var selectedPerformanceMode: PerformanceMode {
         PerformanceMode(rawValue: performanceModeRaw) ?? .balanced
@@ -382,6 +390,12 @@ struct SettingsView: View {
                         Label("独立功能接口", systemImage: "network")
                     }.accessibilityIdentifier("independentServices")
                     Text("分别配置识图、联网搜索、TTS 和语音识别。未启用的功能沿用原设置。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("主动陪伴与现实助手") {
+                    Toggle("离场主动问候（12小时冷却）", isOn: $assistant.proactiveEnabled)
+                    Toggle("通知隐私脱敏（仅显示收到新消息）", isOn: $assistant.privacyRedacted)
+                    Text("退后台前短时预生成 1 条惦记消息，4~12 小时后送达并自动避开 0:00–8:00；日历与提醒写入均需你点击确认卡批准。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 apiPresetManagerSection

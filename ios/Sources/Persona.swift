@@ -158,6 +158,7 @@ enum PersonaPrompt {
             + (context.isVoiceCall ? "\n\n【实时语音通话模式】你正在和对方语音通话。reply 与 speech_zh 必须只输出自然、简洁、直接说出口的口语对白，严禁包含任何圆括号描写（如（笑着说））、星号动作（如*挥手*）、方头括号或心理独白。" : "")
             + (context.speechLanguage == "ja" ? "\n\n【日配与中文显示】当前选择日文配音。JSON 中 reply 必须是给用户看的中文译文，另加 speech_ja 字符串，内容是角色实际说出的自然日语原话。两者语义一致；speech_ja 只写可朗读台词，不含括号动作、旁白、动作ID、翻译说明或读音注释。身体动作仍通过 action/motion 执行。历史中文消息是过去对话的语义记录，不强制你改用中文发声。示例：{\"reply\":\"欢迎回来。\",\"speech_ja\":\"おかえりなさい。\",\"decision\":\"none\",\"action\":\"none\"}。" : "")
             + "\n\n【语气标签】台词开头可选带 [emo:neutral|happy|shy|angry|sad|tease] 标记情绪（如 [emo:happy]），不带默认 neutral。"
+            + "\n【轻量助手标签】仅当用户明确说“提醒我/记到日历”时，在回复末尾附 [act:remind|标题|YYYY-MM-DD HH:mm] 或 [act:event|标题|YYYY-MM-DD HH:mm|时长分钟]；\n仅当用户主动提及作息/运动/状态打卡时附 [act:log|类别|简述]，日常聊天严禁乱发标签。"
     }
 }
 

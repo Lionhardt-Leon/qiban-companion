@@ -391,6 +391,13 @@ enum APIKeyStore {
                 behaviorStatus=reply.hasBodyDecision || reply.action != nil ? (reply.action.map{"已绑定行为："+$0} ?? "本轮未选择动作") : "接口未返回有效身体决定，本轮仅显示文字"
                 replyEmotion=reply.emotion
                 replyForSpeech=assistant
+                if usesSharedMemoryIndex {
+                    let assistantName = currentCard?.name.isEmpty == false ? currentCard!.name : context.modelName
+                    CompanionAssistantKit.shared.noteChatActivity(personaID: activeMemoryPersonaID, characterName: assistantName)
+                    if !reply.assistantActions.isEmpty {
+                        CompanionAssistantKit.shared.dispatch(reply.assistantActions, personaID: activeMemoryPersonaID)
+                    }
+                }
                 pendingImage = nil
                 pendingExtraImages = []
                 pendingSearch=false
@@ -443,6 +450,24 @@ enum APIKeyStore {
         do { try commit(next) } catch { self.error = error.localizedDescription }
         let name = archive.settings.personas?.cards.first(where: { $0.id == cardID })?.name ?? currentCard?.name ?? "伙伴"
         DailyInteractionTracker.shared.recordChatTurn(cardID: cardID ?? currentCard?.id, characterName: name, isCommunications: false, userText: user.content)
+    }
+    func appendProactiveMessage(personaID: String, content: String) {
+        let clean = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        var next = archive
+        let msg = Message(role: "assistant", content: clean)
+        if !personaID.isEmpty, let key = next.personaSessionKey, key != personaID {
+            if let activeID = next.activeSessionIDs?[personaID] {
+                var session = next.sessionContents(activeID); session.messages.append(msg); next.setSessionContents(session, id: activeID)
+            } else {
+                var convs = next.personaConversations ?? [:]
+                var conv = convs[personaID] ?? PersonaConversation()
+                conv.messages.append(msg); convs[personaID] = conv; next.personaConversations = convs
+            }
+        } else {
+            next.messages.append(msg)
+        }
+        try? commit(next)
     }
     func updateVoiceCallMessage(cardID: UUID?, messageID: UUID, content: String) {
         var next = archive, changed = false

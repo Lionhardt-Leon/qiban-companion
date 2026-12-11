@@ -219,11 +219,13 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
   }catch(error){if(!window.QibanNative.ttsEnabled() || ticket!==window.QibanNative.speechTicket())return null;throw error;}
 }
 async function qibanOriginalVoiceAttachment(text, character) {""")
-files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
-files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
+files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory,stripAssistantTags,dispatchAssistantActions} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
+files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory,stripAssistantTags,dispatchAssistantActions} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
 files['src/js/roundtable.js']=b"import {loadAppStore as qibanLoadAppStore} from './storage.js';\nimport {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
 patch('src/js/chat_engine.js',"    const reply = typeof result === 'string' ? result : result.text;",'''    const rawReply = typeof result === 'string' ? result : result.text;
-    const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawReply, character) : { text: rawReply, expressionId: null };
+    if (conversation?.type !== 'group') void dispatchAssistantActions({ text: rawReply, personaId: character?.qibanId || character?.id || '', characterName: character?.name || '' });
+    const actCleaned = stripAssistantTags(rawReply);
+    const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(actCleaned, character) : { text: actCleaned, expressionId: null };
     const stickerParsed = applyCharacterStickerReply(galExpr.text, character);
     const reply = stickerParsed.matchedSticker ? stickerParsed.text : (stickerParsed.text || galExpr.text);
     const galExprMeta = galExpr.expressionId ? { qibanGalExpression: galExpr.expressionId } : {};''')
@@ -381,7 +383,7 @@ patch('src/js/chat_engine.js',
 '''  const unifiedMemBlock = await searchUnifiedMemory({
     query: userText,
     personaId: character?.qibanId || character?.id || '',
-    scope: (mode === 'roundtable' || conversation?.type === 'group') ? `group:${conversation?.id || event?.conversationId || 'unknown'}` : 'private'
+    scope: mode === 'roundtable' ? `group:${event?.conversationId || 'unknown'}` : 'private'
   });
   const tailUserContent = attachDynamicTail(currentUserContent, [
     ragMessage,
@@ -439,7 +441,7 @@ patch('src/js/chat_engine.js',
   });''')
 patch('src/js/chat_engine.js','    onStore?.(nextStore);\n    return reply;','    onStore?.(nextStore);\n    if(window.QibanNative?.available) window.QibanNative.call("recordInteraction",{cardID:character?.qibanId||"",characterName:character?.name||"",userText:text||""}).catch(()=>{});\n    void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: stickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n    return reply;')
 patch('src/js/chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true ? [] : safeItem.attachments\n        };\n      })())')
-patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawToolReply, character) : { text: rawToolReply, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.matchedSticker ? toolStickerParsed.text : (toolStickerParsed.text || toolGalExpr.text);\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
+patch('src/js/tool_chat_engine.js','    const reply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });','    const rawToolReply = sanitizeReply(finalText, character.name, { allowEmpty: finalAttachments.length > 0 });\n    if (conversation?.type !== \'group\') void dispatchAssistantActions({ text: rawToolReply, personaId: character?.qibanId || character?.id || \'\', characterName: character?.name || \'\' });\n    const toolActCleaned = stripAssistantTags(rawToolReply);\n    const toolGalExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(toolActCleaned, character) : { text: toolActCleaned, expressionId: null };\n    const toolStickerParsed = applyCharacterStickerReply(toolGalExpr.text, character);\n    const reply = toolStickerParsed.matchedSticker ? toolStickerParsed.text : (toolStickerParsed.text || toolGalExpr.text);\n    if (toolGalExpr.expressionId) window.QibanNative?.playGalExpression?.(toolGalExpr.expressionId);')
 patch('src/js/tool_chat_engine.js',"    if (!trace.interrupted) {\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({","    if (!trace.interrupted) {\n      void dispatchFollowUpSticker({ store: nextStore, conversation, character, userText: text, assistantText: reply, presetSticker: toolStickerParsed.matchedSticker, chatSettings, onStore }).catch(()=>{});\n      if(!window.QibanNative?.isDraftStore?.(nextStore)) recordLongTermMemoryTurn({")
 patch('src/js/tool_chat_engine.js','      content: await buildModelMessageContent({\n        speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n        text: item.text || \'\',\n        historical: true, attachmentIssues,\n        provider,\n        attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : (item.attachments || [])\n      })','      content: await buildModelMessageContent((() => {\n        const safeItem = sanitizeHistoryForStickers(item);\n        return {\n          speakerName: item.speakerName || (item.role === \'user\' ? PLAYER_NAME : character.name),\n          text: safeItem.text,\n          historical: true, attachmentIssues,\n          provider,\n          attachments: item.meta?.voiceReply === true || item.meta?.toolMode === true ? [] : safeItem.attachments\n        };\n      })())')
 patch('src/js/roundtable.js',
@@ -906,7 +908,7 @@ patch('src/js/roundtable.js',
       })
     ]);
     const memoryMessage = unifiedMemBlock
-      ? (rawMemoryMessage ? { role: 'system', content: `${rawMemoryMessage.content || rawMemoryMessage}\\n\\n${unifiedMemBlock}` } : unifiedMemBlock)
+      ? { role: 'system', content: rawMemoryMessage ? `${rawMemoryMessage.content || rawMemoryMessage}\\n\\n${unifiedMemBlock}` : unifiedMemBlock }
       : rawMemoryMessage;
     const mediaContentParts = sharedCtx.mediaContentParts || [];
     const ragMessage = sharedCtx.ragMessage || null;
@@ -1118,7 +1120,8 @@ patch('src/js/chat_engine.js',
     event?.botChainLimit ? `互聊进度：${event.interBotDebt || 0}/${event.botChainLimit}` : \'\'''',
 '''    character.scenario ? `【对话背景与开场引子】\\n${character.scenario.replace(/\\{\\{\\s*(char|user)\\s*\\}\\}/gi, (_, name) => name.toLowerCase() === 'char' ? character.name : PLAYER_NAME)}\\n（请沿着上述情景背景与氛围自然展开对话，保持场景连贯，不要生硬复述设定。）` : '',
     buildQibanKbMemoryStaticPrompt(character),
-    buildCharacterStickerPrompt(character, { roundtable: mode === 'roundtable' && event?.expectsJson })''')
+    buildCharacterStickerPrompt(character, { roundtable: mode === 'roundtable' && event?.expectsJson }),
+    mode === 'private' ? '【轻量助手标签】仅当用户明确说“提醒我/记到日历”时，在回复末尾附 [act:remind|标题|YYYY-MM-DD HH:mm] 或 [act:event|标题|YYYY-MM-DD HH:mm|时长分钟]；\\n仅当用户主动提及作息/运动/状态打卡时附 [act:log|类别|简述]，日常聊天严禁乱发标签。' : '' ''')
 patch('src/js/tool_chat_engine.js',
 '''    const baseMessages = resumeState?.messages?.length ? [] : await buildToolMessages({
       store: nextStore,

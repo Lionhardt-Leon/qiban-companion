@@ -105,8 +105,34 @@ final class ChatModuleServer:@unchecked Sendable {
         let scope=obj["scope"] as? String ?? "private"
         let limit=max(1,min(5,(obj["limit"] as? NSNumber)?.intValue ?? 5))
         let hits=memoryIndex.search(query:query,personaID:personaID,scope:scope,limit:limit)
-        let payload:[String:Any]=["items":hits.map{["id":$0.id,"scope":$0.scope,"source":$0.source,"content":$0.content,"created_at":$0.createdAt]}]
-        let out=(try? JSONSerialization.data(withJSONObject:payload)) ?? Data(#"{"items":[]}"#.utf8)
+        let logs=(scope == "private") ? memoryIndex.recentLifeLogs(personaID:personaID,days:7,limit:3) : []
+        let payload:[String:Any]=[
+            "items":hits.map{["id":$0.id,"scope":$0.scope,"source":$0.source,"content":$0.content,"created_at":$0.createdAt]},
+            "life_logs":logs.map{["id":$0.id,"category":$0.category,"detail":$0.detail,"created_at":$0.createdAt]}
+        ]
+        let out=(try? JSONSerialization.data(withJSONObject:payload)) ?? Data(#"{"items":[],"life_logs":[]}"#.utf8)
+        return ("200 OK", out)
+    }
+    private func handleAssistantAPI(_ relative:String,_ reqBody:Data)->(String,Data) {
+        let obj=(try? JSONSerialization.jsonObject(with:reqBody)) as? [String:Any] ?? [:]
+        if relative == "api/assistant/proactive" {
+            let pid=(obj["persona_id"] as? String).flatMap{$0.isEmpty ? nil : $0}
+            let due=CompanionAssistantKit.popDueProactive(personaID:pid,index:memoryIndex)
+            let payload:[String:Any]=["items":due.map{["id":$0.id,"persona_id":$0.personaID,"character_name":$0.characterName,"content":$0.content,"fire_at":$0.fireAt]}]
+            let out=(try? JSONSerialization.data(withJSONObject:payload)) ?? Data(#"{"items":[]}"#.utf8)
+            return ("200 OK", out)
+        }
+        let text=obj["text"] as? String ?? ""
+        let personaID=obj["persona_id"] as? String ?? ""
+        let charName=obj["character_name"] as? String ?? ""
+        let parsed=SpokenDialogue.extractTags(text)
+        let actions=parsed.actions
+        let idx=memoryIndex
+        Task { @MainActor in
+            if !personaID.isEmpty { CompanionAssistantKit.shared.noteChatActivity(personaID:personaID,characterName:charName) }
+            if !actions.isEmpty { CompanionAssistantKit.shared.dispatch(actions,personaID:personaID,index:idx) }
+        }
+        let out=(try? JSONSerialization.data(withJSONObject:["ok":true,"clean_text":parsed.cleanText,"action_count":actions.count])) ?? Data(#"{"ok":true}"#.utf8)
         return ("200 OK", out)
     }
     private func respond(_ client:NWConnection,id:UUID,header:Data,reqBody:Data) {
@@ -121,6 +147,9 @@ final class ChatModuleServer:@unchecked Sendable {
             let relative=String(path.dropFirst(token.count+2))
             if method=="POST",(relative=="api/memory/upsert" || relative=="api/memory/search") {
                 let res=handleMemoryAPI(relative,reqBody)
+                status=res.0;body=res.1;mime="application/json; charset=utf-8"
+            } else if method=="POST",(relative=="api/assistant/dispatch" || relative=="api/assistant/proactive") {
+                let res=handleAssistantAPI(relative,reqBody)
                 status=res.0;body=res.1;mime="application/json; charset=utf-8"
             } else if ["GET","HEAD"].contains(method),VoiceManifest.safePath(relative) {
                 let isPresentation=relative.hasPrefix("presentation-data/") && presentationRoot != nil

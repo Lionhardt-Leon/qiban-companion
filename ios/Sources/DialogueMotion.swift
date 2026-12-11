@@ -10,6 +10,7 @@ struct DialogueReply {
     var affect:AffectDecision? = nil
     var hasBodyDecision=false
     var sources:[WebCitation] = []
+    var assistantActions:[AssistantAction] = []
 }
 
 struct DialogueActionEvent {
@@ -298,7 +299,7 @@ enum DialogueMotion {
                   !rawReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw CompanionError.message("模型返回的回复格式不完整，请重试。")
             }
-            let parsedReply = SpokenDialogue.extractEmotion(rawReply)
+            let parsedReply = SpokenDialogue.extractTags(rawReply)
             guard !parsedReply.cleanText.isEmpty else { throw CompanionError.message("模型返回的回复格式不完整，请重试。") }
             var raw = (envelope["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawJa = (envelope["speech_ja"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -315,7 +316,7 @@ enum DialogueMotion {
             if let object=envelope["affect"],let data=try? JSONSerialization.data(withJSONObject:object),let parsed=try? JSONDecoder().decode(AffectDecision.self,from:data),(try? parsed.validate()) != nil {affect=parsed}else{affect=nil}
             let recognizedDecision=["accept","refuse","none"].contains(envelope["decision"] as? String ?? "")
             guard envelope["decision"] as? String == "accept" else {
-                return DialogueReply(text:reply,action:nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
+                return DialogueReply(text:reply,action:nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision,assistantActions:parsedReply.actions)
             }
             let permitted = allowed(actions)
             let intent=(envelope["intent"] as? String) ?? ((raw == nil || raw == "none") ? CompanionBehavior.inferredIntent(affect):raw) ?? ""
@@ -330,19 +331,19 @@ enum DialogueMotion {
             if id == "procedural", valid {
                 if let object = envelope["motion"], let data = try? JSONSerialization.data(withJSONObject: object),
                    let motion = try? JSONDecoder().decode(MotionPlan.self, from: data), (try? motion.validate()) != nil {
-                    return DialogueReply(text: reply, action: id, motion: motion,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
+                    return DialogueReply(text: reply, action: id, motion: motion,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision,assistantActions:parsedReply.actions)
                 }
-                return DialogueReply(text: reply, action: nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
+                return DialogueReply(text: reply, action: nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision,assistantActions:parsedReply.actions)
             }
-            return DialogueReply(text: reply, action: valid ? id : nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision)
+            return DialogueReply(text: reply, action: valid ? id : nil,spokenJapanese:spoken,spokenChinese:chinese,emotion:emotion,affect:affect,hasBodyDecision:recognizedDecision,assistantActions:parsedReply.actions)
         }
         // A provider may ignore the JSON instruction. Plain text remains usable, with no guessed motion.
         guard !original.isEmpty else { throw CompanionError.message("没有收到有效回复。") }
         if payload.hasPrefix("{"), payload.contains("\"reply\"") || payload.contains("\"action\"") {
             throw CompanionError.message("模型返回的动作格式不完整，请重试。")
         }
-        let parsedPlain = SpokenDialogue.extractEmotion(original)
-        return DialogueReply(text: parsedPlain.cleanText.isEmpty ? original : parsedPlain.cleanText, action: nil, emotion: parsedPlain.emotion)
+        let parsedPlain = SpokenDialogue.extractTags(original)
+        return DialogueReply(text: parsedPlain.cleanText.isEmpty ? original : parsedPlain.cleanText, action: nil, emotion: parsedPlain.emotion, assistantActions: parsedPlain.actions)
     }
 
     private static func unfenced(_ text:String) -> String {
