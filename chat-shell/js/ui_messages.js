@@ -4,6 +4,24 @@ import { getConversationMessages } from './storage.js';
 import { escapeHtml } from './markdown.js';
 import { getMessageSwipes } from './message_actions.js';
 import { renderSafeDisplayHtml } from './regex_engine.js';
+import { formatAttachmentChipLabel } from './pdf_service.js';
+import { getConversationSummaryInfo } from './context_summary.js';
+
+function buildToolCallsEl(toolCalls = []) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'tool-call-list';
+  for (const tc of toolCalls) {
+    const det = document.createElement('details');
+    det.className = `tool-call-card ${tc.isError ? 'is-error' : ''}`;
+    const stateLabel = tc.status === 'running' ? '调用中…' : (tc.isError ? '异常' : `${tc.durationMs || 0}ms`);
+    const argsStr = typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}, null, 2);
+    const resStr = String(tc.resultText || '').slice(0, 4000);
+    det.innerHTML = `<summary><span>🔧 ${escapeHtml(tc.serverName || 'MCP')} · ${escapeHtml(tc.toolName || 'tool')}</span><span class="tool-call-badge">${escapeHtml(stateLabel)}</span></summary><div class="tool-call-body"><div class="hint-text">入参</div><pre class="tool-call-pre">${escapeHtml(argsStr)}</pre>${resStr ? `<div class="hint-text">返回</div><pre class="tool-call-pre">${escapeHtml(resStr)}</pre>` : ''}</div>`;
+    wrap.appendChild(det);
+  }
+  return wrap;
+}
 
 function buildActionsHtml(msg, isLastAssistant, isGroup = false) {
   const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
@@ -43,6 +61,14 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
     box.appendChild(b);
   }
   const msgs = getConversationMessages(store, conv.id);
+  const sumInfo = conv.type === 'private' ? getConversationSummaryInfo(conv, msgs) : null;
+  if (sumInfo?.hasSummary) {
+    const sb = document.createElement('div');
+    sb.className = 'summary-banner';
+    const note = sumInfo.compressedCount > 0 ? `已将较早 ${sumInfo.compressedCount} 条消息压缩为摘要锚点发包（原消息完整保留）` : '已启用手动上下文摘要锚点';
+    sb.innerHTML = `<div class="summary-banner-text"><strong>上下文摘要</strong>${escapeHtml(note)}</div><button type="button" class="btn" data-open-summary>查看 / 编辑</button>`;
+    box.appendChild(sb);
+  }
   if (!msgs.length) {
     const membersText = conv.type === 'group'
       ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群语音通话与多通道并发池。`
@@ -63,6 +89,8 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
 
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
+    const toolCards = buildToolCallsEl(m.meta?.toolCalls);
+    if (toolCards) bubble.appendChild(toolCards);
     if (m.meta?.reasoning) {
       const det = document.createElement('details');
       det.className = 'reasoning-box';
@@ -93,7 +121,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia })
         } else {
           const chip = document.createElement('span');
           chip.className = 'msg-att-file';
-          chip.textContent = `📄 ${a.name || '附件'}`;
+          chip.textContent = `📄 ${formatAttachmentChipLabel(a)}`;
           wrap.appendChild(chip);
         }
       }
@@ -121,6 +149,12 @@ export function updateLiveMessageDelta(mid, delta, listEl) {
   if (!row) return;
   const bubble = row.querySelector('.msg-bubble');
   const content = row.querySelector('.message-content');
+  if (delta.toolCalls?.length) {
+    const oldTools = bubble.querySelector('.tool-call-list');
+    const nextTools = buildToolCallsEl(delta.toolCalls);
+    if (oldTools && nextTools) oldTools.replaceWith(nextTools);
+    else if (nextTools) bubble.prepend(nextTools);
+  }
   if (delta.reasoning) {
     let det = bubble.querySelector('.reasoning-box');
     if (!det) {
@@ -136,9 +170,10 @@ export function updateLiveMessageDelta(mid, delta, listEl) {
   if (listEl && listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180) listEl.scrollTop = listEl.scrollHeight;
 }
 
-export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction } = {}) {
+export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, onOpenSummary } = {}) {
   if (!listEl) return;
   listEl.onclick = async e => {
+    if (e.target.closest?.('[data-open-summary]')) { onOpenSummary?.(); return; }
     const copyBtn = e.target.closest?.('[data-copy-code]');
     if (copyBtn) {
       const code = copyBtn.closest('.md-code-block')?.querySelector('code')?.textContent || '';

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="styles/theme.css">
   <link rel="stylesheet" href="styles/gal.css">
   <link rel="stylesheet" href="styles/group.css">
+  <link rel="stylesheet" href="styles/office.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -15,7 +16,7 @@
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
     <aside id="sidebar" class="sidebar" aria-label="会话列表">
       <div class="sidebar-head">
-        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 3</span></div>
+        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">Phase 5</span></div>
         <div class="sidebar-actions">
           <button type="button" id="btn-new-group" class="icon-btn" title="新建圆桌群聊">👥</button>
           <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色">＋</button>
@@ -42,6 +43,7 @@
           <button type="button" id="btn-kb-mem" class="icon-btn" title="智能知识库与长期记忆">⌘</button>
           <button type="button" id="btn-inspector" class="icon-btn" title="发包与缓存透视">◈</button>
           <button type="button" id="btn-regex" class="icon-btn" title="展示与语音正则">ƒ</button>
+          <button type="button" id="btn-summary" class="icon-btn" title="上下文一键压缩摘要">⊟</button>
           <button type="button" id="btn-threads" class="icon-btn" title="多会话历史">◷</button>
           <button type="button" id="btn-edit-contact" class="icon-btn" title="角色人设或群设置">✎</button>
           <button type="button" id="btn-open-settings" class="icon-btn" title="设置与换肤">⚙</button>
@@ -54,13 +56,14 @@
           <button type="button" id="pill-depth0" class="tool-pill" title="切换 Depth 0 阅后即焚预设">特写: 关</button>
           <button type="button" id="pill-pro" class="tool-pill is-pro" title="仅下一轮临时切换高配 Pro 模型">本轮 Pro: 关</button>
           <button type="button" id="pill-mode" class="tool-pill" title="切换伴侣或纯净办公模式">伴侣模式</button>
+          <button type="button" id="pill-mcp" class="tool-pill" title="切换本会话远程 MCP 工具">MCP: 关</button>
           <button type="button" id="pill-continue" class="tool-pill" title="续写最后一条 AI 回复" disabled>续写</button>
         </div>
         <div id="mention-popover" class="mention-popover" hidden role="listbox" aria-label="选择要 @ 的群成员"></div>
         <div id="attach-preview" class="attach-preview" hidden></div>
         <form id="composer-form" class="composer-row">
-          <input id="file-picker" type="file" accept="image/*,.txt,.md,.markdown,.json" multiple hidden>
-          <button type="button" id="btn-attach" class="icon-btn" title="添加图片或文本文件">＋</button>
+          <input id="file-picker" type="file" accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv" multiple hidden>
+          <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件">＋</button>
           <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包">☺</button>
           <textarea id="composer-input" rows="1" placeholder="输入消息…"></textarea>
           <button type="submit" id="btn-send" class="send-btn" aria-label="发送">↑</button>
@@ -78,6 +81,9 @@
   <div id="group-modal" class="sheet-backdrop" hidden></div>
   <div id="pool-modal" class="sheet-backdrop" hidden></div>
   <div id="group-tts-modal" class="sheet-backdrop" hidden></div>
+  <div id="mcp-modal" class="sheet-backdrop" hidden></div>
+  <div id="webdav-modal" class="sheet-backdrop" hidden></div>
+  <div id="summary-modal" class="sheet-backdrop" hidden></div>
   <div id="gal-overlay" class="gal-overlay" hidden></div>
   <div id="group-call-overlay" class="qgc-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>

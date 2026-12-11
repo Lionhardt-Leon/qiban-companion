@@ -52,7 +52,7 @@ function formatTime(ts) {
   try { return new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch { return ''; }
 }
 
-export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onNew, onRename, onDelete, showToast } = {}) {
+export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onNew, onRename, onDelete, onOpenSummary, showToast } = {}) {
   if (!modal) return;
   const render = () => {
     const store = getStore?.(), conv = getActiveConv?.();
@@ -62,9 +62,10 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
     const rows = threads.map(t => {
       const id = escapeHtml(t.id);
       const isBranch = Boolean(t.qibanThreadRoot && t.qibanThreadRoot !== t.id);
+      const hasSummary = Boolean(t.qibanContextSummary?.trim());
       return `<div class="provider-item thread-item ${t.id === conv.id ? 'is-active' : ''}">
         <div class="thread-main" data-pick-t="${id}">
-          <div class="row-inline"><strong class="thread-title">${escapeHtml(threadTitle(store, t))}</strong>${t.id === conv.id ? '<span class="mode-badge">当前</span>' : ''}${isBranch ? '<span class="conv-item-badge">分支</span>' : ''}</div>
+          <div class="row-inline"><strong class="thread-title">${escapeHtml(threadTitle(store, t))}</strong>${t.id === conv.id ? '<span class="mode-badge">当前</span>' : ''}${isBranch ? '<span class="conv-item-badge">分支</span>' : ''}${hasSummary ? '<span class="conv-item-badge">已压缩摘要</span>' : ''}</div>
           <div class="hint-text">${t.messageCount} 条消息 · ${escapeHtml(formatTime(t.updatedAt))} · ${escapeHtml(String(t.preview || '').slice(0, 32))}</div>
         </div>
         <div class="row-inline">
@@ -77,7 +78,7 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
     modal.innerHTML = `<div class="sheet-panel" role="dialog" aria-label="多会话历史">
       <div class="sheet-head">
         <h2>多会话历史（${threads.length}）</h2>
-        <div class="row-inline"><button type="button" class="btn btn-primary" data-new-t>＋ 新对话</button><button type="button" class="btn" data-close>关闭</button></div>
+        <div class="row-inline"><button type="button" class="btn" data-open-sum>压缩摘要</button><button type="button" class="btn btn-primary" data-new-t>＋ 新对话</button><button type="button" class="btn" data-close>关闭</button></div>
       </div>
       <div class="sheet-body">${rows || '<p class="hint-text">暂无历史线程。</p>'}</div>
     </div>`;
@@ -85,6 +86,7 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
 
   modal.onclick = e => {
     if (e.target === modal || e.target.closest?.('[data-close]')) { modal.hidden = true; return; }
+    if (e.target.closest?.('[data-open-sum]')) { modal.hidden = true; onOpenSummary?.(); return; }
     if (e.target.closest?.('[data-new-t]')) { onNew?.(); modal.hidden = true; return; }
     const pick = e.target.closest?.('[data-pick-t]');
     if (pick) { onSelect?.(pick.dataset.pickT); modal.hidden = true; return; }

@@ -3,8 +3,10 @@ import WebKit
 import SwiftUI
 import Combine
 import AVFoundation
+import PDFKit
 
 struct ChatFileExport:Identifiable {let id=UUID();let url:URL}
+struct ChatPdfExtractionResult:Sendable {let text:String;let pageCount:Int;let extractedPages:Int;let charCount:Int;let truncated:Bool}
 enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id:String{rawValue}}
 
 @MainActor final class ChatModuleController:NSObject,ObservableObject,WKScriptMessageHandlerWithReply,WKNavigationDelegate,WKUIDelegate {
@@ -287,6 +289,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "cancelFile":if let id=body["id"] as? String,let write=writes.removeValue(forKey:id){try? write.handle.close();try? FileManager.default.removeItem(at:write.url)};return ["cancelled":true]
         case "clipboard":return ["text":UIPasteboard.general.string ?? ""]
         case "analyzeSticker":return try await analyzeSticker(body)
+        case "extractPdfText":return try await extractPdfText(body)
         case "setOrientation":
             let landscape = body["landscape"] as? Bool ?? false
             GameOrientation.setGame(landscape)
@@ -492,6 +495,50 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             "usage": result.usage,
             "analyzed": true
         ]
+    }
+    private func extractPdfText(_ body:[String:Any]) async throws -> [String:Any] {
+        guard !suspended else { throw CompanionError.message("App 已挂起。") }
+        let rawB64 = (body["dataBase64"] as? String) ?? (body["data"] as? String) ?? ""
+        guard !rawB64.isEmpty, rawB64.utf8.count <= 44_739_310 else {
+            throw CompanionError.message("PDF 文件为空或超过 32MB 大小上限。")
+        }
+        let maxPages = max(1, min(200, (body["maxPages"] as? NSNumber)?.intValue ?? 200))
+        let maxChars = max(1_000, min(120_000, (body["maxChars"] as? NSNumber)?.intValue ?? 120_000))
+        let res = try await Task.detached(priority: .userInitiated) {
+            guard let data = Data(base64Encoded: rawB64), !data.isEmpty, data.count <= 32 * 1024 * 1024 else {
+                throw CompanionError.message("PDF 数据解码失败或超过 32MB 大小上限。")
+            }
+            return try Self.extractPdfTextData(data, maxPages: maxPages, maxChars: maxChars)
+        }.value
+        return ["text": res.text, "pageCount": res.pageCount, "extractedPages": res.extractedPages, "charCount": res.charCount, "truncated": res.truncated]
+    }
+    nonisolated static func extractPdfTextData(_ data:Data, maxPages:Int = 200, maxChars:Int = 120_000) throws -> ChatPdfExtractionResult {
+        let pageLimit = max(1, min(200, maxPages))
+        let charLimit = max(1_000, min(120_000, maxChars))
+        guard let doc = PDFDocument(data: data) else {
+            throw CompanionError.message("无法解析该 PDF 文件，请确认文件未损坏。")
+        }
+        if doc.isLocked && !doc.unlock(withPassword: "") {
+            throw CompanionError.message("该 PDF 受密码保护，暂无法提取文本。")
+        }
+        let totalPages = doc.pageCount
+        var output = "", extractedPages = 0, truncated = totalPages > pageLimit
+        for idx in 0..<min(totalPages, pageLimit) {
+            let pageText = (doc.page(at: idx)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            extractedPages += 1
+            guard !pageText.isEmpty else { continue }
+            let block = (totalPages > 1 ? "\n--- 第 \(idx + 1) 页 ---\n" : "") + pageText
+            let sep = output.isEmpty ? "" : "\n"
+            if output.count + sep.count + block.count > charLimit {
+                let remain = max(0, charLimit - output.count - sep.count)
+                if remain > 0 { output += sep + String(block.prefix(remain)) }
+                truncated = true
+                break
+            }
+            output += sep + block
+        }
+        let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ChatPdfExtractionResult(text: cleaned, pageCount: totalPages, extractedPages: extractedPages, charCount: cleaned.count, truncated: truncated)
     }
     func emitCallTurn(conversationID: String, userID: UUID, userText: String, assistantID: UUID, assistantText: String, spokenChinese: String?, spokenJapanese: String?, expressionId: String?) {
         var payload: [String: Any] = [

@@ -1,0 +1,140 @@
+/* Zero-bloat native PDF text extraction (iOS PDFKit bridge) & unified attachment intake. */
+
+import { createId } from './storage.js';
+import { saveBlobAsMedia } from './media_store.js';
+
+export const PDF_MAX_BYTES = 24 * 1024 * 1024;
+export const PDF_MAX_PAGES = 200;
+export const PDF_MAX_CHARS = 120_000;
+export const TEXT_ATTACHMENT_MAX_CHARS = 120_000;
+export const PDF_UNSUPPORTED_MSG = '当前平台暂不支持本地 PDF 提取';
+
+const TEXT_FILE_RE = /\.(txt|md|markdown|json|csv|log)$/i;
+const UNSUPPORTED_ERR_RE = /不支持|unsupported|unknown\s+command|not\s+implemented/i;
+
+export function isPdfFile(file = null) {
+  if (!file) return false;
+  const mime = String(file.type || file.mime || '').toLowerCase();
+  const name = String(file.name || '');
+  return mime === 'application/pdf' || /\.pdf$/i.test(name);
+}
+
+export function canExtractPdfNative(nativeApi = globalThis.window?.QibanNative) {
+  if (!nativeApi?.available || typeof nativeApi.call !== 'function') return false;
+  const isAndroid = nativeApi.platform === 'android' || Boolean(globalThis.window?.QibanAndroid);
+  if (isAndroid && nativeApi.supportsPdfExtract !== true) return false;
+  return true;
+}
+
+export function bytesToBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (typeof Buffer !== 'undefined' && typeof btoa !== 'function') {
+    return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString('base64');
+  }
+  let bin = '';
+  for (let i = 0; i < arr.length; i += 32768) {
+    bin += String.fromCharCode(...arr.subarray(i, i + 32768));
+  }
+  return btoa(bin);
+}
+
+export async function extractPdfAttachment(file, {
+  nativeApi = globalThis.window?.QibanNative,
+  maxPages = PDF_MAX_PAGES,
+  maxChars = PDF_MAX_CHARS
+} = {}) {
+  if (!file) throw new Error('请选择有效的 PDF 文件。');
+  if (!canExtractPdfNative(nativeApi)) {
+    const err = new Error(PDF_UNSUPPORTED_MSG);
+    err.code = 'PDF_UNSUPPORTED';
+    throw err;
+  }
+  const size = Number(file.size) || 0;
+  if (size > PDF_MAX_BYTES) {
+    throw new Error(`PDF 文件超过 ${Math.round(PDF_MAX_BYTES / (1024 * 1024))}MB 上限，请拆分后导入。`);
+  }
+  const buf = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : file.buffer;
+  const bytes = new Uint8Array(buf || 0);
+  if (!bytes.length) throw new Error('PDF 文件内容为空。');
+  if (bytes.length > PDF_MAX_BYTES) {
+    throw new Error(`PDF 文件超过 ${Math.round(PDF_MAX_BYTES / (1024 * 1024))}MB 上限，请拆分后导入。`);
+  }
+
+  let res;
+  try {
+    res = await nativeApi.call('extractPdfText', {
+      name: String(file.name || 'file.pdf').slice(0, 180),
+      dataBase64: bytesToBase64(bytes),
+      maxPages: Math.max(1, Math.min(PDF_MAX_PAGES, Math.round(Number(maxPages) || PDF_MAX_PAGES))),
+      maxChars: Math.max(1_000, Math.min(PDF_MAX_CHARS, Math.round(Number(maxChars) || PDF_MAX_CHARS)))
+    });
+  } catch (error) {
+    const msg = String(error?.message || error || '');
+    if (UNSUPPORTED_ERR_RE.test(msg)) {
+      const err = new Error(PDF_UNSUPPORTED_MSG);
+      err.code = 'PDF_UNSUPPORTED';
+      throw err;
+    }
+    throw new Error(`PDF 提取失败：${msg || '未知错误'}`);
+  }
+
+  const text = String(res?.text || '').trim().slice(0, maxChars);
+  if (!text) {
+    throw new Error('未在该 PDF 中检测到可提取文本（可能为纯扫描图片 PDF）。');
+  }
+  const pageCount = Math.max(0, Number(res?.pageCount) || 0);
+  const extractedPages = Math.max(0, Number(res?.extractedPages) || pageCount);
+  const truncated = Boolean(res?.truncated) || String(res?.text || '').length > maxChars;
+  return {
+    id: createId('att'),
+    type: 'file',
+    name: String(file.name || 'file.pdf').slice(0, 200),
+    mime: 'application/pdf',
+    size: size || bytes.length,
+    textContent: text,
+    pdfMeta: { pageCount, extractedPages, charCount: text.length, truncated }
+  };
+}
+
+export function formatAttachmentChipLabel(att = {}) {
+  const name = String(att?.name || '附件');
+  const meta = att?.pdfMeta;
+  if (!meta) return name;
+  const pages = meta.pageCount ? `${meta.extractedPages || meta.pageCount}/${meta.pageCount}页` : '';
+  const chars = meta.charCount ? `${meta.charCount >= 1000 ? `${(meta.charCount / 1000).toFixed(1)}K` : meta.charCount}字` : '';
+  const tail = [pages, chars, meta.truncated ? '已截断' : ''].filter(Boolean).join('·');
+  return tail ? `${name} (${tail})` : name;
+}
+
+export async function processSelectedFiles(files = [], {
+  currentCount = 0,
+  maxAttachments = 8,
+  saveImage = saveBlobAsMedia,
+  nativeApi = globalThis.window?.QibanNative,
+  onNotice = null
+} = {}) {
+  const added = [];
+  for (const f of Array.from(files || [])) {
+    if (currentCount + added.length >= maxAttachments) break;
+    if (String(f.type || '').startsWith('image/')) {
+      const saved = await saveImage(f, { name: f.name, mime: f.type, category: 'attachment' });
+      added.push({ id: saved.id, type: 'image', name: f.name, dataRef: saved.dataRef, mime: f.type, size: f.size, previewUrl: saved.dataUrl });
+    } else if (isPdfFile(f)) {
+      try {
+        const pdfAtt = await extractPdfAttachment(f, { nativeApi });
+        added.push(pdfAtt);
+        if (pdfAtt.pdfMeta?.truncated) {
+          onNotice?.(`已提取 ${pdfAtt.name}（达到上限已自动截断至 ${pdfAtt.pdfMeta.extractedPages} 页 / ${pdfAtt.pdfMeta.charCount} 字）`);
+        }
+      } catch (err) {
+        onNotice?.(err?.message || PDF_UNSUPPORTED_MSG);
+      }
+    } else if (TEXT_FILE_RE.test(f.name || '')) {
+      const text = (await f.text()).slice(0, TEXT_ATTACHMENT_MAX_CHARS);
+      added.push({ id: createId('att'), type: 'file', name: f.name, mime: f.type || 'text/plain', size: f.size, textContent: text });
+    } else {
+      onNotice?.(`暂不支持 ${f.name || '此文件格式'}`);
+    }
+  }
+  return added;
+}

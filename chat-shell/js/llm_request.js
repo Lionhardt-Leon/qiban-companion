@@ -2,6 +2,7 @@
 
 import { applyDepth0Tail, loadDepth0Config } from '../adapter/kv-cache.js';
 import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.js';
+import { extractResponsesToolCalls, mapResponsesToolMessage, mapResponsesTools, mergeChatToolCallDeltas, mergeResponsesToolSse, normalizeToolCalls } from './llm_tools.js';
 
 export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high'];
 export const THINKING_LABELS = { disabled: '关闭', low: '低', medium: '中', high: '高' };
@@ -26,10 +27,11 @@ function sanitizeSnapshotUrl(rawUrl = '') {
 function cloneSnapshotMessages(messages = []) {
   return (Array.isArray(messages) ? messages : []).map(m => {
     if (!m || typeof m !== 'object') return m;
-    if (typeof m.content === 'string') return { role: String(m.role || ''), content: m.content };
-    if (!Array.isArray(m.content)) return { role: String(m.role || ''), content: '' };
+    const extra = { ...(Array.isArray(m.tool_calls) && m.tool_calls.length ? { tool_calls: structuredClone(m.tool_calls) } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}), ...(m.name ? { name: String(m.name) } : {}) };
+    if (typeof m.content === 'string') return { role: String(m.role || ''), content: m.content, ...extra };
+    if (!Array.isArray(m.content)) return { role: String(m.role || ''), content: '', ...extra };
     return {
-      role: String(m.role || ''),
+      role: String(m.role || ''), ...extra,
       content: m.content.map(p => (p?.type === 'image_url' && typeof p.image_url?.url === 'string' && p.image_url.url.startsWith('data:') && p.image_url.url.length > 256
         ? { type: 'image_url', image_url: { url: `[data-image omitted: ${p.image_url.url.length} chars]` } }
         : (p && typeof p === 'object' ? { ...p } : p)))
@@ -110,6 +112,8 @@ function toResponsesInput(messages = []) {
   for (const msg of messages) {
     if (!msg) continue;
     if (msg.role === 'system') { const t = extractText(msg.content); if (t) instructions.push(t); continue; }
+    const mappedTool = mapResponsesToolMessage(msg);
+    if (mappedTool) { input.push(...mappedTool); continue; }
     const role = msg.role === 'assistant' ? 'assistant' : 'user';
     if (typeof msg.content === 'string') { input.push({ role, content: msg.content }); continue; }
     if (Array.isArray(msg.content)) {
@@ -134,7 +138,7 @@ function buildHeaders(provider, isManaged) {
 
 const parseChatJson = json => {
   const m = json?.choices?.[0]?.message || {};
-  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || ''), usage: extractUsageStats(json?.usage) };
+  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || ''), toolCalls: normalizeToolCalls(m.tool_calls), usage: extractUsageStats(json?.usage) };
 };
 const parseChatSse = (json, acc) => {
   const usage = extractUsageStats(json?.usage);
@@ -142,7 +146,8 @@ const parseChatSse = (json, acc) => {
   const d = json?.choices?.[0]?.delta || {}, dt = extractText(d.content), dr = String(d.reasoning_content || d.reasoning || '');
   if (dt) acc.text += dt;
   if (dr) acc.reasoning += dr;
-  return Boolean(dt || dr);
+  const tcChanged = mergeChatToolCallDeltas(acc, d.tool_calls);
+  return Boolean(dt || dr || tcChanged);
 };
 
 export const PROTOCOL_TABLE = {
@@ -169,32 +174,35 @@ export const PROTOCOL_TABLE = {
       const effort = THINKING_LEVELS.includes(reasoningEffort) ? reasoningEffort : (settings.reasoningEffort || 'disabled');
       const { instructions, input } = toResponsesInput(messages);
       const body = { model: provider.model, input, temperature: Math.round(clamp(cleanBody.temperature ?? settings.temperature, 0, 2, 0.8) * 100) / 100, stream: cleanBody.stream ?? settings.stream ?? true };
+      const mappedTools = mapResponsesTools(cleanBody.tools);
+      if (mappedTools?.length) body.tools = mappedTools;
       if (instructions) body.instructions = instructions;
       if (effort !== 'disabled') body.reasoning = { effort };
       return body;
     },
     parseJson: json => {
-      const usage = extractUsageStats(json?.usage);
-      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '', usage };
+      const usage = extractUsageStats(json?.usage), toolCalls = extractResponsesToolCalls(json?.output);
+      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '', toolCalls, usage };
       let text = '', reasoning = '';
       for (const item of json?.output || []) {
         if (item?.type === 'reasoning') for (const s of item.summary || []) if (s?.text) reasoning += s.text;
         for (const c of item?.content || []) if (c?.type === 'output_text' && typeof c.text === 'string') text += c.text;
       }
-      return { text, reasoning, usage };
+      return { text, reasoning, toolCalls, usage };
     },
     parseSseEvent: (json, acc) => {
-      const t = String(json?.type || '');
-      const usage = extractUsageStats(json?.response?.usage || json?.usage);
+      const t = String(json?.type || ''), usage = extractUsageStats(json?.response?.usage || json?.usage);
       if (usage) acc.usage = usage;
       if (t === 'response.output_text.delta' && typeof json.delta === 'string') { acc.text += json.delta; return true; }
       if ((t === 'response.reasoning_summary_text.delta' || t === 'response.reasoning_text.delta') && typeof json.delta === 'string') { acc.reasoning += json.delta; return true; }
-      if (t === 'response.completed' && !acc.text && json.response) {
+      if (mergeResponsesToolSse(json, acc)) return true;
+      if (t === 'response.completed' && json.response) {
         const parsed = PROTOCOL_TABLE['openai-responses'].parseJson(json.response);
-        acc.text = parsed.text;
+        if (!acc.text) acc.text = parsed.text;
         if (!acc.reasoning) acc.reasoning = parsed.reasoning;
+        if (!acc.toolCalls?.length && parsed.toolCalls?.length) acc.toolCalls = parsed.toolCalls;
         if (parsed.usage) acc.usage = parsed.usage;
-        return Boolean(acc.text || acc.reasoning);
+        return Boolean(acc.text || acc.reasoning || acc.toolCalls?.length);
       }
       return false;
     }
@@ -221,7 +229,7 @@ export async function parseSseStream(response, protocol = 'openai-chat', { onDel
     const raw = await response.text();
     try { return handler.parseJson(JSON.parse(raw)); } catch { return { text: raw, reasoning: '', usage: null }; }
   }
-  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '', usage: null };
+  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '', toolCalls: [], usage: null };
   let buf = '';
   const flush = final => {
     const lines = buf.split(/\r?\n/);
@@ -276,7 +284,7 @@ export async function requestLlmCompletion({
     snap.usage = result.usage || null;
     snap.status = 'ok';
     snap.durationMs = Date.now() - startedAt;
-    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, usage: result.usage || null, model: req.body.model }, req.provider);
+    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, tool_calls: result.toolCalls || [], usage: result.usage || null, model: req.body.model }, req.provider);
     return result.text;
   } catch (err) {
     snap.status = err?.name === 'AbortError' ? 'aborted' : 'error';

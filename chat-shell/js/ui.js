@@ -1,12 +1,8 @@
-/* Kelivo minimalist mobile-first UI coordinator (Phase 3: Roundtable, Group Call & Single-Turn Pro). */
+/* Kelivo minimalist mobile-first UI coordinator (Phase 5: Office Suite, PDF, MCP, WebDAV & Context Summary). */
 
 import { cycleDepth0Slot, dispatchAssistantActions, loadDepth0Config, stripAssistantTags } from '../adapter/kv-cache.js';
 import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, normalizeCharacterRecord, now, saveAppStore } from './storage.js';
-import {
-  getDefaultChatProvider, getProOverrideConfig, getSettings, isProOnceArmed,
-  isProOverrideConfigured, resolveEffectiveChatSettings, saveSettings, setProOnceArmed
-} from './settings.js';
-import { saveBlobAsMedia } from './media_store.js';
+import { getDefaultChatProvider, getProOverrideConfig, getSettings, isProOnceArmed, isProOverrideConfigured, resolveEffectiveChatSettings, saveSettings, setProOnceArmed } from './settings.js';
 import { THINKING_LABELS, THINKING_LEVELS } from './llm_request.js';
 import { completePrivateMessageReply, continuePrivateMessageReply, requestCharacterReply } from './chat_engine.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
@@ -15,10 +11,9 @@ import { initNativeSync } from './native_sync.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { applyCharacterStickerReply, stickerToAttachment } from './sticker_service.js';
 import { canStartNativeCall, extractActiveGalExpression } from './gal_service.js';
-import {
-  commitRegenerateSwipe, createThread, deleteMessage, deleteThread, editMessageWithSwipe,
-  forkConversationAt, prepareRegenerateSwipe, renameThread, rollbackRegenerateSwipe, switchMessageSwipe
-} from './message_actions.js';
+import { commitRegenerateSwipe, createThread, deleteMessage, deleteThread, editMessageWithSwipe, forkConversationAt, prepareRegenerateSwipe, renameThread, rollbackRegenerateSwipe, switchMessageSwipe } from './message_actions.js';
+import { formatAttachmentChipLabel, processSelectedFiles } from './pdf_service.js';
+import { loadMcpConfig, shouldEnableMcpForConversation } from './mcp_client.js';
 import { applyTheme, openSettingsModal } from './ui_settings.js';
 import { bindMessageListEvents, renderMessageList, updateLiveMessageDelta } from './ui_messages.js';
 import { hydrateMedia, openContactModal, openThreadsModal, renderConversationList, setAvatar } from './ui_sessions.js';
@@ -31,6 +26,9 @@ import { createAtMentionPicker, openGroupModal } from './ui_group.js';
 import { getGroupPoolChannelCount, openRoundtablePoolModal } from './ui_roundtable_pool.js';
 import { openGroupCallOverlay } from './ui_group_call.js';
 import { openGroupTtsModal } from './ui_group_tts.js';
+import { openMcpModal } from './ui_mcp.js';
+import { openWebDavModal } from './ui_webdav.js';
+import { openSummaryModal } from './ui_summary.js';
 
 const state = { store: null, searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -59,8 +57,9 @@ function renderHeaderAndToolbar() {
   setAvatar($('header-avatar'), ch?.avatar || conv?.avatar, title);
 
   setHidden('btn-gal', !isPriv || isAssist); setHidden('btn-call', !isPriv || !canStartNativeCall());
-  setHidden('btn-kb-mem', !isPriv); setHidden('btn-threads', !isPriv); setHidden('btn-stickers', !isPriv || isAssist);
+  setHidden('btn-kb-mem', !isPriv); setHidden('btn-threads', !isPriv); setHidden('btn-summary', !isPriv); setHidden('btn-stickers', !isPriv || isAssist);
   setHidden('btn-group-voice', !isGroup); setHidden('btn-group-video', !isGroup); setHidden('btn-group-pool', !isGroup);
+  $('btn-summary')?.classList.toggle('is-active', Boolean(isPriv && conv?.qibanContextSummary?.trim()));
 
   const effort = settings.reasoningEffort || 'disabled';
   const tb = $('pill-thinking'); tb.textContent = `思考: ${THINKING_LABELS[effort] || '关闭'}`; tb.classList.toggle('is-active', effort !== 'disabled');
@@ -71,11 +70,10 @@ function renderHeaderAndToolbar() {
   const proOn = isProOnceArmed(), proCfg = getProOverrideConfig(), proReady = isProOverrideConfigured(proCfg, settings);
   const proRes = proReady ? resolveEffectiveChatSettings(settings, { proOnce: true, proConfig: proCfg }) : null;
   const pb = $('pill-pro');
-  if (pb) {
-    pb.textContent = proOn && proRes?.proLabel ? `本轮 Pro: ${proRes.proLabel}` : (proOn ? '本轮 Pro: 开' : '本轮 Pro: 关');
-    pb.classList.toggle('is-active', proOn); pb.classList.toggle('is-muted', !proOn && !proReady);
-  }
+  if (pb) { pb.textContent = proOn && proRes?.proLabel ? `本轮 Pro: ${proRes.proLabel}` : (proOn ? '本轮 Pro: 开' : '本轮 Pro: 关'); pb.classList.toggle('is-active', proOn); pb.classList.toggle('is-muted', !proOn && !proReady); }
   const mb = $('pill-mode'); mb.hidden = isGroup; mb.textContent = isAssist ? '办公模式' : '伴侣模式'; mb.classList.toggle('is-active', isAssist);
+  const mcpCfg = loadMcpConfig(), mcpOn = isPriv && shouldEnableMcpForConversation(conv, mcpCfg), mcpBtn = $('pill-mcp');
+  if (mcpBtn) { mcpBtn.hidden = !isPriv; mcpBtn.textContent = mcpOn ? 'MCP: 开' : 'MCP: 关'; mcpBtn.classList.toggle('is-active', mcpOn); mcpBtn.classList.toggle('is-muted', !mcpCfg.enabled); }
   const lastMsg = conv ? getConversationMessages(state.store, conv.id).at(-1) : null;
   const canContinue = Boolean(isPriv && !state.busy && lastMsg?.role === 'assistant' && lastMsg.status !== 'typing');
   const cb = $('pill-continue'); if (cb) { cb.disabled = !canContinue; cb.classList.toggle('is-muted', !canContinue); }
@@ -87,9 +85,8 @@ function renderAttachments() {
   for (const att of state.pendingAttachments) {
     const chip = document.createElement('div'); chip.className = 'attach-chip';
     if (att.type === 'image' && att.previewUrl) { const img = document.createElement('img'); img.src = att.previewUrl; chip.appendChild(img); }
-    const sp = document.createElement('span'); sp.textContent = att.name || '附件';
-    const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = '×';
-    rm.onclick = () => { state.pendingAttachments = state.pendingAttachments.filter(x => x.id !== att.id); renderAttachments(); };
+    const sp = document.createElement('span'); sp.textContent = formatAttachmentChipLabel(att);
+    const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = '×'; rm.onclick = () => { state.pendingAttachments = state.pendingAttachments.filter(x => x.id !== att.id); renderAttachments(); };
     chip.append(sp, rm); wrap.appendChild(chip);
   }
 }
@@ -158,11 +155,7 @@ async function handleMessageAction(action, mid) {
   const msg = getConversationMessages(state.store, conv.id).find(m => m.id === mid); if (!msg) return;
   if (action === 'copy') { try { await navigator.clipboard.writeText(msg.text || ''); showToast('已复制消息'); } catch { showToast('复制失败'); } return; }
   if (action === 'del') { if (!confirm('确定删除这条消息？')) return; state.store = saveAppStore(deleteMessage(state.store, conv.id, mid)); renderAll(); return; }
-  if (action === 'edit') {
-    const edited = prompt('编辑消息内容', msg.text || ''); if (edited == null) return;
-    try { state.store = saveAppStore(editMessageWithSwipe(state.store, conv.id, mid, edited)); renderAll(); } catch (e) { showToast(e.message); }
-    return;
-  }
+  if (action === 'edit') { const edited = prompt('编辑消息内容', msg.text || ''); if (edited == null) return; try { state.store = saveAppStore(editMessageWithSwipe(state.store, conv.id, mid, edited)); renderAll(); } catch (e) { showToast(e.message); } return; }
   if (action === 'speak') {
     const cleaned = applySpeechRegex(msg.text || '', { isAssistant: conv.mode === 'assistant' });
     if (!cleaned) return showToast('清洗后无可朗读正文');
@@ -206,8 +199,11 @@ const openGroupSheet = (existing = null) => openGroupModal($('group-modal'), {
   onSave: next => { state.store = saveAppStore(next); toggleDrawer(false); renderAll(); },
   onDelete: next => { state.store = saveAppStore(next); showToast('已删除群聊'); renderAll(); }
 });
-const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast }), onOpenInspector: () => openInspectorModal($('inspector-modal'), { showToast }) });
-const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
+const openMcpSheet = () => openMcpModal($('mcp-modal'), { onUpdated: renderHeaderAndToolbar, showToast });
+const openWebDavSheet = () => openWebDavModal($('webdav-modal'), { showToast, onUpdated: renderHeaderAndToolbar, onRestored: () => { state.store = loadAppStore(); void applyTheme(); renderAll(); } });
+const openSummarySheet = () => openSummaryModal($('summary-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), onStore: next => { state.store = next; renderAll(); }, showToast });
+const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast }), onOpenInspector: () => openInspectorModal($('inspector-modal'), { showToast }), onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet });
+const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
 const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
 const openStickersSheet = () => openStickersModal($('stickers-modal'), { showToast, getCharacter: () => convChar(activeConv()), onSendSticker: s => { if (!state.busy) void dispatchUserMessage('', [stickerToAttachment(s)]); } });
 const openGal = () => openGalStage($('gal-overlay'), { getState: () => { const c = activeConv(); return { store: state.store, conversation: c, character: convChar(c) }; }, isBusy: () => state.busy, showToast, hydrateMedia, sendText: t => dispatchUserMessage(t, []) });
@@ -229,7 +225,7 @@ function bindEvents() {
   $('btn-group-voice').onclick = () => openGroupCall('voice'); $('btn-group-video').onclick = () => openGroupCall('video');
   $('btn-group-pool').onclick = openPoolSheet; $('btn-gal').onclick = () => void openGal();
   $('btn-call').onclick = () => void window.QibanNative?.startCall?.({ mode: 'full' }).catch(e => showToast(e?.message || '无法发起语音通话'));
-  $('btn-kb-mem').onclick = () => openKbSheet('kb'); $('btn-stickers').onclick = openStickersSheet; $('btn-threads').onclick = openThreadsSheet;
+  $('btn-kb-mem').onclick = () => openKbSheet('kb'); $('btn-stickers').onclick = openStickersSheet; $('btn-summary').onclick = openSummarySheet; $('btn-threads').onclick = openThreadsSheet;
   $('btn-inspector').onclick = () => openInspectorModal($('inspector-modal'), { showToast });
   $('btn-regex').onclick = () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast });
   $('btn-open-settings').onclick = openSet; $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };
@@ -247,15 +243,18 @@ function bindEvents() {
     state.store = saveAppStore({ ...state.store, conversations: state.store.conversations.map(c => (c.id === conv.id ? { ...c, mode: nextMode } : c)) });
     showToast(nextMode === 'assistant' ? '已切换至纯净办公模式' : '已切换至伴侣模式'); renderAll();
   };
+  $('pill-mcp').onclick = () => {
+    const conv = activeConv(), cfg = loadMcpConfig(); if (!conv || conv.type !== 'private') return;
+    if (!cfg.enabled || !cfg.servers.some(s => s.enabled)) { showToast('请先添加远程 MCP 服务并开启全局开关'); openMcpSheet(); return; }
+    const nextOn = !shouldEnableMcpForConversation(conv, cfg);
+    state.store = saveAppStore({ ...state.store, conversations: state.store.conversations.map(c => (c.id === conv.id ? { ...c, mcpEnabled: nextOn } : c)) });
+    showToast(nextOn ? '已为本会话开启远程 MCP 工具' : '已为本会话关闭远程 MCP 工具'); renderHeaderAndToolbar();
+  };
   $('pill-continue').onclick = () => void handleContinueLast('');
   $('btn-attach').onclick = () => $('file-picker').click();
   $('file-picker').onchange = async e => {
-    for (const f of Array.from(e.target.files || [])) {
-      if (state.pendingAttachments.length >= 8) break;
-      if (f.type.startsWith('image/')) { const s = await saveBlobAsMedia(f, { name: f.name, mime: f.type, category: 'attachment' }); state.pendingAttachments.push({ id: s.id, type: 'image', name: f.name, dataRef: s.dataRef, mime: f.type, size: f.size, previewUrl: s.dataUrl }); }
-      else if (/\.(txt|md|markdown|json)$/i.test(f.name)) state.pendingAttachments.push({ id: createId('att'), type: 'file', name: f.name, mime: f.type || 'text/plain', size: f.size, textContent: (await f.text()).slice(0, 60_000) });
-      else showToast(`暂不支持 ${f.name}`);
-    }
+    const added = await processSelectedFiles(e.target.files, { currentCount: state.pendingAttachments.length, onNotice: showToast });
+    if (added.length) state.pendingAttachments.push(...added);
     e.target.value = ''; renderAttachments();
   };
   const input = $('composer-input');
@@ -266,7 +265,7 @@ function bindEvents() {
   bindMessageListEvents($('message-list'), {
     onCopyCode: async (code, btn) => { try { await navigator.clipboard.writeText(code); btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); } catch { showToast('复制失败'); } },
     onSwipe: (mid, delta) => { const c = activeConv(); if (!c || state.busy) return; state.store = saveAppStore(switchMessageSwipe(state.store, c.id, mid, delta, { relative: true })); renderAll(); },
-    onAction: handleMessageAction
+    onAction: handleMessageAction, onOpenSummary: openSummarySheet
   });
   const syncVvh = () => document.documentElement.style.setProperty('--vvh', `${Math.round(window.visualViewport?.height || window.innerHeight)}px`);
   syncVvh(); window.visualViewport?.addEventListener('resize', syncVvh); window.visualViewport?.addEventListener('scroll', syncVvh); window.addEventListener('resize', syncVvh);

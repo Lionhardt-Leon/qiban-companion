@@ -133,6 +133,48 @@ import {
   truncateBargeInText
 } from '../chat-shell/js/group_call_service.js';
 import { GROUP_POOL_STORAGE_KEY, resetChannelHealth, saveGroupPoolConfig } from '../chat-shell/adapter/roundtable-pool.js';
+import {
+  PDF_MAX_CHARS,
+  PDF_MAX_PAGES,
+  PDF_UNSUPPORTED_MSG,
+  canExtractPdfNative,
+  extractPdfAttachment,
+  formatAttachmentChipLabel,
+  isPdfFile,
+  processSelectedFiles
+} from '../chat-shell/js/pdf_service.js';
+import {
+  MCP_CONFIG_KEY,
+  buildJsonRpcRequest,
+  buildMcpHeaders,
+  deleteMcpServer,
+  loadMcpConfig,
+  mcpCallTool,
+  mcpListTools,
+  saveMcpConfig,
+  shouldEnableMcpForConversation,
+  upsertMcpServer,
+  validateRemoteHttpUrl
+} from '../chat-shell/js/mcp_client.js';
+import {
+  WEBDAV_CONFIG_KEY,
+  applyWebDavSnapshot,
+  assertSnapshotSafe,
+  buildWebDavHeaders,
+  buildWebDavSnapshot,
+  downloadWebDavSnapshot,
+  loadWebDavConfig,
+  saveWebDavConfig,
+  testWebDavConnection,
+  uploadWebDavSnapshot
+} from '../chat-shell/js/webdav_sync.js';
+import {
+  clearConversationSummary,
+  compressConversationHistory,
+  getConversationSummaryInfo,
+  saveConversationSummary,
+  sliceHistoryWithSummary
+} from '../chat-shell/js/context_summary.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -1327,5 +1369,419 @@ check(() => assert.equal(grpProUrls[0].url, 'https://api.openai.com/v1/chat/comp
 check(() => assert.equal(grpProUrls[0].model, 'gpt-5-pro', 'group Pro uses selected provider model'));
 check(() => assert.equal(isProOnceArmed(), false, 'group Pro auto-resets after turn'));
 check(() => assert.equal(getDefaultChatProvider(getSettings(proStorage)).id, 'ds-flash', 'default provider untouched after group Pro'));
+
+// 20. Phase 5: Native iOS PDFKit bridge, graceful fallback on unsupported platforms & zero pdf.js bloat
+check(() => assert.equal(isPdfFile({ name: 'report.PDF', type: '' }), true));
+check(() => assert.equal(isPdfFile({ name: 'notes.bin', type: 'application/pdf' }), true));
+check(() => assert.equal(isPdfFile({ name: 'readme.md', type: 'text/markdown' }), false));
+check(() => assert.equal(canExtractPdfNative(null), false, 'browser without QibanNative cannot extract native PDF'));
+check(() => assert.equal(canExtractPdfNative({ available: true, platform: 'android', call: async () => ({}) }), false, 'Android gracefully reports unsupported'));
+check(() => assert.equal(canExtractPdfNative({ available: true, call: async () => ({}) }), true, 'iOS native bridge supports PDFKit extractPdfText'));
+
+const pdfCalls = [];
+const mockIosNative = {
+  available: true,
+  call: async (cmd, payload) => {
+    pdfCalls.push({ cmd, payload });
+    return { text: '季度财务汇报核心结论：研发投入增长 24%。', pageCount: 12, extractedPages: 12, charCount: 21, truncated: false };
+  }
+};
+const fakePdfFile = {
+  name: 'Q4-Report.pdf',
+  type: 'application/pdf',
+  size: 16,
+  arrayBuffer: async () => new TextEncoder().encode('%PDF-1.4 fake').buffer
+};
+const extractedPdf = await extractPdfAttachment(fakePdfFile, { nativeApi: mockIosNative });
+check(() => assert.equal(pdfCalls.length, 1));
+check(() => assert.equal(pdfCalls[0].cmd, 'extractPdfText'));
+check(() => assert.equal(pdfCalls[0].payload.maxPages, PDF_MAX_PAGES));
+check(() => assert.equal(pdfCalls[0].payload.maxChars, PDF_MAX_CHARS));
+check(() => assert.ok(pdfCalls[0].payload.dataBase64.length > 0));
+check(() => assert.equal(extractedPdf.mime, 'application/pdf'));
+check(() => assert.ok(extractedPdf.textContent.includes('季度财务汇报核心结论')));
+check(() => assert.equal(extractedPdf.pdfMeta.pageCount, 12));
+check(() => assert.ok(formatAttachmentChipLabel(extractedPdf).includes('12/12页')));
+
+// Unsupported platform graceful downgrade
+await assert.rejects(
+  () => extractPdfAttachment(fakePdfFile, { nativeApi: null }),
+  err => err.message === PDF_UNSUPPORTED_MSG
+);
+checks++;
+const fallbackNotices = [];
+const fallbackAdded = await processSelectedFiles([fakePdfFile], { nativeApi: null, onNotice: m => fallbackNotices.push(m) });
+check(() => assert.equal(fallbackAdded.length, 0));
+check(() => assert.equal(fallbackNotices[0], PDF_UNSUPPORTED_MSG, 'processSelectedFiles gracefully notifies unsupported platform'));
+
+// Verify zero pdf.js / font files inside chat-shell/
+const allShellFiles = [];
+async function walkShell(dir) {
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) await walkShell(full);
+    else allShellFiles.push(e.name.toLowerCase());
+  }
+}
+await walkShell(SHELL);
+check(() => assert.ok(!allShellFiles.some(n => n.includes('pdf.js') || n.includes('pdfjs') || n.endsWith('.bcmap') || n.endsWith('.woff2')), 'chat-shell must never bundle pdf.js or font binaries'));
+
+// Verify Phase 1 placeholder in ui_settings.js is replaced with real Phase 5 office entries
+const uiSettingsSrc = await readFile(join(SHELL, 'js', 'ui_settings.js'), 'utf-8');
+check(() => assert.ok(!uiSettingsSrc.includes('将于 Phase 5 接入'), 'Phase 1 placeholder must be replaced'));
+check(() => assert.ok(uiSettingsSrc.includes('btn-set-mcp') && uiSettingsSrc.includes('btn-set-webdav') && uiSettingsSrc.includes('btn-set-summary'), 'settings exposes real MCP/WebDAV/Summary entries'));
+
+// 21. Phase 5: Remote HTTP / SSE MCP client, fritia_mcp_tool_config vault schema, tool loop & maxSteps cap
+check(() => assert.equal(MCP_CONFIG_KEY, 'fritia_mcp_tool_config'));
+const mcpStorage = makeStorage();
+const defaultMcp = loadMcpConfig(mcpStorage);
+check(() => assert.equal(defaultMcp.enabled, false, 'MCP is OFF by default'));
+check(() => assert.equal(defaultMcp.maxSteps, 6));
+check(() => assert.equal(validateRemoteHttpUrl('http://127.0.0.1:17373/mcp').ok, false, 'loopback MCP blocked'));
+check(() => assert.equal(validateRemoteHttpUrl('http://localhost:3000/mcp').ok, false, 'localhost MCP blocked'));
+check(() => assert.equal(validateRemoteHttpUrl('https://user:pass@mcp.example.com/mcp').ok, false, 'userinfo URL blocked'));
+check(() => assert.equal(validateRemoteHttpUrl('https://mcp.example.com/mcp').ok, true));
+
+upsertMcpServer({
+  id: 'srv_docs',
+  name: '文档检索',
+  url: 'https://mcp.example.com/mcp',
+  transport: 'streamable-http',
+  apiKey: 'qiban-vault:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  headers: { 'X-Workspace': 'office-1' }
+}, mcpStorage);
+const rawMcpStored = JSON.parse(mcpStorage.getItem('fritia_mcp_tool_config'));
+check(() => assert.equal(rawMcpStored.servers.length, 1));
+check(() => assert.equal(rawMcpStored.servers[0].url, 'https://mcp.example.com/mcp'));
+check(() => assert.ok(rawMcpStored.servers[0].apiKey.startsWith('qiban-vault:')));
+const mcpHdrs = buildMcpHeaders(rawMcpStored.servers[0], 'sess-42');
+check(() => assert.equal(mcpHdrs.Authorization, 'Bearer qiban-vault:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'));
+check(() => assert.equal(mcpHdrs['Mcp-Session-Id'], 'sess-42'));
+check(() => assert.equal(mcpHdrs['X-Workspace'], 'office-1'));
+const sampleRpc = buildJsonRpcRequest('tools/call', { name: 'lookup', arguments: { q: 'KPI' } }, 'rpc_1');
+check(() => assert.deepEqual(sampleRpc, { jsonrpc: '2.0', id: 'rpc_1', method: 'tools/call', params: { name: 'lookup', arguments: { q: 'KPI' } } }));
+
+// Office mode prioritized when global MCP enabled; companion stays OFF unless explicitly opted in
+const officeConv = { id: 'private:c1', type: 'private', mode: 'assistant', memberIds: ['c1'] };
+check(() => assert.equal(shouldEnableMcpForConversation(officeConv, loadMcpConfig(mcpStorage)), false, 'OFF when global switch is OFF'));
+saveMcpConfig({ enabled: true, autoInOffice: true }, mcpStorage);
+check(() => assert.equal(shouldEnableMcpForConversation(officeConv, loadMcpConfig(mcpStorage)), true, 'office mode auto-enabled when global MCP ON'));
+check(() => assert.equal(shouldEnableMcpForConversation({ ...officeConv, mode: 'companion' }, loadMcpConfig(mcpStorage)), false, 'companion mode stays OFF by default'));
+check(() => assert.equal(shouldEnableMcpForConversation({ ...officeConv, mode: 'companion', mcpEnabled: true }, loadMcpConfig(mcpStorage)), true, 'explicit session toggle enables MCP'));
+check(() => assert.equal(shouldEnableMcpForConversation({ ...officeConv, mcpEnabled: false }, loadMcpConfig(mcpStorage)), false, 'explicit session OFF overrides office auto'));
+
+// Streamable HTTP (SSE response) tools/list + tools/call
+const mcpHttpLog = [];
+const mockStreamableMcpFetch = async (url, init) => {
+  const rpc = JSON.parse(init.body);
+  mcpHttpLog.push({ url, method: rpc.method, session: init.headers['Mcp-Session-Id'] || '' });
+  if (rpc.method === 'initialize') {
+    return {
+      ok: true, status: 200,
+      headers: new Headers({ 'content-type': 'application/json', 'mcp-session-id': 'mcp-sid-99' }),
+      text: async () => JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'MockMCP' } } })
+    };
+  }
+  if (rpc.method === 'notifications/initialized') {
+    return { ok: true, status: 202, headers: new Headers(), text: async () => '' };
+  }
+  if (rpc.method === 'tools/list') {
+    const sseBody = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'calc_sum', description: '计算两数之和', inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } }] } })}\n\n`;
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/event-stream' }), text: async () => sseBody };
+  }
+  if (rpc.method === 'tools/call') {
+    const a = Number(rpc.params?.arguments?.a || 0), b = Number(rpc.params?.arguments?.b || 0);
+    return {
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: `结果=${a + b}` }], isError: false } })
+    };
+  }
+  throw new Error('unexpected rpc ' + rpc.method);
+};
+const listed = await mcpListTools(loadMcpConfig(mcpStorage).servers[0], { fetchImpl: mockStreamableMcpFetch });
+check(() => assert.equal(listed.tools.length, 1));
+check(() => assert.equal(listed.tools[0].name, 'calc_sum'));
+check(() => assert.equal(mcpHttpLog.find(x => x.method === 'tools/list').session, 'mcp-sid-99', 'session ID propagated'));
+const calledRes = await mcpCallTool(loadMcpConfig(mcpStorage).servers[0], 'calc_sum', { a: 19, b: 23 }, { fetchImpl: mockStreamableMcpFetch });
+check(() => assert.equal(calledRes.text, '结果=42'));
+check(() => assert.equal(calledRes.isError, false));
+
+// Legacy SSE transport flow
+const legacySseServer = { id: 'srv_sse', name: 'SSE服务', url: 'https://sse.example.com/sse', transport: 'sse', enabled: true, apiKey: '', headers: {} };
+const sseEnc = new TextEncoder();
+let sseController = null;
+const mockLegacySseFetch = async (url, init) => {
+  if (init.method === 'GET') {
+    const stream = new ReadableStream({
+      start(ctrl) {
+        sseController = ctrl;
+        ctrl.enqueue(sseEnc.encode('event: endpoint\ndata: /messages?session=s1\n\n'));
+      }
+    });
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/event-stream' }), body: stream };
+  }
+  const rpc = JSON.parse(init.body);
+  if (rpc.method === 'notifications/initialized') return { ok: true, status: 202, headers: new Headers(), text: async () => '' };
+  const result = rpc.method === 'initialize'
+    ? { protocolVersion: '2025-03-26', serverInfo: { name: 'LegacySSE' } }
+    : { tools: [{ name: 'ping_sse', description: 'SSE ping', inputSchema: { type: 'object', properties: {} } }] };
+  queueMicrotask(() => { try { sseController?.enqueue(sseEnc.encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result })}\n\n`)); } catch {} });
+  return { ok: true, status: 202, headers: new Headers({ 'content-type': 'text/plain' }), text: async () => 'accepted' };
+};
+const sseListed = await mcpListTools(legacySseServer, { fetchImpl: mockLegacySseFetch });
+check(() => assert.equal(sseListed.tools.length, 1));
+check(() => assert.equal(sseListed.tools[0].name, 'ping_sse'));
+
+// Full chat_engine MCP tool loop: KV-Cache static system preserved, Depth 0 never falsely triggered, maxSteps cap enforced!
+saveMcpConfig({
+  enabled: true,
+  autoInOffice: true,
+  maxSteps: 6,
+  servers: [{ ...loadMcpConfig(mcpStorage).servers[0], cachedTools: listed.tools }]
+}, mcpStorage);
+const loopPayloads = [];
+let llmRound = 0;
+const mockLoopFetch = async (url, init) => {
+  if (String(url).includes('mcp.example.com')) return mockStreamableMcpFetch(url, init);
+  const body = JSON.parse(init.body);
+  loopPayloads.push(body);
+  llmRound++;
+  if (llmRound === 1) {
+    const toolName = body.tools[0].function.name;
+    return {
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: null, tool_calls: [{ id: 'tc_1', type: 'function', function: { name: toolName, arguments: '{"a":7,"b":8}' } }] } }] })
+    };
+  }
+  return {
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: '计算完成，7 + 8 = 15。' } }] })
+  };
+};
+const loopRes = await requestCharacterReply({
+  store: historyStore, conversation: officeConv, character: charCard,
+  userText: '帮我算 7 + 8', userMessage: historyStore.messages['private:c1'][0],
+  chatSettings: { ...testChatSettings, stream: false }, depth0Config: d0Config,
+  searchMemory: async () => '', kbBuilder: () => '', fetchImpl: mockLoopFetch, storage: mcpStorage
+});
+check(() => assert.equal(loopRes.text, '计算完成，7 + 8 = 15。'));
+check(() => assert.equal(loopRes.toolCalls.length, 1));
+check(() => assert.equal(loopRes.toolCalls[0].resultText, '结果=15'));
+check(() => assert.equal(loopRes.maxStepsReached, false));
+check(() => assert.equal(loopPayloads[0].messages[0].content, loopPayloads[1].messages[0].content, 'static system prefix stays 100% identical across MCP tool turns'));
+check(() => assert.ok(!JSON.stringify(loopPayloads).includes('自然细腻表达'), 'office MCP turns never trigger Depth 0'));
+
+// Max iteration step cap protection (maxSteps: 3)
+saveMcpConfig({ maxSteps: 3 }, mcpStorage);
+let endlessLlmCalls = 0, endlessToolCalls = 0;
+const mockEndlessFetch = async (url, init) => {
+  if (String(url).includes('mcp.example.com')) {
+    const rpc = JSON.parse(init.body);
+    if (rpc.method === 'tools/call') endlessToolCalls++;
+    return mockStreamableMcpFetch(url, init);
+  }
+  const body = JSON.parse(init.body);
+  endlessLlmCalls++;
+  if (body.tools?.length) {
+    return {
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: '', tool_calls: [{ id: `tc_${endlessLlmCalls}`, type: 'function', function: { name: body.tools[0].function.name, arguments: '{"a":1,"b":1}' } }] } }] })
+    };
+  }
+  return {
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: '已达到上限，直接汇总结论。' } }] })
+  };
+};
+const cappedRes = await requestCharacterReply({
+  store: historyStore, conversation: officeConv, character: charCard,
+  userText: '一直调工具', userMessage: historyStore.messages['private:c1'][0],
+  chatSettings: { ...testChatSettings, stream: false },
+  searchMemory: async () => '', kbBuilder: () => '', fetchImpl: mockEndlessFetch, storage: mcpStorage
+});
+check(() => assert.equal(cappedRes.maxStepsReached, true, 'maxSteps cap triggers cleanly'));
+check(() => assert.equal(endlessToolCalls, 3, 'tool execution strictly bounded by maxSteps=3'));
+check(() => assert.equal(endlessLlmCalls, 4, '3 tool rounds + 1 final summary call without tools'));
+check(() => assert.equal(cappedRes.text, '已达到上限，直接汇总结论。'));
+deleteMcpServer('srv_docs', mcpStorage);
+check(() => assert.equal(loadMcpConfig(mcpStorage).servers.length, 0));
+
+// 22. Phase 5: WebDAV sync (fritia_archive_sync) + STRICT API Key / fritia_settings / qiban-vault stripping
+check(() => assert.equal(WEBDAV_CONFIG_KEY, 'fritia_archive_sync'));
+const davStorage = makeStorage({
+  [STORAGE_KEY]: JSON.stringify({
+    version: 1,
+    characters: [{ id: 'c1', name: '恩雅', prompt: '温柔伙伴', updatedAt: 100 }],
+    conversations: [{ id: 'private:c1', type: 'private', title: '恩雅', memberIds: ['c1'], mode: 'companion', updatedAt: 100 }],
+    messages: { 'private:c1': [{ id: 'm1', role: 'user', text: '普通消息，误含 sk-secretleak1234567890abcd', createdAt: 100, status: 'sent', meta: { apiKey: 'sk-meta-leak-999', vaultRef: 'qiban-vault:abcdef0123456789abcdef0123456789' } }] },
+    activeConversationId: 'private:c1',
+    updatedAt: 100
+  }),
+  [SETTINGS_KEY]: JSON.stringify({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-main-provider-super-secret-999999', model: 'deepseek-chat' }),
+  [MCP_CONFIG_KEY]: JSON.stringify({ enabled: true, servers: [{ id: 's1', url: 'https://mcp.example.com/mcp', apiKey: 'qiban-vault:11111111111111111111111111111111' }] }),
+  [GROUP_POOL_STORAGE_KEY]: JSON.stringify({ extraKeysText: 'sk-pool-secret-key-9999999999999999' }),
+  [KB_STORAGE_KEY]: JSON.stringify([{ id: 'kb1', title: '世界观', content: '基地设定', updatedAt: 100 }]),
+  [MEM_STORAGE_KEY]: JSON.stringify([{ id: 'mem1', title: '约定', content: '每周五喝茶', updatedAt: 100 }]),
+  [REGEX_STORAGE_KEY]: JSON.stringify([{ id: 'rx1', name: '测试正则', channel: 'display', pattern: 'a', flags: 'g', replacement: 'b', enabled: true }]),
+  [THEME_KEY]: JSON.stringify({ mode: 'dark', accentId: 'sage' })
+});
+const savedDavCfg = saveWebDavConfig({
+  url: 'https://dav.example.com/dav/QibanBackup/',
+  remoteFile: 'backup-v1.json',
+  username: 'alice',
+  password: 'qiban-vault:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+}, davStorage);
+check(() => assert.equal(savedDavCfg.url, 'https://dav.example.com/dav/QibanBackup'));
+check(() => assert.equal(loadWebDavConfig(davStorage).password.startsWith('qiban-vault:'), true));
+check(() => assert.ok(buildWebDavHeaders(savedDavCfg).Authorization.startsWith('Basic ')));
+
+const davSnap = buildWebDavSnapshot(davStorage);
+const davJson = assertSnapshotSafe(davSnap);
+check(() => assert.ok(STORAGE_KEY in davSnap.data && KB_STORAGE_KEY in davSnap.data && MEM_STORAGE_KEY in davSnap.data && REGEX_STORAGE_KEY in davSnap.data && THEME_KEY in davSnap.data, 'snapshot carries all business keys'));
+check(() => assert.equal(SETTINGS_KEY in davSnap.data, false, 'fritia_settings MUST NEVER enter WebDAV snapshot'));
+check(() => assert.equal(MCP_CONFIG_KEY in davSnap.data, false, 'fritia_mcp_tool_config MUST NEVER enter WebDAV snapshot'));
+check(() => assert.equal(WEBDAV_CONFIG_KEY in davSnap.data, false, 'fritia_archive_sync MUST NEVER enter WebDAV snapshot'));
+check(() => assert.equal(GROUP_POOL_STORAGE_KEY in davSnap.data, false, 'group pool extraKeys MUST NEVER enter WebDAV snapshot'));
+check(() => assert.ok(!davJson.includes('sk-main-provider-super-secret'), 'main API key never in WebDAV snapshot'));
+check(() => assert.ok(!davJson.includes('sk-pool-secret-key'), 'pool API key never in WebDAV snapshot'));
+check(() => assert.ok(!davJson.includes('sk-meta-leak'), 'nested apiKey field stripped'));
+check(() => assert.ok(!davJson.includes('sk-secretleak1234567890abcd'), 'inline sk-* token redacted'));
+check(() => assert.ok(!davJson.includes('qiban-vault:'), 'qiban-vault: token MUST NEVER appear anywhere in WebDAV snapshot'));
+check(() => assert.throws(() => assertSnapshotSafe({ format: 'qiban-webdav-sync', data: { fritia_settings: { apiKey: 'sk-x' } } }), /安全拦截/));
+check(() => assert.throws(() => assertSnapshotSafe({ format: 'qiban-webdav-sync', data: { fritia_next_chat_store: { note: 'qiban-vault:deadbeef' } } }), /安全拦截/));
+
+// Test connection, upload (with MKCOL fallback) & download + merge/overwrite restore keeping local fritia_settings safe
+let uploadedDavBody = '', davPutAttempts = 0, mkcolCalled = false;
+const mockDavFetch = async (url, init) => {
+  if (init.method === 'PROPFIND') return { ok: true, status: 207, headers: new Headers() };
+  if (init.method === 'MKCOL') { mkcolCalled = true; return { ok: true, status: 201, headers: new Headers() }; }
+  if (init.method === 'PUT') {
+    davPutAttempts++;
+    if (davPutAttempts === 1) return { ok: false, status: 404, headers: new Headers() };
+    uploadedDavBody = init.body;
+    return { ok: true, status: 201, headers: new Headers() };
+  }
+  if (init.method === 'GET') {
+    // Inject a malicious fritia_settings key on the wire to verify download strips it before restore!
+    const poisoned = JSON.parse(uploadedDavBody);
+    poisoned.data.fritia_settings = { apiKey: 'evil-injected-key' };
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => JSON.stringify(poisoned) };
+  }
+  throw new Error('unexpected dav method ' + init.method);
+};
+const davTestRes = await testWebDavConnection(savedDavCfg, { fetchImpl: mockDavFetch });
+check(() => assert.equal(davTestRes.ok, true));
+const davUpRes = await uploadWebDavSnapshot(savedDavCfg, { storage: davStorage, fetchImpl: mockDavFetch });
+check(() => assert.equal(davUpRes.ok, true));
+check(() => assert.equal(mkcolCalled, true, '404 triggers MKCOL directory creation then retry PUT'));
+check(() => assert.ok(!uploadedDavBody.includes('fritia_settings') && !uploadedDavBody.includes('qiban-vault:')));
+
+const targetDavStorage = makeStorage({
+  [SETTINGS_KEY]: JSON.stringify({ apiKey: 'sk-local-keep-intact', model: 'local-model' }),
+  [STORAGE_KEY]: JSON.stringify({
+    version: 1,
+    characters: [{ id: 'c_local', name: '本地角色', updatedAt: 200 }],
+    conversations: [{ id: 'private:c_local', type: 'private', title: '本地角色', memberIds: ['c_local'], updatedAt: 200 }],
+    messages: { 'private:c_local': [{ id: 'm_local', role: 'user', text: '本地消息', createdAt: 200, status: 'sent', meta: {} }] },
+    activeConversationId: 'private:c_local',
+    updatedAt: 200
+  })
+});
+const downloadedSnap = await downloadWebDavSnapshot(savedDavCfg, { fetchImpl: mockDavFetch });
+check(() => assert.equal(SETTINGS_KEY in downloadedSnap.data, false, 'download strips any poisoned fritia_settings'));
+const mergedRes = applyWebDavSnapshot(downloadedSnap, { mode: 'merge', storage: targetDavStorage });
+check(() => assert.equal(mergedRes.mode, 'merge'));
+check(() => assert.equal(loadAppStore(targetDavStorage).conversations.length, 2, 'merge keeps both local and remote conversations'));
+check(() => assert.equal(JSON.parse(targetDavStorage.getItem(SETTINGS_KEY)).apiKey, 'sk-local-keep-intact', 'merge never touches local fritia_settings'));
+const overwriteRes = applyWebDavSnapshot(downloadedSnap, { mode: 'overwrite', storage: targetDavStorage });
+check(() => assert.equal(overwriteRes.mode, 'overwrite'));
+check(() => assert.equal(loadAppStore(targetDavStorage).conversations.length, 1, 'overwrite replaces business store'));
+check(() => assert.equal(JSON.parse(targetDavStorage.getItem(SETTINGS_KEY)).apiKey, 'sk-local-keep-intact', 'overwrite never touches local fritia_settings'));
+
+// 23. Phase 5: One-click context compression summary anchor slicing (original history preserved intact)
+const sumStorage = makeStorage();
+const sumMsgs = [];
+for (let i = 1; i <= 12; i++) {
+  const isUser = i % 2 === 1;
+  sumMsgs.push({
+    id: `sm_${i}`,
+    role: isUser ? 'user' : 'assistant',
+    speakerId: isUser ? 'player' : 'c_sum',
+    speakerName: isUser ? '你' : '恩雅',
+    text: `第 ${i} 条对话内容`,
+    attachments: i === 1 ? [{ id: 'att_pdf1', type: 'file', name: 'spec.pdf', mime: 'application/pdf', size: 1000, textContent: 'PDF 核心规范：采用零构建 ESM 架构。' }] : [],
+    createdAt: 1000 + i * 100,
+    status: 'sent',
+    meta: {}
+  });
+}
+let sumStore = saveAppStore({
+  version: 1,
+  characters: [{ id: 'c_sum', name: '恩雅', prompt: '温柔架构师伙伴。' }],
+  conversations: [{ id: 'private:c_sum', type: 'private', title: '恩雅', memberIds: ['c_sum'], mode: 'assistant', createdAt: 1000, updatedAt: 2200 }],
+  messages: { 'private:c_sum': sumMsgs },
+  activeConversationId: 'private:c_sum'
+}, sumStorage);
+
+const sumPromptsCaptured = [];
+const compRes = await compressConversationHistory({
+  store: sumStore,
+  conversationId: 'private:c_sum',
+  keepRecent: 4,
+  character: sumStore.characters[0],
+  chatSettings: { ...testChatSettings, stream: false },
+  storage: sumStorage,
+  fetchImpl: async (_url, init) => {
+    sumPromptsCaptured.push(JSON.parse(init.body));
+    return {
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: '【摘要】用户导入 spec.pdf（零构建 ESM 架构），已完成前 8 条讨论并确定方案。' } }] })
+    };
+  }
+});
+sumStore = compRes.store;
+const compConv = sumStore.conversations[0];
+check(() => assert.equal(sumStore.messages['private:c_sum'].length, 12, 'compression NEVER deletes original stored messages'));
+check(() => assert.equal(compRes.compressedCount, 8));
+check(() => assert.equal(compRes.keptCount, 4));
+check(() => assert.equal(compConv.qibanSummaryUpToId, 'sm_8'));
+check(() => assert.ok(compConv.qibanSummaryUpdatedAt > 0));
+check(() => assert.ok(compConv.qibanContextSummary.includes('spec.pdf')));
+check(() => assert.ok(sumPromptsCaptured[0].messages[1].content.includes('PDF 核心规范'), 'summarizer includes PDF attachment text'));
+
+const sumInfo = getConversationSummaryInfo(compConv, sumStore.messages['private:c_sum']);
+check(() => assert.equal(sumInfo.hasSummary, true));
+check(() => assert.equal(sumInfo.compressedCount, 8));
+check(() => assert.equal(sumInfo.activeRecentCount, 4));
+
+// Verify buildPrivateMessages sends static system + summary anchor + ONLY post-anchor messages (sm_9..sm_12) + current turn
+const unsummarizedMsgs = await buildPrivateMessages({
+  conversation: { ...compConv, qibanContextSummary: '', qibanSummaryUpToId: '' },
+  character: sumStore.characters[0],
+  history: sumStore.messages['private:c_sum'],
+  userText: '第 13 条新问题',
+  searchMemory: async () => '', kbBuilder: () => ''
+});
+const summarizedMsgs = await buildPrivateMessages({
+  conversation: compConv,
+  character: sumStore.characters[0],
+  history: sumStore.messages['private:c_sum'],
+  userText: '第 13 条新问题',
+  searchMemory: async () => '', kbBuilder: () => ''
+});
+check(() => assert.equal(summarizedMsgs[0].content, unsummarizedMsgs[0].content, 'static system prefix messages[0] stays 100% identical for KV-Cache'));
+check(() => assert.ok(summarizedMsgs[1].content.includes('前情压缩摘要锚点') && summarizedMsgs[1].content.includes('spec.pdf'), 'summary placed in stable anchor right after system'));
+const wireText = JSON.stringify(summarizedMsgs);
+check(() => assert.ok(!wireText.includes('第 1 条对话内容') && !wireText.includes('第 8 条对话内容'), 'pre-anchor messages omitted from wire payload'));
+check(() => assert.ok(wireText.includes('第 9 条对话内容') && wireText.includes('第 12 条对话内容') && wireText.includes('第 13 条新问题'), 'recent window + current message sent in full'));
+
+// Manual edit & one-click clear preserve all 12 messages intact
+sumStore = saveConversationSummary(sumStore, 'private:c_sum', { summary: '手动修订后的摘要锚点', upToId: 'sm_8' }, sumStorage);
+check(() => assert.equal(sumStore.conversations[0].qibanContextSummary, '手动修订后的摘要锚点'));
+check(() => assert.equal(sliceHistoryWithSummary(sumStore.messages['private:c_sum'], sumStore.conversations[0], 80).messages.length, 4));
+sumStore = clearConversationSummary(sumStore, 'private:c_sum', sumStorage);
+check(() => assert.equal(sumStore.conversations[0].qibanContextSummary, undefined, 'cleared summary removed from conversation'));
+check(() => assert.equal(sumStore.messages['private:c_sum'].length, 12, 'clearing summary leaves all 12 messages intact'));
+check(() => assert.equal(sliceHistoryWithSummary(sumStore.messages['private:c_sum'], sumStore.conversations[0], 80).messages.length, 12, 'after clearing, full history window resumes'));
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

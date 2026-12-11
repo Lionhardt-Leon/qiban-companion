@@ -1,6 +1,6 @@
 /* Clean private chat engine: KV-Cache static prefix + unified/structured memory + assistant mode isolation. */
 
-import { sliceCacheFriendlyHistory, attachDynamicTail, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
+import { attachDynamicTail, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
 import { buildStructuredPromptBlock } from '../adapter/kb-memory-core.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore, updateMessage } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
@@ -9,6 +9,8 @@ import { requestLlmCompletion } from './llm_request.js';
 import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
 import { applyCharacterStickerReply, buildCharacterStickerPrompt, dispatchFollowUpSticker, formatHistoryStickerHint } from './sticker_service.js';
 import { extractActiveGalExpression, getGalSystemContext } from './gal_service.js';
+import { buildSummaryAnchorMessages, sliceHistoryWithSummary } from './context_summary.js';
+import { runLlmWithMcpTools } from './mcp_loop.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -30,7 +32,7 @@ export async function formatUserContentForModel(text = '', attachments = [], { i
       if (includeImages) { const url = await resolveAttUrl(att); if (url) parts.push({ type: 'image_url', image_url: { url } }); }
       else textBlocks.push(`[历史图片：${att.name || '图片'}]`);
     } else if (typeof att.textContent === 'string' && att.textContent.trim()) {
-      textBlocks.push(`[附件：${att.name || '文档'}]\n\`\`\`\n${att.textContent.slice(0, 60_000)}\n\`\`\``);
+      textBlocks.push(`[附件：${att.name || '文档'}]\n\`\`\`\n${att.textContent.slice(0, 120_000)}\n\`\`\``);
     } else if (att.name) textBlocks.push(`[附件：${att.name}]`);
   }
   const combined = textBlocks.join('\n\n').trim() || (parts.length ? '请查看这张图片。' : '');
@@ -65,14 +67,16 @@ export async function buildPrivateMessages({
   const system = buildSystemPrompt({ character, conversation, kbBuilder, stickerPromptBuilder, galContextBuilder });
   const currentId = userMessage?.id || '';
   const prior = (history || []).filter(m => m && (!currentId || m.id !== currentId) && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
+  const sliced = sliceHistoryWithSummary(prior, conversation, historyLimit);
   const recent = [];
-  for (const item of sliceCacheFriendlyHistory(prior, historyLimit)) {
+  for (const item of sliced.messages) {
     const hinted = !isAssistant && item.role === 'assistant' ? formatHistoryStickerHint(item) : item;
     const content = item.role === 'user'
       ? await formatUserContentForModel(item.text || '', item.attachments || [], { includeImages: false })
       : String(hinted.text || '');
     if (typeof content === 'string' ? content.trim() : content.length) recent.push({ role: item.role, content });
   }
+  const summaryAnchor = buildSummaryAnchorMessages(sliced.summaryBlock, recent[0]?.role || 'user');
   const q = userText || userMessage?.text || '';
   let currentContent = await formatUserContentForModel(q, userMessage?.attachments || [], { includeImages: true });
   if (!isAssistant) {
@@ -82,14 +86,15 @@ export async function buildPrivateMessages({
     ]);
     currentContent = attachDynamicTail(currentContent, [unifiedBlock, dynamicKb]);
   }
-  return [{ role: 'system', content: system }, ...recent, { role: 'user', content: currentContent }];
+  return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }
 
 export async function requestCharacterReply({
   store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
-  depth0Config = null, proOnce = null, proConfig = null, signal = null, onDelta = null, searchMemory = searchUnifiedMemory,
-  kbBuilder = buildStructuredPromptBlock, stickerPromptBuilder = buildCharacterStickerPrompt,
-  galContextBuilder = getGalSystemContext, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+  depth0Config = null, proOnce = null, proConfig = null, mcpConfig = null, signal = null, onDelta = null,
+  searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
+  stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
+  fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   const baseSettings = chatSettings || getSettings(storage);
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { proOnce, proConfig, storage });
@@ -99,21 +104,10 @@ export async function requestCharacterReply({
     userText, userMessage, historyLimit: getAdvancedSettings(storage).historyLimit, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder
   });
-  let reasoning = '', reasoningProvider = '', model = '';
-  const text = await requestLlmCompletion({
+  return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
-    depth0Config, signal, onDelta, fetchImpl,
-    body: {
-      temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
-      stream: settings.stream !== false, __qibanDepth0: !isAssistant, __qibanProOverride: proApplied
-    },
-    onCompletion: (msg, usedProvider) => {
-      reasoning = String(msg?.reasoning_content || '');
-      reasoningProvider = String(usedProvider?.id || '');
-      model = String(msg?.model || usedProvider?.model || '');
-    }
+    depth0Config, isAssistant, proApplied, conversation, mcpConfig, signal, onDelta, fetchImpl, storage
   });
-  return { text, reasoning, reasoningProvider, model, proApplied };
 }
 
 export async function completePrivateMessageReply({
@@ -135,7 +129,8 @@ export async function completePrivateMessageReply({
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;
-        if (!firstText && t - lastTick < 40) return;
+        const hasToolUpdate = Boolean(delta.toolCalls?.length);
+        if (!firstText && !hasToolUpdate && t - lastTick < 40) return;
         if (delta.text) sawText = true;
         lastTick = t;
         onDelta?.(typingId, delta);
@@ -161,6 +156,7 @@ export async function completePrivateMessageReply({
         ...(galRes.expressionId ? { qibanGalExpression: galRes.expressionId } : {}),
         ...(result.model ? { model: result.model } : {}),
         ...(result.proApplied ? { proOverride: true } : {}),
+        ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}),
         ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
       }
     }));
@@ -193,14 +189,16 @@ export async function buildContinueContext({
 } = {}) {
   const system = buildSystemPrompt({ character, conversation, kbBuilder });
   const valid = (history || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
+  const sliced = sliceHistoryWithSummary(valid, conversation, historyLimit);
   const recent = [];
-  for (const item of sliceCacheFriendlyHistory(valid, historyLimit)) {
+  for (const item of sliced.messages) {
     const content = item.role === 'user'
       ? await formatUserContentForModel(item.text || '', item.attachments || [], { includeImages: false })
       : String(item.text || '');
     if (typeof content === 'string' ? content.trim() : content.length) recent.push({ role: item.role, content });
   }
-  return buildContinueMessages([{ role: 'system', content: system }, ...recent], instruction);
+  const summaryAnchor = buildSummaryAnchorMessages(sliced.summaryBlock, recent[0]?.role || 'user');
+  return buildContinueMessages([{ role: 'system', content: system }, ...summaryAnchor, ...recent], instruction);
 }
 
 export async function continuePrivateMessageReply({

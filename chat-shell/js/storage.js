@@ -60,6 +60,7 @@ export function normalizeCharacterRecord(raw = {}) {
 export function normalizeAttachmentRecord(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const dataRef = clamp(raw.dataRef || '', 200);
+  const textContent = typeof raw.textContent === 'string' ? clamp(raw.textContent, 125_000) : undefined;
   return {
     ...raw,
     id: clamp(String(raw.id || createId('att')), 100),
@@ -68,7 +69,8 @@ export function normalizeAttachmentRecord(raw = {}) {
     dataRef,
     dataUrl: dataRef ? '' : clamp(raw.dataUrl || '', 16_000_000),
     mime: clamp(raw.mime || '', 120),
-    size: Math.max(0, Number(raw.size) || 0)
+    size: Math.max(0, Number(raw.size) || 0),
+    ...(textContent !== undefined ? { textContent } : {})
   };
 }
 
@@ -94,7 +96,8 @@ export function normalizeConversationRecord(raw = {}) {
   const type = raw.type === 'group' ? 'group' : 'private', ts = now();
   const id = clamp(String(raw.id || createId(type)), 100);
   const memberIds = Array.isArray(raw.memberIds) ? [...new Set(raw.memberIds.map(x => clamp(String(x || ''), 80)).filter(Boolean))] : [];
-  return {
+  const summary = typeof raw.qibanContextSummary === 'string' ? clamp(raw.qibanContextSummary.trim(), 24_000) : '';
+  const next = {
     ...raw,
     id,
     type,
@@ -112,6 +115,18 @@ export function normalizeConversationRecord(raw = {}) {
       ? { unique_id: clamp(String(raw.unique_id || raw.uniqueId || id), 120), groupSettings: normalizeGroupSettings(raw.groupSettings) }
       : {})
   };
+  if (summary) {
+    next.qibanContextSummary = summary;
+    next.qibanSummaryUpToId = clamp(raw.qibanSummaryUpToId || '', 100);
+    next.qibanSummaryUpdatedAt = Math.max(0, Number(raw.qibanSummaryUpdatedAt) || 0);
+  } else {
+    delete next.qibanContextSummary;
+    delete next.qibanSummaryUpToId;
+    delete next.qibanSummaryUpdatedAt;
+  }
+  if (typeof raw.mcpEnabled === 'boolean') next.mcpEnabled = raw.mcpEnabled;
+  else delete next.mcpEnabled;
+  return next;
 }
 
 export function normalizeAppStore(raw = {}) {

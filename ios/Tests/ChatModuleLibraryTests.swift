@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import QibanCompanion
 
 final class ChatModuleLibraryTests: XCTestCase {
@@ -126,5 +127,30 @@ final class ChatModuleLibraryTests: XCTestCase {
         XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), builtIn)
         defs.set(false, forKey: ChatShellConfig.useBuiltInKey)
         XCTAssertEqual(ChatShellConfig.resolveSiteRoot(library: library, defaults: defs), library.site)
+    }
+
+    func testExtractPdfTextRespectsLimitsAndRejectsInvalidData() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let renderer = UIGraphicsPDFRenderer(bounds: bounds)
+        let pdfData = renderer.pdfData { ctx in
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 16)]
+            ctx.beginPage()
+            NSString(string: "Qiban Phase 5 PDF Page One").draw(at: CGPoint(x: 20, y: 20), withAttributes: attrs)
+            ctx.beginPage()
+            NSString(string: "Second Page Secret Details").draw(at: CGPoint(x: 20, y: 20), withAttributes: attrs)
+        }
+        let full = try ChatModuleController.extractPdfTextData(pdfData, maxPages: 10, maxChars: 120_000)
+        XCTAssertEqual(full.pageCount, 2)
+        XCTAssertEqual(full.extractedPages, 2)
+        XCTAssertFalse(full.truncated)
+        XCTAssertTrue(full.text.contains("Qiban Phase 5 PDF Page One"))
+        XCTAssertTrue(full.text.contains("Second Page Secret Details"))
+
+        let capped = try ChatModuleController.extractPdfTextData(pdfData, maxPages: 1, maxChars: 120_000)
+        XCTAssertEqual(capped.extractedPages, 1)
+        XCTAssertTrue(capped.truncated)
+        XCTAssertFalse(capped.text.contains("Second Page"))
+
+        XCTAssertThrowsError(try ChatModuleController.extractPdfTextData(Data("not a pdf".utf8)))
     }
 }
