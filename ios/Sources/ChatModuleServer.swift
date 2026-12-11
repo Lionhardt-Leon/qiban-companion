@@ -13,17 +13,17 @@ final class ChatModuleServer:@unchecked Sendable {
     private let artRoot:URL?
     private let presentationRoot:URL?
     private let stickerRoot:URL?
-    private let memoryIndex:UnifiedMemoryIndex
+    private let postHandler:((String,Data)->(String,Data)?)?
     let token=UUID().uuidString
     static let port:UInt16=49157
     var pageURL:URL {URL(string:"http://127.0.0.1:\(bindPort)/\(token)/index.html")!}
-    init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil,memoryIndex:UnifiedMemoryIndex = .shared){
+    init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil,postHandler:((String,Data)->(String,Data)?)?=nil){
         self.root=root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort=port
         self.artRoot=artRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.presentationRoot=presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.stickerRoot=stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
-        self.memoryIndex=memoryIndex
+        self.postHandler=postHandler
     }
     func start() async throws {
         try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
@@ -80,61 +80,6 @@ final class ChatModuleServer:@unchecked Sendable {
         }
     }
     private func close(_ client:NWConnection,_ id:UUID){client.cancel();clients.removeValue(forKey:id)}
-    private func handleMemoryAPI(_ relative:String,_ reqBody:Data)->(String,Data) {
-        guard let obj=(try? JSONSerialization.jsonObject(with:reqBody)) as? [String:Any] else {
-            return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8))
-        }
-        if relative == "api/memory/upsert" {
-            let list=(obj["items"] as? [[String:Any]]) ?? [obj]
-            var upserted=0
-            for item in list.prefix(64) {
-                guard let id=item["id"] as? String,let content=item["content"] as? String else{continue}
-                let personaID=item["persona_id"] as? String ?? ""
-                let scope=item["scope"] as? String ?? "private"
-                let source=item["source"] as? String ?? "chat"
-                let importance=(item["importance"] as? NSNumber)?.doubleValue ?? 1.0
-                let createdAt=(item["created_at"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
-                memoryIndex.upsert(id:id,personaID:personaID,scope:scope,source:source,content:content,importance:importance,createdAt:createdAt)
-                upserted+=1
-            }
-            let out=(try? JSONSerialization.data(withJSONObject:["ok":true,"upserted":upserted])) ?? Data("{}".utf8)
-            return ("200 OK", out)
-        }
-        let query=obj["query"] as? String ?? ""
-        let personaID=obj["persona_id"] as? String ?? ""
-        let scope=obj["scope"] as? String ?? "private"
-        let limit=max(1,min(5,(obj["limit"] as? NSNumber)?.intValue ?? 5))
-        let hits=memoryIndex.search(query:query,personaID:personaID,scope:scope,limit:limit)
-        let logs=(scope == "private") ? memoryIndex.recentLifeLogs(personaID:personaID,days:7,limit:3) : []
-        let payload:[String:Any]=[
-            "items":hits.map{["id":$0.id,"scope":$0.scope,"source":$0.source,"content":$0.content,"created_at":$0.createdAt]},
-            "life_logs":logs.map{["id":$0.id,"category":$0.category,"detail":$0.detail,"created_at":$0.createdAt]}
-        ]
-        let out=(try? JSONSerialization.data(withJSONObject:payload)) ?? Data(#"{"items":[],"life_logs":[]}"#.utf8)
-        return ("200 OK", out)
-    }
-    private func handleAssistantAPI(_ relative:String,_ reqBody:Data)->(String,Data) {
-        let obj=(try? JSONSerialization.jsonObject(with:reqBody)) as? [String:Any] ?? [:]
-        if relative == "api/assistant/proactive" {
-            let pid=(obj["persona_id"] as? String).flatMap{$0.isEmpty ? nil : $0}
-            let due=CompanionAssistantKit.popDueProactive(personaID:pid,index:memoryIndex)
-            let payload:[String:Any]=["items":due.map{["id":$0.id,"persona_id":$0.personaID,"character_name":$0.characterName,"content":$0.content,"fire_at":$0.fireAt]}]
-            let out=(try? JSONSerialization.data(withJSONObject:payload)) ?? Data(#"{"items":[]}"#.utf8)
-            return ("200 OK", out)
-        }
-        let text=obj["text"] as? String ?? ""
-        let personaID=obj["persona_id"] as? String ?? ""
-        let charName=obj["character_name"] as? String ?? ""
-        let parsed=SpokenDialogue.extractTags(text)
-        let actions=parsed.actions
-        let idx=memoryIndex
-        Task { @MainActor in
-            if !personaID.isEmpty { CompanionAssistantKit.shared.noteChatActivity(personaID:personaID,characterName:charName) }
-            if !actions.isEmpty { CompanionAssistantKit.shared.dispatch(actions,personaID:personaID,index:idx) }
-        }
-        let out=(try? JSONSerialization.data(withJSONObject:["ok":true,"clean_text":parsed.cleanText,"action_count":actions.count])) ?? Data(#"{"ok":true}"#.utf8)
-        return ("200 OK", out)
-    }
     private func respond(_ client:NWConnection,id:UUID,header:Data,reqBody:Data) {
         let text=String(decoding:header,as:UTF8.self),lines=text.components(separatedBy:"\r\n")
         let request=(lines.first ?? "").split(separator:" ")
@@ -145,11 +90,7 @@ final class ChatModuleServer:@unchecked Sendable {
            path.hasPrefix("/"+token+"/") {
             let method=String(request[0])
             let relative=String(path.dropFirst(token.count+2))
-            if method=="POST",(relative=="api/memory/upsert" || relative=="api/memory/search") {
-                let res=handleMemoryAPI(relative,reqBody)
-                status=res.0;body=res.1;mime="application/json; charset=utf-8"
-            } else if method=="POST",(relative=="api/assistant/dispatch" || relative=="api/assistant/proactive") {
-                let res=handleAssistantAPI(relative,reqBody)
+            if method=="POST",let handler=postHandler,let res=handler(relative,reqBody) {
                 status=res.0;body=res.1;mime="application/json; charset=utf-8"
             } else if ["GET","HEAD"].contains(method),VoiceManifest.safePath(relative) {
                 let isPresentation=relative.hasPrefix("presentation-data/") && presentationRoot != nil

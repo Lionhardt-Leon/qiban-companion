@@ -65,7 +65,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
-            let server=ChatModuleServer(root:library.site,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory);self.server=server;try await server.start();try Task.checkCancellation()
+            let server=ChatModuleServer(root:library.site,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory,postHandler:Self.makeLoopbackAPIHandler());self.server=server;try await server.start();try Task.checkCancellation()
             guard sessionID==ticket else {server.stop();return}
             let content=WKUserContentController();content.addScriptMessageHandler(self,contentWorld:.page,name:"qibanChat")
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
@@ -728,5 +728,54 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
         alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
         presenter.present(alert, animated: true)
+    }
+
+    nonisolated static func makeLoopbackAPIHandler(memoryIndex: UnifiedMemoryIndex = .shared) -> (String, Data) -> (String, Data)? {
+        return { relative, reqBody in
+            let obj = (try? JSONSerialization.jsonObject(with: reqBody)) as? [String: Any]
+            switch relative {
+            case "api/memory/upsert":
+                guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }
+                let list = (obj["items"] as? [[String: Any]]) ?? [obj]
+                var upserted = 0
+                for item in list.prefix(64) {
+                    guard let id = item["id"] as? String, let content = item["content"] as? String else { continue }
+                    memoryIndex.upsert(
+                        id: id, personaID: item["persona_id"] as? String ?? "",
+                        scope: item["scope"] as? String ?? "private", source: item["source"] as? String ?? "chat",
+                        content: content, importance: (item["importance"] as? NSNumber)?.doubleValue ?? 1.0,
+                        createdAt: (item["created_at"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+                    )
+                    upserted += 1
+                }
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "upserted": upserted])) ?? Data("{}".utf8))
+            case "api/memory/search":
+                guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }
+                let query = obj["query"] as? String ?? "", pid = obj["persona_id"] as? String ?? "", scope = obj["scope"] as? String ?? "private"
+                let limit = max(1, min(5, (obj["limit"] as? NSNumber)?.intValue ?? 5))
+                let hits = memoryIndex.search(query: query, personaID: pid, scope: scope, limit: limit)
+                let logs = (scope == "private") ? memoryIndex.recentLifeLogs(personaID: pid, days: 7, limit: 3) : []
+                let payload: [String: Any] = [
+                    "items": hits.map { ["id": $0.id, "scope": $0.scope, "source": $0.source, "content": $0.content, "created_at": $0.createdAt] },
+                    "life_logs": logs.map { ["id": $0.id, "category": $0.category, "detail": $0.detail, "created_at": $0.createdAt] }
+                ]
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(#"{"items":[],"life_logs":[]}"#.utf8))
+            case "api/assistant/proactive":
+                let pid = (obj?["persona_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let due = CompanionAssistantKit.popDueProactive(personaID: pid, index: memoryIndex)
+                let payload: [String: Any] = ["items": due.map { ["id": $0.id, "persona_id": $0.personaID, "character_name": $0.characterName, "content": $0.content, "fire_at": $0.fireAt] }]
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(#"{"items":[]}"#.utf8))
+            case "api/assistant/dispatch":
+                let text = obj?["text"] as? String ?? "", pid = obj?["persona_id"] as? String ?? "", name = obj?["character_name"] as? String ?? ""
+                let parsed = SpokenDialogue.extractTags(text), actions = parsed.actions
+                Task { @MainActor in
+                    if !pid.isEmpty { CompanionAssistantKit.shared.noteChatActivity(personaID: pid, characterName: name) }
+                    if !actions.isEmpty { CompanionAssistantKit.shared.dispatch(actions, personaID: pid, index: memoryIndex) }
+                }
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "clean_text": parsed.cleanText, "action_count": actions.count])) ?? Data(#"{"ok":true}"#.utf8))
+            default:
+                return nil
+            }
+        }
     }
 }

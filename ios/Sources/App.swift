@@ -392,12 +392,6 @@ struct SettingsView: View {
                     Text("分别配置识图、联网搜索、TTS 和语音识别。未启用的功能沿用原设置。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("主动陪伴与现实助手") {
-                    Toggle("离场主动问候（12小时冷却）", isOn: $assistant.proactiveEnabled)
-                    Toggle("通知隐私脱敏（仅显示收到新消息）", isOn: $assistant.privacyRedacted)
-                    Text("退后台前短时预生成 1 条惦记消息，4~12 小时后送达并自动避开 0:00–8:00；日历与提醒写入均需你点击确认卡批准。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
                 apiPresetManagerSection
                 mainAPISection
                 Section {
@@ -411,6 +405,12 @@ struct SettingsView: View {
                     }.disabled(store.busy || !store.storageReady || !keyReady)
                 }
                 backupSection
+                Section("主动陪伴与现实助手") {
+                    Toggle("离场主动问候（12小时冷却）", isOn: $assistant.proactiveEnabled)
+                    Toggle("通知隐私脱敏（仅显示收到新消息）", isOn: $assistant.privacyRedacted)
+                    Text("退后台前短时预生成 1 条惦记消息，4~12 小时后送达并自动避开 0:00–8:00；日历与提醒写入均需你点击确认卡批准。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section {
                     Text("仅在发起对话时连接你配置的服务。最近最多 30 条消息及人设、记忆用于上下文；日记不会自动发送。没有官方登录或自动更新。")
                         .font(.footnote).foregroundStyle(.secondary)
