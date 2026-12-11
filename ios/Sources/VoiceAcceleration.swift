@@ -2,15 +2,18 @@ import Foundation
 import CryptoKit
 import OnnxRuntimeBindings
 
-enum VoiceEngineMode:String,CaseIterable,Identifiable {
-    case qwen3MLX,highQuality,fastLite,autoCallFast
+enum VoiceEngineMode:String,CaseIterable,Identifiable,Codable {
+    case highQuality,fastLite,autoCallFast
     var id:String {rawValue}
+    init(from decoder:Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = VoiceEngineMode(rawValue: raw) ?? .highQuality
+    }
     var title:String {
         switch self {
         case .highQuality: return "高保真 32kHz 精调（GPT-SoVITS · 推荐）"
         case .autoCallFast: return "智能双轨（通话极速／聊天高保真）"
         case .fastLite: return "极速轻量（VITS-Lite 方案B1）"
-        case .qwen3MLX: return "Qwen3-0.6B（实验性·仅自定义克隆）"
         }
     }
 }

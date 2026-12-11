@@ -46,148 +46,6 @@ struct VoiceManifest:Codable {
     }
 }
 
-struct Qwen3VoiceManifest:Codable {
-    struct Voice:Codable,Identifiable,Equatable {
-        let id:String
-        let title:String
-        let language:String
-        let refAudio:String
-        let refText:String?
-        let builtinSpeaker:String?
-        let isCustom:Bool?
-    }
-    let schema:String
-    let id:String
-    let title:String
-    let modelDir:String
-    let voices:[Voice]
-    let files:[String:VoiceManifest.File]
-    func validate() throws {
-        guard schema == "qiban-qwen3-tts/1",!id.isEmpty,id.count<=120,title.count<=120,
-              VoiceManifest.safePath(modelDir),!voices.isEmpty,voices.count<=64,
-              Set(voices.map(\.id)).count==voices.count,files.count<=2048 else {
-            throw CompanionError.message("不是当前版本支持的 Qwen3-0.6B 离线语音包。")
-        }
-        for req in ["config.json","model.safetensors","speech_tokenizer/config.json","speech_tokenizer/model.safetensors"] {
-            guard files[modelDir+"/"+req] != nil else {throw CompanionError.message("Qwen3 语音包缺少核心文件：\(req)。")}
-        }
-        guard files[modelDir+"/tokenizer.json"] != nil || (files[modelDir+"/vocab.json"] != nil && files[modelDir+"/merges.txt"] != nil) else {
-            throw CompanionError.message("Qwen3 语音包缺少分词器文件。")
-        }
-        for v in voices {
-            guard !v.id.isEmpty,v.id.count<=120,v.title.count<=120,["zh","ja"].contains(v.language),VoiceManifest.safePath(v.refAudio),files[v.refAudio] != nil else {
-                throw CompanionError.message("Qwen3 角色参考音频索引无效：\(v.title)。")
-            }
-        }
-        var total:Int64=0
-        for (path,file) in files {
-            guard VoiceManifest.safePath(path),path != "manifest.json",file.bytes>=0,file.bytes<=1536*1024*1024,file.sha256.count==64,file.sha256.allSatisfy({$0.isHexDigit}) else {
-                throw CompanionError.message("Qwen3 语音包文件索引无效：\(path)。")
-            }
-            total += file.bytes
-        }
-        guard total<=3_000_000_000 else {throw CompanionError.message("Qwen3 语音包超过 3GB 上限。")}
-    }
-}
-
-struct Qwen3VoiceLibrary {
-    let directory:URL
-    var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
-    var customDirectory:URL {directory.appendingPathComponent("custom",isDirectory:true)}
-    var customIndexURL:URL {customDirectory.appendingPathComponent("voices.json")}
-    init(directory:URL?=nil) {
-        self.directory=directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appendingPathComponent(AppIdentity.storageNamespace)
-            .appendingPathComponent("Qwen3Voices",isDirectory:true)
-    }
-    func manifest() throws -> Qwen3VoiceManifest {
-        let path=current.appendingPathComponent("manifest.json")
-        guard (try path.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=512*1024 else {throw CompanionError.message("Qwen3 语音索引过大。")}
-        let value=try JSONDecoder().decode(Qwen3VoiceManifest.self,from:Data(contentsOf:path));try value.validate();return value
-    }
-    func modelRoot() throws -> URL {
-        let m=try manifest()
-        return current.appendingPathComponent(m.modelDir,isDirectory:true)
-    }
-    func customVoices() -> [Qwen3VoiceManifest.Voice] {
-        guard let data=try? Data(contentsOf:customIndexURL),
-              let list=try? JSONDecoder().decode([Qwen3VoiceManifest.Voice].self,from:data) else {return []}
-        return list.filter{FileManager.default.fileExists(atPath:customDirectory.appendingPathComponent($0.refAudio).path)}
-    }
-    func allVoices() -> [Qwen3VoiceManifest.Voice] {
-        let builtIn=(try? manifest().voices) ?? []
-        return builtIn + customVoices()
-    }
-    func removeAll() {
-        try? FileManager.default.removeItem(at: current)
-    }
-    func removeCustomVoice(id:String) {
-        var list=customVoices()
-        if let hit=list.first(where:{$0.id==id}) {
-            let wavURL=customDirectory.appendingPathComponent(hit.refAudio)
-            try? FileManager.default.removeItem(at:wavURL)
-            try? FileManager.default.removeItem(at:wavURL.deletingPathExtension().appendingPathExtension("emb.bin"))
-        }
-        list.removeAll{$0.id==id}
-        if let encoded=try? JSONEncoder().encode(list) {
-            try? encoded.write(to:customIndexURL,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-        }
-    }
-    func importPackage(_ url:URL,progress:(Double)->Void = {_ in}) throws -> Qwen3VoiceManifest {
-        let archive=try StoredVoiceArchive(url:url)
-        let bytes=try archive.read("manifest.json",limit:512*1024)
-        let manifest=try JSONDecoder().decode(Qwen3VoiceManifest.self,from:bytes);try manifest.validate()
-        guard Set(archive.entries.map(\.path))==Set(manifest.files.keys).union(["manifest.json"]) else {throw CompanionError.message("Qwen3 语音包文件与索引不一致。")}
-        let fm=FileManager.default;try fm.createDirectory(at:directory,withIntermediateDirectories:true)
-        let staging=directory.appendingPathComponent("staging-"+UUID().uuidString,isDirectory:true)
-        let prior=directory.appendingPathComponent("prior-"+UUID().uuidString,isDirectory:true)
-        try fm.createDirectory(at:staging,withIntermediateDirectories:false)
-        var installed=false
-        defer {cleanTemporary(staging);if installed {cleanTemporary(prior)}}
-        let total=manifest.files.values.reduce(Int64(0)){$0+$1.bytes};var reported=0.0
-        let needBytes: Int64 = total + 64 * 1024 * 1024
-        if let avail = try? directory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           avail > 0, avail < needBytes {
-            let needMB = Int(needBytes / 1_048_576)
-            throw CompanionError.message("设备可用储存空间不足，导入该 Qwen3 语音包需至少 \(needMB) MB。")
-        }
-        var done:Int64=0
-        for (path,record) in manifest.files.sorted(by:{$0.key<$1.key}) {
-            try Task.checkCancellation()
-            guard let entry=archive.entries.first(where:{$0.path==path}),entry.size==record.bytes else {throw CompanionError.message("Qwen3 语音包大小索引错误。")}
-            let target=staging.appendingPathComponent(path);try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
-            guard fm.createFile(atPath:target.path,contents:nil,attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication]) else {throw CompanionError.message("无法写入 Qwen3 离线语音文件，请检查储存空间。")}
-            let output=try FileHandle(forWritingTo:target);defer{try? output.close()}
-            var hash=SHA256()
-            try archive.stream(entry) {data in
-                try Task.checkCancellation();try output.write(contentsOf:data);hash.update(data:data);done+=Int64(data.count)
-                let value=Double(done)/Double(max(1,total));if value-reported>=0.01 {progress(value);reported=value}
-            }
-            guard hash.finalize().map({String(format:"%02x",$0)}).joined()==record.sha256.lowercased() else {throw CompanionError.message("Qwen3 语音文件校验失败：\(path)。原语音包未替换。")}
-        }
-        try bytes.write(to:staging.appendingPathComponent("manifest.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-        let hadCurrent=fm.fileExists(atPath:current.path)
-        if hadCurrent {try fm.moveItem(at:current,to:prior)}
-        do {try fm.moveItem(at:staging,to:current)} catch {
-            if hadCurrent {try? fm.moveItem(at:prior,to:current)}
-            throw error
-        }
-        installed=true;progress(1);return manifest
-    }
-    func sweepStaleTemporaries() {
-        guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
-        for item in items where item.lastPathComponent.hasPrefix("staging-") || item.lastPathComponent.hasPrefix("prior-") {
-            cleanTemporary(item)
-        }
-    }
-    private func cleanTemporary(_ url:URL) {
-        let root=directory.resolvingSymlinksInPath().standardizedFileURL.path+"/"
-        let target=url.resolvingSymlinksInPath().standardizedFileURL
-        guard target.path.hasPrefix(root),url.lastPathComponent.hasPrefix("staging-") || url.lastPathComponent.hasPrefix("prior-") else {return}
-        try? FileManager.default.removeItem(at:target)
-    }
-}
-
 struct VoicePackageLibrary {
     let directory:URL
     var current:URL {directory.appendingPathComponent("current",isDirectory:true)}
@@ -298,6 +156,17 @@ struct VoicePackageLibrary {
             throw error
         }
         installed=true;progress(1);return manifest
+    }
+    static var legacyQwen3Directory:URL {
+        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appendingPathComponent(AppIdentity.storageNamespace)
+            .appendingPathComponent("Qwen3Voices",isDirectory:true)
+    }
+    static func hasLegacyQwen3Files(at dir:URL = legacyQwen3Directory) -> Bool {
+        FileManager.default.fileExists(atPath:dir.path)
+    }
+    static func removeLegacyQwen3Directory(at dir:URL = legacyQwen3Directory) {
+        try? FileManager.default.removeItem(at:dir)
     }
     func sweepStaleTemporaries() {
         guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }

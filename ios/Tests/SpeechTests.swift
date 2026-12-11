@@ -183,4 +183,17 @@ final class SpeechTests:XCTestCase {
         let reader=try StoredVoiceArchive(url:url);XCTAssertThrowsError(try reader.read("test",limit:10))
         try zip(["../outside":Data()]).write(to:url);XCTAssertThrowsError(try StoredVoiceArchive(url:url))
     }
+    func testLegacyQwen3PreferencesAndDirectoryFallbackGracefully() throws {
+        let legacyJSON = Data(#"{"voiceID":"qwen3:enya.zh","language":"zh","autoPlay":true,"speed":1,"volume":1,"engineMode":"qwen3MLX","qwen3VoiceID":"enya.zh"}"#.utf8)
+        let decoded = try JSONDecoder().decode(SpeechPreferences.self, from: legacyJSON)
+        XCTAssertNoThrow(try decoded.validate())
+        XCTAssertEqual(decoded.effectiveEngineMode, .highQuality)
+        let decodedMode = try JSONDecoder().decode(VoiceEngineMode.self, from: Data(#""qwen3MLX""#.utf8))
+        XCTAssertEqual(decodedMode, .highQuality)
+        let fakeLegacyDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwen3-legacy-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeLegacyDir, withIntermediateDirectories: true)
+        XCTAssertTrue(VoicePackageLibrary.hasLegacyQwen3Files(at: fakeLegacyDir))
+        VoicePackageLibrary.removeLegacyQwen3Directory(at: fakeLegacyDir)
+        XCTAssertFalse(VoicePackageLibrary.hasLegacyQwen3Files(at: fakeLegacyDir))
+    }
 }

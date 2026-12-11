@@ -517,13 +517,6 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let raw = (voiceIDOverride ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         guard !raw.isEmpty else { return prefs }
         let clean = CompanionSpeech.stripVoicePrefixes(raw)
-        if raw.hasPrefix("qwen3:"), let qv = speech.qwen3Voices.first(where:{$0.id == clean}) {
-            prefs.voiceID = "qwen3:" + qv.id
-            prefs.qwen3VoiceID = qv.id
-            prefs.language = qv.language
-            prefs.engineMode = VoiceEngineMode.qwen3MLX.rawValue
-            return prefs
-        }
         if raw.hasPrefix("fast:"), let fv = speech.fastVoices.first(where:{$0.id == clean}) {
             prefs.fastVoiceID = fv.id
             prefs.language = fv.language
@@ -534,13 +527,6 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             prefs.voiceID = hv.id
             prefs.language = hv.language
             prefs.engineMode = VoiceEngineMode.highQuality.rawValue
-            return prefs
-        }
-        if let qv = speech.qwen3Voices.first(where:{$0.id == clean}) {
-            prefs.voiceID = "qwen3:" + qv.id
-            prefs.qwen3VoiceID = qv.id
-            prefs.language = qv.language
-            prefs.engineMode = VoiceEngineMode.qwen3MLX.rawValue
             return prefs
         }
         if let fv = speech.fastVoices.first(where:{$0.id == clean}) {
@@ -602,7 +588,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             "remoteEnabled":remote?.enabled == true,
             "remoteVoice":remote?.voice ?? "",
             "remoteProtocol":remote?.apiProtocol.rawValue ?? "",
-            "qwen3Voices":speech.qwen3Voices.map{["id":"qwen3:"+$0.id,"title":$0.title,"language":$0.language]},
+            "qwen3Voices":[] as [[String:String]],
             "fastVoices":speech.fastVoices.map{["id":"fast:"+$0.id,"title":$0.title+"（极速）","language":$0.language]},
             "voices":speech.voices.map{["id":"hq:"+$0.id,"title":$0.title,"language":$0.language]}
         ]

@@ -22,7 +22,6 @@ enum SpeechWAV {
 
 private final class SpeechEngineWorker:@unchecked Sendable {
     private let queue=DispatchQueue(label:"qiban.offline-speech",qos:.userInitiated)
-    private let qwen3Queue=DispatchQueue(label:"qiban.offline-speech.qwen3",qos:.userInitiated)
     private let concurrentPoolQueue=DispatchQueue(label:"qiban.offline-speech.concurrent",qos:.userInitiated,attributes:.concurrent)
     private let poolLock=NSLock()
     private let fastConcurrencyGate=DispatchSemaphore(value:3)
@@ -37,7 +36,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private var maxHqResident:Int {
         let ram=ProcessInfo.processInfo.physicalMemory
         // With SharedBertSessionCache (1 shared 368MB BERT):
-        // >=7.5GB (8GB/12GB+ iPhones): 3 hot characters; 5.5-7.5GB (6GB): 2; <5.5GB (4GB): 1.
+        // >=10GB (12GB+ iPhones): 5 hot characters; >=7.5GB (8GB): 3; >=5.5GB (6GB): 2; <5.5GB (4GB): 1.
+        if ram >= 10_000_000_000 { return 5 }
         if ram >= 7_500_000_000 { return 3 }
         if ram >= 5_500_000_000 { return 2 }
         return 1
@@ -57,26 +57,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         poolLock.unlock()
         for t in tokens { t.cancel() }
     }
-    func synchronizeQwen3ForBackground() {
-        cancelAllActive()
-        qwen3Queue.sync {
-            self.qwen3Engine?.synchronizeForBackground()
-        }
-    }
-    private func releaseHqForQwen3() {
-        poolLock.lock()
-        hqPool.removeAll(); hqOrder.removeAll()
-        fastPool.removeAll(); fastOrder.removeAll()
-        poolLock.unlock()
-        SharedBertSessionCache.shared.clear()
-    }
-    private func releaseQwen3ForHq() {
-        qwen3Queue.async {
-            self.qwen3Engine?.unload()
-            self.qwen3Engine = nil
-        }
-    }
-    private var qwen3Engine:Qwen3VoiceEngine?
     private func lockForVoice(_ key:String)->NSLock {
         poolLock.lock(); defer { poolLock.unlock() }
         if let existing=voiceLocks[key] { return existing }
@@ -135,72 +115,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             _ = try? self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
         }
     }
-    func prewarmQwen3(modelRoot:URL,voices:[Qwen3VoiceManifest.Voice],packRoot:URL,customRoot:URL) {
-        releaseHqForQwen3()
-        qwen3Queue.async {
-            if self.qwen3Engine?.modelRoot != modelRoot {
-                self.qwen3Engine?.unload()
-                self.qwen3Engine = Qwen3VoiceEngine(modelRoot:modelRoot)
-            }
-            self.qwen3Engine?.prewarm(voices:voices,packRoot:packRoot,customRoot:customRoot)
-        }
-    }
-    func renderQwen3(modelRoot:URL,voice:Qwen3VoiceManifest.Voice,packRoot:URL,customRoot:URL,parts:[String],speed:Float,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        releaseHqForQwen3()
-        let tokenID=registerCancellation(cancellation)
-        poolGroup.enter()
-        qwen3Queue.async {
-            defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-            do {
-                let renderStarted=ProcessInfo.processInfo.systemUptime
-                try cancellation.check()
-                if self.qwen3Engine?.modelRoot != modelRoot {
-                    self.qwen3Engine?.unload()
-                    self.qwen3Engine = Qwen3VoiceEngine(modelRoot:modelRoot)
-                }
-                guard let engine=self.qwen3Engine else {throw CompanionError.message("Qwen3-0.6B 离线引擎未就绪。")}
-                for (partIndex,text) in parts.enumerated() {
-                    try gate.acquire()
-                    try cancellation.check()
-                    let samples=try autoreleasepool { try engine.synthesize(text:text,voice:voice,packRoot:packRoot,customRoot:customRoot,speed:speed,cancellation:cancellation) }
-                    let audio=SpeechWAV.encode(samples,rate:24000,leadSilenceMs:80)
-                    try cancellation.check()
-                    chunk(audio,(partIndex==0 ? String(format:"首段可播耗时 %.2fs（Qwen3-0.6B）\n",ProcessInfo.processInfo.systemUptime-renderStarted):"")+engine.diagnostics)
-                }
-                VoiceBreadcrumb.record(voice:"qwen3:"+voice.id,stage:"finished",state:"complete");finish(nil)
-            } catch {
-                VoiceBreadcrumb.record(voice:"qwen3:"+voice.id,stage:"finished",state:error is CancellationError ? "cancelled":"failed");finish(error)
-            }
-        }
-    }
-    func renderQwen3Buffer(modelRoot:URL,voice:Qwen3VoiceManifest.Voice,packRoot:URL,customRoot:URL,parts:[String],speed:Float,cancellation:SpeechCancellation) async throws -> Data {
-        releaseHqForQwen3()
-        return try await withCheckedThrowingContinuation { continuation in
-            let tokenID=self.registerCancellation(cancellation)
-            self.poolGroup.enter()
-            qwen3Queue.async {
-                defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-                do {
-                    try cancellation.check()
-                    if self.qwen3Engine?.modelRoot != modelRoot {
-                        self.qwen3Engine?.unload()
-                        self.qwen3Engine = Qwen3VoiceEngine(modelRoot:modelRoot)
-                    }
-                    guard let engine=self.qwen3Engine else {throw CompanionError.message("Qwen3-0.6B 离线引擎未就绪。")}
-                    var all:[Float]=[]
-                    for text in parts {
-                        try cancellation.check()
-                        let seg=try autoreleasepool { try engine.synthesize(text:text,voice:voice,packRoot:packRoot,customRoot:customRoot,speed:speed,cancellation:cancellation) }
-                        all.append(contentsOf:seg)
-                    }
-                    try cancellation.check()
-                    continuation.resume(returning:SpeechWAV.encode(all,rate:24000,leadSilenceMs:80))
-                } catch { continuation.resume(throwing:error) }
-            }
-        }
-    }
     func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        releaseQwen3ForHq()
         let tokenID=registerCancellation(cancellation)
         poolGroup.enter()
         queue.async {
@@ -225,7 +140,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         }
     }
     func renderFast(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        releaseQwen3ForHq()
         let tokenID=registerCancellation(cancellation)
         poolGroup.enter()
         queue.async {
@@ -248,7 +162,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         }
     }
     func renderFastBuffer(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation) async throws -> Data {
-        releaseQwen3ForHq()
         return try await withCheckedThrowingContinuation { continuation in
             let tokenID=self.registerCancellation(cancellation)
             self.poolGroup.enter()
@@ -274,7 +187,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         }
     }
     func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
-        releaseQwen3ForHq()
         return try await withCheckedThrowingContinuation { continuation in
             let tokenID=self.registerCancellation(cancellation)
             self.poolGroup.enter()
@@ -300,7 +212,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         }
     }
     func prewarmPool(fastRoot:URL,sharedResourcesRoot:URL?,fastVoices:[FastVoiceManifest.Voice],hqEntries:[(root:URL,voice:VoiceManifest.Voice)],computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
-        releaseQwen3ForHq()
         poolGroup.enter()
         concurrentPoolQueue.async {
             defer { self.poolGroup.leave() }
@@ -337,10 +248,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 self.poolLock.unlock()
                 SharedBertSessionCache.shared.clear()
                 QibanG2PLock.invalidate()
-                self.qwen3Queue.async {
-                    self.qwen3Engine?.unload(); self.qwen3Engine=nil
-                    continuation.resume()
-                }
+                continuation.resume()
             }
         }
     }
@@ -352,8 +260,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     @Published private(set) var installedPackNames:[String]=[]
     @Published private(set) var fastVoices:[FastVoiceManifest.Voice]=[]
     @Published private(set) var fastPackageName=""
-    @Published private(set) var qwen3Voices:[Qwen3VoiceManifest.Voice]=[]
-    @Published private(set) var qwen3PackageName=""
+    @Published private(set) var hasLegacyQwen3Data=false
     @Published private(set) var busy=false
     @Published private(set) var mouthLevel:Float=0
     @Published private(set) var playbackStarted:SpeechPlaybackStart?
@@ -361,7 +268,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private var memoryObserver:NSObjectProtocol?
     private var interruptionObserver:NSObjectProtocol?
     private var mediaResetObserver:NSObjectProtocol?
-    private var backgroundObserver:NSObjectProtocol?
     private var meter:Timer?
     @Published private(set) var status=""
     @Published private(set) var diagnostics="尚无本机合成记录"
@@ -371,7 +277,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     @Published var error:String?
     let library:VoicePackageLibrary
     let fastLibrary:FastVoicePackageLibrary
-    let qwen3Library:Qwen3VoiceLibrary
     private let worker=SpeechEngineWorker()
     private var cancellation:SpeechCancellation?
     private var player:AVAudioPlayer?
@@ -388,8 +293,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     typealias RemoteSynthesizer = @MainActor (ServiceEndpoint,String,String,Float) async throws -> Data
     private let remoteSynthesizer:RemoteSynthesizer?
     private let serviceKeyReader:ServiceClient.KeyReader
-    override convenience init(){self.init(library:VoicePackageLibrary(),fastLibrary:FastVoicePackageLibrary(),qwen3Library:Qwen3VoiceLibrary())}
-    init(library:VoicePackageLibrary,fastLibrary:FastVoicePackageLibrary=FastVoicePackageLibrary(),qwen3Library:Qwen3VoiceLibrary=Qwen3VoiceLibrary(),remoteSynthesizer:RemoteSynthesizer?=nil,serviceKeyReader:@escaping ServiceClient.KeyReader=ServiceClient.readKey){self.library=library;self.fastLibrary=fastLibrary;self.qwen3Library=qwen3Library;self.remoteSynthesizer=remoteSynthesizer;self.serviceKeyReader=serviceKeyReader;super.init();library.sweepStaleTemporaries();fastLibrary.sweepStaleTemporaries();qwen3Library.sweepStaleTemporaries();reload();if let previous=VoiceBreadcrumb.previousStatus {diagnostics=previous}
+    override convenience init(){self.init(library:VoicePackageLibrary(),fastLibrary:FastVoicePackageLibrary())}
+    init(library:VoicePackageLibrary,fastLibrary:FastVoicePackageLibrary=FastVoicePackageLibrary(),remoteSynthesizer:RemoteSynthesizer?=nil,serviceKeyReader:@escaping ServiceClient.KeyReader=ServiceClient.readKey){self.library=library;self.fastLibrary=fastLibrary;self.remoteSynthesizer=remoteSynthesizer;self.serviceKeyReader=serviceKeyReader;super.init();library.sweepStaleTemporaries();fastLibrary.sweepStaleTemporaries();reload();if let previous=VoiceBreadcrumb.previousStatus {diagnostics=previous}
         memoryObserver=NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:.main){[weak self] _ in
             Task{@MainActor [weak self] in guard let self=self else{return};self.stop();self.status="系统内存紧张，已停止本机合成并释放语音资源。";await self.worker.unload()}
         }
@@ -402,23 +307,11 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         mediaResetObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.mediaServicesWereResetNotification,object:nil,queue:.main){[weak self] _ in
             Task{@MainActor [weak self] in guard let self=self else{return};self.stop();self.system=nil;self.status="系统音频服务已重置"}
         }
-        backgroundObserver=NotificationCenter.default.addObserver(forName:UIApplication.didEnterBackgroundNotification,object:nil,queue:.main){[weak self] _ in
-            guard let self=self else{return}
-            // iOS forbids Metal GPU command submission in background; sync & drain Qwen3 MLX safely!
-            let bgTask=UIApplication.shared.beginBackgroundTask(withName:"qiban.qwen3.bgSync"){}
-            DispatchQueue.global(qos:.userInitiated).async {
-                self.worker.synchronizeQwen3ForBackground()
-                DispatchQueue.main.async {
-                    if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
-                }
-            }
-        }
     }
     deinit{
         if let observer=memoryObserver{NotificationCenter.default.removeObserver(observer)}
         if let observer=interruptionObserver{NotificationCenter.default.removeObserver(observer)}
         if let observer=mediaResetObserver{NotificationCenter.default.removeObserver(observer)}
-        if let observer=backgroundObserver{NotificationCenter.default.removeObserver(observer)}
     }
     func reload(){
         let packs=library.allInstalledPacks()
@@ -426,40 +319,22 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         installedPackNames=packs.map(\.manifest.title)
         packageName=installedPackNames.joined(separator:"、")
         if let fast=try? fastLibrary.manifest(){fastVoices=fast.voices;fastPackageName=fast.title}else{fastVoices=[];fastPackageName=""}
-        if let q3=try? qwen3Library.manifest(){qwen3PackageName=q3.title;qwen3Voices=qwen3Library.allVoices()}else{qwen3PackageName="";qwen3Voices=[]}
+        hasLegacyQwen3Data=VoicePackageLibrary.hasLegacyQwen3Files()
     }
     func prewarm(preferences:SpeechPreferences,inCall:Bool=false) {
         guard preferences.isEnabled,!preferences.voiceID.hasPrefix("system.") else{return}
-        if let q3Voice=resolvedQwen3Voice(preferences:preferences),let modelRoot=try? qwen3Library.modelRoot() {
-            worker.prewarmQwen3(modelRoot:modelRoot,voices:[q3Voice],packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory)
-            return
-        }
         if let fastVoice=resolvedFastVoice(preferences:preferences,inCall:inCall) {
             worker.prewarmFast(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,computeMode:preferences.acceleration)
             return
         }
-        if let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) {
+        let cleanID=Self.stripVoicePrefixes(preferences.voiceID)
+        if let voice=voices.first(where:{$0.id==cleanID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? voices.first(where:{$0.language==preferences.language}) : nil) {
             worker.prewarm(root:library.rootForVoice(voice.id),voice:voice,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled)
         }
-    }
-    private func resolvedQwen3Voice(preferences:SpeechPreferences)->Qwen3VoiceManifest.Voice? {
-        guard !qwen3Voices.isEmpty,Qwen3VoiceEngine.isSupportedOnDevice else {return nil}
-        // Never submit Metal GPU work while backgrounded/locked (triggers kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted SIGABRT).
-        if UIApplication.shared.applicationState != .active { return nil }
-        // CRITICAL: Never hijack a selected fine-tuned GPT-SoVITS voice back to Qwen3!
-        // Only run Qwen3 when the user explicitly chose a `qwen3:` voice (or has NO matching GPT-SoVITS voice while in .qwen3MLX mode).
-        if !preferences.voiceID.hasPrefix("qwen3:") {
-            if voices.contains(where:{$0.id==preferences.voiceID}) { return nil }
-            guard preferences.effectiveEngineMode == .qwen3MLX else { return nil }
-        }
-        let rawID = preferences.voiceID.hasPrefix("qwen3:") ? String(preferences.voiceID.dropFirst(6)) : (preferences.qwen3VoiceID ?? "")
-        if !rawID.isEmpty, let exact = qwen3Voices.first(where:{$0.id==rawID}) {return exact}
-        return qwen3Voices.first(where:{$0.language==preferences.language}) ?? qwen3Voices.first
     }
     private func resolvedFastVoice(preferences:SpeechPreferences,inCall:Bool)->FastVoiceManifest.Voice? {
         let wantFast:Bool
         switch preferences.effectiveEngineMode {
-        case .qwen3MLX: wantFast = false
         case .highQuality: wantFast = false
         case .fastLite: wantFast = true
         case .autoCallFast: wantFast = inCall
@@ -486,34 +361,22 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         }
         return s
     }
-    func removeQwen3Package() {
+    func cleanLegacyQwen3Data() {
         guard !importing else { return }
-        importing = true; importProgress = 0; error = nil
-        Task {
-            defer { importing = false }
-            stop()
-            await worker.unload()
-            qwen3Library.removeAll()
-            reload()
-            status="已卸载 Qwen3 语音包，释放本机存储与显存。"
-        }
+        stop()
+        VoicePackageLibrary.removeLegacyQwen3Directory()
+        reload()
+        status="已清理旧版 Qwen3 语音安装目录。"
     }
     func prewarmGroupVoices(_ voiceIDs:[String],preferences:SpeechPreferences) {
         guard !importing,!voiceIDs.isEmpty else{return}
-        var qList:[Qwen3VoiceManifest.Voice]=[]
         var fList:[FastVoiceManifest.Voice]=[]
         var hList:[(root:URL,voice:VoiceManifest.Voice)]=[]
         for raw in voiceIDs {
             let clean=Self.stripVoicePrefixes(raw)
-            if raw.hasPrefix("qwen3:"), let qv=qwen3Voices.first(where:{$0.id==clean}) { qList.append(qv) }
-            else if raw.hasPrefix("fast:"), let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
-            else if raw.hasPrefix("hq:"), let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
+            if raw.hasPrefix("fast:"), let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
             else if let hv=voices.first(where:{$0.id==clean}) { hList.append((root:library.rootForVoice(hv.id),voice:hv)) }
-            else if let qv=qwen3Voices.first(where:{$0.id==clean}) { qList.append(qv) }
             else if let fv=fastVoices.first(where:{$0.id==clean}) { fList.append(fv) }
-        }
-        if !qList.isEmpty, let modelRoot=try? qwen3Library.modelRoot() {
-            worker.prewarmQwen3(modelRoot:modelRoot,voices:qList,packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory)
         }
         if !fList.isEmpty || !hList.isEmpty {
             worker.prewarmPool(fastRoot:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),fastVoices:fList,hqEntries:hList,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled)
@@ -529,14 +392,10 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         let token=SpeechCancellation()
         let allowGPU=UIApplication.shared.applicationState == .active
         let safeComputeMode:VoiceComputeMode = allowGPU ? preferences.acceleration : .cpu
-        let preferHQ = effectiveRaw.hasPrefix("hq:") || (!effectiveRaw.hasPrefix("qwen3:") && !effectiveRaw.hasPrefix("fast:") && (preferences.effectiveEngineMode != .qwen3MLX || voices.contains(where:{$0.id==cleanID})))
+        let preferHQ = effectiveRaw.hasPrefix("hq:") || (!effectiveRaw.hasPrefix("fast:") && (preferences.effectiveEngineMode == .highQuality || voices.contains(where:{$0.id==cleanID})))
         return try await withTaskCancellationHandler {
             if preferHQ, let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
                 return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
-            }
-            let preferQwen3 = allowGPU && (effectiveRaw.hasPrefix("qwen3:") || (!effectiveRaw.hasPrefix("fast:") && !effectiveRaw.hasPrefix("hq:") && preferences.effectiveEngineMode == .qwen3MLX)) && !qwen3Voices.isEmpty && Qwen3VoiceEngine.isSupportedOnDevice
-            if preferQwen3, let qVoice = qwen3Voices.first(where:{$0.id==cleanID}) ?? qwen3Voices.first(where:{$0.language==language}) ?? qwen3Voices.first, let modelRoot=try? qwen3Library.modelRoot() {
-                return try await worker.renderQwen3Buffer(modelRoot:modelRoot,voice:qVoice,packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory,parts:parts,speed:clampedSpeed,cancellation:token)
             }
             let preferFast=effectiveRaw.hasPrefix("fast:") || (!effectiveRaw.hasPrefix("hq:") && preferences.effectiveEngineMode != .highQuality)
             if preferFast, let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first(where:{$0.language==language}) ?? fastVoices.first {
@@ -553,38 +412,20 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             token.cancel()
         }
     }
-    func importCustomQwen3Voice(name:String,audioURL:URL) {
-        guard !importing else {return}
-        error=nil
-        do {
-            let access=audioURL.startAccessingSecurityScopedResource(); defer { if access { audioURL.stopAccessingSecurityScopedResource() } }
-            let added=try qwen3Library.addCustomVoice(name:name,sourceAudioURL:audioURL)
-            reload()
-            status="已添加自定义克隆音色：\(added.title)（下次朗读自动提取声纹）。"
-        } catch {
-            self.error=error.localizedDescription
-        }
-    }
-    func removeCustomQwen3Voice(id:String) {
-        qwen3Library.removeCustomVoice(id:id)
-        reload()
-        status="已移除自定义克隆音色。"
-    }
     func importPackage(_ url:URL) {
         guard !importing else{return};stop();importing=true;importProgress=0;error=nil
         Task {
             await worker.unload()
             do {
-                let library=self.library,fastLibrary=self.fastLibrary,qwen3Library=self.qwen3Library
+                let library=self.library,fastLibrary=self.fastLibrary
                 let importedKind:String = try await Task.detached(priority:.userInitiated) {
                     let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}}
                     let probe=try StoredVoiceArchive(url:url)
                     let raw=try probe.read("manifest.json",limit:512*1024)
                     let header=(try? JSONSerialization.jsonObject(with:raw)) as? [String:Any]
                     let schema=header?["schema"] as? String ?? ""
-                    if schema == "qiban-qwen3-tts/1" {
-                        _ = try qwen3Library.importPackage(url) {progress in Task{@MainActor in self.importProgress=progress}}
-                        return "qwen3"
+                    if schema == "qiban-qwen3-voice/1" || schema == "qiban-qwen3-tts/1" || schema.hasPrefix("qiban-qwen3") {
+                        throw CompanionError.message("该实验格式已废弃，已跳过导入；请改用高保真 GPT-SoVITS 离线语音包。")
                     } else if schema == "qiban-fast-voice/1" {
                         _ = try fastLibrary.importPackage(url) {progress in Task{@MainActor in self.importProgress=progress}}
                         return "fast"
@@ -596,7 +437,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 reload()
                 lastImportedKind = importedKind
                 switch importedKind {
-                case "qwen3": status="Qwen3-0.6B 语音包已导入（共 \(qwen3Voices.count) 个声线，实验性）。"
                 case "fast": status="极速轻量化语音包（方案B1）已导入，已保留原高保真语音包。"
                 default: status="32kHz 精调高保真语音包已导入（已自动切换为 GPT-SoVITS 精调引擎，当前共存 \(installedPackNames.count) 套包）。"
                 }
@@ -663,20 +503,6 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 utterance.voice=AVSpeechSynthesisVoice(language:preferences.language=="ja" ? "ja-JP":"zh-CN");utterance.rate=0.48*preferences.speed;utterance.volume=preferences.volume
             if system==nil {system=AVSpeechSynthesizer();system?.delegate=self};systemUtterance=utterance;system?.speak(utterance);startMeter();return
             }
-            if let q3Voice=resolvedQwen3Voice(preferences:preferences),let modelRoot=try? qwen3Library.modelRoot() {
-                playerRate = max(0.7, min(1.3, preferences.speed))
-                let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="Qwen3-0.6B 正在合成 \(q3Voice.title)…"
-                worker.renderQwen3(modelRoot:modelRoot,voice:q3Voice,packRoot:qwen3Library.current,customRoot:qwen3Library.customDirectory,parts:SpeechPreferences.sentences(text),speed:preferences.speed,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
-                    DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.queued.append(data);self.playNext()}
-                },finish:{[weak self] failure in
-                    DispatchQueue.main.async {
-                        guard let self=self,self.generation==ticket else{return}
-                        if let failure=failure {if !(failure is CancellationError){self.fail(failure)};return}
-                        self.generationFinished=true;if self.player==nil && self.queued.isEmpty {self.finish()}
-                    }
-                })
-                return
-            }
             let safeComputeMode:VoiceComputeMode = UIApplication.shared.applicationState == .active ? preferences.acceleration : .cpu
             if let fastVoice=resolvedFastVoice(preferences:preferences,inCall:inCall) {
                 let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="极速引擎正在合成 \(fastVoice.title)…"
@@ -691,7 +517,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 })
                 return
             }
-            guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? voices.first(where:{$0.language==preferences.language}) : nil) else {throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")}
+            let cleanVoiceID=Self.stripVoicePrefixes(preferences.voiceID)
+            guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")}
             let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="正在本机合成 \(voice.title)…"
             worker.render(root:library.rootForVoice(voice.id),voice:voice,parts:SpeechPreferences.sentences(text),speed:preferences.speed,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
                 DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.queued.append(data);self.playNext()}

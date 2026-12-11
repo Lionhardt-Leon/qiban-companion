@@ -122,11 +122,10 @@ export function findCharacterVoiceBinding(character = null, config = loadGroupTt
 
 export function resolveChatVoiceForCharacter(character = null, nativeInfo = null, { speakerIndex = 0, isGroup = false, config = loadGroupTtsConfig() } = {}) {
   const bound = findCharacterVoiceBinding(character, config);
-  const info = nativeInfo || { qwen3Voices: [], fastVoices: [], voices: [], language: 'zh' };
+  const info = nativeInfo || { fastVoices: [], voices: [], language: 'zh' };
   const preferredLang = String(info.language || 'zh').toLowerCase();
   const hqLangVoices = (info.voices || []).filter(v => String(v.language || '').toLowerCase() === preferredLang);
   const hqPool = hqLangVoices.length ? hqLangVoices : (info.voices || []);
-  const qwen3Pool = info.qwen3Voices || [];
   const fastPool = info.fastVoices || [];
   const withPrefix = (id, prefix) => {
     const s = String(id || '').trim();
@@ -144,8 +143,6 @@ export function resolveChatVoiceForCharacter(character = null, nativeInfo = null
 
   const hqExact = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, false);
   if (hqExact) return withPrefix(hqExact.id, 'hq:');
-  const q3Exact = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, false);
-  if (q3Exact) return withPrefix(q3Exact.id, 'qwen3:');
   const fastExact = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, false);
   if (fastExact) return withPrefix(fastExact.id, 'fast:');
 
@@ -153,10 +150,6 @@ export function resolveChatVoiceForCharacter(character = null, nativeInfo = null
     if (hqPool.length) {
       const fb = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, true);
       if (fb) return withPrefix(fb.id, 'hq:');
-    }
-    if (qwen3Pool.length) {
-      const fb = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, true);
-      if (fb) return withPrefix(fb.id, 'qwen3:');
     }
     if (fastPool.length) {
       const fb = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, true);
@@ -337,11 +330,10 @@ export class GroupTtsEngine {
   resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
     const bound = findCharacterVoiceBinding(character, config) || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
     const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
-    const nativeInfo = this.nativeVoices || { remoteEnabled: false, qwen3Voices: [], fastVoices: [], voices: [], language: 'zh' };
+    const nativeInfo = this.nativeVoices || { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
     const preferredLang = String(nativeInfo.language || 'zh').toLowerCase();
     const hqLangVoices = (nativeInfo.voices || []).filter(v => String(v.language || '').toLowerCase() === preferredLang);
     const hqPool = hqLangVoices.length ? hqLangVoices : (nativeInfo.voices || []);
-    const qwen3Pool = nativeInfo.qwen3Voices || [];
     const fastPool = nativeInfo.fastVoices || [];
     const withPrefix = (id, prefix) => {
       const s = String(id || '').trim();
@@ -352,20 +344,13 @@ export class GroupTtsEngine {
       // 1) Exact character match in fine-tuned 32kHz GPT-SoVITS (fastest + studio fidelity + concurrent 3-way!)
       const hqExact = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, false);
       if (hqExact) return { id: withPrefix(hqExact.id, 'hq:'), title: hqExact.title || '' };
-      // 2) Exact character match in Qwen3-0.6B (built-in or 3s custom cloned character!)
-      const q3Exact = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, false);
-      if (q3Exact) return { id: withPrefix(q3Exact.id, 'qwen3:'), title: q3Exact.title || '' };
-      // 3) Exact character match in FastLite VITS
+      // 2) Exact character match in FastLite VITS
       const fastExact = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, false);
       if (fastExact) return { id: withPrefix(fastExact.id, 'fast:'), title: fastExact.title || '' };
-      // 4) Index fallback across available local pools
+      // 3) Index fallback across available local pools
       if (hqPool.length) {
         const fb = matchLocalVoiceForCharacter(character, hqPool, speakerIndex, true);
         if (fb) return { id: withPrefix(fb.id, 'hq:'), title: fb.title || '' };
-      }
-      if (qwen3Pool.length) {
-        const fb = matchLocalVoiceForCharacter(character, qwen3Pool, speakerIndex, true);
-        if (fb) return { id: withPrefix(fb.id, 'qwen3:'), title: fb.title || '' };
       }
       if (fastPool.length) {
         const fb = matchLocalVoiceForCharacter(character, fastPool, speakerIndex, true);
@@ -373,7 +358,7 @@ export class GroupTtsEngine {
       }
       return null;
     };
-    const allNativeLocal = [...hqPool, ...qwen3Pool, ...fastPool];
+    const allNativeLocal = [...hqPool, ...fastPool];
     const mimoProvider = this.getTtsProvider?.();
     const hasMimo = Boolean(mimoProvider?.apiKey && mimoProvider?.baseUrl && character?.voiceSample);
 

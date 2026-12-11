@@ -430,7 +430,7 @@ async function openTtsSettingsModal() {
   const ctx = activeGroup();
   const members = ctx ? groupParticipants(ctx.store, ctx.conv) : [];
   const nativeInfo = ttsEngine.nativeVoices || { remoteEnabled: false, fastVoices: [], voices: [] };
-  const localVoices = [...(nativeInfo.voices || []), ...(nativeInfo.fastVoices || []), ...(nativeInfo.qwen3Voices || [])];
+  const localVoices = [...(nativeInfo.voices || []), ...(nativeInfo.fastVoices || [])];
 
   ttsModal = document.createElement('div');
   ttsModal.className = 'qgp-overlay';

@@ -6,9 +6,6 @@ packages:
   ONNXRuntime:
     url: https://github.com/Dnado/onnxruntime-swift-package-manager
     exactVersion: "1.24.2"
-  MLXSwift:
-    url: https://github.com/ml-explore/mlx-swift
-    exactVersion: "0.30.3"
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -40,14 +37,6 @@ targets:
     dependencies:
       - package: ONNXRuntime
         product: onnxruntime
-      - package: MLXSwift
-        product: MLX
-      - package: MLXSwift
-        product: MLXNN
-      - package: MLXSwift
-        product: MLXRandom
-      - package: MLXSwift
-        product: MLXFast
       - framework: Generated/QibanG2P.xcframework
         embed: false
       - sdk: libc++.tbd

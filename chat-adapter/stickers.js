@@ -462,6 +462,21 @@ function renderStickerManager(container, options) {
   desc.textContent = '支持最高 1GB 的 .zip 表情包流式解压到当前角色。建议导入后点「AI 识图打标」让 AI 看懂画面细节与背景；聊天时 AI 会在文字回复后自主决定是否补发一张表情包。';
   titleWrap.append(title, desc);
   header.appendChild(titleWrap);
+  if (staged) {
+    const expanded = container.dataset.qibanExpanded === '1';
+    desc.hidden = !expanded;
+    const foldBtn = document.createElement('button');
+    foldBtn.type = 'button';
+    foldBtn.className = 'btn character-secondary-btn qiban-sticker-fold-btn';
+    foldBtn.textContent = expanded ? '收起' : '展开';
+    foldBtn.setAttribute('aria-expanded', String(expanded));
+    foldBtn.addEventListener('click', () => {
+      container.dataset.qibanExpanded = expanded ? '0' : '1';
+      renderStickerManager(container, options);
+    });
+    header.appendChild(foldBtn);
+    if (!expanded) { container.appendChild(header); return; }
+  }
 
   const controls = document.createElement('div');
   controls.className = 'qiban-sticker-controls';
@@ -777,7 +792,7 @@ export function commitStagedStickersToCharacter(character) {
   saveWebPackForCharacter(character, stagedCreatePack);
   stagedCreatePack = { enabled: true, stickers: [] };
   const createMount = document.getElementById('qiban-char-create-stickers');
-  if (createMount) renderStickerManager(createMount, { staged: true });
+  if (createMount) { delete createMount.dataset.qibanExpanded; renderStickerManager(createMount, { staged: true }); }
 }
 
 export function resetStagedStickers() {
@@ -787,7 +802,7 @@ export function resetStagedStickers() {
     if (item?.dataRef) void deleteMedia(item.dataRef).catch(() => {});
   }
   const createMount = document.getElementById('qiban-char-create-stickers');
-  if (createMount) renderStickerManager(createMount, { staged: true });
+  if (createMount) { delete createMount.dataset.qibanExpanded; renderStickerManager(createMount, { staged: true }); }
 }
 
 export function refreshCharacterStickerEditPanel(character) {
