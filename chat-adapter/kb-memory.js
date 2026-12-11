@@ -14,6 +14,13 @@ import {
   mergeOrganizedItems,
   extractTextsFromZipBuffer
 } from './qiban_kb_memory_core.js';
+import { upsertUnifiedMemoryItems } from './qiban_kv_cache.js';
+
+function persistStructured(items, kind) {
+  const saved = saveStructuredItems(items, kind);
+  if (kind === 'memory') void upsertUnifiedMemoryItems(saved);
+  return saved;
+}
 
 let hooks = null;
 let overlay = null;
@@ -101,7 +108,7 @@ async function runFileImport(files, kind, scope, useAi = false) {
       }
       const existing = loadStructuredItems(kind);
       const merged = mergeOrganizedItems(existing, collected, kind);
-      saveStructuredItems(merged.items, kind);
+      persistStructured(merged.items, kind);
       statusNote = `⚡ 极速智能导入完成：解析 ${docs.length} 个文件，新增 ${merged.added} 条、更新 ${merged.updated} 条（已自动分类、提炼关键词、设置权重与提示词映射）。`;
       return;
     }
@@ -158,7 +165,7 @@ async function runFileImport(files, kind, scope, useAi = false) {
 
     const existing = loadStructuredItems(kind);
     const merged = mergeOrganizedItems(existing, collected, kind);
-    saveStructuredItems(merged.items, kind);
+    persistStructured(merged.items, kind);
     if (fallbackCount > 0 && aiSucceeded === 0) {
       statusNote = `已自动兜底入库：远端模型未返回有效条目（${lastAiErr || '可能触发接口审核或输出为空'}），已自动切换本机智能引擎完成整理，新增 ${merged.added} 条、更新 ${merged.updated} 条！`;
     } else if (fallbackCount > 0) {
@@ -207,7 +214,7 @@ async function runAiExtractChatMemory() {
     } else {
       const existing = loadStructuredItems('memory');
       const merged = mergeOrganizedItems(existing, parsed, 'memory');
-      saveStructuredItems(merged.items, 'memory');
+      persistStructured(merged.items, 'memory');
       statusNote = `已从对话自动提炼记忆：新增 ${merged.added} 条、更新 ${merged.updated} 条。`;
     }
   } catch (err) {
@@ -247,7 +254,7 @@ function migrateLegacyMemories() {
     }));
     const existing = loadStructuredItems('memory');
     const merged = mergeOrganizedItems(existing, incoming, 'memory');
-    saveStructuredItems(merged.items, 'memory');
+    persistStructured(merged.items, 'memory');
     statusNote = `已从旧版长期记忆迁移 ${merged.added} 条（更新 ${merged.updated} 条），旧版原数据保持完好。`;
   } catch (err) {
     statusNote = '迁移失败：' + (err?.message || String(err));
@@ -429,7 +436,7 @@ function renderModal() {
       }).join('') : `<div class="qkb-empty">未找到匹配「${esc(searchText)}」的条目。</div>`;
       listBox.querySelectorAll('[data-toggle]').forEach(btn => btn.addEventListener('click', () => {
         const next = loadStructuredItems(kind).map(x => x.id === btn.dataset.toggle ? { ...x, enabled: !x.enabled, updatedAt: Date.now() } : x);
-        saveStructuredItems(next, kind);
+        persistStructured(next, kind);
         renderModal();
       }));
       listBox.querySelectorAll('[data-edit]').forEach(btn => btn.addEventListener('click', () => {
@@ -438,7 +445,7 @@ function renderModal() {
       }));
       listBox.querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', () => {
         const next = loadStructuredItems(kind).filter(x => x.id !== btn.dataset.del);
-        saveStructuredItems(next, kind);
+        persistStructured(next, kind);
         renderModal();
       }));
     }
@@ -456,7 +463,7 @@ function renderModal() {
   overlay.querySelectorAll('[data-toggle]').forEach(btn => {
     btn.addEventListener('click', () => {
       const next = allItems.map(x => x.id === btn.dataset.toggle ? { ...x, enabled: !x.enabled, updatedAt: Date.now() } : x);
-      saveStructuredItems(next, kind);
+      persistStructured(next, kind);
       renderModal();
     });
   });
@@ -469,7 +476,7 @@ function renderModal() {
   overlay.querySelectorAll('[data-del]').forEach(btn => {
     btn.addEventListener('click', () => {
       const next = allItems.filter(x => x.id !== btn.dataset.del);
-      saveStructuredItems(next, kind);
+      persistStructured(next, kind);
       if (editingId === btn.dataset.del) editingId = null;
       statusNote = '已删除该条目。';
       renderModal();
@@ -506,7 +513,7 @@ function renderModal() {
       const next = editingId === '__new__'
         ? [item, ...allItems]
         : allItems.map(x => x.id === editingId ? item : x);
-      saveStructuredItems(next, kind);
+      persistStructured(next, kind);
       editingId = null;
       statusNote = '条目已保存并生效。';
       renderModal();

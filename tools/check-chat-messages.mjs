@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {nativeMessageID,reconcileMessages,decorateIdentities} from '../chat-adapter/identity.js';
 import {editMessage,deleteMessage,regenerationPlan,applyRegenerated,invalidateMessageMemory,restrictMemoryReferences,createDraft,keepDraft,endDraft} from '../chat-adapter/message-ops.js';
+import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems} from '../chat-adapter/kv-cache.js';
 
 const card='char_test',nativeID=await nativeMessageID(card,'msg_one');
 const user={id:'msg_one',role:'user',speakerName:'分析员',text:'你好',createdAt:1,meta:{qibanSpokenChinese:'旧台词'},attachments:[{id:'pic',type:'image',dataRef:'idb-media:test'},{source:'tts-reply',type:'audio'}]};
@@ -55,4 +56,42 @@ check(()=>assert.equal(keepDraft(draft,normalized),true));
 check(()=>assert.equal(keepDraft({__qibanDraft:'unregistered'},{}),false));
 check(()=>assert.equal(draft.messages['private:test'].length,1));
 endDraft(draft);check(()=>assert.equal(keepDraft(draft,{}),false));
+// KV-Cache dynamic tail + unified memory loopback bridge (including Android 404/timeout graceful degradation)
+check(()=>assert.equal(attachDynamicTail('你好',[]),'你好'));
+const tailed=attachDynamicTail('今天喝什么？',['【本机统一记忆召回】\n- 喜欢草莓拿铁']);
+check(()=>assert.ok(tailed.includes('草莓拿铁')&&tailed.endsWith('今天喝什么？')));
+check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','no-location env silently skips'));
+check(()=>assert.equal(await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]),false,'no-location upsert silently skips'));
+const prevLoc=globalThis.location,prevFetch=globalThis.fetch;
+try{
+  globalThis.location={protocol:'http:'};
+  globalThis.fetch=async()=>({ok:false,status:404,json:async()=>({})});
+  check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','Android 404 silently skips'));
+  check(()=>assert.equal(await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]),false,'Android 404 upsert silently skips'));
+  globalThis.fetch=async(_u,opt)=>new Promise((_res,rej)=>{opt?.signal?.addEventListener('abort',()=>rej(new Error('aborted')));});
+  check(()=>assert.equal(await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'}),'','300ms timeout silently skips'));
+  const seen=[];
+  globalThis.fetch=async(url,opt)=>{
+    seen.push({url,body:JSON.parse(opt.body)});
+    if(url==='api/memory/search')return {ok:true,json:async()=>({items:[{content:'最爱草莓拿铁'}]})};
+    return {ok:true,json:async()=>({ok:true,upserted:2})};
+  };
+  const block=await searchUnifiedMemory({query:'咖啡',personaId:'qiban_card1',scope:'group:g1'});
+  check(()=>assert.ok(block.includes('最爱草莓拿铁')));
+  check(()=>assert.equal(seen[0].body.persona_id,'card1'));
+  check(()=>assert.equal(seen[0].body.scope,'group:g1'));
+  const okUpsert=await upsertUnifiedMemoryItems([
+    {id:'1',title:'口味',content:'喜欢无糖美式',scope:'qiban_card1',weight:80,enabled:true},
+    {id:'2',content:'全局称呼分析员',scope:'global',weight:90,enabled:true},
+    {id:'3',content:'已停用',scope:'global',enabled:false}
+  ]);
+  check(()=>assert.equal(okUpsert,true));
+  check(()=>assert.equal(seen[1].body.items.length,2));
+  check(()=>assert.equal(seen[1].body.items[0].persona_id,'card1'));
+  check(()=>assert.equal(seen[1].body.items[0].scope,'private'));
+  check(()=>assert.equal(seen[1].body.items[1].scope,'global'));
+}finally{
+  if(prevLoc===undefined)delete globalThis.location;else globalThis.location=prevLoc;
+  globalThis.fetch=prevFetch;
+}
 console.log(JSON.stringify({focusedChatMessageChecks:checks,passed:true,noNetwork:true}));

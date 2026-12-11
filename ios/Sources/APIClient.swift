@@ -52,7 +52,7 @@ struct APIClient {
     }
 
     static func makeRequest(settings: APISettings, key: String, history: [Message], memories: String,
-                            actions: [String], image: CameraFrame? = nil) throws -> URLRequest {
+                            actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = []) throws -> URLRequest {
         guard !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CompanionError.message("请先在设置中填写模型名称。")
         }
@@ -81,6 +81,11 @@ struct APIClient {
             turns[turns.count-1].image = image
             turns[turns.count-1].additionalImages = Array(images.dropFirst())
         }
+        if !retrievedMemories.isEmpty, let last = turns.indices.last, turns[last].role == "user" {
+            let bullets = retrievedMemories.map { "- \($0.content)" }.joined(separator: "\n")
+            let tail = "【本轮检索到的长期记忆（仅作本轮参考，不改变人设）】\n\(bullets)\n\n【用户本轮消息】\n"
+            turns[last] = ChatRequest.Turn(role: turns[last].role, content: tail + turns[last].content, image: turns[last].image, additionalImages: turns[last].additionalImages)
+        }
         request.httpBody = try JSONEncoder().encode(ChatRequest(
             model: settings.model, messages: [.init(role: "system", content:system)] + turns,
             temperature: settings.temperature, max_tokens: context.speechLanguage == "ja" ? 4096 : (actions.contains("procedural") ? 2560 : 1536)))
@@ -95,14 +100,16 @@ struct APIClient {
         var chatSettings=settings
         if useVision {chatSettings.runtimeImages=[];var context=settings.runtimeContext ?? CompanionContext();context.externalVision=true;context.imageSources=images.map(\.caption);chatSettings.runtimeContext=context}
         // Capture and validate this turn's attachments before auxiliary network calls.
-        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image)
+        let question=history.last(where:{$0.role=="user"})?.content ?? ""
+        let activePersonaID=settings.personas?.card(for:(settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
+        let retrieved = question.isEmpty ? [] : UnifiedMemoryIndex.shared.search(query: question, personaID: activePersonaID, scope: "private", limit: 5)
+        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource=120
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
         let session = suppliedSession ?? URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }
-        let question=history.last(where:{$0.role=="user"})?.content ?? ""
         let visionKey=useVision ? try serviceKey(.vision,services.vision):""
         let useSearch=settings.runtimeSearchRequested
         guard !useSearch || services.search.enabled else {throw CompanionError.message("请先配置并启用独立搜索接口。")}

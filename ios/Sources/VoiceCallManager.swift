@@ -177,6 +177,7 @@ enum VoiceCallMediaStore {
     private var onChatTurn: ((UUID, String, UUID, String, String?, String?, String?) -> Void)?
     private struct ActivePlayback { let messageID: UUID; let cardID: UUID?; let originalText: String; let startedAt: Date; let estimatedTotal: Double }
     private var activePlayback: ActivePlayback?
+    private var callTurnSnippets: [String] = []
     private var utteranceSub: AnyCancellable?
     private var sensesStatusSub: AnyCancellable?
     private var liveTranscriptSub: AnyCancellable?
@@ -320,6 +321,7 @@ enum VoiceCallMediaStore {
         self.onHomeEmotion = onHomeEmotion
         self.onChatTurn = onChatTurn
         self.activePlayback = nil
+        self.callTurnSnippets = []
         self.callTicket = UUID()
         // Cache unlocked credentials in RAM strictly for active .fullPhone call lifetime so lock-screen
         // turns do not fail with errSecInteractionNotAllowed after 10s of screen lock; wiped in hangUp().
@@ -370,7 +372,13 @@ enum VoiceCallMediaStore {
     func hangUp() {
         if active, elapsedSeconds >= 3 {
             DailyInteractionTracker.shared.recordCall(cardID: cardID, characterName: characterName, seconds: elapsedSeconds)
+            if !callTurnSnippets.isEmpty {
+                let summary = "通话(\(elapsedSeconds / 60)分\(elapsedSeconds % 60)秒)：" + callTurnSnippets.suffix(3).joined(separator: "；")
+                let pid = cardID?.uuidString ?? store?.currentCard?.id.uuidString ?? "default"
+                UnifiedMemoryIndex.shared.upsert(id: "call:\(UUID().uuidString)", personaID: pid, scope: "private", source: "call", content: summary, importance: 1.2)
+            }
         }
+        callTurnSnippets = []
         callTicket = UUID()
         stopSilentKeepAlive()
         cachedMainKey = nil; cachedTTSKey = nil; cachedASRKey = nil
@@ -562,6 +570,8 @@ enum VoiceCallMediaStore {
                     sources: reply.sources.isEmpty ? nil : reply.sources
                 )
                 store.appendVoiceCallTurn(cardID: self.cardID, user: userMessage, assistant: assistantMessage)
+                self.callTurnSnippets.append("\(String(spoken.prefix(60)))→\(String(assistantMessage.displayContent.prefix(80)))")
+                if self.callTurnSnippets.count > 6 { self.callTurnSnippets.removeFirst() }
                 self.lastReplyText = assistantMessage.displayContent
                 if let action = reply.action {
                     self.onHomeAction?(DialogueActionEvent(action: action, motion: reply.motion))

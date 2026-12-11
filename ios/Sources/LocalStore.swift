@@ -128,6 +128,7 @@ enum APIKeyStore {
     @Published private(set) var conversationID = UUID()
     private let directory: URL
     private let file: URL
+    private let usesSharedMemoryIndex: Bool
     private var requestTask: Task<Void, Never>?
     private var requestID: UUID?
     private var availableActions: [String] = []
@@ -152,6 +153,7 @@ enum APIKeyStore {
         self.injectedKey = readKey
         self.replyProvider = replyProvider
         self.visionReplyProvider = visionReplyProvider
+        self.usesSharedMemoryIndex = (directory == nil)
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace, isDirectory: true)
         file = self.directory.appendingPathComponent("archive-v1.json")
@@ -477,12 +479,20 @@ enum APIKeyStore {
     func restartConversation() throws {
         try newConversation()
     }
+    private var activeMemoryPersonaID: String { currentCard?.id.uuidString ?? archive.personaSessionKey ?? "default" }
     func saveMemories(_ text: String) throws {
         var next = archive; next.memories = text; try commit(next)
+        if usesSharedMemoryIndex {
+            UnifiedMemoryIndex.shared.upsertLines(text, personaID: activeMemoryPersonaID, scope: "private", source: "memory", importance: 1.2)
+        }
     }
     func addDiary(_ text: String) throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        var next = archive; next.diary.insert(JournalEntry(text: text), at: 0); try commit(next)
+        let entry = JournalEntry(text: text)
+        var next = archive; next.diary.insert(entry, at: 0); try commit(next)
+        if usesSharedMemoryIndex {
+            UnifiedMemoryIndex.shared.upsert(id: "diary:\(entry.id.uuidString)", personaID: activeMemoryPersonaID, scope: "private", source: "diary", content: text, importance: 1.0, createdAt: Int64(entry.createdAt.timeIntervalSince1970))
+        }
     }
     func deleteDiary(at offsets: IndexSet) throws {
         var next = archive; next.diary.remove(atOffsets: offsets); try commit(next)
@@ -517,7 +527,13 @@ enum APIKeyStore {
             oldKey = try APIKeyStore.read(forSavedEndpoint:archive.settings.endpoint)
             try APIKeyStore.write("", for:archive.settings.endpoint)
         }
-        do { try commit(restored) } catch {
+        do {
+            try commit(restored)
+            if usesSharedMemoryIndex {
+                let snap = restored
+                Task.detached(priority: .utility) { UnifiedMemoryIndex.shared.rebuild(archive: snap) }
+            }
+        } catch {
             if endpointChanged { try? APIKeyStore.write(oldKey, for:archive.settings.endpoint) }
             throw error
         }

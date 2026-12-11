@@ -41,6 +41,7 @@ targets:
         embed: false
       - sdk: libc++.tbd
       - sdk: libz.tbd
+      - sdk: libsqlite3.tbd
       - sdk: JavaScriptCore.framework
     info:
       path: Generated/Info.plist

@@ -219,9 +219,9 @@ patch('src/js/chat_engine.js','async function buildVoiceReplyAttachment(text, ch
   }catch(error){if(!window.QibanNative.ttsEnabled() || ticket!==window.QibanNative.speechTicket())return null;throw error;}
 }
 async function qibanOriginalVoiceAttachment(text, character) {""")
-files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
-files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
-files['src/js/roundtable.js']=b"import {loadAppStore as qibanLoadAppStore} from './storage.js';\nimport {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
+files['src/js/chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\n"+files['src/js/chat_engine.js']
+files['src/js/tool_chat_engine.js']=b"import {buildCharacterStickerPrompt,applyCharacterStickerReply,sanitizeHistoryForStickers,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\n"+files['src/js/tool_chat_engine.js']
+files['src/js/roundtable.js']=b"import {loadAppStore as qibanLoadAppStore} from './storage.js';\nimport {buildCharacterStickerPrompt,applyCharacterStickerReply,dispatchFollowUpSticker} from './qiban_stickers.js';\nimport {buildQibanKbMemoryStaticPrompt,buildQibanKbMemoryDynamicPrompt} from './qiban_kb_memory.js';\nimport {sliceCacheFriendlyHistory,attachDynamicTail,searchUnifiedMemory} from './qiban_kv_cache.js';\nimport {loadGroupPoolConfig,buildGroupChannelPool,selectChannelForSpeaker,buildSettingsForChannel,markChannelRateLimited,markChannelSuccess,trackChannelStart,trackChannelEnd,isFailoverError,extractStreamingJsonText,buildCoordinationDirective,selectParallelWaveSpeakers} from './qiban_roundtable_pool.js';\n"+files['src/js/roundtable.js']
 patch('src/js/chat_engine.js',"    const reply = typeof result === 'string' ? result : result.text;",'''    const rawReply = typeof result === 'string' ? result : result.text;
     const galExpr = window.QibanNative?.extractGalExpression ? window.QibanNative.extractGalExpression(rawReply, character) : { text: rawReply, expressionId: null };
     const stickerParsed = applyCharacterStickerReply(galExpr.text, character);
@@ -378,9 +378,15 @@ patch('src/js/chat_engine.js',
     ...recent.filter(message => message.content?.length),
     { role: 'user', content: currentUserContent }
   ];''',
-'''  const tailUserContent = attachDynamicTail(currentUserContent, [
+'''  const unifiedMemBlock = await searchUnifiedMemory({
+    query: userText,
+    personaId: character?.qibanId || character?.id || '',
+    scope: (mode === 'roundtable' || conversation?.type === 'group') ? `group:${conversation?.id || event?.conversationId || 'unknown'}` : 'private'
+  });
+  const tailUserContent = attachDynamicTail(currentUserContent, [
     ragMessage,
     memoryMessage,
+    unifiedMemBlock,
     webReference,
     buildQibanKbMemoryDynamicPrompt(character, userText, history),
     event?.targetName ? `本轮主要回应对象：${event.targetName}` : '',
@@ -890,10 +896,18 @@ patch('src/js/roundtable.js',
     // keep their existing scheduling and never initiate background web calls.
     let webReference = (settings.deepseekWebSearch || settings.deepseekReadUrl) && ['player', 'mention'].includes(eventType)
       ? await buildDeepSeekWebReference({ settings, userText: triggerText, history }) : null;''',
-'''    const [sharedCtx, memoryMessage] = await Promise.all([
+'''    const [sharedCtx, rawMemoryMessage, unifiedMemBlock] = await Promise.all([
       getSharedTurnContext({ conversation, event, eventType, triggerText, history, settings }),
-      buildRoundtableMemoryMessage(requestEvent, speakerForRequest, history)
+      buildRoundtableMemoryMessage(requestEvent, speakerForRequest, history),
+      searchUnifiedMemory({
+        query: requestEvent?.text || requestEvent?.sourceText || triggerText || '',
+        personaId: speakerForRequest?.qibanId || speakerForRequest?.id || '',
+        scope: `group:${conversation.id}`
+      })
     ]);
+    const memoryMessage = unifiedMemBlock
+      ? (rawMemoryMessage ? { role: 'system', content: `${rawMemoryMessage.content || rawMemoryMessage}\\n\\n${unifiedMemBlock}` } : unifiedMemBlock)
+      : rawMemoryMessage;
     const mediaContentParts = sharedCtx.mediaContentParts || [];
     const ragMessage = sharedCtx.ragMessage || null;
     intimateMessage = sharedCtx.intimateMessage || null;
@@ -1192,9 +1206,15 @@ patch('src/js/tool_chat_engine.js',
     ...recent.filter(message => message.content?.length),
     { role: 'user', content: currentUserContent }
   ];''',
-'''  const tailUserContent = attachDynamicTail(currentUserContent, [
+'''  const unifiedMemBlock = await searchUnifiedMemory({
+    query: userText,
+    personaId: character?.qibanId || character?.id || '',
+    scope: conversation?.type === 'group' ? `group:${conversation.id}` : 'private'
+  });
+  const tailUserContent = attachDynamicTail(currentUserContent, [
     ragMessage,
     memoryMessage,
+    unifiedMemBlock,
     webReference,
     buildQibanKbMemoryDynamicPrompt(character, userText, history)
   ]);

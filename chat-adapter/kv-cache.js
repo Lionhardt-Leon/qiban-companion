@@ -64,3 +64,70 @@ export function attachDynamicTail(currentUserContent, tailBlocks = []) {
   }
   return currentUserContent;
 }
+
+function normalizeMemoryPersonaId(raw) {
+  const s = String(raw || '').trim();
+  return (s.startsWith('qiban_') ? s.slice(6) : s).slice(0, 120);
+}
+
+async function postLocalMemory(path, payload, timeoutMs = 300) {
+  if (typeof fetch !== 'function' || typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return null;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
+  try {
+    const resp = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl?.signal
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function searchUnifiedMemory({ query = '', personaId = '', scope = 'private', limit = 5 } = {}) {
+  const q = String(query || '').trim().slice(0, 600);
+  if (!q) return '';
+  const data = await postLocalMemory('api/memory/search', {
+    query: q,
+    persona_id: normalizeMemoryPersonaId(personaId),
+    scope: String(scope || 'private'),
+    limit: Math.max(1, Math.min(5, Number(limit) || 5))
+  }, 300);
+  const items = Array.isArray(data?.items) ? data.items : [];
+  if (!items.length) return '';
+  const bullets = items.map(it => `- ${String(it?.content || '').trim()}`).filter(s => s.length > 2);
+  return bullets.length ? `【本机统一记忆召回（主页／通话／通讯共享）】\n${bullets.join('\n')}` : '';
+}
+
+export async function upsertUnifiedMemoryItems(items = []) {
+  if (!Array.isArray(items) || !items.length) return false;
+  const mapped = [];
+  for (const item of items.slice(0, 64)) {
+    if (!item || item.enabled === false) continue;
+    const content = String(item.content || '').trim();
+    if (!content) continue;
+    const title = String(item.title || '').trim();
+    const text = title && !content.startsWith(title) ? `${title}：${content}` : content;
+    const rawScope = String(item.scope || 'global').trim();
+    const isGlobal = !rawScope || rawScope === 'global' || rawScope === 'all';
+    const isGroup = rawScope.startsWith('group:');
+    mapped.push({
+      id: `chat:${String(item.id || '')}`,
+      persona_id: isGlobal ? 'global' : (isGroup ? '' : normalizeMemoryPersonaId(rawScope)),
+      scope: isGlobal ? 'global' : (isGroup ? rawScope : 'private'),
+      source: 'chat',
+      content: text.slice(0, 4000),
+      importance: Math.max(0.2, Math.min(2.0, (Number(item.weight) || 60) / 50)),
+      created_at: Math.floor((Number(item.createdAt) || Date.now()) / 1000)
+    });
+  }
+  if (!mapped.length) return false;
+  const res = await postLocalMemory('api/memory/upsert', { items: mapped }, 300);
+  return Boolean(res?.ok);
+}
