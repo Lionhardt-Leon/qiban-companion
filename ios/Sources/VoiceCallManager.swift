@@ -457,7 +457,7 @@ enum VoiceCallMediaStore {
     }
     private func commitBargeInTruncation() {
         guard let pb = activePlayback else { return }; activePlayback = nil
-        let p = speech?.playbackProgress ?? (0, 0), started = speech?.playbackStarted?.messageID == pb.messageID
+        let p: (elapsed: TimeInterval, total: TimeInterval) = speech?.playbackProgress ?? (elapsed: 0, total: 0), started = speech?.playbackStarted?.messageID == pb.messageID
         let e = p.total > 0.05 ? p.elapsed : (started ? Date().timeIntervalSince(pb.startedAt) : 0)
         guard let cut = Self.truncateSpoken(pb.originalText, elapsed: e, total: p.total > 0.05 ? p.total : pb.estimatedTotal) else { return }
         store?.updateVoiceCallMessage(cardID: pb.cardID, messageID: pb.messageID, content: cut); lastReplyText = cut

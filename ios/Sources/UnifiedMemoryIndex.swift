@@ -83,7 +83,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     }
 
     static func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {
-        value.withCString { sqlite3_bind_text(stmt, index, $0, -1, transient) }
+        _ = value.withCString { sqlite3_bind_text(stmt, index, $0, -1, transient) }
     }
 
     static func colText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
