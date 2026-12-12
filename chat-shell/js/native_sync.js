@@ -5,7 +5,7 @@ import { repairContactBindings, recoveredContactID } from '../adapter/contact-re
 import { pullProactiveMessages } from '../adapter/kv-cache.js';
 import { createThread } from '../adapter/session-ops.js';
 import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
-import { getSettings, saveSettings } from './settings.js';
+import { getSettings, readRawSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
 import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
@@ -95,19 +95,27 @@ export function installSafeNativeHooks(callbacks = {}) {
   };
 }
 
-function configureManagedProviders(profile) {
-  const old = getSettings();
-  const managed = { id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: profile.model || 'qiban-chat' };
+export function configureManagedProviders(profile = {}, storage = globalThis.localStorage) {
+  const rawSaved = readRawSettings(storage);
+  const old = getSettings(storage);
+  const managed = { id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: profile?.model || 'qiban-chat' };
   const vision = { id: 'qiban-app-vision', name: '栖伴识图托管', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/vision/v1', model: 'qiban-vision' };
-  const configured = readJson(CONFIGURED_KEY, false);
+  let configured = false;
+  try { configured = Boolean(JSON.parse(storage?.getItem?.(CONFIGURED_KEY) || 'false')); } catch { configured = false; }
   const others = (old.chatProviders || []).filter(p => p.id !== 'qiban-app' && p.id !== 'qiban-app-vision');
-  saveSettings({
+  const hasSavedTemp = rawSaved.temperature !== undefined && rawSaved.temperature !== null && rawSaved.temperature !== '' && Number.isFinite(Number(rawSaved.temperature));
+  const profileTempValid = profile?.temperature !== undefined && profile?.temperature !== null && profile?.temperature !== '' && Number.isFinite(Number(profile.temperature));
+  const nextTemp = hasSavedTemp ? old.temperature : (profileTempValid ? Number(profile.temperature) : old.temperature);
+  const keepDefaultChat = (configured || Boolean(rawSaved.defaultChatProviderId)) && old.defaultChatProviderId;
+  const keepDefaultVision = (configured || Boolean(rawSaved.defaultImageCaptionProviderId)) && old.defaultImageCaptionProviderId;
+  const saved = saveSettings({
     ...old, chatProviders: [managed, vision, ...others],
-    defaultChatProviderId: configured && old.defaultChatProviderId ? old.defaultChatProviderId : 'qiban-app',
-    defaultImageCaptionProviderId: configured && old.defaultImageCaptionProviderId ? old.defaultImageCaptionProviderId : 'qiban-app-vision',
-    temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : old.temperature
-  });
-  localStorage.setItem(CONFIGURED_KEY, 'true');
+    defaultChatProviderId: keepDefaultChat ? old.defaultChatProviderId : 'qiban-app',
+    defaultImageCaptionProviderId: keepDefaultVision ? old.defaultImageCaptionProviderId : 'qiban-app-vision',
+    temperature: nextTemp
+  }, storage);
+  storage?.setItem?.(CONFIGURED_KEY, 'true');
+  return saved;
 }
 
 async function deliverProactive() {

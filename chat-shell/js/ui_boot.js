@@ -24,6 +24,7 @@ document.addEventListener('qiban-tts-state', ev => handleGalTtsState(Boolean(ev.
 document.addEventListener('qiban-audio-route', ev => handleAudioRouteEvent(ev.detail || {}));
 document.addEventListener('visibilitychange', () => {
   pauseGalPlayer(document.hidden);
+  if (document.hidden) void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
   if (document.visibilityState === 'visible') handleBecameVisible();
 });
 

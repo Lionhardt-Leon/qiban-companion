@@ -111,8 +111,8 @@ export function buildSummaryCompressionMessages({ conversation = null, character
     totalChars += line.length + 2;
   }
   const sys = isAssistant
-    ? '你是严谨的上下文压缩助手。请将较早的办公对话与文档/PDF 附件提炼为结构化中文摘要锚点（800 字以内），保留核心目标、关键结论、文档/数据事实、代码与约束条件、未完成待办。只输出摘要正文，不要寒暄或解释。'
-    : '你是细腻的剧情上下文压缩助手。请将较早对话与附件内容提炼为结构化中文摘要锚点（800 字以内），清晰保留：1) 核心剧情与时间线；2) 人物关系、情绪与约定；3) 重要文档/事实细节；4) 当前未完事项。忠实原文、禁止编造，只输出摘要正文。';
+    ? '你是严谨的办公上下文压缩助手。请将较早的办公对话与文档/PDF 附件提炼为结构化中文摘要锚点（800 字以内），重点保留：1) 文档要点与关键数据事实；2) 技术结论、架构方案与代码约束；3) 明确决策与未完成待办事项。只输出摘要正文，不要寒暄或解释。'
+    : '你是细腻的伴侣剧情上下文压缩助手。请将较早对话与附件内容提炼为结构化中文摘要锚点（800 字以内），重点保留：1) 关键关系进展与情绪变化；2) 双方称呼习惯与相处细节；3) 当前物理场景与时间线；4) 重要约定、偏好与未完事项。忠实原文、禁止编造，只输出摘要正文。';
   const prevBlock = previousSummary?.trim() ? `【已有更早摘要（请融合更新，勿丢失关键信息）】\n${previousSummary.trim()}\n\n` : '';
   return [
     { role: 'system', content: sys },
@@ -164,7 +164,7 @@ export async function compressConversationHistory({
   const conv = (curStore.conversations || []).find(c => c.id === conversationId);
   if (!conv) throw new Error('未找到目标会话。');
   const valid = getValidHistoryMessages(getConversationMessages(curStore, conv.id));
-  const keepCount = Math.max(2, Math.min(40, Math.round(Number(keepRecent) || DEFAULT_SUMMARY_KEEP_RECENT)));
+  const keepCount = Math.max(2, Math.min(60, Math.round(Number(keepRecent) || DEFAULT_SUMMARY_KEEP_RECENT)));
   const splitIdx = valid.length - keepCount;
   if (splitIdx <= 0) {
     throw new Error(`当前有效消息共 ${valid.length} 条，不超过保留窗口（${keepCount} 条），无需压缩。`);

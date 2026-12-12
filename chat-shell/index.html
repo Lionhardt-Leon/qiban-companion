@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="styles/gal.css">
   <link rel="stylesheet" href="styles/group.css">
   <link rel="stylesheet" href="styles/office.css">
+  <link rel="stylesheet" href="styles/polish.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -18,35 +19,32 @@
       <div class="sidebar-head">
         <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">内置</span></div>
         <div class="sidebar-actions">
-          <button type="button" id="btn-new-group" class="icon-btn" title="新建圆桌群聊">👥</button>
-          <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色">＋</button>
-          <button type="button" id="btn-sidebar-settings" class="icon-btn" title="设置">⚙</button>
+          <button type="button" id="btn-new-group" class="icon-btn" title="新建圆桌群聊" aria-label="新建圆桌群聊"></button>
+          <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色" aria-label="新建角色"></button>
+          <button type="button" id="btn-sidebar-settings" class="icon-btn" title="设置" aria-label="设置"></button>
         </div>
       </div>
       <div class="sidebar-search"><input id="conv-search" type="search" placeholder="搜索联系人或会话…" autocomplete="off" spellcheck="false"></div>
+      <div id="sidebar-tabs" class="sidebar-tabs" role="tablist" aria-label="列表切换">
+        <button type="button" id="tab-chats" class="seg-tab is-active" role="tab" aria-selected="true">会话</button>
+        <button type="button" id="tab-contacts" class="seg-tab" role="tab" aria-selected="false">通讯录</button>
+      </div>
       <div id="conv-list" class="conv-list" role="list"></div>
     </aside>
     <main class="chat-main">
       <header class="chat-header">
-        <button type="button" id="btn-open-drawer" class="icon-btn mobile-only" aria-label="打开会话列表">☰</button>
+        <button type="button" id="btn-open-drawer" class="icon-btn mobile-only" aria-label="打开会话列表"></button>
         <div id="header-avatar" class="avatar avatar-sm"></div>
         <div class="header-meta">
           <div class="header-title-row"><h1 id="header-title">栖伴通讯</h1><span id="header-mode-badge" class="mode-badge">伴侣</span></div>
           <p id="header-subtitle" class="header-subtitle">选择或新建会话开始对话</p>
         </div>
         <div class="header-actions">
-          <button type="button" id="btn-gal" class="icon-btn" title="面对面 2D Gal 舞台">✦</button>
-          <button type="button" id="btn-call" class="icon-btn" title="单人语音通话" hidden>☎</button>
-          <button type="button" id="btn-group-voice" class="icon-btn" title="群语音通话" hidden>☎</button>
-          <button type="button" id="btn-group-video" class="icon-btn" title="群视频通话" hidden>📹</button>
-          <button type="button" id="btn-group-pool" class="icon-btn" title="群聊多通道并发池" hidden>⚡</button>
-          <button type="button" id="btn-kb-mem" class="icon-btn" title="智能知识库与长期记忆">⌘</button>
-          <button type="button" id="btn-inspector" class="icon-btn" title="发包与缓存透视">◈</button>
-          <button type="button" id="btn-regex" class="icon-btn" title="展示与语音正则">ƒ</button>
-          <button type="button" id="btn-summary" class="icon-btn" title="上下文一键压缩摘要">⊟</button>
-          <button type="button" id="btn-threads" class="icon-btn" title="多会话历史">◷</button>
-          <button type="button" id="btn-edit-contact" class="icon-btn" title="角色人设或群设置">✎</button>
-          <button type="button" id="btn-open-settings" class="icon-btn" title="设置与换肤">⚙</button>
+          <button type="button" id="btn-call" class="icon-btn" title="语音通话" aria-label="语音通话" hidden></button>
+          <button type="button" id="btn-gal" class="icon-btn" title="面对面 2D Gal" aria-label="面对面 2D Gal" hidden></button>
+          <button type="button" id="btn-group-voice" class="icon-btn" title="群语音通话" aria-label="群语音通话" hidden></button>
+          <button type="button" id="btn-edit-contact" class="icon-btn" title="群设置" aria-label="群设置" hidden></button>
+          <button type="button" id="btn-more" class="icon-btn" title="更多功能" aria-label="更多功能"></button>
         </div>
       </header>
       <section id="message-list" class="message-list" aria-live="polite"></section>
@@ -63,14 +61,15 @@
         <div id="attach-preview" class="attach-preview" hidden></div>
         <form id="composer-form" class="composer-row">
           <input id="file-picker" type="file" accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv" multiple hidden>
-          <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件">＋</button>
-          <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包">☺</button>
+          <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件" aria-label="添加附件"></button>
+          <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包" aria-label="角色表情包"></button>
           <textarea id="composer-input" rows="1" placeholder="输入消息…"></textarea>
-          <button type="submit" id="btn-send" class="send-btn" aria-label="发送">↑</button>
+          <button type="submit" id="btn-send" class="send-btn" aria-label="发送"></button>
         </form>
       </footer>
     </main>
   </div>
+  <div id="more-modal" class="sheet-backdrop" hidden></div>
   <div id="settings-modal" class="sheet-backdrop" hidden></div>
   <div id="contact-modal" class="sheet-backdrop" hidden></div>
   <div id="threads-modal" class="sheet-backdrop" hidden></div>

@@ -4,12 +4,12 @@
   --text-primary: #111827; --text-secondary: #64748b; --border-hairline: rgba(15, 23, 42, 0.085);
   --accent: #5b6cf0; --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent); --accent-ink: #ffffff;
   --code-bg: #141821; --code-fg: #e6edf3; --danger: #dc2626;
-  --bg-scrim-rgb: 247, 248, 250; --bg-scrim-alpha: 0.78; --bg-blur: 12px; --vvh: 100dvh;
+  --bg-scrim-rgb: 247, 248, 250; --bg-surface-rgb: 255, 255, 255; --bg-scrim-alpha: 0.78; --bg-blur: 12px; --vvh: 100dvh;
 }
 [data-theme="dark"] {
   --bg-app: #0d1016; --bg-surface: #151923; --bg-elevated: #1c2230; --bg-subtle: rgba(255, 255, 255, 0.06);
   --text-primary: #eef2f6; --text-secondary: #94a3b8; --border-hairline: rgba(255, 255, 255, 0.09);
-  --code-bg: #0b0e14; --code-fg: #e2e8f0; --bg-scrim-rgb: 13, 16, 22;
+  --code-bg: #0b0e14; --code-fg: #e2e8f0; --bg-scrim-rgb: 13, 16, 22; --bg-surface-rgb: 21, 25, 35;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; overscroll-behavior: none; touch-action: manipulation; background: var(--bg-app); color: var(--text-primary); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
@@ -17,10 +17,10 @@ html, body { margin: 0; padding: 0; height: 100dvh; overflow: hidden; overscroll
 input, textarea, select { font-size: 16px; font-family: inherit; color: var(--text-primary); }
 button { font-family: inherit; color: inherit; cursor: pointer; touch-action: manipulation; }
 #app-bg, #app-bg-scrim { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
-#app-bg { background-size: cover; background-position: center; opacity: 0; transition: opacity 0.2s ease; }
-#app-bg-scrim { background: rgba(var(--bg-scrim-rgb), var(--bg-scrim-alpha)); backdrop-filter: blur(var(--bg-blur)); -webkit-backdrop-filter: blur(var(--bg-blur)); opacity: 0; }
+#app-bg { background-size: cover; background-position: center; filter: blur(var(--bg-blur)); transform: scale(1.08); opacity: 0; transition: opacity 0.2s ease; }
+#app-bg-scrim { background: rgba(var(--bg-scrim-rgb), var(--bg-scrim-alpha)); opacity: 0; }
 body.has-bg #app-bg, body.has-bg #app-bg-scrim { opacity: 1; }
-body.has-bg .sidebar, body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg-scrim-rgb), 0.72); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+body.has-bg .sidebar, body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg-scrim-rgb), 0.88); }
 /* Redline #2: 100dvh + visualViewport + safe-area insets */
 #app { position: relative; z-index: 1; display: flex; width: 100%; height: var(--vvh, 100dvh); padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
 .drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.36); z-index: 20; }

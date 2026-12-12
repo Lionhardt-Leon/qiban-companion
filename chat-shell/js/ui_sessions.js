@@ -4,6 +4,7 @@ import { getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages, normalizeCharacterRecord, now } from './storage.js';
 import { listThreads, threadTitle } from './message_actions.js';
+import { buildContactsDirectory } from './contacts_directory.js';
 
 const mediaCache = new Map();
 
@@ -19,7 +20,7 @@ export function setAvatar(el, ref, title) {
   el.innerHTML = '';
   const ch = String(title || '?').trim().slice(0, 1).toUpperCase() || '?';
   if (ref && (ref.startsWith('data:') || ref.startsWith('http') || isMediaRef(ref))) {
-    const img = document.createElement('img'); img.alt = ''; img.onerror = () => { el.textContent = ch; };
+    const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.onerror = () => { el.textContent = ch; };
     el.appendChild(img); hydrateMedia(img, ref);
   } else el.textContent = ch;
 }
@@ -44,6 +45,75 @@ export function renderConversationList(listEl, { store, searchQuery = '', convCh
     btn.append(av, body);
     btn.onclick = () => onSelect?.(conv.id);
     listEl.appendChild(btn);
+  }
+}
+
+/* Contacts tab: deduplicated characters & groups with 1-tap open latest + quick new thread. */
+export function renderContactsDirectory(listEl, { store, searchQuery = '', onOpenCharacter, onNewThread, onOpenGroup }) {
+  if (!listEl || !store) return;
+  const dir = buildContactsDirectory(store, searchQuery);
+  const q = searchQuery.trim();
+  if (!dir.total) {
+    listEl.innerHTML = `<p class="hint-text" style="padding:12px">${q ? '没有匹配的角色或群组' : '暂无角色，点击右上角 ＋ 新建角色'}</p>`;
+    return;
+  }
+  listEl.innerHTML = '';
+  const activeConv = (store.conversations || []).find(c => c.id === store.activeConversationId) || null;
+  const activeCharId = activeConv?.type === 'private' ? activeConv.memberIds?.[0] : '';
+
+  const addSectionLabel = text => {
+    const h = document.createElement('div');
+    h.className = 'dir-section-title';
+    h.textContent = text;
+    listEl.appendChild(h);
+  };
+
+  if (dir.characters.length) {
+    addSectionLabel(`角色（${dir.characters.length}）`);
+    for (const item of dir.characters) {
+      const row = document.createElement('div');
+      row.className = `dir-row ${item.id === activeCharId ? 'is-active' : ''}`;
+      row.setAttribute('role', 'listitem');
+      const mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'dir-main-btn';
+      const av = document.createElement('div');
+      av.className = 'avatar';
+      setAvatar(av, item.avatar, item.name);
+      const body = document.createElement('div');
+      body.className = 'conv-item-body';
+      const countTag = item.threadCount > 1 ? `<span class="conv-item-badge">${item.threadCount}段</span>` : '';
+      body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml(item.name)}</span><span class="dir-badges"><span class="conv-item-badge">${escapeHtml(item.badge)}</span>${countTag}</span></div><div class="conv-item-preview">${escapeHtml(item.description)}</div>`;
+      mainBtn.append(av, body);
+      mainBtn.onclick = () => onOpenCharacter?.(item.id);
+      const newBtn = document.createElement('button');
+      newBtn.type = 'button';
+      newBtn.className = 'dir-new-btn';
+      newBtn.title = `与 ${item.name} 新建对话`;
+      newBtn.textContent = '新对话';
+      newBtn.onclick = e => { e.stopPropagation(); onNewThread?.(item.id); };
+      row.append(mainBtn, newBtn);
+      listEl.appendChild(row);
+    }
+  }
+
+  if (dir.groups.length) {
+    addSectionLabel(`圆桌群组（${dir.groups.length}）`);
+    for (const grp of dir.groups) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `conv-item ${grp.id === store.activeConversationId ? 'is-active' : ''}`;
+      btn.setAttribute('role', 'listitem');
+      const av = document.createElement('div');
+      av.className = 'avatar';
+      setAvatar(av, grp.avatar, grp.name);
+      const body = document.createElement('div');
+      body.className = 'conv-item-body';
+      body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml(grp.name)}</span><span class="conv-item-badge">${escapeHtml(grp.badge)}</span></div><div class="conv-item-preview">${escapeHtml(grp.description)}</div>`;
+      btn.append(av, body);
+      btn.onclick = () => onOpenGroup?.(grp.latestConvId);
+      listEl.appendChild(btn);
+    }
   }
 }
 

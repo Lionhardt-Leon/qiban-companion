@@ -6,7 +6,7 @@ import { getGroupPoolChannelCount } from './ui_roundtable_pool.js';
 import {
   bargeIn, endGroupCall, getGroupCallState, loadGroupTtsConfig, onGroupCallState,
   resumeAudioGesture, saveGroupTtsConfig, sendGroupCallTurn, setActiveRecStopper,
-  setGroupCallNoticeHook, startCameraStream, startGroupCall, syncAudioRoute, toggleGroupCallOption
+  setGroupCallNoticeHook, startCameraStream, startGroupCall, stopAllMediaTracks, syncAudioRoute, toggleGroupCallOption
 } from './group_call_service.js';
 
 let overlayRef = null, unsubState = null, timerId = 0, recognition = null;
@@ -21,15 +21,36 @@ function stopRecognition() {
   toggleGroupCallOption('listening', false);
 }
 
+function detachVideoElement(video) {
+  if (!video) return;
+  const old = video.srcObject;
+  if (old && typeof old.getTracks === 'function') {
+    for (const t of old.getTracks()) { try { t.stop(); } catch {} }
+  }
+  try { video.pause(); } catch {}
+  video.srcObject = null;
+  video.hidden = true;
+}
+
+const selfInitials = () => (window.QibanProfile?.userName || '你').slice(0, 2);
+
 function syncCallView(st) {
   if (!overlayRef) return;
   if (!st.active) {
     clearInterval(timerId); timerId = 0;
-    const vid = overlayRef.querySelector('.qgc-self-video');
-    if (vid) { vid.srcObject = null; vid.hidden = true; }
+    detachVideoElement(overlayRef.querySelector('.qgc-self-video'));
     overlayRef.hidden = true;
     overlayRef.innerHTML = '';
     return;
+  }
+  const vid = overlayRef.querySelector('.qgc-self-video');
+  const fb = overlayRef.querySelector('.qgc-self-fallback');
+  if (vid && !st.cameraOn) {
+    detachVideoElement(vid);
+    if (fb) { fb.textContent = selfInitials(); fb.hidden = false; }
+  } else if (fb && st.cameraOn && st.cameraLoading) {
+    fb.textContent = '正在开启摄像头…';
+    fb.hidden = false;
   }
   const cfg = loadGroupTtsConfig();
   const routeBtn = overlayRef.querySelector('[data-qgc-route]');
@@ -75,17 +96,27 @@ async function attachCameraPreview() {
   const video = overlayRef.querySelector('.qgc-self-video');
   const fb = overlayRef.querySelector('.qgc-self-fallback');
   if (!video) return;
+  detachVideoElement(video);
+  const st = getGroupCallState();
+  if (!st.active || !st.cameraOn) {
+    stopAllMediaTracks();
+    if (fb) { fb.textContent = selfInitials(); fb.hidden = false; }
+    return;
+  }
+  if (fb) { fb.textContent = '正在开启摄像头…'; fb.hidden = false; }
   try {
     const stream = await startCameraStream();
-    if (stream) {
+    const cur = getGroupCallState();
+    if (stream && cur.active && cur.cameraOn && overlayRef?.contains(video)) {
       video.srcObject = stream; video.hidden = false;
       if (fb) fb.hidden = true;
       await video.play().catch(() => {});
       return;
     }
+    if (stream) { for (const t of stream.getTracks?.() || []) { try { t.stop(); } catch {} } }
   } catch {}
-  video.srcObject = null; video.hidden = true;
-  if (fb) fb.hidden = false;
+  detachVideoElement(video);
+  if (fb) { fb.textContent = getGroupCallState().cameraOn ? '镜头不可用' : selfInitials(); fb.hidden = false; }
 }
 
 export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore, getActiveConv, onStore, onOpenPool, onOpenTts, showToast } = {}) {
@@ -95,23 +126,19 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
   setGroupCallNoticeHook(showToast);
   const store = getStore?.(), conv = getActiveConv?.();
   if (!conv || conv.type !== 'group') { showToast?.('请先进入一个群聊再发起群通话。'); return; }
+  const limit = Math.max(2, Math.min(conv.groupSettings?.maxParticipants || 6, 8));
+  const previewMembers = (conv.memberIds || []).map(id => (store?.characters || []).find(c => c.id === id)).filter(Boolean).slice(0, limit);
+  if (!previewMembers.length) { showToast?.('当前群聊还没有成员。'); return; }
+  const isVideo = mode === 'video';
   overlayRef = overlayEl;
   if (!unsubState) unsubState = onGroupCallState(syncCallView);
 
-  try {
-    await startGroupCall({ store, conversation: conv, mode });
-  } catch (err) {
-    showToast?.(err?.message || '无法发起群通话');
-    return;
-  }
-  const st = getGroupCallState();
-  if (!st.active) return;
-
-  overlayEl.innerHTML = `<div class="qgc-stage" role="dialog" aria-modal="true" aria-label="${st.mode === 'video' ? '群组视频通话' : '群组语音通话'}">
+  // Render call stage + camera loading placeholder FIRST to prevent UI freeze while audio/camera warm up.
+  overlayEl.innerHTML = `<div class="qgc-stage" role="dialog" aria-modal="true" aria-label="${isVideo ? '群组视频通话' : '群组语音通话'}">
     <header class="qgc-top">
       <div class="qgc-title">
-        <strong>${escapeHtml(st.title)}</strong>
-        <small>${st.mode === 'video' ? '📹 视频群聊' : '☎ 语音群聊'} · <span class="qgc-timer">00:00</span> · <span class="qgc-metrics">就绪</span></small>
+        <strong>${escapeHtml(conv.title || '群聊通话')}</strong>
+        <small>${isVideo ? '视频群聊' : '语音群聊'} · <span class="qgc-timer">00:00</span> · <span class="qgc-metrics">正在连接…</span></small>
       </div>
       <div class="qgc-top-actions">
         <button type="button" class="tool-pill" data-qgc-route>🎧 仅耳机</button>
@@ -122,21 +149,21 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
         <button type="button" class="btn btn-danger" data-qgc-hangup>挂断</button>
       </div>
     </header>
-    <main class="qgc-grid">${st.members.map(m => `<article class="qgc-tile" data-cid="${escapeHtml(m.id)}">
+    <main class="qgc-grid">${previewMembers.map(m => `<article class="qgc-tile" data-cid="${escapeHtml(m.id)}">
       <div class="qgc-av-wrap"><div class="avatar qgc-av" data-qgc-av="${escapeHtml(m.id)}"></div><span class="qgc-ring"></span></div>
       <div class="qgc-tile-meta"><b>${escapeHtml(m.name)}</b><span class="qgc-tile-status">在线</span></div>
       <p class="qgc-tile-sub" hidden></p>
     </article>`).join('')}</main>
-    ${st.mode === 'video' ? `<div class="qgc-pip">
+    ${isVideo ? `<div class="qgc-pip">
       <video class="qgc-self-video" autoplay muted playsinline hidden></video>
-      <div class="qgc-self-fallback">${escapeHtml((window.QibanProfile?.userName || '你').slice(0, 2))}</div>
+      <div class="qgc-self-fallback">正在开启摄像头…</div>
       <div class="qgc-pip-acts"><button type="button" class="icon-btn" data-qgc-cam title="开关镜头">📷</button><button type="button" class="icon-btn" data-qgc-flip title="前后切换">🔄</button></div>
     </div>` : ''}
     <section class="qgc-captions" aria-live="polite"></section>
     <footer class="qgc-dock">
       <div class="qgc-quick-row">
         <button type="button" class="tool-pill" data-qgc-at="@全体 ">@全体</button>
-        ${st.members.map(m => `<button type="button" class="tool-pill" data-qgc-at="@${escapeHtml(m.name)} ">@${escapeHtml(m.name)}</button>`).join('')}
+        ${previewMembers.map(m => `<button type="button" class="tool-pill" data-qgc-at="@${escapeHtml(m.name)} ">@${escapeHtml(m.name)}</button>`).join('')}
         <button type="button" class="tool-pill" data-qgc-cont>💬 继续聊</button>
         <button type="button" class="tool-pill" data-qgc-barge>⏹ 打断</button>
       </div>
@@ -148,7 +175,7 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
     </footer>
   </div>`;
 
-  for (const m of st.members) {
+  for (const m of previewMembers) {
     const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(m.id) : m.id;
     setAvatar(overlayEl.querySelector(`[data-qgc-av="${esc}"]`), m.avatar, m.name);
   }
@@ -214,11 +241,25 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
   };
 
   overlayEl.hidden = false;
-  syncCallView(getGroupCallState());
   clearInterval(timerId);
   timerId = setInterval(() => {
     const el = overlayRef?.querySelector('.qgc-timer'), cur = getGroupCallState();
     if (el && cur.active) el.textContent = formatTimer(Date.now() - cur.startedAt);
   }, 1000);
-  if (st.mode === 'video') void attachCameraPreview();
+
+  try {
+    await startGroupCall({ store, conversation: conv, mode });
+  } catch (err) {
+    overlayEl.hidden = true; overlayEl.innerHTML = '';
+    clearInterval(timerId); timerId = 0;
+    showToast?.(err?.message || '无法发起群通话');
+    return;
+  }
+  const st = getGroupCallState();
+  if (!st.active) return;
+  syncCallView(st);
+  if (st.mode === 'video' && st.cameraOn) {
+    // Defer camera open after voice prewarm & first paint to avoid main-thread contention.
+    setTimeout(() => { if (getGroupCallState().active && getGroupCallState().cameraOn) void attachCameraPreview(); }, 80);
+  }
 }

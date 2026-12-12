@@ -1,0 +1,156 @@
+/* Single message row DOM builder: quiet bubbles, lazy images, tool cards & swipe/action bar builders. */
+
+import { escapeHtml } from './markdown.js';
+import { getMessageSwipes } from './message_actions.js';
+import { renderSafeDisplayHtml } from './regex_engine.js';
+import { formatAttachmentChipLabel } from './pdf_service.js';
+import { iconSvg } from './ui_icons.js';
+
+export function msgSignature(m, isLastAssistant) {
+  return JSON.stringify([
+    m.id, m.status, m.text, m.meta?.reasoning || '', m.meta?.swipeIndex || 0,
+    (m.meta?.swipes || []).length, (m.attachments || []).length, (m.meta?.toolCalls || []).length, isLastAssistant ? 1 : 0
+  ]);
+}
+
+export function buildToolCallsEl(toolCalls = []) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'tool-call-list';
+  for (const tc of toolCalls) {
+    const det = document.createElement('details');
+    det.className = `tool-call-card ${tc.isError ? 'is-error' : ''}`;
+    const stateLabel = tc.status === 'running' ? '调用中…' : (tc.isError ? '异常' : `${tc.durationMs || 0}ms`);
+    const argsStr = typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}, null, 2);
+    const resStr = String(tc.resultText || '').slice(0, 4000);
+    det.innerHTML = `<summary><span>${escapeHtml(tc.serverName || 'MCP')} · ${escapeHtml(tc.toolName || 'tool')}</span><span class="tool-call-badge">${escapeHtml(stateLabel)}</span></summary><div class="tool-call-body"><div class="hint-text">入参</div><pre class="tool-call-pre">${escapeHtml(argsStr)}</pre>${resStr ? `<div class="hint-text">返回</div><pre class="tool-call-pre">${escapeHtml(resStr)}</pre>` : ''}</div>`;
+    wrap.appendChild(det);
+  }
+  return wrap;
+}
+
+export function buildActionBarEl(msg, isLastAssistant, isGroup = false) {
+  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
+  if (msg.role === 'assistant') items.push(['speak', '朗读']);
+  if (!isGroup && isLastAssistant) items.push(['continue', '续写']);
+  if (!isGroup) items.push(['fork', '开分支']);
+  items.push(['del', '删除']);
+  const bar = document.createElement('div');
+  bar.className = 'msg-action-bar';
+  for (const [k, label] of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'msg-action-btn';
+    btn.dataset.act = k;
+    btn.dataset.mid = msg.id;
+    btn.textContent = label;
+    bar.appendChild(btn);
+  }
+  return bar;
+}
+
+export function buildSwipeBar(msg) {
+  if (msg.role !== 'assistant' || msg.status === 'typing') return null;
+  const { swipes, swipeIndex } = getMessageSwipes(msg);
+  if (swipes.length <= 1) return null;
+  const bar = document.createElement('div');
+  bar.className = 'swipe-bar';
+  const prev = document.createElement('button');
+  prev.type = 'button'; prev.className = 'swipe-btn'; prev.dataset.swipe = '-1'; prev.dataset.mid = msg.id;
+  prev.disabled = swipeIndex <= 0; prev.setAttribute('aria-label', '上一版本'); prev.textContent = '‹';
+  const counter = document.createElement('span');
+  counter.className = 'swipe-counter'; counter.textContent = `${swipeIndex + 1}/${swipes.length}`;
+  const next = document.createElement('button');
+  next.type = 'button'; next.className = 'swipe-btn'; next.dataset.swipe = '1'; next.dataset.mid = msg.id;
+  next.disabled = swipeIndex >= swipes.length - 1; next.setAttribute('aria-label', '下一版本'); next.textContent = '›';
+  bar.append(prev, counter, next);
+  return bar;
+}
+
+export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia }) {
+  const row = document.createElement('article');
+  const open = m.status !== 'typing' && menuOpen;
+  row.className = `message-row ${m.role === 'user' ? 'is-user' : 'is-assistant'} ${m.status === 'error' ? 'is-error' : ''} ${open ? 'is-menu-open' : ''}`;
+  row.dataset.messageId = m.id;
+  row.dataset.isLastAssistant = isLastAssistant ? '1' : '0';
+
+  const metaRow = document.createElement('div');
+  metaRow.className = 'msg-meta-row';
+  const meta = document.createElement('div');
+  meta.className = 'msg-meta';
+  const speakerLabel = m.role === 'user' ? (window.QibanProfile?.userName || m.speakerName || '你') : (m.speakerName || character?.name || '助手');
+  meta.textContent = m.meta?.proOverride ? `${speakerLabel} · Pro` : speakerLabel;
+  metaRow.appendChild(meta);
+  if (m.status !== 'typing') {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button'; moreBtn.className = 'msg-more-btn'; moreBtn.dataset.msgMenu = m.id;
+    moreBtn.setAttribute('aria-label', '消息操作'); moreBtn.innerHTML = iconSvg('more', 15);
+    metaRow.appendChild(moreBtn);
+  }
+
+  const bubble = document.createElement('div');
+  bubble.className = 'msg-bubble';
+  const toolCards = buildToolCallsEl(m.meta?.toolCalls);
+  if (toolCards) bubble.appendChild(toolCards);
+  if (m.meta?.reasoning) {
+    const det = document.createElement('details');
+    det.className = 'reasoning-box';
+    det.innerHTML = `<summary>思考过程（${String(m.meta.reasoning).length} 字）</summary><div class="reasoning-body">${escapeHtml(m.meta.reasoning)}</div>`;
+    bubble.appendChild(det);
+  }
+
+  const content = document.createElement('div');
+  content.className = 'message-content';
+  content.innerHTML = m.status === 'typing' && !m.text
+    ? '<span class="qiban-thinking-live">正在思考…</span>'
+    : (m.role === 'assistant'
+      ? renderSafeDisplayHtml(m.text || '', { isAssistant })
+      : `<p>${escapeHtml(m.text || '').replace(/\n/g, '<br>')}</p>`);
+  bubble.appendChild(content);
+
+  const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');
+  if (atts.length) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-attachments';
+    for (const a of atts) {
+      if (a.type === 'image') {
+        const img = document.createElement('img');
+        img.className = 'msg-att-img'; img.alt = a.name || '图片'; img.loading = 'lazy'; img.decoding = 'async';
+        hydrateMedia?.(img, a.dataRef || a.dataUrl || a.url);
+        wrap.appendChild(img);
+      } else {
+        const chip = document.createElement('span');
+        chip.className = 'msg-att-file'; chip.textContent = formatAttachmentChipLabel(a);
+        wrap.appendChild(chip);
+      }
+    }
+    bubble.appendChild(wrap);
+  }
+
+  const swipeBar = buildSwipeBar(m);
+  if (swipeBar) bubble.appendChild(swipeBar);
+  row.append(metaRow, bubble);
+  if (open) row.appendChild(buildActionBarEl(m, isLastAssistant, conv.type === 'group'));
+  return row;
+}
+
+export function renderAttachmentChips(wrap, attachments = [], onRemove = null) {
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  wrap.hidden = !attachments.length;
+  for (const att of attachments) {
+    const chip = document.createElement('div');
+    chip.className = 'attach-chip';
+    if (att.type === 'image' && att.previewUrl) {
+      const img = document.createElement('img');
+      img.src = att.previewUrl; img.loading = 'lazy'; img.decoding = 'async';
+      chip.appendChild(img);
+    }
+    const sp = document.createElement('span');
+    sp.textContent = formatAttachmentChipLabel(att);
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.textContent = '×'; rm.onclick = () => onRemove?.(att.id);
+    chip.append(sp, rm);
+    wrap.appendChild(chip);
+  }
+}

@@ -15,11 +15,12 @@ import {
 
 export function openStickersModal(modal, { getCharacter, onSendSticker, showToast } = {}) {
   if (!modal) return;
-  let editingId = '', busyText = '', abortToken = null, observer = null;
+  let editingId = '', busyText = '', abortToken = null, importAbortCtrl = null, observer = null;
 
   const detachObserver = () => { observer?.disconnect(); observer = null; };
   const close = () => {
     if (abortToken) { abortToken.aborted = true; abortToken = null; }
+    if (importAbortCtrl) { importAbortCtrl.abort(); importAbortCtrl = null; }
     detachObserver();
     modal.hidden = true;
   };
@@ -51,7 +52,7 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
           const id = escapeHtml(s.id);
           return `<div class="sticker-card ${s.analyzed ? 'is-analyzed' : ''}">
             <button type="button" class="sticker-thumb-btn" data-stk-send="${id}" title="点击发送该表情">
-              <img class="sticker-thumb" data-stk-img="${id}" alt="${escapeHtml(s.label)}" loading="lazy">
+              <img class="sticker-thumb" data-stk-img="${id}" alt="${escapeHtml(s.label)}" loading="lazy" decoding="async">
             </button>
             <div class="sticker-label" title="${escapeHtml([s.label, s.details].filter(Boolean).join(' · '))}">${escapeHtml(s.label)}</div>
             <div class="row-inline sticker-acts">
@@ -75,10 +76,10 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
         <div class="row-inline">
           <input id="stk-file" type="file" multiple accept=".zip,application/zip,image/png,image/jpeg,image/webp,image/gif" hidden>
           <button type="button" class="btn btn-primary" data-stk-import ${busyText ? 'disabled' : ''}>导入 .zip / 图片</button>
-          ${pack.stickers.length ? `<button type="button" class="btn" data-stk-vision>${abortToken ? '停止识图' : (pendingCount > 0 ? `AI 识图打标 (${pendingCount})` : 'AI 重新识图')}</button>` : ''}
-          ${(webPack.stickers || []).length ? '<button type="button" class="btn btn-danger" data-stk-clear>清空已导入</button>' : ''}
+          ${pack.stickers.length ? `<button type="button" class="btn" data-stk-vision ${importAbortCtrl ? 'disabled' : ''}>${abortToken ? '停止识图' : (pendingCount > 0 ? `AI 识图打标 (${pendingCount})` : 'AI 重新识图')}</button>` : ''}
+          ${(webPack.stickers || []).length ? `<button type="button" class="btn btn-danger" data-stk-clear ${importAbortCtrl ? 'disabled' : ''}>清空已导入</button>` : ''}
         </div>
-        ${busyText ? `<div id="stk-status" class="status-banner">${escapeHtml(busyText)}</div>` : '<div id="stk-status" class="status-banner" hidden></div>'}
+        ${busyText ? `<div class="status-banner-row"><div id="stk-status" class="status-banner" style="flex:1">${escapeHtml(busyText)}</div>${importAbortCtrl ? '<button type="button" class="btn btn-danger" data-stk-cancel-import>取消导入</button>' : ''}</div>` : '<div id="stk-status" class="status-banner" hidden></div>'}
         ${editFormHtml}
         ${gridHtml}
       </div>
@@ -106,14 +107,27 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
 
     modal.querySelector('#stk-file').onchange = async e => {
       const files = e.target.files; if (!files?.length) return;
+      const ctrl = new AbortController();
+      importAbortCtrl = ctrl;
       busyText = '正在读取压缩包与图片…'; render();
+      const canvasFactory = (w, h) => {
+        if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+        const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+      };
       try {
         const res = await ingestStickerFiles(files, ch, {
+          signal: ctrl.signal,
+          canvasFactory,
           onProgress: t => { busyText = t; const s = modal.querySelector('#stk-status'); if (s) { s.hidden = false; s.textContent = t; } }
         });
-        showToast?.(`已导入 ${res.added} 张表情包${res.skipped ? `（跳过 ${res.skipped} 项）` : ''}`);
+        if (res.cancelled) showToast?.(res.added ? `已取消导入，已保留先入库的 ${res.added} 张表情` : '已取消导入');
+        else showToast?.(`已导入 ${res.added} 张表情包${res.skipped ? `（跳过 ${res.skipped} 项）` : ''}`);
       } catch (err) { showToast?.(err?.message || '表情包导入失败'); }
-      finally { busyText = ''; render(); }
+      finally {
+        if (importAbortCtrl === ctrl) importAbortCtrl = null;
+        busyText = '';
+        render();
+      }
     };
 
     const byId = new Map(pack.stickers.map(s => [s.id, s]));
@@ -138,6 +152,10 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
     const ch = getCharacter?.();
     if (e.target === modal || e.target.closest?.('[data-close]')) { close(); return; }
     if (e.target.closest?.('[data-stk-import]')) { modal.querySelector('#stk-file')?.click(); return; }
+    if (e.target.closest?.('[data-stk-cancel-import]')) {
+      if (importAbortCtrl) { importAbortCtrl.abort(); busyText = '正在中止导入并保存已入库表情…'; const s = modal.querySelector('#stk-status'); if (s) { s.hidden = false; s.textContent = busyText; } }
+      return;
+    }
     if (e.target.closest?.('[data-stk-cancel-edit]')) { editingId = ''; render(); return; }
     const sendBtn = e.target.closest?.('[data-stk-send]');
     if (sendBtn && ch) {

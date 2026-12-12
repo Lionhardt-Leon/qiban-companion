@@ -46,7 +46,7 @@ import {
   requestLlmCompletion
 } from '../chat-shell/js/llm_request.js';
 import { buildContinueContext, buildPrivateMessages, continuePrivateMessageReply, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
-import { handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
+import { configureManagedProviders, handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
 import {
   CONTINUE_INSTRUCTION,
   buildContinueMessages,
@@ -90,6 +90,8 @@ import {
   buildCharacterStickerPrompt,
   dispatchFollowUpSticker,
   getCharacterStickerPack,
+  ingestStickerFiles,
+  isAnimatedImageBytes,
   saveWebPackForCharacter,
   streamZipImagesAsync,
   updateStickerMeta
@@ -124,10 +126,12 @@ import {
 } from '../chat-shell/js/roundtable_engine.js';
 import {
   bargeIn,
+  buildCameraConstraints,
   endGroupCall,
   getGroupCallState,
   registerMediaStream,
   sendGroupCallTurn,
+  startCameraStream,
   startGroupCall,
   trackActivePlayback,
   truncateBargeInText
@@ -169,12 +173,22 @@ import {
   uploadWebDavSnapshot
 } from '../chat-shell/js/webdav_sync.js';
 import {
+  buildSummaryCompressionMessages,
   clearConversationSummary,
   compressConversationHistory,
   getConversationSummaryInfo,
   saveConversationSummary,
   sliceHistoryWithSummary
 } from '../chat-shell/js/context_summary.js';
+import {
+  buildContactsDirectory,
+  openOrCreateCharacterConversation
+} from '../chat-shell/js/contacts_directory.js';
+import {
+  estimateTextTokens,
+  evaluateAutoSummaryTrigger,
+  maybeRunAutoSummary
+} from '../chat-shell/js/auto_summary.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -1803,5 +1817,233 @@ sumStore = clearConversationSummary(sumStore, 'private:c_sum', sumStorage);
 check(() => assert.equal(sumStore.conversations[0].qibanContextSummary, undefined, 'cleared summary removed from conversation'));
 check(() => assert.equal(sumStore.messages['private:c_sum'].length, 12, 'clearing summary leaves all 12 messages intact'));
 check(() => assert.equal(sliceHistoryWithSummary(sumStore.messages['private:c_sum'], sumStore.conversations[0], 80).messages.length, 12, 'after clearing, full history window resumes'));
+
+// 24. Phase 4.5: Settings cold-start protection against native QibanProfile temperature reset
+const coldStorage = makeStorage();
+// First launch with empty fritia_settings falls back to profile.temperature
+const firstInit = configureManagedProviders({ model: 'qiban-chat', temperature: 0.7 }, coldStorage);
+check(() => assert.equal(firstInit.temperature, 0.7, 'first launch uses native profile.temperature fallback when missing'));
+// User changes sampling parameters, thinking level, stream & historyLimit
+saveSettings({ temperature: 1.35, frequencyPenalty: 0.4, presencePenalty: 0.25, reasoningEffort: 'high', stream: false }, coldStorage);
+saveAdvancedSettings({ historyLimit: 120 }, coldStorage);
+// Simulate cold restart with native QibanProfile still advertising legacy default temperature 0.80
+const afterRestart = configureManagedProviders({ model: 'qiban-chat', temperature: 0.8 }, coldStorage);
+check(() => assert.equal(afterRestart.temperature, 1.35, 'cold start MUST NOT overwrite saved temperature with QibanProfile default 0.80'));
+check(() => assert.equal(afterRestart.frequencyPenalty, 0.4, 'cold start preserves frequencyPenalty'));
+check(() => assert.equal(afterRestart.presencePenalty, 0.25, 'cold start preserves presencePenalty'));
+check(() => assert.equal(afterRestart.reasoningEffort, 'high', 'cold start preserves reasoningEffort'));
+check(() => assert.equal(afterRestart.stream, false, 'cold start preserves stream toggle'));
+check(() => assert.equal(getAdvancedSettings(coldStorage).historyLimit, 120, 'cold start preserves historyLimit'));
+// Even temperature=0 (explicitly saved) must not be treated as falsy/missing
+saveSettings({ temperature: 0 }, coldStorage);
+check(() => assert.equal(configureManagedProviders({ model: 'qiban-chat', temperature: 0.8 }, coldStorage).temperature, 0, 'explicitly saved temperature=0 preserved across cold start'));
+
+// 25. Phase 4.5: Contacts directory deduplication (characters + groups) & open/create conversation
+const dirStore = {
+  version: 1,
+  characters: [
+    { id: 'c_enya', qibanId: 'q_enya', name: '恩雅', description: '温柔的护士姐姐', tags: ['治愈'], updatedAt: 100 },
+    { id: 'c_enya_dup', qibanId: 'q_enya', name: '恩雅', description: '重复旧副本', updatedAt: 50 },
+    { id: 'c_fenny', qibanId: 'q_fenny', name: '芬妮', description: '自信闪耀的偶像', updatedAt: 200 },
+    { id: 'c_newbie', name: '未开聊角色', description: '尚无会话', updatedAt: 300 }
+  ],
+  conversations: [
+    { id: 'private:c_enya', type: 'private', title: '恩雅', memberIds: ['c_enya'], mode: 'companion', updatedAt: 500, qibanThreadTitle: '主线程' },
+    { id: 'private:c_enya_b2', type: 'private', title: '恩雅', memberIds: ['c_enya'], mode: 'assistant', updatedAt: 900, qibanThreadTitle: '办公分支', qibanThreadRoot: 'private:c_enya' },
+    { id: 'group:g1', type: 'group', title: '红茶圆桌', unique_id: 'grp_root_1', memberIds: ['c_enya', 'c_fenny'], updatedAt: 400 },
+    { id: 'group:g1_branch', type: 'group', title: '红茶圆桌', unique_id: 'grp_root_1', qibanThreadRoot: 'group:g1', memberIds: ['c_enya', 'c_fenny'], updatedAt: 800 }
+  ],
+  messages: { 'private:c_enya': [], 'private:c_enya_b2': [], 'group:g1': [], 'group:g1_branch': [] },
+  activeConversationId: 'private:c_enya'
+};
+const dirAll = buildContactsDirectory(dirStore, '');
+check(() => assert.equal(dirAll.characters.length, 3, 'duplicate qibanId & multi-thread character deduplicated to 3 unique entries'));
+check(() => assert.equal(dirAll.groups.length, 1, 'multi-branch group deduplicated to 1 group entry'));
+const enyaDir = dirAll.characters.find(x => x.id === 'c_enya');
+check(() => assert.equal(enyaDir.latestConvId, 'private:c_enya_b2', 'character points to most recently active conversation'));
+check(() => assert.equal(enyaDir.threadCount, 2, 'character aggregates thread count'));
+check(() => assert.equal(enyaDir.badge, '办公', 'badge reflects latest active conversation mode'));
+check(() => assert.equal(dirAll.groups[0].latestConvId, 'group:g1_branch', 'group points to latest active branch'));
+check(() => assert.equal(buildContactsDirectory(dirStore, '芬妮').characters.length, 1, 'contacts search filters characters'));
+check(() => assert.equal(buildContactsDirectory(dirStore, '圆桌').groups.length, 1, 'contacts search filters groups'));
+
+// Clicking existing character opens latest active conversation; clicking character with no conv auto-creates one; forceNew creates new thread
+const openEnya = openOrCreateCharacterConversation(dirStore, 'c_enya');
+check(() => assert.equal(openEnya.created, false));
+check(() => assert.equal(openEnya.conversationId, 'private:c_enya_b2'));
+const openNewbie = openOrCreateCharacterConversation(dirStore, 'c_newbie', { ts: 1200 });
+check(() => assert.equal(openNewbie.created, true, 'character with no conversation auto-creates private conversation'));
+check(() => assert.equal(openNewbie.conversationId, 'private:c_newbie'));
+check(() => assert.equal(openNewbie.store.activeConversationId, 'private:c_newbie'));
+const newThreadEnya = openOrCreateCharacterConversation(dirStore, 'c_enya', { forceNew: true, id: 'fresh-t1', ts: 1500 });
+check(() => assert.equal(newThreadEnya.created, true));
+check(() => assert.equal(newThreadEnya.conversationId, 'private:fresh-t1', 'forceNew opens fresh thread for character'));
+
+// 26. Phase 4.5: Large sticker ZIP serial import — batch flush every 10 + AbortSignal cancellation + animated detection
+check(() => assert.equal(isAnimatedImageBytes(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0]), 'image/gif', 'a.gif'), true, 'GIF detected as animated'));
+check(() => assert.equal(isAnimatedImageBytes(samplePng, 'image/png', 'static.png'), false, 'static PNG detected as non-animated'));
+
+const batchEntries = Array.from({ length: 25 }, (_, idx) => ({
+  name: `pack/stk_${String(idx + 1).padStart(2, '0')}.png`,
+  data: samplePng,
+  deflate: false
+}));
+const batchZipBytes = makeTestZip(batchEntries);
+const fakeZipFile = {
+  name: 'big_pack.zip',
+  type: 'application/zip',
+  size: batchZipBytes.byteLength,
+  slice: (s, e) => ({ arrayBuffer: async () => batchZipBytes.slice(s, e).buffer })
+};
+
+let stkSetCalls = 0, stkFlushCalls = 0, stkYields = 0;
+const rawBatchStorage = makeStorage();
+const spyBatchStorage = {
+  getItem: k => rawBatchStorage.getItem(k),
+  setItem: (k, v) => { if (k === STICKER_STORAGE_KEY) stkSetCalls++; rawBatchStorage.setItem(k, v); },
+  removeItem: k => rawBatchStorage.removeItem(k)
+};
+const fullBatchRes = await ingestStickerFiles([fakeZipFile], kbChar, {
+  storage: spyBatchStorage,
+  saveMedia: async (blob, meta) => ({ dataRef: `idb-media:mock_${meta.name}`, size: blob.size }),
+  flushStorage: async () => { stkFlushCalls++; },
+  yieldFrame: async () => { stkYields++; },
+  batchSize: 10
+});
+check(() => assert.equal(fullBatchRes.added, 25));
+check(() => assert.equal(fullBatchRes.cancelled, false));
+check(() => assert.equal(stkSetCalls, 3, '25 stickers write localStorage strictly 3 times (at 10, 20, and final 25), NEVER per image'));
+check(() => assert.equal(stkFlushCalls, 3, '25 stickers flush native storage strictly 3 times'));
+check(() => assert.equal(stkYields, 25, 'each imported image yields a frame serially'));
+
+// Cancel mid-import after 13 images: preserves first 13 cleanly with 2 batch flushes (at 10 + final cancel flush at 13)
+const cancelCtrl = new AbortController();
+let cancelSetCalls = 0, cancelFlushCalls = 0, savedCount = 0;
+const rawCancelStorage = makeStorage();
+const spyCancelStorage = {
+  getItem: k => rawCancelStorage.getItem(k),
+  setItem: (k, v) => { if (k === STICKER_STORAGE_KEY) cancelSetCalls++; rawCancelStorage.setItem(k, v); },
+  removeItem: k => rawCancelStorage.removeItem(k)
+};
+const cancelRes = await ingestStickerFiles([fakeZipFile], kbChar, {
+  storage: spyCancelStorage,
+  signal: cancelCtrl.signal,
+  saveMedia: async (blob, meta) => {
+    savedCount++;
+    return { dataRef: `idb-media:c_${savedCount}_${meta.name}`, size: blob.size };
+  },
+  flushStorage: async () => { cancelFlushCalls++; },
+  yieldFrame: async () => { if (savedCount >= 13) cancelCtrl.abort(); },
+  batchSize: 10
+});
+check(() => assert.equal(cancelRes.cancelled, true, 'AbortSignal cancels ZIP import cleanly without throwing'));
+check(() => assert.equal(cancelRes.added, 13, 'cancelled import retains already-ingested 13 stickers'));
+check(() => assert.equal(cancelSetCalls, 2, 'cancelled import writes localStorage twice (batch at 10 + final partial at 13)'));
+check(() => assert.equal(cancelFlushCalls, 2, 'cancelled import flushes native storage twice'));
+check(() => assert.equal(getCharacterStickerPack(kbChar, { storage: spyCancelStorage, nativeContacts: [] }).stickers.length, 13));
+
+// 27. Phase 4.5: Mobile lightweight camera constraints & GPU/layout regressions
+const camConstraints = buildCameraConstraints('user');
+check(() => assert.equal(camConstraints.audio, false));
+check(() => assert.equal(camConstraints.video.width.ideal, 480));
+check(() => assert.equal(camConstraints.video.width.max, 640));
+check(() => assert.equal(camConstraints.video.height.ideal, 640));
+check(() => assert.equal(camConstraints.video.height.max, 800));
+check(() => assert.equal(camConstraints.video.frameRate.ideal, 15));
+check(() => assert.equal(camConstraints.video.frameRate.max, 20));
+check(() => assert.ok(!themeCss.includes('backdrop-filter'), 'theme.css must not use heavy backdrop-filter on scrolling containers/bubbles'));
+check(() => assert.ok(indexHtml.includes('id="tab-chats"') && indexHtml.includes('id="tab-contacts"') && indexHtml.includes('id="btn-more"') && indexHtml.includes('id="more-modal"'), 'index.html wires Contacts tabs and More 9-grid sheet'));
+
+// 28. Phase 4.5: Chunked Auto Context Compression (thresholds, keepRecent=20, inCall skip, companion vs office prompt isolation)
+const autoStorage = makeStorage();
+const defaultAdv = getAdvancedSettings(autoStorage);
+check(() => assert.equal(defaultAdv.autoSummaryEnabled, true, 'auto context compression defaults to ON'));
+check(() => assert.equal(defaultAdv.autoSummaryMsgThreshold, 60, 'default message threshold is 60'));
+check(() => assert.equal(defaultAdv.autoSummaryTokenThreshold, 20_000, 'default token threshold is 20,000'));
+check(() => assert.equal(defaultAdv.autoSummaryKeepRecent, 20, 'default keepRecent is 20'));
+
+const makeSeries = (count, textLen = 20) => Array.from({ length: count }, (_, i) => ({
+  id: `am_${i + 1}`,
+  role: i % 2 === 0 ? 'user' : 'assistant',
+  speakerId: i % 2 === 0 ? 'player' : 'c_auto',
+  speakerName: i % 2 === 0 ? '你' : '恩雅',
+  text: `第${i + 1}条：` + '测试对话内容'.repeat(Math.ceil(textLen / 6)),
+  attachments: [],
+  createdAt: 10_000 + i * 100,
+  status: 'sent',
+  meta: {}
+}));
+const autoConvBase = { id: 'private:c_auto', type: 'private', title: '恩雅', memberIds: ['c_auto'], mode: 'companion', createdAt: 10_000, updatedAt: 20_000 };
+
+// Below threshold (59 short messages): MUST NOT trigger
+const evalBelow = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: makeSeries(59, 20), storage: autoStorage });
+check(() => assert.equal(evalBelow.shouldTrigger, false, '59 short messages below 60 threshold does not trigger'));
+check(() => assert.equal(evalBelow.reason, 'below-threshold'));
+
+// At message threshold (60 messages): MUST trigger with keepRecent=20
+const evalAt60 = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: makeSeries(60, 20), storage: autoStorage });
+check(() => assert.equal(evalAt60.shouldTrigger, true, '60 uncompressed messages triggers chunked compression'));
+check(() => assert.equal(evalAt60.reason, 'message-threshold'));
+check(() => assert.equal(evalAt60.keepRecent, 20));
+
+// At token threshold (>= 20,000 estimated tokens with only 25 messages): MUST trigger
+const longMsgs = makeSeries(25, 1400);
+check(() => assert.ok(estimateTextTokens(longMsgs.map(m => m.text).join('')) >= 20_000));
+const evalTok = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: longMsgs, storage: autoStorage });
+check(() => assert.equal(evalTok.shouldTrigger, true, '25 messages exceeding 20,000 estimated tokens triggers compression'));
+check(() => assert.equal(evalTok.reason, 'token-threshold'));
+
+// inCall=true MUST skip even when over threshold
+const evalInCall = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: makeSeries(70, 20), inCall: true, storage: autoStorage });
+check(() => assert.equal(evalInCall.shouldTrigger, false, 'inCall skips auto context compression'));
+check(() => assert.equal(evalInCall.reason, 'in-call'));
+
+// Companion vs Office mode summary prompt isolation
+const compPrompt = buildSummaryCompressionMessages({ conversation: { ...autoConvBase, mode: 'companion' }, character: { name: '恩雅' }, messages: makeSeries(4) });
+const officePrompt = buildSummaryCompressionMessages({ conversation: { ...autoConvBase, mode: 'assistant' }, character: { name: '恩雅' }, messages: makeSeries(4) });
+check(() => assert.ok(compPrompt[0].content.includes('关键关系进展') && compPrompt[0].content.includes('称呼习惯') && compPrompt[0].content.includes('物理场景') && compPrompt[0].content.includes('重要约定'), 'companion summary prompt focuses on relationship, addressing, scene & promises'));
+check(() => assert.ok(officePrompt[0].content.includes('文档要点') && officePrompt[0].content.includes('技术结论') && officePrompt[0].content.includes('待办事项'), 'office summary prompt focuses on docs, technical conclusions & todos'));
+
+// End-to-end maybeRunAutoSummary: slices older 40 messages into anchor, keeps recent 20 untouched, preserves all 60 original messages, silent failure leaves store untouched
+const auto60Msgs = makeSeries(60, 20);
+let autoStore = saveAppStore({
+  version: 1,
+  characters: [{ id: 'c_auto', name: '恩雅', prompt: '温柔伙伴' }],
+  conversations: [autoConvBase],
+  messages: { 'private:c_auto': auto60Msgs },
+  activeConversationId: 'private:c_auto'
+}, autoStorage);
+const autoFailed = await maybeRunAutoSummary({
+  store: autoStore, conversationId: 'private:c_auto', character: autoStore.characters[0],
+  chatSettings: { ...testChatSettings, stream: false }, storage: autoStorage,
+  fetchImpl: async () => { throw new Error('simulated timeout'); }
+});
+check(() => assert.equal(autoFailed.triggered, false));
+check(() => assert.equal(autoFailed.failed, true, 'background auto-summary fails silently without throwing'));
+check(() => assert.equal(loadAppStore(autoStorage).messages['private:c_auto'].length, 60, 'failed auto-summary never alters messages'));
+
+let autoNotified = false;
+const autoDone = await maybeRunAutoSummary({
+  store: autoStore, conversationId: 'private:c_auto', character: autoStore.characters[0],
+  chatSettings: { ...testChatSettings, stream: false }, storage: autoStorage,
+  onCompressed: () => { autoNotified = true; },
+  fetchImpl: async () => ({
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({ choices: [{ message: { content: '【伴侣摘要】双方在书房约好周五喝红茶，称呼习惯自然亲昵。' } }] })
+  })
+});
+check(() => assert.equal(autoDone.triggered, true));
+check(() => assert.equal(autoNotified, true));
+check(() => assert.equal(autoDone.compressedCount, 40, '60 messages -> compresses earliest 40 into anchor'));
+check(() => assert.equal(autoDone.keptCount, 20, 'keeps recent 20 messages untouched'));
+check(() => assert.equal(autoDone.upToId, 'am_40'));
+check(() => assert.equal(loadAppStore(autoStorage).messages['private:c_auto'].length, 60, 'all 60 original bubbles preserved intact'));
+// Immediately after compressing 40 of 60, only 20 remain uncompressed -> next check MUST NOT trigger!
+const evalAfterAuto = evaluateAutoSummaryTrigger({
+  conversation: autoDone.store.conversations[0],
+  messages: autoDone.store.messages['private:c_auto'],
+  storage: autoStorage
+});
+check(() => assert.equal(evalAfterAuto.shouldTrigger, false, 'post-compression remaining 20 messages do not re-trigger until next chunk'));
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

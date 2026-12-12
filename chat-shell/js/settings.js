@@ -22,8 +22,22 @@ export const ACCENT_PRESETS = [
   { id: 'rose', name: '浅绯玫瑰', color: '#b85d75' }
 ];
 
-const clampNum = (v, min, max, fb) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : fb);
+export const DEFAULT_AUTO_SUMMARY_ENABLED = true;
+export const DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD = 60;
+export const DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD = 20_000;
+export const DEFAULT_AUTO_SUMMARY_KEEP_RECENT = 20;
+
+const clampNum = (v, min, max, fb) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : fb);
 const readObj = (s, k) => { try { return JSON.parse(s?.getItem?.(k) || '{}') || {}; } catch { return {}; } };
+export const readRawSettings = (storage = globalThis.localStorage) => readObj(storage, SETTINGS_KEY);
+
+export function flushNativeSettings() {
+  try {
+    const p = globalThis.window?.QibanNative?.flush?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    return p;
+  } catch { return null; }
+}
 
 export function inferProtocol(provider = {}) {
   if (['qiban-app', 'openai-chat', 'openai-responses'].includes(provider.protocol)) return provider.protocol;
@@ -82,7 +96,11 @@ export const getAdvancedSettings = (storage = globalThis.localStorage) => {
     roundtableMaxParticipants: Math.round(clampNum(raw.roundtableMaxParticipants, 2, 20, 6)),
     roundtableFollowUpRate: Math.round(clampNum(raw.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
     roundtableCallLimit: Math.round(clampNum(raw.roundtableCallLimit, 1, 500, 240)),
-    roundtableTokenHardLimit: Math.round(clampNum(raw.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000))
+    roundtableTokenHardLimit: Math.round(clampNum(raw.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
+    autoSummaryEnabled: raw.autoSummaryEnabled !== false,
+    autoSummaryMsgThreshold: Math.round(clampNum(raw.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryTokenThreshold: Math.round(clampNum(raw.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
+    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
   };
 };
 export function saveAdvancedSettings(next = {}, storage = globalThis.localStorage) {
@@ -94,7 +112,11 @@ export function saveAdvancedSettings(next = {}, storage = globalThis.localStorag
     roundtableMaxParticipants: Math.round(clampNum(next.roundtableMaxParticipants ?? prev.roundtableMaxParticipants, 2, 20, 6)),
     roundtableFollowUpRate: Math.round(clampNum(next.roundtableFollowUpRate ?? prev.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
     roundtableCallLimit: Math.round(clampNum(next.roundtableCallLimit ?? prev.roundtableCallLimit, 1, 500, 240)),
-    roundtableTokenHardLimit: Math.round(clampNum(next.roundtableTokenHardLimit ?? prev.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000))
+    roundtableTokenHardLimit: Math.round(clampNum(next.roundtableTokenHardLimit ?? prev.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
+    autoSummaryEnabled: (next.autoSummaryEnabled ?? prev.autoSummaryEnabled) !== false,
+    autoSummaryMsgThreshold: Math.round(clampNum(next.autoSummaryMsgThreshold ?? prev.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryTokenThreshold: Math.round(clampNum(next.autoSummaryTokenThreshold ?? prev.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
+    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
   };
   storage?.setItem?.(ADVANCED_SETTINGS_KEY, JSON.stringify(clean));
   return clean;
