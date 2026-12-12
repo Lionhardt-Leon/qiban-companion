@@ -6,7 +6,7 @@ import {
   saveAdvancedSettings, saveProOverrideConfig, saveSettings, saveThemeSettings
 } from './settings.js';
 import { deleteMedia, getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
-import { THINKING_LABELS, THINKING_LEVELS } from './llm_request.js';
+import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { escapeHtml } from './markdown.js';
 import { canExtractPdfNative } from './pdf_service.js';
 import { getMcpSummaryLabel } from './ui_mcp.js';
@@ -88,7 +88,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
         </section>
         <section class="card-section"><h3>采样与思考参数</h3>
           <label class="field-label">温度 Temperature：<strong id="val-temp">${settings.temperature.toFixed(2)}</strong><input id="set-temp" type="range" min="0" max="2" step="0.05" value="${settings.temperature}"></label>
-          <label class="field-label">DeepSeek / 推理思考档位<select id="set-thinking">${THINKING_LEVELS.map(lv => `<option value="${lv}" ${settings.reasoningEffort === lv ? 'selected' : ''}>${THINKING_LABELS[lv]}（${lv}）</option>`).join('')}</select></label>
+          <label class="field-label">DeepSeek / 推理思考档位<select id="set-thinking">${getThinkingLevelsForProvider(active).map(lv => `<option value="${lv}" ${normalizeEffortForProvider(active, settings.reasoningEffort) === lv ? 'selected' : ''}>${THINKING_LABELS[lv]}（${lv}）</option>`).join('')}</select></label>
           <label class="switch-row"><span>启用流式输出（SSE）</span><input id="set-stream" class="ui-switch" type="checkbox" ${settings.stream ? 'checked' : ''}></label>
           <label class="field-label">历史上下文基准条数（KV-Cache 分块对齐）<input id="set-hist" type="number" min="4" max="240" value="${advanced.historyLimit}"></label>
           <details><summary style="cursor:pointer;font-size:13px;font-weight:600">高级惩罚参数（频率 / 存在惩罚，为 0 不传）</summary>

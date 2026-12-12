@@ -190,6 +190,14 @@ enum VoiceCallMediaStore {
     private var cachedMainKey: String?
     private var cachedTTSKey: String?
     private var cachedASRKey: String?
+    private var callSession: URLSession?
+
+    private func activeCallSession() -> URLSession {
+        if let existing = callSession { return existing }
+        let created = APIClient.makeSession(timeout: 120)
+        callSession = created
+        return created
+    }
 
     var usesRemoteASR: Bool { store?.archive.settings.services?.asr.enabled == true }
 
@@ -237,6 +245,7 @@ enum VoiceCallMediaStore {
 
     deinit {
         if let obs = routeObserver { NotificationCenter.default.removeObserver(obs) }
+        callSession?.invalidateAndCancel()
     }
 
     var currentCardKey: String { cardID?.uuidString ?? "default" }
@@ -323,6 +332,7 @@ enum VoiceCallMediaStore {
         self.activePlayback = nil
         self.callTurnSnippets = []
         self.callTicket = UUID()
+        self.callSession = APIClient.makeSession(timeout: 120)
         // Cache unlocked credentials in RAM strictly for active .fullPhone call lifetime so lock-screen
         // turns do not fail with errSecInteractionNotAllowed after 10s of screen lock; wiped in hangUp().
         if mode == .fullPhone {
@@ -380,6 +390,8 @@ enum VoiceCallMediaStore {
         }
         callTurnSnippets = []
         callTicket = UUID()
+        callSession?.invalidateAndCancel()
+        callSession = nil
         stopSilentKeepAlive()
         cachedMainKey = nil; cachedTTSKey = nil; cachedASRKey = nil
         turnTask?.cancel()
@@ -557,7 +569,8 @@ enum VoiceCallMediaStore {
                     history: historySlice + [userMessage],
                     memories: store.voiceCallMemories(for: self.cardID),
                     actions: actions,
-                    image: frame
+                    image: frame,
+                    session: self.activeCallSession()
                 )
                 try Task.checkCancellation()
                 guard self.active, self.callTicket == ticket else { return }

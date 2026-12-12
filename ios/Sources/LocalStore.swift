@@ -146,9 +146,9 @@ enum APIKeyStore {
 
     init(directory: URL? = nil, readKey: (() throws -> String)? = nil,
          replyProvider: @escaping ReplyProvider = { settings, key, history, memories, actions in
-             try await APIClient.reply(settings: settings, key: key, history: history, memories: memories, actions: actions)
+             try await APIClient.reply(settings: settings, key: key, history: history, memories: memories, actions: actions, session: APIClient.sharedSession)
          }, visionReplyProvider: @escaping VisionReplyProvider = { settings,key,history,memories,actions,image in
-             try await APIClient.reply(settings:settings,key:key,history:history,memories:memories,actions:actions,image:image)
+             try await APIClient.reply(settings:settings,key:key,history:history,memories:memories,actions:actions,image:image,session:APIClient.sharedSession)
          }) {
         self.injectedKey = readKey
         self.replyProvider = replyProvider

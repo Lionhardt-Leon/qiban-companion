@@ -69,7 +69,7 @@ function normalizeSettingsObj(raw = {}) {
     temperature: clampNum(raw.temperature, 0, 2, 0.8),
     frequencyPenalty: clampNum(raw.frequencyPenalty, 0, 1, 0),
     presencePenalty: clampNum(raw.presencePenalty, 0, 1, 0),
-    reasoningEffort: ['disabled', 'low', 'medium', 'high'].includes(raw.reasoningEffort) ? raw.reasoningEffort : 'disabled',
+    reasoningEffort: ['disabled', 'low', 'medium', 'high', 'max'].includes(raw.reasoningEffort) ? raw.reasoningEffort : 'disabled',
     stream: raw.stream !== false
   };
 }

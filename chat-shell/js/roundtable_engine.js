@@ -152,8 +152,28 @@ export async function runRoundtableTurn({
   const poolCfg = loadGroupPoolConfig(storage);
   enqueueInitialWave({ conversation, participants, cleanText, triggerAttachments, triggerMessageId, callContext, mentioned, history: getConversationMessages(store, conversation.id), poolCfg, epoch });
 
-  let nextStore = store, processed = 0;
-  const commit = fn => { const cur = loadAppStore(storage); nextStore = saveAppStore(fn(cur.conversations.some(c => c.id === conversation.id) ? cur : nextStore), storage); onStore?.(nextStore); return nextStore; };
+  const upsertMessage = (base, msg) =>
+    (getConversationMessages(base, conversation.id).some(m => m.id === msg.id)
+      ? updateMessage(base, conversation.id, msg.id, msg)
+      : appendMessage(base, conversation.id, msg));
+  let persistedStore = store, nextStore = store, processed = 0;
+  const activeTyping = new Map();
+  const withTyping = base => {
+    let view = base;
+    for (const tm of activeTyping.values()) {
+      if (!getConversationMessages(view, conversation.id).some(m => m.id === tm.id)) view = appendMessage(view, conversation.id, tm);
+    }
+    return view;
+  };
+  const commitPersisted = msg => {
+    activeTyping.delete(msg.id);
+    const cur = loadAppStore(storage);
+    const base = cur.conversations.some(c => c.id === conversation.id) ? cur : persistedStore;
+    persistedStore = saveAppStore(upsertMessage(base, msg), storage);
+    nextStore = withTyping(persistedStore);
+    onStore?.(nextStore, { phase: 'turn' });
+    return persistedStore;
+  };
   rt.processing = true;
   try {
     while (processed < MAX_EVENTS_PER_DRAIN && !signal?.aborted) {
@@ -176,10 +196,13 @@ export async function runRoundtableTurn({
         const speaker = participants.find(p => p.id === ev.speakerId);
         if (!speaker) continue;
         const typingId = createId('msg');
-        commit(s => appendMessage(s, conversation.id, { id: typingId, role: 'assistant', speakerId: speaker.id, speakerName: speaker.name, text: '', attachments: [], createdAt: now(), status: 'typing', meta: {} }));
-        runnable.push({ ev, speaker, speakerIndex: participants.findIndex(p => p.id === speaker.id), typingId });
+        const typingMsg = { id: typingId, role: 'assistant', speakerId: speaker.id, speakerName: speaker.name, text: '', attachments: [], createdAt: now(), status: 'typing', meta: {} };
+        activeTyping.set(typingId, typingMsg);
+        runnable.push({ ev, speaker, speakerIndex: participants.findIndex(p => p.id === speaker.id), typingId, typingMsg });
       }
       if (!runnable.length) continue;
+      nextStore = withTyping(persistedStore);
+      onStore?.(nextStore, { phase: 'typing' });
       const waveCompleted = [];
       const results = await Promise.all(runnable.map(async task => {
         const ctrl = new AbortController();
@@ -188,7 +211,7 @@ export async function runRoundtableTurn({
         signal?.addEventListener?.('abort', onOuterAbort, { once: true });
         try {
           const evObj = { ...task.ev, type: isInterBot(task.ev) ? 'followup' : (task.ev.eventType === 'idle' ? 'idle' : 'player'), forceHandoff: isInterBot(task.ev) && rt.interBotDebt >= gs.botChainLimit - 1 };
-          const msgs = await buildGroupMessages({ conversation, speaker: task.speaker, participants, history: getConversationMessages(nextStore, conversation.id), event: evObj, waveCompleted, callContext: task.ev.callContext, historyLimit: adv.historyLimit, searchMemory, kbBuilder, storage });
+          const msgs = await buildGroupMessages({ conversation, speaker: task.speaker, participants, history: getConversationMessages(persistedStore, conversation.id), event: evObj, waveCompleted, callContext: task.ev.callContext, historyLimit: adv.historyLimit, searchMemory, kbBuilder, storage });
           // Depth 0 strong isolation: strictly skipped during group voice/video calls!
           const allowDepth0 = !task.ev.callContext?.inCall && conversation.mode !== 'assistant';
           let lastEmit = 0;
@@ -202,9 +225,7 @@ export async function runRoundtableTurn({
               lastEmit = t;
               const partial = extractStreamingJsonText(delta.text || ''), raw = String(delta.text || '');
               if (partial || !raw.trimStart().startsWith('{')) {
-                const shown = partial || raw;
-                onDelta?.(task.typingId, { ...delta, text: shown });
-                globalThis.window?.QibanNative?.onStreamDelta?.(conversation.id, task.typingId, shown, delta.reasoningLen || 0);
+                onDelta?.(task.typingId, { ...delta, text: partial || raw });
               }
             }
           });
@@ -214,14 +235,16 @@ export async function runRoundtableTurn({
           let finalText = ensureTargetPrefix(payload.text, target, { inCall: Boolean(task.ev.callContext?.inCall) });
           if (!task.ev.callContext?.inCall) finalText = applyCharacterStickerReply(finalText, task.speaker, { isAssistant: false, storage }).text || finalText;
           waveCompleted.push({ speakerName: task.speaker.name, text: finalText });
-          commit(s => updateMessage(s, conversation.id, task.typingId, {
-            text: finalText, status: 'sent', createdAt: now(),
+          commitPersisted({
+            ...task.typingMsg, text: finalText, status: 'sent', createdAt: now(),
             meta: { modelReplySucceeded: true, intent: payload.intent, emotion: payload.emotion, targetId: payload.targetId, ...(res.model ? { model: res.model } : {}), ...(proApplied ? { proOverride: true } : {}), ...(res.reasoning ? { reasoning: res.reasoning } : {}) }
-          }));
+          });
           return { task, ok: true, payload, text: finalText };
         } catch (err) {
           const aborted = err?.name === 'AbortError';
-          commit(s => updateMessage(s, conversation.id, task.typingId, { text: aborted ? '已停止生成。' : `发言失败：${err?.message || '未知错误'}`, status: 'error', meta: { error: String(err?.message || err) } }));
+          commitPersisted({
+            ...task.typingMsg, text: aborted ? '已停止生成。' : `发言失败：${err?.message || '未知错误'}`, status: 'error', meta: { error: String(err?.message || err) }
+          });
           return { task, ok: false, payload: null, text: '' };
         } finally {
           rt.activeControllers.delete(ctrl);
@@ -236,7 +259,7 @@ export async function runRoundtableTurn({
         scheduleFollowUp({ conversation, participants, speaker: r.task.speaker, groupSettings: gs, event: r.task.ev, payload: r.payload, text: r.text, epoch, storage });
       }
     }
-    return nextStore;
+    return persistedStore;
   } finally {
     rt.processing = false;
     rt.activeSpeakerId = '';

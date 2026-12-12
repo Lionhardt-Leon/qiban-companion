@@ -4,8 +4,14 @@ import { applyDepth0Tail, loadDepth0Config } from '../adapter/kv-cache.js';
 import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.js';
 import { extractResponsesToolCalls, mapResponsesToolMessage, mapResponsesTools, mergeChatToolCallDeltas, mergeResponsesToolSse, normalizeToolCalls } from './llm_tools.js';
 
-export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high'];
-export const THINKING_LABELS = { disabled: '关闭', low: '低', medium: '中', high: '高' };
+export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high', 'max'];
+export const DEEPSEEK_THINKING_LEVELS = ['disabled', 'low', 'high', 'max'];
+export const THINKING_LABELS = { disabled: '关闭', low: '低', medium: '中', high: '高', max: '极高' };
+export const getThinkingLevelsForProvider = (p = {}) => (isDeepSeekEndpoint(p) ? DEEPSEEK_THINKING_LEVELS : ['disabled', 'low', 'medium', 'high']);
+export const normalizeEffortForProvider = (p, raw) => {
+  const lv = THINKING_LEVELS.includes(raw) ? raw : 'disabled';
+  return lv === 'disabled' ? 'disabled' : (isDeepSeekEndpoint(p) ? (lv === 'medium' ? 'high' : lv) : (lv === 'max' ? 'high' : lv));
+};
 
 const SECRET_QUERY_RE = /(?:key|token|secret|auth|password|sig)/i;
 const SAFE_PARAM_KEYS = ['stream', 'temperature', 'frequency_penalty', 'presence_penalty', 'thinking', 'reasoning_effort', 'reasoning', 'max_tokens'];
@@ -83,21 +89,15 @@ export function isDeepSeekEndpoint(provider = {}) {
 const isStandardReasoningModel = m => /\b(?:o1|o3|o4|gpt-5|gemini-2\.5|gemini-3|claude-(?:3\.7|4))\b/i.test(String(m || ''));
 
 function applyChatParams(provider, payload, settings, rawBody, reasoningEffort, depth0Config = null) {
-  const effort = THINKING_LEVELS.includes(reasoningEffort) ? reasoningEffort : (settings.reasoningEffort || 'disabled');
+  const effort = normalizeEffortForProvider(provider, THINKING_LEVELS.includes(reasoningEffort) ? reasoningEffort : (settings.reasoningEffort || 'disabled'));
   const skipPen = String(provider.model || '').toLowerCase().includes('grok-4');
   payload.temperature = Math.round(clamp(rawBody.temperature ?? settings.temperature, 0, 2, 0.8) * 100) / 100;
-
   const d0Fp = depth0Config ? depth0Config.frequencyPenalty : loadDepth0Config().frequencyPenalty;
   const fp = clamp(rawBody.frequency_penalty ?? (settings.frequencyPenalty || d0Fp), 0, 1, 0);
-  if (!skipPen && fp > 0.0001) payload.frequency_penalty = Math.round(fp * 100) / 100;
-  else delete payload.frequency_penalty;
-
+  if (!skipPen && fp > 0.0001) payload.frequency_penalty = Math.round(fp * 100) / 100; else delete payload.frequency_penalty;
   const pp = clamp(rawBody.presence_penalty ?? settings.presencePenalty, 0, 1, 0);
-  if (!skipPen && pp > 0.0001) payload.presence_penalty = Math.round(pp * 100) / 100;
-  else delete payload.presence_penalty;
-
-  delete payload.thinking;
-  delete payload.reasoning_effort;
+  if (!skipPen && pp > 0.0001) payload.presence_penalty = Math.round(pp * 100) / 100; else delete payload.presence_penalty;
+  delete payload.thinking; delete payload.reasoning_effort;
   if (isDeepSeekEndpoint(provider)) {
     if (effort === 'disabled') payload.thinking = { type: 'disabled' };
     else { payload.thinking = { type: 'enabled' }; payload.reasoning_effort = effort; }
@@ -171,7 +171,7 @@ export const PROTOCOL_TABLE = {
     endpoint: p => joinEndpoint(p.baseUrl, 'responses'),
     headers: p => buildHeaders(p, false),
     buildBody: ({ provider, settings, messages, cleanBody, reasoningEffort }) => {
-      const effort = THINKING_LEVELS.includes(reasoningEffort) ? reasoningEffort : (settings.reasoningEffort || 'disabled');
+      const effort = normalizeEffortForProvider(provider, THINKING_LEVELS.includes(reasoningEffort) ? reasoningEffort : (settings.reasoningEffort || 'disabled'));
       const { instructions, input } = toResponsesInput(messages);
       const body = { model: provider.model, input, temperature: Math.round(clamp(cleanBody.temperature ?? settings.temperature, 0, 2, 0.8) * 100) / 100, stream: cleanBody.stream ?? settings.stream ?? true };
       const mappedTools = mapResponsesTools(cleanBody.tools);

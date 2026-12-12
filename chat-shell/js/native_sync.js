@@ -43,7 +43,10 @@ export function installSafeNativeHooks(callbacks = {}) {
   const toast = msg => (api.notice ? api.notice(msg) : console.info('[Qiban]', msg));
 
   api.currentConversation = () => { const s = loadAppStore(); return (s.conversations || []).find(c => c.id === s.activeConversationId) || null; };
-  api.galContext = ch => getGalSystemContext(ch, { isAssistant: api.currentConversation()?.mode === 'assistant' });
+  api.galContext = ch => {
+    const conv = api.currentConversation?.();
+    return getGalSystemContext(ch, { isAssistant: conv?.mode === 'assistant', conversationId: conv?.id || '' });
+  };
   api.galOwnsSpeech = id => isGalActiveFor(id);
   api.playGalExpression = exprId => hooks.onPlayGalExpression?.(exprId);
   api.presentationChanged = async () => hooks.onPresentationChanged?.();

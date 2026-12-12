@@ -3,7 +3,7 @@
 import { cycleDepth0Slot, loadDepth0Config } from '../adapter/kv-cache.js';
 import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, normalizeCharacterRecord, now, saveAppStore } from './storage.js';
 import { flushNativeSettings, getDefaultChatProvider, getProOverrideConfig, getSettings, isProOnceArmed, isProOverrideConfigured, resolveEffectiveChatSettings, saveSettings, setProOnceArmed } from './settings.js';
-import { THINKING_LABELS, THINKING_LEVELS } from './llm_request.js';
+import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { completePrivateMessageReply, continuePrivateMessageReply } from './chat_engine.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
 import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
@@ -74,7 +74,7 @@ function renderHeaderAndToolbar() {
   setHidden('btn-edit-contact', !isGroup);
   setHidden('btn-stickers', !isPriv || isAssist);
 
-  const effort = settings.reasoningEffort || 'disabled';
+  const effort = normalizeEffortForProvider(provider, settings.reasoningEffort || 'disabled');
   const tb = $('pill-thinking'); tb.textContent = `思考: ${THINKING_LABELS[effort] || '关闭'}`; tb.classList.toggle('is-active', effort !== 'disabled');
   const d0 = loadDepth0Config(), slot = d0.slots.find(s => s.id === d0.activeSlot && String(s.content || '').trim());
   const db = $('pill-depth0'); db.textContent = isAssist ? '特写: 办公跳过' : (slot ? `特写: ${slot.name}` : '特写: 关');
@@ -127,33 +127,29 @@ async function dispatchUserMessage(text, atts = []) {
   if (!conv) return showToast('请先新建或选择一个角色会话');
   if (!text && !atts.length && !(conv.type === 'group' && conv.groupSettings?.idleTalk)) return;
   state.busy = true; state.abortCtrl = new AbortController();
-  let completedPrivate = null;
+  let completedPrivate = null, hasPersistedUpdate = false;
+  const applyStore = (next, meta) => {
+    state.store = next;
+    if (meta?.phase === 'final') { hasPersistedUpdate = true; return; }
+    hasPersistedUpdate = meta?.phase === 'turn';
+    renderAll();
+  };
   try {
     if (conv.type === 'group') {
       let sent = { store: state.store, message: null };
-      if (text || atts.length) sent = await sendGroupPlayerMessage({ store: state.store, conversation: conv, text, attachments: atts, onStore: next => { state.store = next; renderAll(); } });
+      if (text || atts.length) sent = await sendGroupPlayerMessage({ store: state.store, conversation: conv, text, attachments: atts, onStore: next => { state.store = next; hasPersistedUpdate = true; } });
       else renderHeaderAndToolbar();
-      await runRoundtableTurn({
-        store: sent.store, conversation: conv, characters: sent.store.characters, triggerText: text, triggerAttachments: atts,
-        triggerMessageId: sent.message?.id || '', signal: state.abortCtrl.signal,
-        onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta
-      });
+      const after = await runRoundtableTurn({ store: sent.store, conversation: conv, characters: sent.store.characters, triggerText: text, triggerAttachments: atts, triggerMessageId: sent.message?.id || '', signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
+      if (after) { state.store = after; hasPersistedUpdate = true; }
     } else {
-      const ch = convChar(conv);
-      const userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: {} };
-      state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg)); renderAll();
-      const reply = await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta });
+      const ch = convChar(conv), userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: {} };
+      state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg)); hasPersistedUpdate = true;
+      const reply = await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
       if (reply) completedPrivate = { convId: conv.id, character: ch };
     }
   } catch (err) { showToast(err?.message || '发送失败'); }
-  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
-  if (completedPrivate) {
-    void maybeRunAutoSummary({
-      store: state.store, conversationId: completedPrivate.convId, character: completedPrivate.character,
-      inCall: isGroupCallActiveFor(completedPrivate.convId),
-      onCompressed: res => { if (res?.store) { state.store = res.store; renderAll(); showToast('已自动整理早期上下文'); } }
-    });
-  }
+  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; if (!hasPersistedUpdate) state.store = loadAppStore(); renderAll(); }
+  if (completedPrivate) void maybeRunAutoSummary({ store: state.store, conversationId: completedPrivate.convId, character: completedPrivate.character, inCall: isGroupCallActiveFor(completedPrivate.convId), onCompressed: res => { if (res?.store) { state.store = res.store; renderAll(); showToast('已自动整理早期上下文'); } } });
 }
 
 async function sendCurrentInput() {
@@ -170,10 +166,11 @@ async function handleContinueLast(mid = '') {
   if (state.busy) return showToast('请等待当前生成完成');
   const conv = activeConv(); if (!conv || conv.type !== 'private') return;
   state.busy = true; state.abortCtrl = new AbortController(); renderHeaderAndToolbar();
+  let updated = false;
   try {
-    await continuePrivateMessageReply({ store: state.store, conversation: conv, character: convChar(conv), messageId: mid, signal: state.abortCtrl.signal, onStore: next => { state.store = next; renderAll(); }, onDelta: onLiveDelta });
+    await continuePrivateMessageReply({ store: state.store, conversation: conv, character: convChar(conv), messageId: mid, signal: state.abortCtrl.signal, onStore: next => { state.store = next; updated = true; }, onDelta: onLiveDelta });
   } catch (err) { showToast(err?.message || '续写失败'); }
-  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; state.store = loadAppStore(); renderAll(); }
+  finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; if (!updated) state.store = loadAppStore(); renderAll(); }
 }
 
 const handleMessageAction = createMessageActionHandler({
@@ -232,7 +229,7 @@ function bindEvents() {
   $('btn-more').onclick = openMoreDrawer; $('btn-stickers').onclick = openStickersSheet;
   $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };
   $('conv-search').oninput = e => { state.searchQuery = e.target.value; renderSidebar(); };
-  $('pill-thinking').onclick = () => { const cur = getSettings().reasoningEffort || 'disabled'; saveSettings({ reasoningEffort: THINKING_LEVELS[(THINKING_LEVELS.indexOf(cur) + 1) % THINKING_LEVELS.length] }); flushNativeSettings(); renderHeaderAndToolbar(); };
+  $('pill-thinking').onclick = () => { const s = getSettings(), p = getDefaultChatProvider(s), levels = getThinkingLevelsForProvider(p), cur = normalizeEffortForProvider(p, s.reasoningEffort || 'disabled'); saveSettings({ reasoningEffort: levels[(levels.indexOf(cur) + 1) % levels.length] }); flushNativeSettings(); renderHeaderAndToolbar(); };
   $('pill-depth0').onclick = () => { if (activeConv()?.mode === 'assistant') return showToast('当前为纯净办公模式，已自动跳过 Depth 0 预设'); const r = cycleDepth0Slot(); if (r.notice) showToast(r.notice); renderHeaderAndToolbar(); };
   $('pill-pro').onclick = () => {
     if (isProOnceArmed()) { setProOnceArmed(false); renderHeaderAndToolbar(); return; }
@@ -255,7 +252,8 @@ function bindEvents() {
   $('pill-continue').onclick = () => void handleContinueLast('');
   $('btn-attach').onclick = () => $('file-picker').click();
   $('file-picker').onchange = async e => {
-    const added = await processSelectedFiles(e.target.files, { currentCount: state.pendingAttachments.length, onNotice: showToast });
+    const canvasFactory = (w, h) => (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }));
+    const added = await processSelectedFiles(e.target.files, { currentCount: state.pendingAttachments.length, canvasFactory, onNotice: showToast });
     if (added.length) state.pendingAttachments.push(...added);
     e.target.value = ''; renderAttachments();
   };

@@ -22,6 +22,17 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private var remoteProfile:ServiceEndpoint?
     private var remoteCapture:RemoteVoiceCapture?
     private var remoteTask:Task<Void,Never>?
+    private var asrSession:URLSession?
+    private func activeASRSession() -> URLSession {
+        if let existing = asrSession { return existing }
+        let created = ServiceClient.session()
+        asrSession = created
+        return created
+    }
+    private func resetASRSession() {
+        asrSession?.invalidateAndCancel()
+        asrSession = nil
+    }
     private var speakerphone = true
     private var bluetoothOnly = false
     private var keepSessionActive = false
@@ -50,6 +61,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
     }
     deinit {
         if let obs = configChangeObserver { NotificationCenter.default.removeObserver(obs) }
+        asrSession?.invalidateAndCancel()
     }
     func configureCallAudio(speakerphone:Bool,bluetoothOnly:Bool,keepSessionActive:Bool) {
         self.speakerphone=speakerphone;self.bluetoothOnly=bluetoothOnly;self.keepSessionActive=keepSessionActive
@@ -208,8 +220,9 @@ struct SenseTextEvent { let id=UUID();let text:String }
         do {
             let wav=try capture.wav(),key=try ServiceClient.readKey(.asr,profile)
             stopAudio(deactivateSession:false);let ticket=generation;status="正在通过独立 ASR 识别…"
+            let session=activeASRSession()
             remoteTask=Task {
-                let session=ServiceClient.session();defer{session.invalidateAndCancel();if self.generation==ticket{self.remoteTask=nil}}
+                defer{if self.generation==ticket{self.remoteTask=nil}}
                 do {let text=try await ServiceClient.transcribe(profile,key:key,wav:wav,session:session);try Task.checkCancellation();guard self.generation==ticket,self.conversation else{return};self.utterance=SenseTextEvent(text:text);self.status="等待回复…"}
                 catch {
                     guard self.generation==ticket,!Task.isCancelled else { return }
@@ -257,7 +270,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
         if conversation || ambient {Task{guard ticket==generation else{return};await startAudio(ambient:ambient)}}
     }
     func replyFailed(){if conversation{stop();status="AI回复失败，请检查接口后重试"}}
-    func stop(){resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);status=""}
+    func stop(){resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);resetASRSession();status=""}
     func suspend(){stop()}
     nonisolated func request(_ request:SNRequest,didProduce result:SNResult){
         guard let result=result as? SNClassificationResult,let best=result.classifications.first,best.confidence>=0.85 else{return}

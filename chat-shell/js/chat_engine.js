@@ -8,7 +8,7 @@ import { getMediaDataUrl, isMediaRef } from './media_store.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
 import { applyCharacterStickerReply, buildCharacterStickerPrompt, dispatchFollowUpSticker, formatHistoryStickerHint } from './sticker_service.js';
-import { extractActiveGalExpression, getGalSystemContext } from './gal_service.js';
+import { extractActiveGalExpression, getGalDynamicContext, getGalSystemContext } from './gal_service.js';
 import { buildSummaryAnchorMessages, sliceHistoryWithSummary } from './context_summary.js';
 import { runLlmWithMcpTools } from './mcp_loop.js';
 
@@ -52,7 +52,7 @@ export function buildSystemPrompt({ character, conversation, kbBuilder = buildSt
     ? `【对话背景与开场引子】\n${replaceMacros(character.scenario.trim(), charName, userName)}\n（请沿着上述情景自然展开对话，不要机械复述设定。）`
     : '';
   const examples = character?.examples?.trim() ? `【示例对话】\n${replaceMacros(character.examples.trim(), charName, userName)}` : '';
-  const galCtx = usesNativePrompt ? '' : (galContextBuilder ? galContextBuilder(character, { isAssistant: false }) : '');
+  const galCtx = usesNativePrompt ? '' : (galContextBuilder ? galContextBuilder(character, { isAssistant: false, conversationId: conversation?.id || '' }) : '');
   const stickerCtx = stickerPromptBuilder ? stickerPromptBuilder(character, { isAssistant: false }) : '';
   return [native?.nativeMemory?.(character, 'private') || '', base, galCtx, scenario, examples, kbBuilder ? kbBuilder({ character, mode: 'static' }) : '', stickerCtx, ASSISTANT_TAG_RULE]
     .map(s => String(s || '').trim()).filter(Boolean).join('\n\n');
@@ -61,7 +61,8 @@ export function buildSystemPrompt({ character, conversation, kbBuilder = buildSt
 export async function buildPrivateMessages({
   conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
-  stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext
+  stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
+  galDynamicBuilder = getGalDynamicContext, storage = globalThis.localStorage, date = new Date()
 } = {}) {
   const isAssistant = conversation?.mode === 'assistant';
   const system = buildSystemPrompt({ character, conversation, kbBuilder, stickerPromptBuilder, galContextBuilder });
@@ -84,7 +85,10 @@ export async function buildPrivateMessages({
       searchMemory ? searchMemory({ query: q, personaId: character?.qibanId || character?.id || '', scope: 'private' }) : '',
       kbBuilder ? kbBuilder({ character, query: q, history: prior, mode: 'dynamic' }) : ''
     ]);
-    currentContent = attachDynamicTail(currentContent, [unifiedBlock, dynamicKb]);
+    const galDynamic = galDynamicBuilder
+      ? galDynamicBuilder(character, { isAssistant: false, conversationId: conversation?.id || '', storage, date })
+      : '';
+    currentContent = attachDynamicTail(currentContent, [galDynamic, unifiedBlock, dynamicKb]);
   }
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }
@@ -94,6 +98,7 @@ export async function requestCharacterReply({
   depth0Config = null, proOnce = null, proConfig = null, mcpConfig = null, signal = null, onDelta = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
+  galDynamicBuilder = getGalDynamicContext, date = new Date(),
   fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   const baseSettings = chatSettings || getSettings(storage);
@@ -102,7 +107,7 @@ export async function requestCharacterReply({
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
     userText, userMessage, historyLimit: getAdvancedSettings(storage).historyLimit, searchMemory, kbBuilder,
-    stickerPromptBuilder, galContextBuilder
+    stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
@@ -110,22 +115,27 @@ export async function requestCharacterReply({
   });
 }
 
+const upsertMessage = (base, cid, msg) =>
+  (getConversationMessages(base, cid).some(m => m.id === msg.id) ? updateMessage(base, cid, msg.id, msg) : appendMessage(base, cid, msg));
+
 export async function completePrivateMessageReply({
   store = loadAppStore(), conversation, character, userMessage, text = '',
-  chatSettings = null, reasoningEffort = '', signal = null, onStore = null, onDelta = null
+  chatSettings = null, reasoningEffort = '', signal = null, onStore = null, onDelta = null,
+  fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   const isAssistant = conversation?.mode === 'assistant';
   const typingId = createId('msg');
-  let nextStore = saveAppStore(appendMessage(store, conversation.id, {
+  const typingMsg = {
     id: typingId, role: 'assistant', speakerId: character?.id || 'assistant',
     speakerName: character?.name || conversation?.title || '助手', text: '', attachments: [], createdAt: now(), status: 'typing', meta: {}
-  }));
-  onStore?.(nextStore);
+  };
+  let nextStore = appendMessage(store, conversation.id, typingMsg);
+  onStore?.(nextStore, { phase: 'typing' });
   try {
     let lastTick = 0, sawText = false;
     const result = await requestCharacterReply({
       store: nextStore, conversation, character, userText: text || userMessage?.text || '',
-      userMessage, chatSettings, reasoningEffort, signal,
+      userMessage, chatSettings, reasoningEffort, signal, fetchImpl, storage,
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;
@@ -134,21 +144,22 @@ export async function completePrivateMessageReply({
         if (delta.text) sawText = true;
         lastTick = t;
         onDelta?.(typingId, delta);
-        globalThis.window?.QibanNative?.onStreamDelta?.(conversation.id, typingId, delta.text, delta.reasoningLen);
       }
     });
     const rawReply = String(result.text || '').trim();
     const afterAct = isAssistant ? rawReply : stripAssistantTags(rawReply);
     const galRes = extractActiveGalExpression(afterAct, character, { isAssistant });
-    const stickerRes = applyCharacterStickerReply(galRes.text, character, { isAssistant });
+    const stickerRes = applyCharacterStickerReply(galRes.text, character, { isAssistant, storage });
     const finalText = stickerRes.text;
     if (!isAssistant) {
       void dispatchAssistantActions({ text: rawReply, personaId: character?.qibanId || character?.id || '', characterName: character?.name || '' });
     }
     const savedTs = now();
     const replyText = finalText || '（空回复）';
-    nextStore = saveAppStore(updateMessage(loadAppStore(), conversation.id, typingId, {
-      text: replyText, status: 'sent', createdAt: savedTs,
+    const loaded = loadAppStore(storage);
+    const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
+    nextStore = saveAppStore(upsertMessage(baseStore, conversation.id, {
+      ...typingMsg, text: replyText, status: 'sent', createdAt: savedTs,
       meta: {
         modelReplySucceeded: true,
         swipes: [{ text: replyText, reasoning: result.reasoning || '', model: result.model || '', createdAt: savedTs }],
@@ -159,13 +170,13 @@ export async function completePrivateMessageReply({
         ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}),
         ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
       }
-    }));
-    onStore?.(nextStore);
+    }), storage);
+    onStore?.(nextStore, { phase: 'final' });
     if (!isAssistant && galRes.expressionId) globalThis.window?.QibanNative?.playGalExpression?.(galRes.expressionId);
     if (!isAssistant) {
       void dispatchFollowUpSticker({
         store: nextStore, conversation, character, userText: text || userMessage?.text || '',
-        assistantText: replyText, presetSticker: stickerRes.matchedSticker, chatSettings, onStore
+        assistantText: replyText, presetSticker: stickerRes.matchedSticker, chatSettings, onStore, storage
       });
     }
     if (!isAssistant && globalThis.window?.QibanNative?.available) {
@@ -174,10 +185,12 @@ export async function completePrivateMessageReply({
     return finalText;
   } catch (error) {
     const isAbort = error?.name === 'AbortError';
-    nextStore = saveAppStore(updateMessage(loadAppStore(), conversation.id, typingId, {
-      text: isAbort ? '已停止生成。' : `请求失败：${error?.message || '未知错误'}`, status: 'error', meta: { error: String(error?.message || error) }
-    }));
-    onStore?.(nextStore);
+    const loaded = loadAppStore(storage);
+    const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
+    nextStore = saveAppStore(upsertMessage(baseStore, conversation.id, {
+      ...typingMsg, text: isAbort ? '已停止生成。' : `请求失败：${error?.message || '未知错误'}`, status: 'error', meta: { error: String(error?.message || error) }
+    }), storage);
+    onStore?.(nextStore, { phase: 'final' });
     if (!isAbort) throw error;
     return '';
   }
@@ -238,7 +251,6 @@ export async function continuePrivateMessageReply({
           reasoningLen: baseReasoning.length + (delta.reasoningLen || 0)
         };
         onDelta?.(target.id, combined);
-        globalThis.window?.QibanNative?.onStreamDelta?.(conversation.id, target.id, combined.text, combined.reasoningLen);
       },
       onCompletion: msg => { extraReasoning = String(msg?.reasoning_content || ''); }
     });
@@ -249,7 +261,7 @@ export async function continuePrivateMessageReply({
     const loaded = loadAppStore(storage);
     const baseStore = getConversationMessages(loaded, conversation.id).some(m => m.id === target.id) ? loaded : store;
     const updated = saveAppStore(updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, cleanExtra, extraReasoning)), storage);
-    onStore?.(updated);
+    onStore?.(updated, { phase: 'final' });
     return getConversationMessages(updated, conversation.id).find(m => m.id === target.id)?.text || baseText;
   } catch (error) {
     if (error?.name !== 'AbortError') throw error;

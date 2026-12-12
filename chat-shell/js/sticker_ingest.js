@@ -52,7 +52,7 @@ export function isAnimatedImageBytes(bytes, mime = '', name = '') {
   return false;
 }
 
-async function encodeCanvas(canvas, mime, quality) {
+export async function encodeCanvas(canvas, mime, quality) {
   if (typeof canvas.convertToBlob === 'function') {
     try { return await canvas.convertToBlob({ type: mime, quality }); } catch { return null; }
   }
@@ -61,6 +61,23 @@ async function encodeCanvas(canvas, mime, quality) {
   }
   return null;
 }
+
+export function canvasHasAlpha(ctx, width, height) {
+  if (typeof ctx?.getImageData !== 'function') return null;
+  try {
+    const data = ctx.getImageData(0, 0, width, height)?.data;
+    if (!data?.length) return null;
+    for (let i = 3; i < data.length; i += 4) if (data[i] < 255) return true;
+    return false;
+  } catch { return null; }
+}
+
+const isPngSource = (head, mime, name) =>
+  String(mime || '').toLowerCase() === 'image/png' || extensionOf(name) === 'png'
+  || Boolean(head && head.byteLength >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47);
+const isJpegSource = (head, mime, name) =>
+  ['image/jpeg', 'image/jpg'].includes(String(mime || '').toLowerCase()) || ['jpg', 'jpeg'].includes(extensionOf(name))
+  || Boolean(head && head.byteLength >= 2 && head[0] === 0xff && head[1] === 0xd8);
 
 export async function compressStaticStickerImage(blob, {
   mime = '', name = '', rawBytes = null, maxSide = STICKER_MAX_SIDE,
@@ -72,39 +89,46 @@ export async function compressStaticStickerImage(blob, {
     try { head = new Uint8Array(await blob.slice(0, 2048).arrayBuffer()); } catch { head = null; }
   }
   const animated = isAnimatedImageBytes(head, srcMime, name);
+  const srcIsPng = isPngSource(head, srcMime, name);
+  const srcIsJpeg = !srcIsPng && isJpegSource(head, srcMime, name);
   head = null;
   if (typeof createImageBitmap !== 'function') {
     return { blob, mime: srcMime, width: 256, height: 256, compressed: false };
   }
-  let bm = null;
+  let bm = null, canvas = null;
   try {
     bm = await createImageBitmap(blob);
     const origW = bm.width || 256, origH = bm.height || 256;
     const needsResize = Math.max(origW, origH) > maxSide;
-    const isStaticLossless = srcMime === 'image/png' || srcMime === 'image/jpeg' || srcMime === 'image/jpg';
+    const isStaticLossless = srcIsPng || srcIsJpeg;
     const shouldCompress = !animated && (isStaticLossless || blob.size > maxBytes || needsResize);
     if (!shouldCompress) return { blob, mime: srcMime, width: origW, height: origH, compressed: false };
 
     const scale = Math.min(1, maxSide / Math.max(origW, origH));
     const tw = Math.max(1, Math.round(origW * scale)), th = Math.max(1, Math.round(origH * scale));
-    const canvas = canvasFactory ? canvasFactory(tw, th) : (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(tw, th) : null);
+    canvas = canvasFactory ? canvasFactory(tw, th) : (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(tw, th) : null);
     if (!canvas) return { blob, mime: srcMime, width: origW, height: origH, compressed: false };
     const ctx = canvas.getContext('2d');
-    if (!ctx) { canvas.width = 0; canvas.height = 0; return { blob, mime: srcMime, width: origW, height: origH, compressed: false }; }
+    if (!ctx) return { blob, mime: srcMime, width: origW, height: origH, compressed: false };
     ctx.drawImage(bm, 0, 0, tw, th);
     bm.close?.(); bm = null;
 
+    // Never downgrade transparent or PNG stickers to JPEG (black cutout background on iOS WebKit).
+    const preserveAlpha = srcIsPng || (!srcIsJpeg && canvasHasAlpha(ctx, tw, th) !== false);
     let out = await encodeCanvas(canvas, 'image/webp', quality);
-    if (!out || out.type !== 'image/webp' || !out.size) out = await encodeCanvas(canvas, 'image/jpeg', quality);
-    canvas.width = 0; canvas.height = 0;
-    if (out && out.size > 0 && (needsResize || out.size < blob.size || blob.size > maxBytes)) {
-      return { blob: out, mime: out.type || 'image/webp', width: tw, height: th, compressed: true };
+    if (!out || out.type !== 'image/webp' || !out.size) {
+      if (preserveAlpha) out = (out && out.type === 'image/png' && out.size) ? out : await encodeCanvas(canvas, 'image/png');
+      else out = await encodeCanvas(canvas, 'image/jpeg', quality);
+    }
+    if (out && out.size > 0 && (needsResize || out.size < blob.size || (blob.size > maxBytes && out.type !== srcMime))) {
+      return { blob: out, mime: out.type || (preserveAlpha ? 'image/png' : 'image/jpeg'), width: tw, height: th, compressed: true };
     }
     return { blob, mime: srcMime, width: origW, height: origH, compressed: false };
   } catch {
     return { blob, mime: srcMime, width: 256, height: 256, compressed: false };
   } finally {
     try { bm?.close?.(); } catch {}
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
   }
 }
 

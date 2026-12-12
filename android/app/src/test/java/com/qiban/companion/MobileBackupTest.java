@@ -138,4 +138,39 @@ public class MobileBackupTest {
         String encoded=protect.apply("fritia-settings","{\"baseUrl\":\"https://unit.invalid\",\"apiKey\":\"sample\"}");
         assertEquals(encoded,protect.apply("fritia-settings",encoded));
     }
+
+    @Test public void exportAndRestoreStripGroupPoolExtraApiKeys()throws Exception {
+        File root=folder.newFolder();
+        ArchiveStore store=new ArchiveStore(root);
+        PackLibrary packs=new PackLibrary(new File(root,"libraries"));
+        String secret1="sk-android-group-pool-secret-111";
+        String secret2="sk-android-group-pool-secret-222";
+        String poolJson=new JSONObject()
+                .put("coordinationMode","parallel")
+                .put("extraKeysText",secret1+"\n"+secret2+" | https://api.example.com/v1 | gpt-4o")
+                .toString();
+        packs.persist("fritia_qiban_group_pool_v1",poolJson);
+        packs.persist("fritia_next_chat_store","{\"version\":1,\"conversations\":[]}");
+
+        assertTrue(SecretVault.isExcludedFromBackup("fritia_qiban_group_pool_v1"));
+        File backup=new File(root,"stripped.qbackup");
+        MobileBackup.exportTo(backup,store,packs,protect);
+        String exportedText=new String(Files.readAllBytes(backup.toPath()),StandardCharsets.UTF_8);
+        assertFalse(exportedText.contains("fritia_qiban_group_pool_v1"));
+        assertFalse(exportedText.contains(secret1));
+        assertFalse(exportedText.contains(secret2));
+
+        JSONObject parsed=new JSONObject(exportedText);
+        assertEquals(3,parsed.getJSONObject("nativeArchive").getInt("schemaVersion"));
+        JSONObject chatStorage=parsed.getJSONObject("chatStorage");
+        assertFalse(chatStorage.has("fritia_qiban_group_pool_v1"));
+        assertTrue(chatStorage.has("fritia_next_chat_store"));
+
+        // Legacy backup containing fritia_qiban_group_pool_v1 must also be stripped during restore.
+        chatStorage.put("fritia_qiban_group_pool_v1",poolJson);
+        MobileBackup.restore(parsed,store,packs,protect);
+        JSONObject afterRestore=packs.storage(protect);
+        assertFalse(afterRestore.has("fritia_qiban_group_pool_v1"));
+        assertTrue(afterRestore.has("fritia_next_chat_store"));
+    }
 }

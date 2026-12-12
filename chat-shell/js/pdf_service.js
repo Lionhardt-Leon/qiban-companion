@@ -2,12 +2,16 @@
 
 import { createId } from './storage.js';
 import { saveBlobAsMedia } from './media_store.js';
+import { canvasHasAlpha, encodeCanvas, isAnimatedImageBytes } from './sticker_ingest.js';
 
 export const PDF_MAX_BYTES = 24 * 1024 * 1024;
 export const PDF_MAX_PAGES = 200;
 export const PDF_MAX_CHARS = 120_000;
 export const TEXT_ATTACHMENT_MAX_CHARS = 120_000;
 export const PDF_UNSUPPORTED_MSG = '当前平台暂不支持本地 PDF 提取';
+export const CHAT_IMAGE_MAX_SIDE = 1024;
+export const CHAT_IMAGE_JPEG_QUALITY = 0.72;
+export const CHAT_IMAGE_COMPRESS_BYTES = 200 * 1024;
 
 const TEXT_FILE_RE = /\.(txt|md|markdown|json|csv|log)$/i;
 const UNSUPPORTED_ERR_RE = /不支持|unsupported|unknown\s+command|not\s+implemented/i;
@@ -106,10 +110,67 @@ export function formatAttachmentChipLabel(att = {}) {
   return tail ? `${name} (${tail})` : name;
 }
 
+export async function compressChatImageAttachment(file, {
+  maxSide = CHAT_IMAGE_MAX_SIDE,
+  quality = CHAT_IMAGE_JPEG_QUALITY,
+  maxBytes = CHAT_IMAGE_COMPRESS_BYTES,
+  canvasFactory = null,
+  createBitmap = globalThis.createImageBitmap
+} = {}) {
+  const srcMime = String(file?.type || 'image/jpeg').toLowerCase();
+  const name = String(file?.name || '');
+  let head = null;
+  if (file && typeof file.slice === 'function') {
+    try { head = new Uint8Array(await file.slice(0, 2048).arrayBuffer()); } catch { head = null; }
+  }
+  const animated = isAnimatedImageBytes(head, srcMime, name);
+  const isPng = srcMime === 'image/png' || /\.png$/i.test(name)
+    || Boolean(head && head.byteLength >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47);
+  const isJpeg = !isPng && (srcMime === 'image/jpeg' || srcMime === 'image/jpg' || /\.jpe?g$/i.test(name)
+    || Boolean(head && head.byteLength >= 2 && head[0] === 0xff && head[1] === 0xd8));
+  head = null;
+  if (animated || typeof createBitmap !== 'function') {
+    return { blob: file, mime: srcMime || 'image/gif', size: Number(file?.size) || 0, compressed: false, animated };
+  }
+  let bm = null, canvas = null;
+  try {
+    bm = await createBitmap(file);
+    const origW = bm.width || 0, origH = bm.height || 0;
+    const needsResize = Math.max(origW, origH) > maxSide;
+    const shouldCompress = needsResize || (Number(file?.size) || 0) > maxBytes;
+    if (!origW || !origH || !shouldCompress) {
+      return { blob: file, mime: srcMime, size: Number(file?.size) || 0, width: origW, height: origH, compressed: false, animated: false };
+    }
+    const scale = Math.min(1, maxSide / Math.max(origW, origH));
+    const tw = Math.max(1, Math.round(origW * scale)), th = Math.max(1, Math.round(origH * scale));
+    canvas = canvasFactory ? canvasFactory(tw, th) : (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(tw, th) : null);
+    if (!canvas) return { blob: file, mime: srcMime, size: Number(file?.size) || 0, width: origW, height: origH, compressed: false, animated: false };
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { blob: file, mime: srcMime, size: Number(file?.size) || 0, width: origW, height: origH, compressed: false, animated: false };
+    ctx.drawImage(bm, 0, 0, tw, th);
+    bm.close?.(); bm = null;
+    const hasAlpha = isJpeg ? false : canvasHasAlpha(ctx, tw, th);
+    const keepPng = isPng ? hasAlpha !== false : hasAlpha === true;
+    const targetMime = keepPng ? 'image/png' : 'image/jpeg';
+    const out = await encodeCanvas(canvas, targetMime, keepPng ? undefined : quality);
+    if (out && out.size > 0 && (needsResize || out.size < (Number(file?.size) || Infinity))) {
+      return { blob: out, mime: out.type || targetMime, size: out.size, width: tw, height: th, compressed: true, animated: false };
+    }
+    return { blob: file, mime: srcMime, size: Number(file?.size) || 0, width: origW, height: origH, compressed: false, animated: false };
+  } catch {
+    return { blob: file, mime: srcMime, size: Number(file?.size) || 0, compressed: false, animated: false };
+  } finally {
+    try { bm?.close?.(); } catch {}
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
+  }
+}
+
 export async function processSelectedFiles(files = [], {
   currentCount = 0,
   maxAttachments = 8,
   saveImage = saveBlobAsMedia,
+  compressImage = compressChatImageAttachment,
+  canvasFactory = null,
   nativeApi = globalThis.window?.QibanNative,
   onNotice = null
 } = {}) {
@@ -117,8 +178,9 @@ export async function processSelectedFiles(files = [], {
   for (const f of Array.from(files || [])) {
     if (currentCount + added.length >= maxAttachments) break;
     if (String(f.type || '').startsWith('image/')) {
-      const saved = await saveImage(f, { name: f.name, mime: f.type, category: 'attachment' });
-      added.push({ id: saved.id, type: 'image', name: f.name, dataRef: saved.dataRef, mime: f.type, size: f.size, previewUrl: saved.dataUrl });
+      const prep = await compressImage(f, { canvasFactory });
+      const saved = await saveImage(prep.blob, { name: f.name, mime: prep.mime, category: 'attachment' });
+      added.push({ id: saved.id, type: 'image', name: f.name, dataRef: saved.dataRef, mime: prep.mime, size: prep.size, previewUrl: saved.dataUrl });
     } else if (isPdfFile(f)) {
       try {
         const pdfAtt = await extractPdfAttachment(f, { nativeApi });

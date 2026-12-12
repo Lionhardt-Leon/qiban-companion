@@ -13,16 +13,22 @@ import {
 
 const slugify = (s, fb) => (String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || fb);
 
+const cmpAscii = (a, b) => (a < b ? -1 : (a > b ? 1 : 0));
+
 export function buildOpenAiToolsFromServers(servers = []) {
   const tools = [];
   const toolMap = Object.create(null);
   const used = new Set();
-  for (let si = 0; si < (servers || []).length; si++) {
-    const srv = servers[si];
-    if (!srv?.enabled || !validateRemoteHttpUrl(srv.url).ok) continue;
+  const orderedServers = [...(servers || [])]
+    .filter(srv => srv?.enabled && validateRemoteHttpUrl(srv.url).ok)
+    .sort((a, b) => cmpAscii(slugify(a.id || a.name, ''), slugify(b.id || b.name, '')) || cmpAscii(String(a.id || ''), String(b.id || '')) || cmpAscii(String(a.url || ''), String(b.url || '')));
+  for (let si = 0; si < orderedServers.length; si++) {
+    const srv = orderedServers[si];
     const prefix = slugify(srv.id || srv.name, `s${si + 1}`);
-    for (const t of srv.cachedTools || []) {
-      if (!t?.name) continue;
+    const orderedTools = [...(srv.cachedTools || [])]
+      .filter(t => t?.name)
+      .sort((a, b) => cmpAscii(String(a.name || ''), String(b.name || '')));
+    for (const t of orderedTools) {
       let fnName = `mcp__${prefix}__${slugify(t.name, 'tool')}`.slice(0, 64);
       let n = 2;
       while (used.has(fnName)) {
@@ -42,6 +48,7 @@ export function buildOpenAiToolsFromServers(servers = []) {
       toolMap[fnName] = { server: srv, toolName: t.name, serverName: srv.name || srv.id };
     }
   }
+  tools.sort((a, b) => cmpAscii(String(a.function?.name || ''), String(b.function?.name || '')));
   return { tools, toolMap };
 }
 

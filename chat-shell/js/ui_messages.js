@@ -29,6 +29,7 @@ function toggleMessageMenu(listEl, mid) {
 
 export function renderMessageList(box, { store, conv, character, hydrateMedia, forceFull = false, preserveScroll = false } = {}) {
   if (!box) return;
+  cancelPendingLiveDeltas(box);
   box._lastCtx = { store, conv, character, hydrateMedia };
   if (!conv) {
     activeMenuMsgId = '';
@@ -131,26 +132,67 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
   if (!preserveScroll) box.scrollTop = box.scrollHeight;
 }
 
+const pendingLiveDeltas = new Map();
+let liveRafId = 0;
+
+function cancelPendingLiveDeltas(listEl = null) {
+  if (!listEl) pendingLiveDeltas.clear();
+  else for (const [mid, entry] of pendingLiveDeltas) if (!entry.listEl || entry.listEl === listEl) pendingLiveDeltas.delete(mid);
+  if (!pendingLiveDeltas.size && liveRafId && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(liveRafId);
+    liveRafId = 0;
+  }
+}
+
+function flushLiveDeltas() {
+  liveRafId = 0;
+  if (!pendingLiveDeltas.size) return;
+  const entries = [...pendingLiveDeltas.entries()];
+  pendingLiveDeltas.clear();
+  // Read phase before any DOM mutation to avoid forced synchronous reflow.
+  const scrollState = new Map();
+  for (const [, { listEl }] of entries) {
+    if (listEl && !scrollState.has(listEl)) {
+      scrollState.set(listEl, listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180);
+    }
+  }
+  // Write phase: mutate all pending streaming bubbles in a single frame batch.
+  for (const [mid, { delta, listEl }] of entries) {
+    const row = (listEl || document).querySelector(`article.message-row[data-message-id="${escCss(mid)}"]`);
+    if (!row) continue;
+    const bubble = row.querySelector('.msg-bubble'), content = row.querySelector('.message-content');
+    if (!bubble || !content) continue;
+    if (delta.toolCalls?.length) {
+      const oldTools = bubble.querySelector('.tool-call-list'), nextTools = buildToolCallsEl(delta.toolCalls);
+      if (oldTools && nextTools) oldTools.replaceWith(nextTools);
+      else if (nextTools) bubble.prepend(nextTools);
+    }
+    if (delta.reasoning) {
+      let det = bubble.querySelector('.reasoning-box');
+      if (!det) { det = document.createElement('details'); det.className = 'reasoning-box'; det.innerHTML = '<summary></summary><div class="reasoning-body"></div>'; bubble.prepend(det); }
+      det.querySelector('summary').textContent = `思考中…（${delta.reasoning.length} 字）`;
+      det.querySelector('.reasoning-body').textContent = delta.reasoning;
+    } else if (!delta.text && delta.reasoningLen > 0) {
+      let pill = content.querySelector('.qiban-thinking-live');
+      if (!pill) { content.innerHTML = '<span class="qiban-thinking-live"></span>'; pill = content.querySelector('.qiban-thinking-live'); }
+      if (pill) pill.textContent = `思考中…（已思考 ${delta.reasoningLen} 字）`;
+    }
+    if (delta.text) {
+      const clean = String(delta.text).replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
+      const nextText = clean || delta.text;
+      if (content.textContent !== nextText) content.textContent = nextText;
+    }
+  }
+  for (const [listEl, wasNearBottom] of scrollState) {
+    if (wasNearBottom) listEl.scrollTop = listEl.scrollHeight;
+  }
+}
+
 export function updateLiveMessageDelta(mid, delta, listEl) {
-  const row = (listEl || document).querySelector(`article.message-row[data-message-id="${escCss(mid)}"]`);
-  if (!row) return;
-  const bubble = row.querySelector('.msg-bubble'), content = row.querySelector('.message-content');
-  if (delta.toolCalls?.length) {
-    const oldTools = bubble.querySelector('.tool-call-list'), nextTools = buildToolCallsEl(delta.toolCalls);
-    if (oldTools && nextTools) oldTools.replaceWith(nextTools);
-    else if (nextTools) bubble.prepend(nextTools);
-  }
-  if (delta.reasoning) {
-    let det = bubble.querySelector('.reasoning-box');
-    if (!det) { det = document.createElement('details'); det.className = 'reasoning-box'; det.innerHTML = '<summary></summary><div class="reasoning-body"></div>'; bubble.prepend(det); }
-    det.querySelector('summary').textContent = `思考中…（${delta.reasoning.length} 字）`;
-    det.querySelector('.reasoning-body').textContent = delta.reasoning;
-  }
-  if (delta.text) {
-    const clean = String(delta.text).replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
-    content.textContent = clean || delta.text;
-  }
-  if (listEl && listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180) listEl.scrollTop = listEl.scrollHeight;
+  if (!mid || !delta) return;
+  pendingLiveDeltas.set(mid, { delta, listEl });
+  if (typeof requestAnimationFrame !== 'function') { flushLiveDeltas(); return; }
+  if (!liveRafId) liveRafId = requestAnimationFrame(flushLiveDeltas);
 }
 
 export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, onOpenSummary } = {}) {

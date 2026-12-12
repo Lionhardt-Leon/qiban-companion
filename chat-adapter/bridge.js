@@ -183,30 +183,14 @@
     },
     voiceAttachment(text,character=null){return {id:'qiban-voice-'+crypto.randomUUID(),type:'audio',name:'App 全局配音',mime:'audio/x-qiban',path:'qiban-speech:'+encodeURIComponent(JSON.stringify({text,speakerId:character?.id||'',speakerName:character?.name||''})),source:'tts-reply',duration:Math.max(1,Math.ceil(text.length/5))};},
     characterPrompt(character){
-      if(character?.qibanId && profile?.contacts?.some(item=>item.qibanId===character.qibanId))return (character.prompt || '')+(profile?.bodyNotice || '')+'\n'+(profile?.speechFormat || '')+(window.QibanNative.galContext?.(character)||'');
-      return (profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+(window.QibanNative.galContext?.(character)||'');
+      const gal = window.QibanNative.galContext?.(character) || '';
+      const galTail = gal ? '\n' + gal : '';
+      if(character?.qibanId && profile?.contacts?.some(item=>item.qibanId===character.qibanId))return (character.prompt || '')+(profile?.bodyNotice || '')+'\n'+(profile?.speechFormat || '')+galTail;
+      return (profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+galTail;
     },
     nativeMemory(character,mode){if(mode!=='private')return '';const item=profile?.contacts?.find(item=>item.id===character?.id);const current=this.currentConversation?.(),memories=item?.sessions?.find(s=>s.id===current?.qibanSessionId)?.memories || '';return (memories ? '【本体已有的本段对话记忆】\n'+memories : '')+(character?.id===profile?.activeId && profile?.appearance ? '\n【进入通讯时的载体状态，当前模型已暂停】\n'+profile.appearance : '');},
-    onStreamDelta(conversationId,messageId,partialText,reasoningLen=0){
-      try {
-        const escaped=typeof CSS!=='undefined'&&CSS.escape ? CSS.escape(messageId) : String(messageId).replace(/"/g,'\\"');
-        const row=document.querySelector(`article.message-row[data-message-id="${escaped}"]`);
-        const box=row?.querySelector('.message-content');
-        if(!box)return;
-        const clean=String(partialText || '').replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi,'').trimStart();
-        if(clean){
-          box.classList.add('qiban-streaming-live');
-          box.textContent=clean;
-        }else if(reasoningLen>0){
-          box.classList.remove('qiban-streaming-live');
-          let pill=box.querySelector('.qiban-thinking-live');
-          if(!pill){box.innerHTML='<span class="qiban-thinking-live"></span>';pill=box.querySelector('.qiban-thinking-live');}
-          if(pill)pill.textContent=`思考中…（已思考 ${reasoningLen} 字）`;
-        }
-        const scroller=box.closest('#message-list, .messages-list, .chat-messages');
-        if(scroller && scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<200)scroller.scrollTop=scroller.scrollHeight;
-      } catch {}
-    },
+    // Streaming DOM updates are handled exclusively by chat-shell's single-path rAF renderer.
+    onStreamDelta(){},
     async flush(){await window.QibanNative.flushStorage?.();},
   };
 })();

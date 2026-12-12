@@ -132,4 +132,38 @@ final class ChatModuleLibraryTests: XCTestCase {
 
         XCTAssertThrowsError(try ChatModuleController.extractPdfTextData(Data("not a pdf".utf8)))
     }
+
+    func testExportStateRecordsExcludesGroupPoolApiKeys() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ChatModuleLibrary(directory: root)
+        let poolSecret = "sk-ios-group-pool-extra-secret-999"
+        let poolJson = #"{"coordinationMode":"parallel","extraKeysText":"\#(poolSecret)\nsk-second-key | https://api.example.com/v1 | gpt-4o"}"#
+        try library.persist(key: "fritia_qiban_group_pool_v1", value: poolJson)
+        try library.persist(key: "fritia_next_chat_store", value: #"{"version":1,"conversations":[]}"#)
+
+        XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_group_pool_v1"))
+        let sanitized = try ChatModuleVault.sanitizeStorageForExport(try library.state())
+        XCTAssertNil(sanitized["fritia_qiban_group_pool_v1"])
+        XCTAssertNotNil(sanitized["fritia_next_chat_store"])
+
+        let output = root.appendingPathComponent("recovery-export")
+        try library.exportStateRecords(to: output)
+        let exported = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+        XCTAssertEqual(exported.count, 1)
+        for file in exported {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertFalse(text.contains("fritia_qiban_group_pool_v1"))
+            XCTAssertFalse(text.contains(poolSecret))
+            XCTAssertTrue(text.contains("fritia_next_chat_store"))
+        }
+
+        // Verify reusable API URLSession helper preserves ephemeral / NoRedirects / timeout settings.
+        let session = APIClient.makeSession(timeout: 120)
+        defer { session.invalidateAndCancel() }
+        XCTAssertNil(session.configuration.httpCookieStorage)
+        XCTAssertNil(session.configuration.urlCache)
+        XCTAssertEqual(session.configuration.timeoutIntervalForResource, 120)
+        XCTAssertTrue(session.delegate is NoRedirects)
+    }
 }

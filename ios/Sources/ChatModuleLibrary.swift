@@ -93,7 +93,8 @@ struct ChatModuleLibrary {
         try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
         for file in try filesAndBytes().0 {
             try autoreleasepool {
-                let (_,safe) = try protectedRecord(file)
+                let (record,safe) = try protectedRecord(file)
+                guard !ChatModuleVault.isExcludedFromExport(record.key) else { return }
                 let target = output.appendingPathComponent(file.lastPathComponent)
                 if let safe { try safe.write(to:target,options:[.atomic,.completeFileProtection]) }
                 else { try FileManager.default.copyItem(at:file,to:target) }

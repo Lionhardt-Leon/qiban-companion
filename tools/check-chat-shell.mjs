@@ -37,15 +37,18 @@ import {
 } from '../chat-shell/js/settings.js';
 import { escapeHtml, renderMarkdown } from '../chat-shell/js/markdown.js';
 import {
+  DEEPSEEK_THINKING_LEVELS,
   buildProviderRequest,
   clearLastRequestSnapshot,
   extractUsageStats,
   getLastRequestSnapshot,
+  getThinkingLevelsForProvider,
   isDeepSeekEndpoint,
+  normalizeEffortForProvider,
   parseSseStream,
   requestLlmCompletion
 } from '../chat-shell/js/llm_request.js';
-import { buildContinueContext, buildPrivateMessages, continuePrivateMessageReply, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
+import { buildContinueContext, buildPrivateMessages, completePrivateMessageReply, continuePrivateMessageReply, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
 import { configureManagedProviders, handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
 import {
   CONTINUE_INSTRUCTION,
@@ -103,6 +106,7 @@ import {
   clearActiveGalSession,
   deleteGalNote,
   extractActiveGalExpression,
+  getGalDynamicContext,
   getGalSystemContext,
   loadGalWorld,
   notesFor,
@@ -138,15 +142,20 @@ import {
 } from '../chat-shell/js/group_call_service.js';
 import { GROUP_POOL_STORAGE_KEY, resetChannelHealth, saveGroupPoolConfig } from '../chat-shell/adapter/roundtable-pool.js';
 import {
+  CHAT_IMAGE_JPEG_QUALITY,
+  CHAT_IMAGE_MAX_SIDE,
   PDF_MAX_CHARS,
   PDF_MAX_PAGES,
   PDF_UNSUPPORTED_MSG,
   canExtractPdfNative,
+  compressChatImageAttachment,
   extractPdfAttachment,
   formatAttachmentChipLabel,
   isPdfFile,
   processSelectedFiles
 } from '../chat-shell/js/pdf_service.js';
+import { compressStaticStickerImage } from '../chat-shell/js/sticker_ingest.js';
+import { buildOpenAiToolsFromServers, runLlmWithMcpTools } from '../chat-shell/js/mcp_loop.js';
 import {
   MCP_CONFIG_KEY,
   buildJsonRpcRequest,
@@ -391,13 +400,15 @@ check(() => assert.equal('frequency_penalty' in dsOff.body, false, '0 frequency_
 check(() => assert.equal('presence_penalty' in dsOff.body, false, '0 presence_penalty omitted'));
 check(() => assert.equal(dsOff.body.temperature, 1.2));
 
-for (const lv of ['low', 'medium', 'high']) {
+for (const [lv, expected] of [['low', 'low'], ['medium', 'high'], ['high', 'high'], ['max', 'max']]) {
   const req = buildProviderRequest({ provider: dsProvider, settings: { temperature: 0.9, frequencyPenalty: 0.35, presencePenalty: 0.2 }, messages: sampleMsgs, reasoningEffort: lv, depth0Config: { activeSlot: 0, frequencyPenalty: 0, slots: [] } });
   check(() => assert.deepEqual(req.body.thinking, { type: 'enabled' }));
-  check(() => assert.equal(req.body.reasoning_effort, lv));
+  check(() => assert.equal(req.body.reasoning_effort, expected, `DeepSeek maps ${lv} -> ${expected} (never illegal medium)`));
   check(() => assert.equal(req.body.frequency_penalty, 0.35));
   check(() => assert.equal(req.body.presence_penalty, 0.2));
 }
+check(() => assert.deepEqual(getThinkingLevelsForProvider(dsProvider), DEEPSEEK_THINKING_LEVELS, 'DeepSeek UI levels align with /v1/models (disabled/low/high/max)'));
+check(() => assert.equal(normalizeEffortForProvider(dsProvider, 'medium'), 'high'));
 
 const managedDs = { id: 'qiban-app', protocol: 'qiban-app', baseUrl: 'https://qiban.app/v1', apiKey: 'qiban-app-managed', model: 'deepseek-v4-flash' };
 const managedReq = buildProviderRequest({ provider: managedDs, settings: { temperature: 0.8 }, messages: sampleMsgs, reasoningEffort: 'disabled', depth0Config: { activeSlot: 0, frequencyPenalty: 0, slots: [] } });
@@ -1067,9 +1078,13 @@ const savedNotes = notesFor(loadGalWorld(galStorage), 'c1', 'private:c1');
 check(() => assert.equal(savedNotes.length, 1));
 const galModel = { id: 'enya_2d', name: '恩雅', animations: ['sp_01_stand', 'sp_01_kaixin', 'sp_01_haixiu'] };
 setActiveGalSession({ conversationId: 'private:c1', characterId: 'c1', model: galModel });
-const galCtxComp = getGalSystemContext(kbChar, { isAssistant: false, storage: galStorage });
-check(() => assert.ok(galCtxComp.includes('露台') && galCtxComp.includes('sp_01_kaixin') && galCtxComp.includes('在露台看晚霞')));
-check(() => assert.equal(getGalSystemContext(kbChar, { isAssistant: true, storage: galStorage }), '', 'assistant mode skips Gal context'));
+const galCtxComp = getGalSystemContext(kbChar, { isAssistant: false });
+const galDynComp = getGalDynamicContext(kbChar, { isAssistant: false, storage: galStorage });
+check(() => assert.ok(galCtxComp.includes('sp_01_kaixin') && galCtxComp.includes('[expr:'), 'static Gal system context keeps portrait capabilities & [expr] spec'));
+check(() => assert.ok(!galCtxComp.includes('露台') && !galCtxComp.includes('在露台看晚霞'), 'static Gal system context must exclude dynamic zoneName & notes'));
+check(() => assert.ok(galDynComp.includes('露台') && galDynComp.includes('在露台看晚霞'), 'dynamic Gal context carries zoneName & notes for user tail'));
+check(() => assert.equal(getGalSystemContext(kbChar, { isAssistant: true }), '', 'assistant mode skips Gal context'));
+check(() => assert.equal(getGalDynamicContext(kbChar, { isAssistant: true, storage: galStorage }), '', 'assistant mode skips Gal dynamic context'));
 
 const galExprComp = extractActiveGalExpression('今天真开心！[expr:sp_01_kaixin]', kbChar, { isAssistant: false });
 check(() => assert.equal(galExprComp.text, '今天真开心！'));
@@ -2045,5 +2060,309 @@ const evalAfterAuto = evaluateAutoSummaryTrigger({
   storage: autoStorage
 });
 check(() => assert.equal(evalAfterAuto.shouldTrigger, false, 'post-compression remaining 20 messages do not re-trigger until next chunk'));
+
+// 21. Phase 4.6A: 2D Gal KV-Cache prefix byte-stability, streaming/send critical path, image compression, protocol/MCP stability & .qbackup security
+// 21A. 2D Gal: switching zoneName, adding/deleting notes, AND crossing system hours keeps messages[0] byte-identical while updating final user tail
+const galKvStorage = makeStorage();
+const galKvChar = { id: 'c_gal_kv', name: '恩雅', prompt: '温柔细腻的伙伴。' };
+const galKvConv = { id: 'private:c_gal_kv', type: 'private', mode: 'companion', memberIds: ['c_gal_kv'] };
+const galKvModel = { id: 'enya_2d', name: '恩雅', animations: ['sp_01_stand', 'sp_01_kaixin', 'sp_01_haixiu'] };
+setActiveGalSession({ conversationId: galKvConv.id, characterId: galKvChar.id, model: galKvModel });
+
+// Hour crossing with no manual scene set (localLocation derives from date.getHours())
+const mHour8 = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '早上好',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage, date: new Date(2026, 0, 1, 8, 30)
+});
+const mHour15 = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '下午好',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage, date: new Date(2026, 0, 1, 15, 30)
+});
+const mHour23 = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '晚安',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage, date: new Date(2026, 0, 1, 23, 30)
+});
+check(() => assert.equal(mHour8[0].content, mHour15[0].content, 'crossing hour 08->15 keeps messages[0] byte-identical'));
+check(() => assert.equal(mHour15[0].content, mHour23[0].content, 'crossing hour 15->23 keeps messages[0] byte-identical'));
+check(() => assert.ok(mHour8[0].content.includes('sp_01_kaixin') && mHour8[0].content.includes('[expr:'), 'messages[0] retains static portrait capability'));
+check(() => assert.ok(mHour8.at(-1).content.includes('食堂') && mHour23.at(-1).content.includes('宿舍'), 'hourly localLocation appears in final user tail, not system'));
+check(() => assert.ok(!mHour8[0].content.includes('食堂') && !mHour23[0].content.includes('宿舍'), 'messages[0] contains zero dynamic hourly zone names'));
+
+// Switch zoneName & add/delete notes
+switchConversationScene(galKvChar, 'terrace', galKvConv.id, galKvStorage);
+const mTerrace = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '看风景',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage
+});
+switchConversationScene(galKvChar, 'medical', galKvConv.id, galKvStorage);
+saveGalNote({ characterId: galKvChar.id, conversationId: galKvConv.id, kind: 'note', text: '约好周末一起喝红茶' }, galKvStorage);
+const mMedicalNote = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '记得约定吗',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage
+});
+const addedGalNoteId = notesFor(loadGalWorld(galKvStorage), galKvChar.id, galKvConv.id)[0].id;
+deleteGalNote(addedGalNoteId, galKvStorage);
+const mMedicalAfterDel = await buildPrivateMessages({
+  conversation: galKvConv, character: galKvChar, history: [], userText: '继续聊',
+  searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, storage: galKvStorage
+});
+check(() => assert.equal(mHour8[0].content, mTerrace[0].content, 'switching to terrace keeps messages[0] byte-identical'));
+check(() => assert.equal(mTerrace[0].content, mMedicalNote[0].content, 'switching to medical + adding note keeps messages[0] byte-identical'));
+check(() => assert.equal(mMedicalNote[0].content, mMedicalAfterDel[0].content, 'deleting note keeps messages[0] byte-identical'));
+check(() => assert.ok(mTerrace.at(-1).content.includes('露台'), 'terrace appears in user tail'));
+check(() => assert.ok(mMedicalNote.at(-1).content.includes('医疗室') && mMedicalNote.at(-1).content.includes('约好周末一起喝红茶'), 'medical + note appear in user tail'));
+check(() => assert.ok(mMedicalAfterDel.at(-1).content.includes('医疗室') && !mMedicalAfterDel.at(-1).content.includes('约好周末一起喝红茶'), 'deleted note removed from user tail'));
+clearActiveGalSession();
+
+// 21B. Single-path streaming & in-memory typing placeholder (0 localStorage writes for typing before fetch!)
+const fastPathStorage = makeStorage();
+let fastSetCount = 0;
+const trackedStorage = {
+  getItem: k => fastPathStorage.getItem(k),
+  setItem: (k, v) => { if (k === STORAGE_KEY) fastSetCount++; fastPathStorage.setItem(k, v); },
+  removeItem: k => fastPathStorage.removeItem(k)
+};
+const fastConv = { id: 'private:c_fast', type: 'private', title: '恩雅', memberIds: ['c_fast'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+const fastChar = { id: 'c_fast', name: '恩雅', prompt: '温柔伙伴' };
+const fastUserMsg = { id: 'u_fast_1', role: 'user', speakerId: 'player', speakerName: '你', text: '测试速率', attachments: [], createdAt: 2, status: 'sent', meta: {} };
+const seededFast = saveAppStore({ version: 1, characters: [fastChar], conversations: [fastConv], messages: { 'private:c_fast': [fastUserMsg] }, activeConversationId: 'private:c_fast' }, trackedStorage);
+fastSetCount = 0;
+let nativeStreamDeltaCalls = 0, preFetchWrites = -1;
+const phases = [];
+const prevWin46 = globalThis.window;
+globalThis.window = { QibanNative: { available: false, onStreamDelta: () => { nativeStreamDeltaCalls++; } } };
+try {
+  const fastReply = await completePrivateMessageReply({
+    store: seededFast, conversation: fastConv, character: fastChar, userMessage: fastUserMsg, text: '测试速率',
+    chatSettings: { ...testChatSettings, stream: true }, storage: trackedStorage,
+    onStore: (_s, meta) => phases.push(meta?.phase || 'other'),
+    fetchImpl: async () => {
+      preFetchWrites = fastSetCount;
+      return makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"世界"}}]}\n\n',
+        'data: [DONE]\n\n'
+      ]);
+    }
+  });
+  check(() => assert.equal(fastReply, '你好世界'));
+  check(() => assert.equal(preFetchWrites, 0, 'private typing placeholder performs 0 saveAppStore writes before fetch()'));
+  check(() => assert.equal(fastSetCount, 1, 'private reply performs exactly 1 saveAppStore on final commit'));
+  check(() => assert.equal(nativeStreamDeltaCalls, 0, 'private streaming never double-calls QibanNative.onStreamDelta'));
+  check(() => assert.deepEqual(phases, ['typing', 'final'], 'private reply emits typing then final phase for single UI refresh'));
+
+  // Roundtable 2-speaker parallel wave also performs 0 saveAppStore writes for typing placeholders before fetch()
+  resetRoundtableState();
+  const rtFastConv = { id: 'group:rt_fast', type: 'group', title: '极速圆桌', memberIds: ['c_rt1', 'c_rt2'], mode: 'companion', groupSettings: { autoBotChat: true, botChainLimit: 1 } };
+  const rtFastStore = saveAppStore({
+    version: 1,
+    characters: [{ id: 'c_rt1', name: '恩雅', prompt: '温柔' }, { id: 'c_rt2', name: '芬妮', prompt: '活泼' }],
+    conversations: [rtFastConv],
+    messages: { 'group:rt_fast': [] },
+    activeConversationId: 'group:rt_fast'
+  }, trackedStorage);
+  saveGroupPoolConfig({ coordinationMode: 'parallel', autoParallelCount: 2, maxConcurrency: 2 }, fastPathStorage);
+  fastSetCount = 0;
+  let rtPreFetchWrites = -1;
+  const rtPhases = [];
+  await runRoundtableTurn({
+    store: rtFastStore, conversation: rtFastConv, characters: rtFastStore.characters,
+    triggerText: '@恩雅 @芬妮 一起打招呼',
+    chatSettings: { ...testChatSettings, stream: true }, storage: trackedStorage,
+    searchMemory: null, kbBuilder: null,
+    onStore: (_s, meta) => rtPhases.push(meta?.phase || 'other'),
+    fetchImpl: async () => {
+      if (rtPreFetchWrites < 0) rtPreFetchWrites = fastSetCount;
+      return makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"{\\"text\\":\\"哈喽！\\",\\"targetId\\":\\"player\\",\\"intent\\":\\"handoff_to_player\\",\\"wantsFollowUp\\":false}"}}]}\n\n',
+        'data: [DONE]\n\n'
+      ]);
+    }
+  });
+  check(() => assert.equal(rtPreFetchWrites, 0, 'roundtable parallel wave performs 0 saveAppStore writes for typing placeholders before fetch()'));
+  check(() => assert.equal(rtPhases[0], 'typing', 'roundtable wave emits single batched typing render'));
+  check(() => assert.equal(nativeStreamDeltaCalls, 0, 'roundtable streaming never double-calls QibanNative.onStreamDelta'));
+  resetRoundtableState();
+} finally {
+  globalThis.window = prevWin46;
+}
+
+// 21C. sticker_ingest.js: transparent PNG preserved as image/png when WebP unsupported (no black JPEG!), JPG -> compressed JPEG
+const prevCib = globalThis.createImageBitmap;
+try {
+  let bitmapClosedCount = 0;
+  globalThis.createImageBitmap = async blob => ({
+    width: blob._w || 1200,
+    height: blob._h || 800,
+    close: () => { bitmapClosedCount++; }
+  });
+  const encodedMimes = [];
+  let lastCanvasRef = null;
+  const makeWebKitNoWebpCanvas = ({ alpha = 0, webpReturnsPng = false } = {}) => (w, h) => {
+    const c = {
+      width: w,
+      height: h,
+      getContext: () => ({
+        drawImage: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray([255, 255, 255, alpha]) })
+      }),
+      convertToBlob: async ({ type, quality }) => {
+        encodedMimes.push({ type, quality, w: c.width, h: c.height });
+        if (type === 'image/webp') {
+          return webpReturnsPng ? new Blob([new Uint8Array(60)], { type: 'image/png' }) : null;
+        }
+        return new Blob([new Uint8Array(type === 'image/jpeg' ? 40 : 60)], { type });
+      }
+    };
+    lastCanvasRef = c;
+    return c;
+  };
+
+  // Transparent PNG with WebKit failing WebP -> MUST preserve image/png and NEVER request image/jpeg
+  const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...new Uint8Array(500)]);
+  const bigPngBlob = new Blob([pngHeader], { type: 'image/png' });
+  bigPngBlob._w = 1200; bigPngBlob._h = 800;
+  encodedMimes.length = 0;
+  const resPng = await compressStaticStickerImage(bigPngBlob, {
+    mime: 'image/png', name: 'cutout.png', rawBytes: pngHeader, canvasFactory: makeWebKitNoWebpCanvas({ alpha: 0, webpReturnsPng: false })
+  });
+  check(() => assert.equal(resPng.compressed, true));
+  check(() => assert.equal(resPng.mime, 'image/png', 'static transparent PNG keeps image/png when WebP unsupported'));
+  check(() => assert.equal(resPng.width, 512) && assert.equal(resPng.height, 341));
+  check(() => assert.ok(!encodedMimes.some(e => e.type === 'image/jpeg'), 'transparent PNG must NEVER be downgraded to image/jpeg'));
+  check(() => assert.equal(lastCanvasRef.width, 0) && assert.equal(lastCanvasRef.height, 0), 'canvas memory released immediately');
+
+  // Transparent PNG when WebKit returns fallback image/png for image/webp request -> keeps image/png directly
+  encodedMimes.length = 0;
+  const resPngFallback = await compressStaticStickerImage(bigPngBlob, {
+    mime: 'image/png', name: 'cutout2.png', rawBytes: pngHeader, canvasFactory: makeWebKitNoWebpCanvas({ alpha: 0, webpReturnsPng: true })
+  });
+  check(() => assert.equal(resPngFallback.mime, 'image/png'));
+  check(() => assert.ok(!encodedMimes.some(e => e.type === 'image/jpeg')));
+
+  // Static JPG with WebP unsupported -> compressed image/jpeg at quality 0.82
+  const jpgHeader = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...new Uint8Array(500)]);
+  const bigJpgBlob = new Blob([jpgHeader], { type: 'image/jpeg' });
+  bigJpgBlob._w = 1200; bigJpgBlob._h = 800;
+  encodedMimes.length = 0;
+  const resJpg = await compressStaticStickerImage(bigJpgBlob, {
+    mime: 'image/jpeg', name: 'photo.jpg', rawBytes: jpgHeader, canvasFactory: makeWebKitNoWebpCanvas({ alpha: 255, webpReturnsPng: false })
+  });
+  check(() => assert.equal(resJpg.compressed, true));
+  check(() => assert.equal(resJpg.mime, 'image/jpeg', 'static JPG compresses to image/jpeg when WebP unsupported'));
+  check(() => assert.equal(encodedMimes.find(e => e.type === 'image/jpeg')?.quality, 0.82));
+
+  // 21D. pdf_service.js: chat image attachment proportional scaling (<= 1024px, JPEG 0.72, transparent PNG kept, GIF/APNG untouched)
+  check(() => assert.equal(CHAT_IMAGE_MAX_SIDE, 1024));
+  check(() => assert.equal(CHAT_IMAGE_JPEG_QUALITY, 0.72));
+  bitmapClosedCount = 0;
+  encodedMimes.length = 0;
+  const hugePhoto = new Blob([jpgHeader], { type: 'image/jpeg' });
+  hugePhoto.name = 'camera.jpg'; hugePhoto._w = 3000; hugePhoto._h = 2000;
+  const compPhoto = await compressChatImageAttachment(hugePhoto, { canvasFactory: makeWebKitNoWebpCanvas({ alpha: 255 }) });
+  check(() => assert.equal(compPhoto.compressed, true));
+  check(() => assert.equal(compPhoto.mime, 'image/jpeg'));
+  check(() => assert.equal(compPhoto.width, 1024) && assert.equal(compPhoto.height, 683));
+  check(() => assert.equal(encodedMimes.at(-1)?.quality, 0.72, 'chat non-transparent image uses JPEG quality 0.72'));
+  check(() => assert.equal(bitmapClosedCount, 1, 'bitmap closed immediately after drawImage'));
+  check(() => assert.equal(lastCanvasRef.width, 0) && assert.equal(lastCanvasRef.height, 0));
+
+  // Transparent PNG chat image -> scaled to <= 1024px and kept as image/png
+  encodedMimes.length = 0;
+  const hugeTransPng = new Blob([pngHeader], { type: 'image/png' });
+  hugeTransPng.name = 'sprite.png'; hugeTransPng._w = 2048; hugeTransPng._h = 1024;
+  const compTransPng = await compressChatImageAttachment(hugeTransPng, { canvasFactory: makeWebKitNoWebpCanvas({ alpha: 0 }) });
+  check(() => assert.equal(compTransPng.compressed, true));
+  check(() => assert.equal(compTransPng.mime, 'image/png', 'transparent PNG chat attachment stays image/png'));
+  check(() => assert.equal(compTransPng.width, 1024) && assert.equal(compTransPng.height, 512));
+
+  // Opaque PNG screenshot -> scaled to <= 1024px and compressed as image/jpeg 0.72
+  encodedMimes.length = 0;
+  const hugeOpaquePng = new Blob([pngHeader], { type: 'image/png' });
+  hugeOpaquePng.name = 'screenshot.png'; hugeOpaquePng._w = 2048; hugeOpaquePng._h = 1024;
+  const compOpaquePng = await compressChatImageAttachment(hugeOpaquePng, { canvasFactory: makeWebKitNoWebpCanvas({ alpha: 255 }) });
+  check(() => assert.equal(compOpaquePng.compressed, true));
+  check(() => assert.equal(compOpaquePng.mime, 'image/jpeg', 'opaque PNG screenshot compresses to image/jpeg 0.72'));
+
+  // Animated GIF -> kept untouched without decoding/re-encoding
+  const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+  const animGif = new Blob([gifBytes], { type: 'image/gif' });
+  animGif.name = 'dance.gif'; animGif._w = 1600; animGif._h = 1600;
+  const beforeBm = bitmapClosedCount;
+  const compGif = await compressChatImageAttachment(animGif, { canvasFactory: makeWebKitNoWebpCanvas({ alpha: 0 }) });
+  check(() => assert.equal(compGif.compressed, false));
+  check(() => assert.equal(compGif.animated, true));
+  check(() => assert.equal(compGif.blob, animGif, 'animated GIF kept untouched'));
+  check(() => assert.equal(bitmapClosedCount, beforeBm, 'animated GIF skips bitmap decode'));
+
+  // processSelectedFiles integrates chat image compression before saving
+  const savedAtts = [];
+  const processed = await processSelectedFiles([hugePhoto, animGif], {
+    canvasFactory: makeWebKitNoWebpCanvas({ alpha: 255 }),
+    saveImage: async (blob, meta) => { savedAtts.push({ blob, meta }); return { id: `att_${savedAtts.length}`, dataRef: `idb-media:att_${savedAtts.length}`, dataUrl: 'data:image/jpeg;base64,AA==' }; }
+  });
+  check(() => assert.equal(processed.length, 2));
+  check(() => assert.equal(savedAtts[0].meta.mime, 'image/jpeg') && assert.equal(savedAtts[0].blob.size, 40));
+  check(() => assert.equal(savedAtts[1].meta.mime, 'image/gif') && assert.equal(savedAtts[1].blob, animGif));
+} finally {
+  globalThis.createImageBitmap = prevCib;
+}
+
+// 21E. mcp_loop.js: deterministic alphabetical sorting of tools by fnName regardless of remote return order
+const mcpSrvOrderA = [
+  { id: 'srv_b', name: 'B', url: 'https://mcp-b.example.com/mcp', enabled: true, cachedTools: [{ name: 'zebra' }, { name: 'apple' }] },
+  { id: 'srv_a', name: 'A', url: 'https://mcp-a.example.com/mcp', enabled: true, cachedTools: [{ name: 'delta' }, { name: 'alpha' }] }
+];
+const mcpSrvOrderB = [
+  { id: 'srv_a', name: 'A', url: 'https://mcp-a.example.com/mcp', enabled: true, cachedTools: [{ name: 'alpha' }, { name: 'delta' }] },
+  { id: 'srv_b', name: 'B', url: 'https://mcp-b.example.com/mcp', enabled: true, cachedTools: [{ name: 'apple' }, { name: 'zebra' }] }
+];
+const builtMcpA = buildOpenAiToolsFromServers(mcpSrvOrderA);
+const builtMcpB = buildOpenAiToolsFromServers(mcpSrvOrderB);
+const fnNamesA = builtMcpA.tools.map(t => t.function.name);
+const fnNamesB = builtMcpB.tools.map(t => t.function.name);
+check(() => assert.deepEqual(fnNamesA, ['mcp__srv_a__alpha', 'mcp__srv_a__delta', 'mcp__srv_b__apple', 'mcp__srv_b__zebra'], 'MCP tools sorted deterministically by fnName'));
+check(() => assert.deepEqual(fnNamesA, fnNamesB, 'shuffled MCP servers & tools produce byte-identical tool order'));
+let sentToolNames = [];
+await runLlmWithMcpTools({
+  settings: { ...testChatSettings, stream: false },
+  provider: dsProvider,
+  messages: sampleMsgs,
+  conversation: { id: 'private:mcp_sort', type: 'private', mcpEnabled: true },
+  mcpConfig: { enabled: true, maxSteps: 2, servers: mcpSrvOrderA },
+  fetchImpl: async (_url, init) => {
+    sentToolNames = (JSON.parse(init.body).tools || []).map(t => t.function.name);
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: 'ok' } }] }) };
+  }
+});
+check(() => assert.deepEqual(sentToolNames, fnNamesA, 'runLlmWithMcpTools sends deterministically sorted tools array'));
+
+// 21F. .qbackup & export security audit: iOS, Android & WebDAV all explicitly strip fritia_qiban_group_pool_v1 (extra API keys)
+const iosVaultSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleVault.swift'), 'utf-8');
+const iosChatLibSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleLibrary.swift'), 'utf-8');
+const androidVaultJava = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/SecretVault.java'), 'utf-8');
+const androidBackupJava = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MobileBackup.java'), 'utf-8');
+check(() => assert.ok(iosVaultSwift.includes('fritia_qiban_group_pool_v1') && iosVaultSwift.includes('isExcludedFromExport'), 'iOS ChatModuleVault explicitly excludes fritia_qiban_group_pool_v1 from export'));
+check(() => assert.ok(iosChatLibSwift.includes('ChatModuleVault.isExcludedFromExport'), 'iOS ChatModuleLibrary.exportStateRecords skips excluded group pool key'));
+check(() => assert.ok(androidVaultJava.includes('fritia_qiban_group_pool_v1') && androidVaultJava.includes('isExcludedFromBackup'), 'Android SecretVault explicitly excludes fritia_qiban_group_pool_v1 from backup'));
+check(() => assert.ok(androidBackupJava.includes('sanitizeChatStorageForExport') && androidBackupJava.includes('SecretVault.isExcludedFromBackup'), 'Android MobileBackup.exportTo & restore strip fritia_qiban_group_pool_v1'));
+
+const secSnapStorage = makeStorage({
+  [STORAGE_KEY]: JSON.stringify({ version: 1, characters: [], conversations: [], messages: {} }),
+  [GROUP_POOL_STORAGE_KEY]: JSON.stringify({ coordinationMode: 'parallel', extraKeysText: 'sk-group-extra-secret-should-never-export' })
+});
+const secSnap = buildWebDavSnapshot(secSnapStorage);
+check(() => assert.equal(GROUP_POOL_STORAGE_KEY in secSnap.data, false, 'WebDAV snapshot excludes fritia_qiban_group_pool_v1'));
+check(() => assert.ok(!JSON.stringify(secSnap).includes('sk-group-extra-secret-should-never-export'), 'WebDAV snapshot contains zero group pool extra API keys'));
+
+// 21G. iOS URLSession connection pooling contracts (VoiceCallManager, APIClient, ChatModuleController, CompanionSenses)
+const voiceCallSwift = await readFile(join(ROOT, 'ios/Sources/VoiceCallManager.swift'), 'utf-8');
+const apiClientSwift = await readFile(join(ROOT, 'ios/Sources/APIClient.swift'), 'utf-8');
+const chatCtrlSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
+const sensesSwift = await readFile(join(ROOT, 'ios/Sources/CompanionSenses.swift'), 'utf-8');
+check(() => assert.ok(apiClientSwift.includes('static func makeSession') && apiClientSwift.includes('NoRedirects()'), 'APIClient provides reusable ephemeral session with NoRedirects'));
+check(() => assert.ok(voiceCallSwift.includes('callSession') && voiceCallSwift.includes('session: self.activeCallSession()') && voiceCallSwift.includes('callSession?.invalidateAndCancel()'), 'VoiceCallManager reuses pooled callSession and invalidates on hangUp/deinit'));
+check(() => assert.ok(!chatCtrlSwift.includes('let session=ServiceClient.session()'), 'ChatModuleController Japanese translation reuses long-lived httpSession'));
+check(() => assert.ok(sensesSwift.includes('asrSession') && sensesSwift.includes('activeASRSession()') && sensesSwift.includes('asrSession?.invalidateAndCancel()'), 'CompanionSenses remote ASR reuses pooled asrSession'));
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

@@ -41,6 +41,16 @@ struct ChatResponse: Decodable {
 }
 
 struct APIClient {
+    static func makeSession(timeout: TimeInterval = 120) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = timeout
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    static let sharedSession: URLSession = makeSession(timeout: 120)
+
     static func endpoint(_ input: String) throws -> URL {
         guard var parts = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
@@ -124,11 +134,7 @@ struct APIClient {
         let retrieved = question.isEmpty ? [] : UnifiedMemoryIndex.shared.search(query: question, personaID: activePersonaID, scope: "private", limit: 5)
         let recentLogs = UnifiedMemoryIndex.shared.recentLifeLogs(personaID: activePersonaID, days: 7, limit: 3)
         var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved, lifeLogs: recentLogs)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource=120
-        configuration.httpCookieStorage = nil
-        configuration.urlCache = nil
-        let session = suppliedSession ?? URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        let session = suppliedSession ?? Self.makeSession(timeout: 120)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }
         let visionKey=useVision ? try serviceKey(.vision,services.vision):""
         let useSearch=settings.runtimeSearchRequested
