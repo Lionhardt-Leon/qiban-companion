@@ -1,6 +1,7 @@
 /* Phase 2 background memory fusion & high-density directory engine (zero DOM, atomic rollback, tombstone/lock safe). */
 
 import { loadStructuredItems, normalizeItem } from '../adapter/kb-memory-core.js';
+import { deleteUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { isLockedMemory, persistStructuredItems } from './kb_memory_service.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { flushNativeSettings, getSettings } from './settings.js';
@@ -243,11 +244,15 @@ export function undoLastDirectoryFusion(pid, storage = globalThis.localStorage, 
   return directory;
 }
 
-export function deletePersonaRollout(pid, rolloutId, storage = globalThis.localStorage, flush = flushNativeSettings) {
+export function deletePersonaRollout(pid, rolloutId, storage = globalThis.localStorage, flush = flushNativeSettings, deleteUnified = deleteUnifiedMemoryItems) {
   const key = clamp(pid, 100), vault = loadSoulVault(storage), bucket = vault.personas[key];
   if (!key || !rolloutId || !Array.isArray(bucket?.rollouts)) return false;
   const next = bucket.rollouts.filter(r => r?.id !== rolloutId);
   if (next.length === bucket.rollouts.length) return false;
   vault.personas[key] = { ...bucket, rollouts: next }; saveSoulVault(vault, storage); flush?.();
+  if (typeof deleteUnified === 'function' && (deleteUnified !== deleteUnifiedMemoryItems || storage === globalThis.localStorage)) {
+    const rid = String(rolloutId).trim();
+    void deleteUnified([rid.startsWith('chat:') ? rid : `chat:${rid}`]);
+  }
   return true;
 }

@@ -190,7 +190,7 @@ export async function compressConversationHistory({
     reasoningEffort: 'disabled',
     signal,
     fetchImpl,
-    body: { temperature: 0.25, max_tokens: 2000, stream: false, __qibanDepth0: false }
+    body: { temperature: 0.25, max_tokens: 2000, stream: false, __qibanDepth0: false, __qibanDiagKind: 'summary', __qibanBackground: true }
   });
   const summary = String(rawSummary || '').trim().slice(0, SUMMARY_MAX_CHARS);
   if (!summary) throw new Error('模型未返回有效摘要内容，请重试。');

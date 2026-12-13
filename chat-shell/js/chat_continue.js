@@ -1,23 +1,38 @@
 /* Private reply continuation engine (extracted from chat_engine.js for hygiene). */
 
 import { dispatchAssistantActions, stripAssistantTags } from '../adapter/kv-cache.js';
-import { buildStructuredPromptBlock } from '../adapter/kb-memory-core.js';
+import { buildStructuredPromptBlock, loadStructuredItems } from '../adapter/kb-memory-core.js';
 import { getConversationMessages, loadAppStore, saveAppStore, updateMessage } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { CONTINUE_INSTRUCTION, buildContinueMessages, mergeContinuedReply } from './message_actions.js';
 import { buildSummaryAnchorMessages, sliceHistoryWithSummary } from './context_summary.js';
 import { buildSystemPrompt, formatUserContentForModel } from './prompt_builder.js';
-import { isSoulConversation, loadSoulPrefs, personaIdOf } from './soul_store.js';
+import { isSoulConversation, loadSoulPrefs, loadSoulVault, personaIdOf } from './soul_store.js';
 import { isStateCardEnabled, splitStateBlock } from './state_card.js';
+import { ensureMemEpoch } from './memory_epoch.js';
 
 export async function buildContinueContext({
   conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
-  instruction = CONTINUE_INSTRUCTION, storage = globalThis.localStorage
+  instruction = CONTINUE_INSTRUCTION, storage = globalThis.localStorage, date = new Date()
 } = {}) {
-  const system = buildSystemPrompt({ character, conversation, kbBuilder, storage });
+  const isSoul = isSoulConversation(conversation);
+  const prefs = isSoul ? loadSoulPrefs(storage) : null;
   const valid = (history || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
-  const sliced = sliceHistoryWithSummary(valid, conversation, historyLimit);
+  let lastMessageAt = 0;
+  for (let i = valid.length - 1; i >= 0; i--) {
+    const ts = Number(valid[i]?.createdAt) || 0;
+    if (ts > 0) { lastMessageAt = ts; break; }
+  }
+  const pid = personaIdOf(character) || String(conversation?.memberIds?.[0] || '');
+  const memItems = isSoul ? loadStructuredItems('memory', storage) : [];
+  const dir = isSoul && pid ? loadSoulVault(storage)?.personas?.[pid]?.directory || null : null;
+  const epochRes = isSoul
+    ? ensureMemEpoch({ conversation, character, memItems, directory: dir, lastMessageAt, date, storage })
+    : { refreshed: false, epoch: null };
+  const convEff = epochRes.refreshed && Object.isFrozen(conversation) ? { ...conversation, qibanMemEpoch: epochRes.epoch } : conversation;
+  const system = buildSystemPrompt({ character, conversation: convEff, kbBuilder, soulPrefs: prefs, storage });
+  const sliced = sliceHistoryWithSummary(valid, convEff, historyLimit);
   const recent = [];
   for (const item of sliced.messages) {
     const content = item.role === 'user'
@@ -78,10 +93,14 @@ export async function continuePrivateMessageReply({
     }
     const loaded = loadAppStore(storage);
     const baseStore = getConversationMessages(loaded, conversation.id).some(m => m.id === target.id) ? loaded : store;
-    const updated = saveAppStore(
-      updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, stateRes.text, extraReasoning, stateRes.patch)),
-      storage
-    );
+    let merged = updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, stateRes.text, extraReasoning, stateRes.patch));
+    if (conversation.qibanMemEpoch) {
+      merged = {
+        ...merged,
+        conversations: (merged.conversations || []).map(c => (c.id === conversation.id ? { ...c, qibanMemEpoch: conversation.qibanMemEpoch } : c))
+      };
+    }
+    const updated = saveAppStore(merged, storage);
     onStore?.(updated, { phase: 'final' });
     return getConversationMessages(updated, conversation.id).find(m => m.id === target.id)?.text || baseText;
   } catch (error) {

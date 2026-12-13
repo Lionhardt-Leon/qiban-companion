@@ -5,7 +5,7 @@ import CryptoKit
 enum ChatModuleVault {
     private struct Secret:Codable {let base:String;let value:String}
     private static let prefix="qiban-vault:"
-    static let exportExcludedKeys:Set<String>=["fritia_qiban_group_pool_v1"]
+    static let exportExcludedKeys:Set<String>=["fritia_qiban_group_pool_v1","fritia_qiban_native_archive"]
     static func isExcludedFromExport(_ key:String) -> Bool { exportExcludedKeys.contains(key) }
     static func sanitizeStorageForExport(_ storage:[String:String]) throws -> [String:String] {
         var out:[String:String]=[:]

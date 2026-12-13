@@ -121,4 +121,50 @@ final class UnifiedMemoryIndexTests: XCTestCase {
         XCTAssertTrue(userTurn.contains("喜欢冰拿铁"))
         XCTAssertTrue(userTurn.contains("今天喝什么？"))
     }
+
+    func testDeleteAndReplaceChatStructuredPreservesRolloutsCallsDiariesAndCoreMemories() throws {
+        let (dir, dbURL) = try makeTempDB(); defer { try? FileManager.default.removeItem(at: dir) }
+        let index = UnifiedMemoryIndex(url: dbURL)
+        let now: Int64 = 1_800_000_000
+        index.upsert(id: "chat:mem_old1", personaID: "enya", scope: "private", source: "chat", content: "旧结构化记忆：喜欢乌龙茶", importance: 1.0, createdAt: now)
+        index.upsert(id: "chat:rol_keep1", personaID: "enya", scope: "private", source: "chat", content: "主线卷宗：海边烟花约定", importance: 1.4, createdAt: now)
+        index.upsert(id: "call:keep1", personaID: "enya", scope: "private", source: "call", content: "语音通话摘要：晚安祝福", importance: 1.2, createdAt: now)
+        index.upsert(id: "diary:keep1", personaID: "enya", scope: "private", source: "diary", content: "本体日记：清晨桂花香", importance: 1.0, createdAt: now)
+        index.upsert(id: "memory:enya:0", personaID: "enya", scope: "private", source: "memory", content: "本体记忆：最爱薄荷糖", importance: 1.2, createdAt: now)
+
+        // Replace with empty array clears ONLY chat structured rows (not chat:rol_*, call:*, diary:*, memory:*)
+        index.replaceChatStructured(items: [])
+        XCTAssertTrue(index.search(query: "乌龙茶", personaID: "enya", scope: "private", now: now).isEmpty)
+        XCTAssertFalse(index.search(query: "海边烟花", personaID: "enya", scope: "private", now: now).isEmpty)
+        XCTAssertFalse(index.search(query: "晚安祝福", personaID: "enya", scope: "private", now: now).isEmpty)
+        XCTAssertFalse(index.search(query: "桂花香", personaID: "enya", scope: "private", now: now).isEmpty)
+        XCTAssertFalse(index.search(query: "薄荷糖", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        // Replace with fresh structured items inserts them cleanly
+        index.replaceChatStructured(items: [
+            MemoryRecord(id: "chat:mem_new1", personaID: "enya", scope: "private", source: "chat", content: "新结构化记忆：喜欢手冲瑰夏咖啡", importance: 1.3, createdAt: now)
+        ])
+        XCTAssertFalse(index.search(query: "瑰夏咖啡", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        // Explicit delete removes rollout & diary from both tables
+        index.delete(id: "chat:rol_keep1")
+        index.delete(id: "diary:keep1")
+        XCTAssertTrue(index.search(query: "海边烟花", personaID: "enya", scope: "private", now: now).isEmpty)
+        XCTAssertTrue(index.search(query: "桂花香", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        // Stopword / single-char queries return empty
+        XCTAssertTrue(index.search(query: "你好 什么 怎么 的 了", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        // Loopback handler routes api/memory/replace_chat and api/memory/delete
+        let handler = ChatModuleController.makeLoopbackAPIHandler(memoryIndex: index)
+        let delBody = try JSONSerialization.data(withJSONObject: ["ids": ["chat:mem_new1"]])
+        let delResp = try XCTUnwrap(handler("api/memory/delete", delBody))
+        XCTAssertEqual(delResp.0, "200 OK")
+        XCTAssertTrue(index.search(query: "瑰夏咖啡", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        let repBody = try JSONSerialization.data(withJSONObject: ["items": [["id": "chat:mem_loop", "persona_id": "enya", "scope": "private", "content": "回环路由同步：樱桃派"]]])
+        let repResp = try XCTUnwrap(handler("api/memory/replace_chat", repBody))
+        XCTAssertEqual(repResp.0, "200 OK")
+        XCTAssertFalse(index.search(query: "樱桃派", personaID: "enya", scope: "private", now: now).isEmpty)
+    }
 }

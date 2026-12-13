@@ -3,7 +3,7 @@
 export const MAX_DIAG_LOGS = 100;
 export const DIAG_SCHEMA = 'qiban-diag/1';
 export const DIAG_KINDS = Object.freeze([
-  'chat', 'roundtable', 'tts', 'camera', 'storage', 'bridge', 'mcp', 'summary', 'probe', 'command', 'error'
+  'chat', 'roundtable', 'tts', 'camera', 'storage', 'bridge', 'mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'probe', 'command', 'error'
 ]);
 
 const KIND_SET = new Set(DIAG_KINDS);
@@ -113,7 +113,7 @@ export function getDiagLogs({ kind = 'all', limit = MAX_DIAG_LOGS } = {}) {
       : (kind === 'media'
         ? logs.filter(e => e.kind === 'tts' || e.kind === 'camera')
         : (kind === 'tools'
-          ? logs.filter(e => ['mcp', 'summary', 'storage', 'bridge', 'command'].includes(e.kind))
+          ? logs.filter(e => ['mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'storage', 'bridge', 'command'].includes(e.kind))
           : (kind === 'chat'
             ? logs.filter(e => e.kind === 'chat' || e.kind === 'probe')
             : logs.filter(e => e.kind === kind)))));

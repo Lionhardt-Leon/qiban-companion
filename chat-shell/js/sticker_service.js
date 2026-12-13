@@ -127,7 +127,7 @@ export async function analyzeStickerWithVision(sticker, character, { settings = 
   const raw = await requestLlmCompletion({
     settings: activeSettings, provider: visionProvider, reasoningEffort: 'disabled', fetchImpl,
     messages: [{ role: 'system', content: '你是精确的图像标注助手，只输出合法 JSON。' }, { role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: dataUrl } }] }],
-    body: { temperature: 0.2, stream: false, max_tokens: 500 }
+    body: { temperature: 0.2, stream: false, max_tokens: 500, __qibanDiagKind: 'sticker', __qibanBackground: true }
   });
   return parseVisionMetadata(raw, sticker.label || sticker.name);
 }
@@ -144,7 +144,7 @@ export async function dispatchFollowUpSticker({
     try {
       const recent = getConversationMessages(store || loadAppStore(storage), conversation.id).filter(x => x.status !== 'typing' && x.status !== 'error').slice(-6);
       const messages = buildStickerDecisionMessages({ character, stickers: pack.stickers, recentMessages: recent, userText, assistantText });
-      const raw = await requestLlmCompletion({ settings: chatSettings || getSettings(storage), messages, reasoningEffort: 'disabled', body: { temperature: 0.25, stream: false, max_tokens: 96 }, fetchImpl });
+      const raw = await requestLlmCompletion({ settings: chatSettings || getSettings(storage), messages, reasoningEffort: 'disabled', body: { temperature: 0.25, stream: false, max_tokens: 96, __qibanDiagKind: 'sticker', __qibanBackground: true }, fetchImpl });
       const decision = parseStickerDecision(raw, pack.stickers);
       if (!decision.send || !decision.sticker) return null;
       chosen = decision.sticker;

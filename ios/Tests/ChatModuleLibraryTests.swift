@@ -140,11 +140,14 @@ final class ChatModuleLibraryTests: XCTestCase {
         let poolSecret = "sk-ios-group-pool-extra-secret-999"
         let poolJson = #"{"coordinationMode":"parallel","extraKeysText":"\#(poolSecret)\nsk-second-key | https://api.example.com/v1 | gpt-4o"}"#
         try library.persist(key: "fritia_qiban_group_pool_v1", value: poolJson)
+        try library.persist(key: "fritia_qiban_native_archive", value: #"{"schemaVersion":3,"memories":"dup"}"#)
         try library.persist(key: "fritia_next_chat_store", value: #"{"version":1,"conversations":[]}"#)
 
         XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_group_pool_v1"))
+        XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_native_archive"))
         let sanitized = try ChatModuleVault.sanitizeStorageForExport(try library.state())
         XCTAssertNil(sanitized["fritia_qiban_group_pool_v1"])
+        XCTAssertNil(sanitized["fritia_qiban_native_archive"])
         XCTAssertNotNil(sanitized["fritia_next_chat_store"])
 
         let output = root.appendingPathComponent("recovery-export")
@@ -154,6 +157,7 @@ final class ChatModuleLibraryTests: XCTestCase {
         for file in exported {
             let text = try String(contentsOf: file, encoding: .utf8)
             XCTAssertFalse(text.contains("fritia_qiban_group_pool_v1"))
+            XCTAssertFalse(text.contains("fritia_qiban_native_archive"))
             XCTAssertFalse(text.contains(poolSecret))
             XCTAssertTrue(text.contains("fritia_next_chat_store"))
         }

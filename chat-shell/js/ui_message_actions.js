@@ -74,7 +74,8 @@ export function createMessageActionHandler({
         if (!isAssist) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });
         state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, {
           text: stkRes.text, reasoning: res.reasoning, model: res.model,
-          ...(cardOn ? { statePatch: stateRes.patch } : {})
+          ...(cardOn ? { statePatch: stateRes.patch } : {}),
+          ...(conv.qibanMemEpoch ? { memEpoch: conv.qibanMemEpoch } : {})
         }));
       } catch (e) {
         if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));

@@ -520,7 +520,11 @@ enum APIKeyStore {
         }
     }
     func deleteDiary(at offsets: IndexSet) throws {
+        let removedIDs = offsets.compactMap { archive.diary.indices.contains($0) ? archive.diary[$0].id.uuidString : nil }
         var next = archive; next.diary.remove(atOffsets: offsets); try commit(next)
+        if usesSharedMemoryIndex {
+            for id in removedIDs { UnifiedMemoryIndex.shared.delete(id: "diary:\(id)") }
+        }
     }
     static let backupByteLimit = 100 * 1024 * 1024
 

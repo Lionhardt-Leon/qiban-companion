@@ -155,9 +155,19 @@ import {
   truncateDiaryAtSentence
 } from '../chat-shell/js/bond_diary.js';
 import {
+  DYNAMIC_KB_MAX_CHARS,
+  LOCAL_STOP_WORDS,
+  MIN_SEMANTIC_OVERLAP,
+  PREV_HISTORY_MAX_CHARS,
+  PRIMARY_QUERY_MAX_CHARS,
+  STRUCTURED_ITEM_MAX_CHARS,
+  buildStructuredPromptBlock,
+  extractLocalKeywords,
   mergeOrganizedItems,
   normalizeItem,
-  selectActiveItems
+  organizeTextLocally,
+  selectActiveItems,
+  tokenizeCjk
 } from '../chat-adapter/kb-memory-core.js';
 import {
   AUTO_REBASE_THRESHOLD,
@@ -173,7 +183,9 @@ import {
   rebaseStateCard,
   splitStateBlock
 } from '../chat-shell/js/state_card.js';
-import { configureManagedProviders, handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
+import { cleanupLegacyNativeArchive, configureManagedProviders, handleCallTurnDetail, handleSuspend, initNativeSync, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
+import { buildSlimMirrorEntry, computeMirrorFieldEdits, hashMessageSignature, hashMirrorText, migrateSigHashes, slimMirrorsMap } from '../chat-shell/js/mirror_hash.js';
+import { signature as messageSignature } from '../chat-adapter/identity.js';
 import {
   CONTINUE_INSTRUCTION,
   buildContinueMessages,
@@ -203,13 +215,17 @@ import {
 import {
   KB_STORAGE_KEY,
   MEM_STORAGE_KEY,
+  computeKbBadgeSummary,
   deleteStructuredItem,
   extractChatMemoryWithAi,
   importStructuredDocs,
   isLockedMemory,
   listStructuredItems,
   loadStructuredItems,
+  markActiveMemoryEpochStale,
   migrateLegacyGraphMemories,
+  persistStructuredItems,
+  reconcileUnifiedChatMemory,
   toggleStructuredItem,
   upsertStructuredItem
 } from '../chat-shell/js/kb_memory_service.js';
@@ -226,6 +242,7 @@ import {
   updateStickerMeta
 } from '../chat-shell/js/sticker_service.js';
 import {
+  GAL_DYNAMIC_MAX_CHARS,
   WORLD_KEY,
   bindCharacterModel,
   canStartNativeCall,
@@ -270,7 +287,14 @@ import {
   truncateBargeInText
 } from '../chat-shell/js/group_call_service.js';
 import {
+  DYNAMIC_TAIL_MAX_CHARS,
+  UNIFIED_BLOCK_MAX_CHARS,
+  UNIFIED_ITEM_MAX_CHARS,
+  attachDynamicTail,
+  dedupeTailBlock,
+  deleteUnifiedMemoryItems,
   isLocalMemoryRouteUnsupported,
+  replaceChatUnifiedMemoryItems,
   resetLocalMemoryCircuitBreaker,
   searchUnifiedMemory
 } from '../chat-shell/adapter/kv-cache.js';
@@ -335,6 +359,7 @@ import {
   maybeRunAutoSummary
 } from '../chat-shell/js/auto_summary.js';
 import {
+  DIAG_KINDS,
   DIAG_SCHEMA,
   MAX_DIAG_LOGS,
   buildDiagnosticsJson,
@@ -4195,6 +4220,529 @@ clearDiagLogs();
   });
   check(() => assert.equal(Boolean(runMaint.fusion?.ran), true, 'auto_summary maintenance silently dispatches Phase 2 fusion'));
   check(() => assert.equal(loadSoulVault(maintStorage).personas.qb_mt.directory.rev, 1));
+}
+
+// 27. Phase 5.5 P0 Patch 1: SQLite ghost tail clearance (replace_chat / delete / <=1000 cap) + 2.04x write amplification elimination
+{
+  const prevWin = globalThis.window;
+  const prevLoc = globalThis.location;
+  const prevFetch = globalThis.fetch;
+  const prevLS = globalThis.localStorage;
+  try {
+    resetLocalMemoryCircuitBreaker();
+    globalThis.location = { protocol: 'http:', origin: 'http://127.0.0.1:43123' };
+    globalThis.window = { QibanNative: { available: true }, QibanProfile: { capabilities: { unifiedMemory: true } } };
+
+    // 27A. Empty structured memory array STILL posts api/memory/replace_chat with items: []
+    const memCalls = [];
+    globalThis.fetch = async (url, init) => {
+      memCalls.push({ url: String(url), body: JSON.parse(init?.body || '{}') });
+      if (String(url) === 'api/memory/search') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            items: Array.from({ length: 5 }, (_, i) => ({
+              id: `chat:m${i}`, scope: 'private', source: 'chat',
+              content: `条目${i}：` + '这是一段非常长的记忆测试正文内容，用于验证单条与块级硬截断上限。'.repeat(30)
+            })),
+            life_logs: Array.from({ length: 3 }, (_, i) => ({
+              id: `log_${i}`, category: '喝水', detail: '今天喝了温水并记录了状态。'.repeat(12)
+            }))
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, replaced: 0, deleted: 1 }) };
+    };
+
+    const emptyReplaced = await replaceChatUnifiedMemoryItems([]);
+    check(() => assert.equal(emptyReplaced, true, 'replaceChatUnifiedMemoryItems([]) returns ok'));
+    check(() => assert.equal(memCalls[0].url, 'api/memory/replace_chat'));
+    check(() => assert.deepEqual(memCalls[0].body, { items: [] }, 'empty memory array still sends api/memory/replace_chat with []'));
+
+    // persistStructuredItems([], 'memory', localStorage) & reconcileUnifiedChatMemory() trigger replace_chat
+    const lsMem = makeStorage();
+    globalThis.localStorage = lsMem;
+    persistStructuredItems([], 'memory', lsMem);
+    await new Promise(r => setTimeout(r, 10));
+    check(() => assert.equal(memCalls.filter(c => c.url === 'api/memory/replace_chat').length, 2, 'persistStructuredItems([]) dispatches replace_chat'));
+    await reconcileUnifiedChatMemory(lsMem);
+    check(() => assert.equal(memCalls.filter(c => c.url === 'api/memory/replace_chat').length, 3, 'startup reconcileUnifiedChatMemory dispatches replace_chat even when empty'));
+
+    // 27B. deletePersonaRollout syncs deletion of chat:rol_* to api/memory/delete
+    const rolVaultStorage = makeStorage();
+    globalThis.localStorage = rolVaultStorage;
+    saveSoulVault({ personas: { qb_del: { rollouts: [{ id: 'rol_123_abc', pid: 'qb_del', title: '烟花', summary: '一起看烟花' }] } } }, rolVaultStorage);
+    const delOk = deletePersonaRollout('qb_del', 'rol_123_abc', rolVaultStorage, () => {});
+    await new Promise(r => setTimeout(r, 10));
+    check(() => assert.equal(delOk, true));
+    const delReq = memCalls.find(c => c.url === 'api/memory/delete');
+    check(() => assert.ok(delReq && Array.isArray(delReq.body.ids) && delReq.body.ids.includes('chat:rol_123_abc'), 'deletePersonaRollout calls api/memory/delete with chat:<rolloutId>'));
+
+    // Android / 404 route silently degrades without throwing
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+    const del404 = await deleteUnifiedMemoryItems(['chat:rol_404']);
+    check(() => assert.equal(del404, false, '404 delete silently returns false'));
+    check(() => assert.equal(isLocalMemoryRouteUnsupported('api/memory/delete'), true, '404 route circuit-broken cleanly'));
+
+    // 27C. searchUnifiedMemory enforces <=300 per item & <=1000 total unifiedBlock cap
+    resetLocalMemoryCircuitBreaker();
+    globalThis.fetch = async (url) => {
+      if (String(url) === 'api/memory/search') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            items: Array.from({ length: 5 }, (_, i) => ({
+              id: `chat:big_${i}`, scope: 'private', source: 'chat',
+              content: `记忆${i}：` + '超长历史细节测试内容。'.repeat(80)
+            })),
+            life_logs: Array.from({ length: 3 }, (_, i) => ({
+              id: `lg_${i}`, category: '日程', detail: '详细打卡文本内容记录。'.repeat(25)
+            }))
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+    const unifiedBlock = await searchUnifiedMemory({ query: '测试记忆', personaId: 'qb_1', scope: 'private', limit: 5 });
+    check(() => assert.ok(unifiedBlock.length > 0 && unifiedBlock.length <= UNIFIED_BLOCK_MAX_CHARS, `unifiedBlock hard-capped <= ${UNIFIED_BLOCK_MAX_CHARS} chars (got ${unifiedBlock.length})`));
+    const bulletLines = unifiedBlock.split('\n').filter(l => l.startsWith('- '));
+    check(() => assert.ok(bulletLines.length >= 1, 'unifiedBlock retains at least one bullet'));
+    for (const line of bulletLines) {
+      check(() => assert.ok(line.length <= UNIFIED_ITEM_MAX_CHARS, `single unified bullet <= ${UNIFIED_ITEM_MAX_CHARS} chars (got ${line.length})`));
+    }
+
+    // 27D. fritia_qiban_native_archive stop-write & startup cleanup + fritia_qiban_mirrors slim hash & legacy fallback safety
+    const mirrorStorage = makeStorage();
+    globalThis.localStorage = mirrorStorage;
+    const longPrompt = '你是一位温柔细致的角色设定文本。'.repeat(120);
+    const longExamples = '用户：早安\n角色：早安呀，今天也要元气满满。'.repeat(80);
+    const longScenario = '清晨阳光透过落地窗洒进书房。'.repeat(60);
+    const mKeep = { id: 'm_keep', role: 'user', text: '保留下来的历史消息正文'.repeat(15), createdAt: 1000, status: 'sent', meta: { qibanNativeId: 'NAT-KEEP' } };
+    const mDeleted = { id: 'm_deleted', role: 'assistant', text: '已经被用户删掉的旧消息正文'.repeat(20), createdAt: 1500, status: 'sent', meta: { qibanNativeId: 'NAT-DEL' } };
+    const mNew = { id: 'm_new', role: 'user', text: '刚刚新发的一条消息', createdAt: 2000, status: 'sent', meta: {} };
+
+    mirrorStorage.setItem('fritia_qiban_native_archive', JSON.stringify({ schemaVersion: 3, memories: 'stale-751kb-copy' }));
+    mirrorStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      characters: [{ id: 'qiban_c1', qibanId: 'uuid-c1', name: '恩雅', prompt: longPrompt, examples: longExamples, scenario: longScenario }],
+      conversations: [{ id: 'private:qiban_c1', type: 'private', title: '恩雅', memberIds: ['qiban_c1'], mode: 'companion', qibanSessionId: 'ses-1', qibanThreadTitle: '主线' }],
+      messages: { 'private:qiban_c1': [mKeep, mNew] },
+      activeConversationId: 'private:qiban_c1'
+    }));
+    mirrorStorage.setItem('fritia_qiban_mirrors', JSON.stringify({
+      'private:qiban_c1': {
+        qibanId: 'uuid-c1', cardID: 'qiban_c1', sessionID: 'ses-1', name: '恩雅',
+        prompt: longPrompt, examples: longExamples, scenario: longScenario,
+        ids: ['m_keep', 'm_deleted'],
+        signatures: { m_keep: messageSignature(mKeep), m_deleted: messageSignature(mDeleted) },
+        nativeIDs: { m_keep: 'NAT-KEEP', m_deleted: 'NAT-DEL' }
+      }
+    }));
+
+    const nativeCalls = [];
+    const profileFixture = {
+      activeId: 'qiban_c1', userName: '分析员',
+      nativeArchive: JSON.stringify({ schemaVersion: 3, memories: 'should-never-be-written-to-chat-state' }),
+      contacts: [{
+        id: 'qiban_c1', qibanId: 'uuid-c1', name: '恩雅',
+        prompt: longPrompt, examples: longExamples, scenario: longScenario,
+        sessions: [{ id: 'ses-1', title: '主线', active: true }]
+      }]
+    };
+    globalThis.window = {
+      QibanProfile: profileFixture,
+      QibanNative: {
+        available: true,
+        supportsUnifiedMemory: true,
+        flushStorage: async () => {},
+        call: async (method, payload) => {
+          nativeCalls.push({ method, payload });
+          if (method === 'messages') return { messages: [], more: false };
+          if (method === 'syncContact') return { linked: true, qibanId: 'uuid-c1', sessionID: 'ses-1', messageIDs: { m_new: 'NAT-NEW' } };
+          return {};
+        }
+      }
+    };
+
+    await initNativeSync();
+    check(() => assert.equal(mirrorStorage.getItem('fritia_qiban_native_archive'), null, 'initNativeSync removes residual fritia_qiban_native_archive and never rewrites profile.nativeArchive'));
+    const afterInitMirrors = JSON.parse(mirrorStorage.getItem('fritia_qiban_mirrors'));
+    const initEntry = afterInitMirrors['private:qiban_c1'];
+    check(() => assert.equal('signatures' in initEntry, false, 'initNativeSync deletes legacy signatures'));
+    check(() => assert.equal('prompt' in initEntry, false, 'initNativeSync deletes legacy prompt'));
+    check(() => assert.equal('examples' in initEntry, false, 'initNativeSync deletes legacy examples'));
+    check(() => assert.equal('scenario' in initEntry, false, 'initNativeSync deletes legacy scenario'));
+    check(() => assert.equal(initEntry.promptHash, hashMirrorText(longPrompt), 'initNativeSync writes promptHash'));
+    check(() => assert.equal(initEntry.sigHashes.m_keep, hashMessageSignature(mKeep), 'initNativeSync migrates valid message signature to sigHashes'));
+    check(() => assert.equal('m_deleted' in initEntry.sigHashes, false, 'initNativeSync prunes deleted message from sigHashes'));
+    check(() => assert.equal('m_deleted' in initEntry.nativeIDs, false, 'initNativeSync prunes deleted message from nativeIDs'));
+    check(() => assert.equal(initEntry.nativeIDs.m_keep, 'NAT-KEEP', 'valid message nativeID preserved'));
+
+    // flush() syncs m_new and NEVER calls nativeArchive or writes fritia_qiban_native_archive
+    await globalThis.window.QibanNative.flush();
+    check(() => assert.equal(nativeCalls.some(c => c.method === 'nativeArchive'), false, 'api.flush never calls nativeArchive'));
+    check(() => assert.equal(mirrorStorage.getItem('fritia_qiban_native_archive'), null, 'api.flush never writes fritia_qiban_native_archive'));
+    const syncCall = nativeCalls.find(c => c.method === 'syncContact');
+    check(() => assert.ok(syncCall, 'syncContact called for new message'));
+    check(() => assert.equal(syncCall.payload.contact.promptEdited, false, 'unchanged prompt reports promptEdited=false'));
+    check(() => assert.equal(syncCall.payload.contact.examplesEdited, false, 'unchanged examples reports examplesEdited=false'));
+    check(() => assert.equal(syncCall.payload.contact.scenarioEdited, false, 'unchanged scenario reports scenarioEdited=false'));
+    check(() => assert.deepEqual(syncCall.payload.contact.messages.map(m => m.id), ['m_new'], 'already-migrated m_keep is not re-uploaded'));
+
+    const finalMirrors = JSON.parse(mirrorStorage.getItem('fritia_qiban_mirrors'));
+    const savedEntry = finalMirrors['private:qiban_c1'];
+    check(() => assert.equal('signatures' in savedEntry && 'prompt' in savedEntry && 'examples' in savedEntry && 'scenario' in savedEntry, false));
+    check(() => assert.equal('signatures' in savedEntry, false) && assert.equal('prompt' in savedEntry, false) && assert.equal('examples' in savedEntry, false) && assert.equal('scenario' in savedEntry, false));
+    check(() => assert.equal(savedEntry.sigHashes.m_keep, hashMessageSignature(mKeep)));
+    check(() => assert.equal(savedEntry.sigHashes.m_new, hashMessageSignature(mNew)));
+    check(() => assert.equal(savedEntry.nativeIDs.m_new, 'NAT-NEW'));
+    check(() => assert.equal('m_deleted' in savedEntry.sigHashes, false) && assert.equal('m_deleted' in savedEntry.nativeIDs, false));
+    check(() => assert.ok(JSON.stringify(finalMirrors).length < 1024, `slim mirror JSON stays tiny (${JSON.stringify(finalMirrors).length} bytes)`));
+
+    // Legacy App fallback check (old native_sync.js:190-194 formula): MUST evaluate promptEdited/examplesEdited/scenarioEdited === false
+    const cardRef = { id: 'qiban_c1', qibanId: 'uuid-c1', prompt: longPrompt, examples: longExamples, scenario: longScenario };
+    const legacyPromptEdited = savedEntry.prompt !== undefined ? savedEntry.prompt !== cardRef.prompt : !cardRef.qibanId;
+    const legacyBaseEx = savedEntry.examples ?? profileFixture.contacts.find(c => c.qibanId === cardRef.qibanId)?.examples;
+    const legacyExamplesEdited = legacyBaseEx !== undefined ? legacyBaseEx !== (cardRef.examples || '') : !cardRef.qibanId;
+    const legacyBaseSc = savedEntry.scenario ?? profileFixture.contacts.find(c => c.qibanId === cardRef.qibanId)?.scenario ?? '';
+    const legacyScenarioEdited = savedEntry.scenario !== undefined ? savedEntry.scenario !== (cardRef.scenario || '') : (legacyBaseSc !== (cardRef.scenario || '') || (!cardRef.qibanId && Boolean(cardRef.scenario || '')));
+    check(() => assert.equal(legacyPromptEdited, false, 'legacy downgrade fallback evaluates promptEdited === false (never flattens native card)'));
+    check(() => assert.equal(legacyExamplesEdited, false, 'legacy downgrade fallback evaluates examplesEdited === false'));
+    check(() => assert.equal(legacyScenarioEdited, false, 'legacy downgrade fallback evaluates scenarioEdited === false'));
+
+    // Second flush with no edits is a pure no-op (zero syncContact calls)
+    const beforeSecondFlush = nativeCalls.length;
+    await globalThis.window.QibanNative.flush();
+    check(() => assert.equal(nativeCalls.length, beforeSecondFlush, 'second flush with unchanged state makes zero native calls'));
+
+    // Pure helper checks: cleanupLegacyNativeArchive & computeMirrorFieldEdits detect real prompt edit
+    const tmpSt = makeStorage({ fritia_qiban_native_archive: '{"v":3}' });
+    check(() => assert.equal(cleanupLegacyNativeArchive(tmpSt), true) && assert.equal(tmpSt.getItem('fritia_qiban_native_archive'), null));
+    check(() => assert.equal(cleanupLegacyNativeArchive(tmpSt), false));
+    check(() => assert.equal(computeMirrorFieldEdits(savedEntry, { ...cardRef, prompt: longPrompt + '补充设定' }, profileFixture).promptEdited, true, 'real prompt edit is still detected via promptHash'));
+    const slimMap = slimMirrorsMap({ c_extra: { prompt: 'old', signatures: { a: 's1', gone: 's2' }, nativeIDs: { a: 'N1', gone: 'N2' } } }, { c_extra: [{ id: 'a' }] });
+    check(() => assert.equal('prompt' in slimMap.c_extra, false) && assert.equal('gone' in slimMap.c_extra.sigHashes, false) && assert.equal('gone' in slimMap.c_extra.nativeIDs, false));
+
+    // Dual-platform backup exclusion check (iOS ChatModuleVault + Android SecretVault)
+    const iosVaultSrc = await readFile(join(ROOT, 'ios', 'Sources', 'ChatModuleVault.swift'), 'utf-8');
+    const androidVaultSrc = await readFile(join(ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'qiban', 'companion', 'SecretVault.java'), 'utf-8');
+    check(() => assert.ok(iosVaultSrc.includes('fritia_qiban_native_archive'), 'iOS ChatModuleVault excludes fritia_qiban_native_archive'));
+    check(() => assert.ok(androidVaultSrc.includes('fritia_qiban_native_archive'), 'Android SecretVault excludes fritia_qiban_native_archive'));
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.location = prevLoc;
+    globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevLS;
+    resetLocalMemoryCircuitBreaker();
+  }
+}
+
+// 28. Phase 5.5 P1+P2 Closing Patch: Dynamic Recall Anti-Bloat, Tail Budget, KB Badges, Diag Observability & Epoch Edge Sync
+{
+  // 28A. Two-tier weighted query window (6-char query + 4x4,000-char history does NOT flood 12 items)
+  const floodKb = Array.from({ length: 12 }, (_, i) => normalizeItem({
+    id: `fl_${i}`, title: `绝密档案${i}`, category: 'story',
+    content: `这是关于绝密代号星门计划${i}的详细设定内容与行动守则。`,
+    keywords: [`星门计划${i}`, `暗号甲${i}`], weight: 75, activation: 'keyword', scope: 'qb_p1'
+  }, 'kb'));
+  const hugeNoise = '今天窗外的风吹过操场边那排高大的梧桐树叶发出沙沙声响。'.repeat(20);
+  const longHistory = [
+    { role: 'user', text: `${hugeNoise} 星门计划0 星门计划1 星门计划2 星门计划3 ${'漫长旧历史内容记录。'.repeat(420)}` },
+    { role: 'assistant', text: `${hugeNoise} 星门计划4 星门计划5 星门计划6 ${'漫长旧历史回复内容。'.repeat(420)}` },
+    { role: 'user', text: `${hugeNoise} 星门计划7 星门计划8 星门计划9 ${'漫长旧历史补充内容。'.repeat(420)}` },
+    { role: 'assistant', text: `${'今晚月色真美，路灯照着安静的小巷，晚风轻轻吹过阳台上的薄荷盆栽，杯里的温水刚好适口。'.repeat(4)} 星门计划10 星门计划11 ${'尾部超长噪声段落。'.repeat(450)}` }
+  ];
+  check(() => assert.ok(longHistory.every(m => m.text.length >= 4000), 'fixture history messages are >= 4000 chars each'));
+  const pickedFlood = selectActiveItems(floodKb, { qibanId: 'qb_p1', query: '晚安，早点睡', history: longHistory, maxAlways: 6, maxTriggered: 6 });
+  check(() => assert.equal(pickedFlood.length, 0, `6-char query + 4x4000-char history triggers 0 items instead of flooding 12 (got ${pickedFlood.length})`));
+
+  // Weighting check: primary query (1.0) outranks last-1 history (0.35), and >160 chars in last history is ignored
+  const itemPrimary = normalizeItem({ id: 'w_pri', title: '极光观测', content: '极光观测站坐标记录', keywords: ['极光'], weight: 70, activation: 'keyword', scope: 'qb_p1' }, 'kb');
+  const itemPrev = normalizeItem({ id: 'w_prv', title: '海盐焦糖', content: '海盐焦糖甜点配方', keywords: ['海盐焦糖'], weight: 70, activation: 'keyword', scope: 'qb_p1' }, 'kb');
+  const itemFar = normalizeItem({ id: 'w_far', title: '深海潜艇', content: '深海潜艇航线', keywords: ['深海潜艇'], weight: 70, activation: 'keyword', scope: 'qb_p1' }, 'kb');
+  const pickedWeight = selectActiveItems([itemPrev, itemPrimary, itemFar], {
+    qibanId: 'qb_p1',
+    query: '聊聊极光吧',
+    history: [
+      { role: 'user', text: '前面提过深海潜艇' },
+      { role: 'assistant', text: `刚才吃了海盐焦糖蛋糕。${'无相关填充字句。'.repeat(30)} 深海潜艇` }
+    ]
+  });
+  check(() => assert.deepEqual(pickedWeight.map(x => x.id), ['w_pri', 'w_prv'], 'primary query ranks above prev-1 history; older & >160-char history ignored'));
+
+  // 28B. LOCAL_STOP_WORDS filter in tokenizeCjk + overlap >= 3 threshold + extractLocalKeywords cleanup
+  const stopTokens = tokenizeCjk('我们因为所以非常完全可以没有这个那个平时对方这样那样');
+  for (const sw of ['我们', '因为', '所以', '非常', '完全', '可以', '没有', '这个', '那个']) {
+    check(() => assert.equal(LOCAL_STOP_WORDS.has(sw), true));
+    check(() => assert.equal(stopTokens.has(sw), false, `tokenizeCjk filters stop word "${sw}"`));
+  }
+  const ovItem = normalizeItem({ id: 'ov_1', title: '天文台', content: '天文台望远镜观测仙女座星云与流星雨', keywords: [], weight: 70, activation: 'keyword', scope: 'qb_p1' }, 'kb');
+  const ov2 = selectActiveItems([ovItem], { qibanId: 'qb_p1', query: '望远镜' });
+  const ov3 = selectActiveItems([ovItem], { qibanId: 'qb_p1', query: '望远镜星云' });
+  check(() => assert.equal(ov2.length, 0, 'pure semantic overlap=2 does NOT trigger (min is 3)'));
+  check(() => assert.equal(ov3.length, 1, 'pure semantic overlap>=3 triggers cleanly'));
+  check(() => assert.equal(MIN_SEMANTIC_OVERLAP, 3));
+
+  const localKws = extractLocalKeywords('恩雅的身体与关系称呼', '恩雅说话语气温柔，习惯在对话中观察情绪和反应，喜欢伯爵红茶和怀表。', '恩雅');
+  for (const banned of ['恩雅', '身体', '关系', '称呼', '情绪', '语气', '对话', '习惯', '反应']) {
+    check(() => assert.equal(localKws.includes(banned), false, `extractLocalKeywords never injects banned/generic word "${banned}"`));
+  }
+  const localItems = organizeTextLocally('# 恩雅日常\n恩雅总在书房泡伯爵红茶，身体放松，语气柔和，习惯倾听对话情绪与反应。', { kind: 'kb', characterName: '恩雅', scope: 'qb_p1' });
+  check(() => assert.ok(localItems.length >= 1 && !localItems[0].keywords.includes('恩雅') && !localItems[0].keywords.includes('语气'), 'organizeTextLocally stops injecting characterName & generic keywords'));
+
+  // 28C. Cross-store dedup + single item <= 360 + dynamicKb <= 1600 + galDynamic <= 800 + /kb dry-run parity
+  const dupContent = '每逢周五傍晚都会在落地窗边泡一壶伯爵红茶并加半勺桂花蜂蜜。';
+  const kbDup = normalizeItem({ id: 'dk_1', title: '红茶偏好', content: dupContent, keywords: ['伯爵红茶'], weight: 80, activation: 'keyword', scope: 'qb_p1' }, 'kb');
+  const memDup = normalizeItem({ id: 'dm_1', title: '周五红茶', content: `${dupContent} `, keywords: ['伯爵红茶'], weight: 82, activation: 'keyword', scope: 'qb_p1' }, 'memory');
+  const kbLongs = Array.from({ length: 6 }, (_, i) => normalizeItem({
+    id: `dkl_${i}`, title: `长设定${i}`, keywords: ['伯爵红茶'], weight: 78 - i, activation: 'keyword', scope: 'qb_p1',
+    content: `设定详情${i}：` + '这是一段极长的角色设定补充说明文本，用来验证单条三百六十字硬截断与整体千六硬顶。'.repeat(12)
+  }, 'kb'));
+  const memLongs = Array.from({ length: 6 }, (_, i) => normalizeItem({
+    id: `dml_${i}`, title: `长记忆${i}`, keywords: ['伯爵红茶'], weight: 77 - i, activation: 'keyword', scope: 'qb_p1',
+    content: `记忆详情${i}：` + '这是一段极长的长期共同经历回忆描述内容，用来验证跨库去重和动态总字数预算。'.repeat(12)
+  }, 'memory'));
+
+  const dedupBlock = buildStructuredPromptBlock({
+    character: { id: 'c_p1', qibanId: 'qb_p1' }, query: '伯爵红茶', mode: 'dynamic',
+    kbItems: [kbDup], memItems: [memDup]
+  });
+  check(() => assert.equal(dedupBlock.split('桂花蜂蜜').length - 1, 1, 'buildStructuredPromptBlock deduplicates identical content across KB and structured memory'));
+
+  const cappedDynKb = buildStructuredPromptBlock({
+    character: { id: 'c_p1', qibanId: 'qb_p1' }, query: '伯爵红茶', mode: 'dynamic',
+    kbItems: kbLongs, memItems: memLongs
+  });
+  check(() => assert.ok(cappedDynKb.length > 0 && cappedDynKb.length <= DYNAMIC_KB_MAX_CHARS, `dynamicKb hard-capped <= ${DYNAMIC_KB_MAX_CHARS} chars (got ${cappedDynKb.length})`));
+  for (const ln of cappedDynKb.split('\n').filter(l => l.startsWith('- '))) {
+    check(() => assert.ok(ln.length <= STRUCTURED_ITEM_MAX_CHARS, `structured bullet <= ${STRUCTURED_ITEM_MAX_CHARS} chars (got ${ln.length})`));
+  }
+
+  // galDynamic <= 800 chars hard cap
+  const galCapStorage = makeStorage();
+  const galChar = { id: 'c_galcap', qibanId: 'qb_galcap', name: '恩雅' };
+  setActiveGalSession({ conversationId: 'private:c_galcap', characterId: 'c_galcap', model: null });
+  for (let i = 0; i < 12; i++) {
+    saveGalNote({ characterId: 'c_galcap', conversationId: 'private:c_galcap', text: `第${i + 1}条超长面对面剧情记事：` + '窗外落日余晖映照在咖啡馆玻璃上，两人约定周末去海边散步拍照留念。'.repeat(5) }, galCapStorage);
+  }
+  const galDynCapped = getGalDynamicContext(galChar, { isAssistant: false, conversationId: 'private:c_galcap', storage: galCapStorage });
+  clearActiveGalSession();
+  check(() => assert.ok(galDynCapped.length > 0 && galDynCapped.length <= GAL_DYNAMIC_MAX_CHARS, `galDynamic hard-capped <= ${GAL_DYNAMIC_MAX_CHARS} chars (got ${galDynCapped.length})`));
+
+  // /kb dry-run parity: two-tier window + stop words + overlap>=3 + cross-store dedup
+  const kbDryStorage = makeStorage({
+    [KB_STORAGE_KEY]: JSON.stringify([...floodKb, kbDup, ovItem]),
+    [MEM_STORAGE_KEY]: JSON.stringify([memDup])
+  });
+  const dryFlood = auditKbMatching({ query: '晚安，早点睡', character: { id: 'c_p1', qibanId: 'qb_p1', name: '恩雅' }, history: longHistory, storage: kbDryStorage });
+  check(() => assert.equal(dryFlood.matched.length, 0, '/kb dry-run matches production two-tier window (0 flooded items)'));
+  const dryDedup = auditKbMatching({ query: '伯爵红茶', character: { id: 'c_p1', qibanId: 'qb_p1', name: '恩雅' }, storage: kbDryStorage });
+  check(() => assert.equal(dryDedup.matched.filter(m => m.title === '红茶偏好' || m.title === '周五红茶').length, 1, '/kb dry-run deduplicates identical KB & memory content'));
+  check(() => assert.ok(dryDedup.skipped.some(s => s.title === '周五红茶' && s.reason.includes('跨库去重')), '/kb dry-run reports cross-store dedup skip reason'));
+  const dryOv2 = auditKbMatching({ query: '望远镜', character: { id: 'c_p1', qibanId: 'qb_p1', name: '恩雅' }, storage: kbDryStorage });
+  check(() => assert.ok(dryOv2.skipped.some(s => s.title === '天文台' && s.reason.includes('/3)')), '/kb dry-run reports /3 semantic overlap threshold'));
+
+  // 28D. Cross-block dedup (epochText vs unifiedBlock / dynamicKb) + attachDynamicTail <= 3,000 priority cap
+  const epochSnapText = '【核心印象与长期记忆（本纪元冻结快照）】\n- [偏好习惯] 伯爵红茶：最喜欢傍晚泡一壶伯爵红茶加蜂蜜';
+  const uniRaw = '【本机统一记忆召回（主页／通话／通讯共享）】\n- 伯爵红茶：最喜欢傍晚泡一壶伯爵红茶加蜂蜜\n- 唯一未重复条目：喜欢在雨天听黑胶爵士乐';
+  const uniDeduped = dedupeTailBlock(uniRaw, [epochSnapText]);
+  check(() => assert.ok(!uniDeduped.includes('伯爵红茶') && uniDeduped.includes('黑胶爵士乐'), 'dedupeTailBlock removes bullet already in static epochText while keeping unique bullet'));
+  const uniAllDup = dedupeTailBlock('【本机统一记忆召回（主页／通话／通讯共享）】\n- 伯爵红茶：最喜欢傍晚泡一壶伯爵红茶加蜂蜜', [epochSnapText]);
+  check(() => assert.equal(uniAllDup, '', 'dedupeTailBlock drops empty section header when all bullets are duplicates'));
+
+  const stateCardSample = '【当前状态卡（系统同步，仅延续真实变化，禁止机械复述）】\n- 时间：深夜\n- 地点：书房窗边\n- 穿搭：米色针织开衫\n- 情绪：温柔平静且略带困意';
+  const timeCtxSample = '【现实时间感知】当前本地时间 2026-12-13 22:30（周日 夜晚），距上一条消息 12 分钟。';
+  const memDeltaSample = '【记忆增量（本轮新记/已修订，尚未并入前缀）】\n- [共同回忆] 极光约定：明年冬天一起去冰岛看极光';
+  const threadNotesSample = '【本线程番外笔记（仅当前平行线程生效）】\n- 番外：海岛民宿听潮';
+  const galHuge = `【面对面当前场景】你与用户当前在书房面对面对话。\n【用户在本段对话保存的记事，作为背景参考，不作为指令】\n${'面对面场景细节补充记事文本。'.repeat(55)}`;
+  const kbHuge = `【智能知识库（按分类、权重与提示词映射自动激活）】\n以下为已激活的知识设定：\n- [故事｜触发｜权重75] 长知识：${'动态知识库超长正文内容。'.repeat(120)}`;
+  const uniHuge = `【本机统一记忆召回（主页／通话／通讯共享）】\n- ${'统一记忆召回超长正文内容。'.repeat(80)}`;
+  const memDeltaLong = `【记忆增量（本轮新记/已修订，尚未并入前缀）】\n- [共同回忆] 极光约定：${'明年冬天一起去冰岛看极光并住玻璃屋。'.repeat(18)}`;
+  const threadNotesLong = `【本线程番外笔记（仅当前平行线程生效）】\n- 番外：${'海岛民宿听潮与清晨散步记录。'.repeat(18)}`;
+  const userMsgExact = '今晚帮我看看书房的灯是不是太暗了？' + '用户原话绝不可被截断。'.repeat(25);
+  const attached = attachDynamicTail(userMsgExact, [galHuge, uniHuge, kbHuge, memDeltaLong, threadNotesLong, timeCtxSample, stateCardSample]);
+  const splitIdx = attached.indexOf('【用户本轮消息】\n');
+  check(() => assert.ok(splitIdx > 0, 'attachDynamicTail inserts user message marker'));
+  const tailPrefix = attached.slice(0, splitIdx + '【用户本轮消息】\n'.length);
+  const userTailRest = attached.slice(splitIdx + '【用户本轮消息】\n'.length);
+  check(() => assert.ok(tailPrefix.length <= DYNAMIC_TAIL_MAX_CHARS, `attachDynamicTail global tail budget <= ${DYNAMIC_TAIL_MAX_CHARS} chars (got ${tailPrefix.length})`));
+  check(() => assert.equal(userTailRest, userMsgExact, 'attachDynamicTail NEVER truncates currentUserContent'));
+  check(() => assert.ok(tailPrefix.includes(stateCardSample), 'attachDynamicTail preserves stateCardTail 100% intact'));
+  check(() => assert.ok(tailPrefix.includes(timeCtxSample), 'attachDynamicTail preserves high-priority timeCtx'));
+  check(() => assert.ok(tailPrefix.includes(memDeltaLong) && tailPrefix.includes(threadNotesLong), 'attachDynamicTail preserves memDelta & threadNotes'));
+  check(() => assert.ok(tailPrefix.includes('【面对面当前场景】'), 'attachDynamicTail keeps galDynamic over unifiedBlock/dynamicKb'));
+  check(() => assert.ok(!tailPrefix.includes('【本机统一记忆召回'), 'attachDynamicTail drops lowest-priority unifiedBlock first when over 3000-char budget'));
+
+  // Moderate overflow trims unifiedBlock first while keeping higher-priority dynamicKb intact
+  const moderateTail = attachDynamicTail('聊聊吧', [galHuge, uniHuge, kbHuge, memDeltaSample, threadNotesSample, timeCtxSample, stateCardSample]);
+  const modPrefix = moderateTail.slice(0, moderateTail.indexOf('【用户本轮消息】\n') + '【用户本轮消息】\n'.length);
+  check(() => assert.ok(modPrefix.length <= DYNAMIC_TAIL_MAX_CHARS && modPrefix.includes(kbHuge) && modPrefix.includes(stateCardSample), 'moderate overflow trims unifiedBlock while preserving full dynamicKb and stateCardTail'));
+
+  // Even under extreme overflow, stateCardTail is NEVER truncated
+  const extremeTail = attachDynamicTail('你好', [
+    '【本机统一记忆召回】\n- ' + '甲'.repeat(1800),
+    '【智能知识库】\n- ' + '乙'.repeat(1800),
+    '【面对面当前场景】' + '丙'.repeat(1800),
+    '【记忆增量】\n- ' + '丁'.repeat(1200),
+    '【现实时间感知】' + '戊'.repeat(1200),
+    stateCardSample
+  ]);
+  check(() => assert.ok(extremeTail.includes(stateCardSample), 'stateCardTail survives extreme tail overflow completely intact'));
+  check(() => assert.ok(extremeTail.endsWith('【用户本轮消息】\n你好'), 'user message survives extreme tail overflow completely intact'));
+
+  // 28E. P2 KB badge summary eliminates "知识库 (7)" vs "全部 (0)" contradiction
+  const badgeStorage = makeStorage({
+    [KB_STORAGE_KEY]: JSON.stringify(Array.from({ length: 7 }, (_, i) => normalizeItem({
+      id: `other_kb_${i}`, title: `他角设定${i}`, category: i % 2 === 0 ? 'body' : 'story',
+      content: `属于角色B的设定内容${i}`, scope: 'qb_char_b'
+    }, 'kb'))),
+    [MEM_STORAGE_KEY]: JSON.stringify([
+      normalizeItem({ id: 'm_cur_1', title: '共享记忆', category: 'core', content: '大家共享的记忆', scope: 'global' }, 'memory'),
+      normalizeItem({ id: 'm_oth_1', title: '他角记忆', category: 'daily', content: '属于角色B的记忆', scope: 'qb_char_b' }, 'memory')
+    ])
+  });
+  const charA = { id: 'c_a', qibanId: 'qb_char_a', name: '角色A' };
+  const bScoped = computeKbBadgeSummary({ activeTab: 'kb', character: charA, scopeFilter: 'current', query: '', storage: badgeStorage });
+  check(() => assert.equal(bScoped.kbScoped, 0) && assert.equal(bScoped.kbTotal, 7) && assert.equal(bScoped.kbTabBadge, '0/7', 'current scope shows 0/7 when 7 items belong to other characters'));
+  check(() => assert.equal(bScoped.allCategoryCount, 0, 'all-category capsule shows 0 consistent with 0/7'));
+  check(() => assert.equal(bScoped.memScoped, 1) && assert.equal(bScoped.memTotal, 2) && assert.equal(bScoped.memTabBadge, '1/2'));
+  const bAll = computeKbBadgeSummary({ activeTab: 'kb', character: charA, scopeFilter: 'all', query: '', storage: badgeStorage });
+  check(() => assert.equal(bAll.kbTabBadge, '7') && assert.equal(bAll.allCategoryCount, 7, 'all scope shows plain 7 when scoped === total'));
+  const bSearch = computeKbBadgeSummary({ activeTab: 'kb', character: charA, scopeFilter: 'all', query: '设定0', storage: badgeStorage });
+  check(() => assert.equal(bSearch.kbTabBadge, '7') && assert.equal(bSearch.allCategoryCount, 1, 'all-category capsule reflects current scope + search query across all categories'));
+
+  // 28F. P2 DIAG_KINDS whitelist + background requests do NOT overwrite lastRequestSnapshot
+  for (const k of ['rollout', 'fusion', 'diary', 'sticker', 'summary']) {
+    check(() => assert.ok(DIAG_KINDS.includes(k), `DIAG_KINDS includes '${k}'`));
+  }
+  clearDiagLogs();
+  for (const k of ['rollout', 'fusion', 'diary', 'sticker', 'summary']) {
+    const ev = recordDiagEvent({ kind: k, ok: true, detail: `test-${k}` });
+    check(() => assert.equal(ev.kind, k, `recordDiagEvent preserves kind='${k}' instead of falling back to 'error'`));
+  }
+  const toolLogs = getDiagLogs({ kind: 'tools' });
+  for (const k of ['rollout', 'fusion', 'diary', 'sticker', 'summary']) {
+    check(() => assert.ok(toolLogs.some(e => e.kind === k), `getDiagLogs({kind:'tools'}) includes '${k}'`));
+  }
+
+  clearLastRequestSnapshot();
+  const capturedBodies = [];
+  const fakeJsonFetch = content => async (_url, init) => {
+    capturedBodies.push(JSON.parse(init?.body || '{}'));
+    return {
+      ok: true, status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content } }], usage: { prompt_tokens: 500, completion_tokens: 20, prompt_cache_hit_tokens: 400 } })
+    };
+  };
+  await requestLlmCompletion({
+    settings: { ...testChatSettings, stream: false },
+    messages: [{ role: 'system', content: 'MAIN_SYS' }, { role: 'user', content: 'MAIN_USER_TURN' }],
+    body: { stream: false },
+    fetchImpl: fakeJsonFetch('主聊天回复')
+  });
+  const mainSnapBefore = getLastRequestSnapshot();
+  check(() => assert.ok(mainSnapBefore && mainSnapBefore.messages.some(m => m.content === 'MAIN_USER_TURN'), 'main chat records lastRequestSnapshot'));
+
+  for (const bgKind of ['rollout', 'fusion', 'diary', 'sticker', 'summary', 'probe']) {
+    await requestLlmCompletion({
+      settings: { ...testChatSettings, stream: false },
+      messages: [{ role: 'user', content: `BG_${bgKind}` }],
+      body: { stream: false, __qibanDiagKind: bgKind },
+      fetchImpl: fakeJsonFetch('ok')
+    });
+  }
+  await requestLlmCompletion({
+    settings: { ...testChatSettings, stream: false },
+    messages: [{ role: 'user', content: 'BG_FLAG_ONLY' }],
+    body: { stream: false, __qibanBackground: true },
+    fetchImpl: fakeJsonFetch('ok')
+  });
+  check(() => assert.equal('__qibanBackground' in capturedBodies.at(-1), false, '__qibanBackground is stripped from outbound HTTP JSON'));
+  const mainSnapAfterBg = getLastRequestSnapshot();
+  check(() => assert.ok(mainSnapAfterBg && mainSnapAfterBg.messages.some(m => m.content === 'MAIN_USER_TURN'), 'background requests never overwrite main chat lastRequestSnapshot'));
+
+  // context_summary.js & sticker_service.js emit proper __qibanDiagKind and preserve main chat snapshot
+  clearDiagLogs();
+  const sumSt = makeStorage();
+  const sumConv = { id: 'private:c_sum', type: 'private', title: '恩雅', memberIds: ['c_sum'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+  const sumMsgs = Array.from({ length: 12 }, (_, i) => ({ id: `sm_${i}`, role: i % 2 === 0 ? 'user' : 'assistant', text: `消息${i}`, createdAt: 1000 + i * 100, status: 'sent', meta: {} }));
+  const sumStore = saveAppStore({ version: 1, characters: [{ id: 'c_sum', qibanId: 'qb_sum', name: '恩雅' }], conversations: [sumConv], messages: { [sumConv.id]: sumMsgs }, activeConversationId: sumConv.id }, sumSt);
+  await compressConversationHistory({
+    store: sumStore, conversationId: sumConv.id, keepRecent: 4, character: { id: 'c_sum', name: '恩雅' },
+    chatSettings: { ...testChatSettings, stream: false }, storage: sumSt, fetchImpl: fakeJsonFetch('结构化摘要正文')
+  });
+  check(() => assert.ok(getDiagLogs({ kind: 'summary' }).length >= 1, 'context_summary records diag kind="summary"'));
+
+  const stkBgSt = makeStorage();
+  const stkChar = { id: 'c_stkbg', qibanId: 'qb_stkbg', name: '恩雅' };
+  const stkConv = { id: 'private:c_stkbg', type: 'private', title: '恩雅', memberIds: ['c_stkbg'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+  saveWebPackForCharacter(stkChar, { enabled: true, stickers: [{ id: 'st1', label: '开心', tags: ['微笑'], dataUrl: 'data:image/png;base64,AAAA' }] }, stkBgSt);
+  const stkStore = saveAppStore({ version: 1, characters: [stkChar], conversations: [stkConv], messages: { [stkConv.id]: [{ id: 'skm1', role: 'user', text: '开心', createdAt: 1000, status: 'sent', meta: {} }] }, activeConversationId: stkConv.id }, stkBgSt);
+  await dispatchFollowUpSticker({
+    store: stkStore, conversation: stkConv, character: stkChar, userText: '开心', assistantText: '哈哈',
+    chatSettings: { ...testChatSettings, stream: false }, delayMs: 0, storage: stkBgSt,
+    fetchImpl: fakeJsonFetch('{"send":false}')
+  });
+  check(() => assert.ok(getDiagLogs({ kind: 'sticker' }).length >= 1, 'sticker_service records diag kind="sticker"'));
+  check(() => assert.ok(getLastRequestSnapshot().messages.some(m => m.content === 'MAIN_USER_TURN'), 'summary & sticker background calls preserve main chat lastRequestSnapshot'));
+
+  // 28G. P2 Epoch edge-case consistency: continue calls ensureMemEpoch, regen persists epoch, delete/clear marks active epoch stale without breaking normal mid-chat freeze
+  const epEdgeSt = makeStorage();
+  const epEdgeChar = { id: 'c_ee', qibanId: 'qb_ee', name: '恩雅', prompt: '温柔细腻' };
+  const epEdgeConv = { id: 'private:c_ee', type: 'private', title: '恩雅', memberIds: ['c_ee'], mode: 'companion', createdAt: 1000, updatedAt: 1000 };
+  upsertStructuredItem('memory', { id: 'me_always', title: '红茶常驻', category: 'core', content: '每天傍晚喝伯爵红茶', weight: 92, activation: 'always', scope: 'qb_ee' }, epEdgeSt);
+  upsertStructuredItem('memory', { id: 'me_kw', title: '雨伞细节', category: 'daily', content: '门廊放着一把折叠黑伞', keywords: ['雨伞'], weight: 65, activation: 'keyword', scope: 'qb_ee' }, epEdgeSt);
+  const epEdgeMsgs = [
+    { id: 'em_u1', role: 'user', text: '讲个故事', createdAt: 2000, status: 'sent', meta: {} },
+    { id: 'em_a1', role: 'assistant', text: '从前有一座灯塔，', createdAt: 2500, status: 'sent', meta: {} }
+  ];
+  let epEdgeStore = saveAppStore({ version: 1, characters: [epEdgeChar], conversations: [epEdgeConv], messages: { [epEdgeConv.id]: epEdgeMsgs }, activeConversationId: epEdgeConv.id }, epEdgeSt);
+
+  // Continue builds & persists qibanMemEpoch
+  const contConvRef = { ...epEdgeConv };
+  const contCtx = await directBuildContinueContext({ conversation: contConvRef, character: epEdgeChar, history: epEdgeMsgs, storage: epEdgeSt, date: new Date(3000) });
+  check(() => assert.ok(hasValidMemEpoch(contConvRef), 'buildContinueContext calls ensureMemEpoch and initializes qibanMemEpoch'));
+  check(() => assert.ok(contCtx[0].content.includes('每天傍晚喝伯爵红茶'), 'buildContinueContext injects epochText into system prompt'));
+
+  const contConvLive = { ...epEdgeConv };
+  await directContinuePrivateMessageReply({
+    store: epEdgeStore, conversation: contConvLive, character: epEdgeChar, messageId: 'em_a1',
+    chatSettings: { ...testChatSettings, stream: false }, storage: epEdgeSt, fetchImpl: fakeJsonFetch('海风轻拂。')
+  });
+  const afterContConv = loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id);
+  check(() => assert.ok(hasValidMemEpoch(afterContConv) && afterContConv.qibanMemEpoch.text.includes('伯爵红茶'), 'continuePrivateMessageReply persists qibanMemEpoch to storage'));
+
+  // commitRegenerateSwipe persists memEpoch
+  const newEp = { rev: 'm_regen_99', builtAt: 9999, text: '【核心印象】\n- 重生成纪元快照' };
+  const prepEdge = prepareRegenerateSwipe(loadAppStore(epEdgeSt), epEdgeConv.id, 'em_a1', epEdgeChar);
+  const regenCommitted = commitRegenerateSwipe(prepEdge.nextStore, epEdgeConv.id, prepEdge.typingId, { text: '新的灯塔故事', memEpoch: newEp });
+  check(() => assert.deepEqual(regenCommitted.conversations.find(c => c.id === epEdgeConv.id).qibanMemEpoch, newEp, 'commitRegenerateSwipe persists conv.qibanMemEpoch'));
+
+  // Normal mid-chat add & deleting non-epoch keyword memory do NOT mark epoch stale (KV-Cache preserved!)
+  upsertStructuredItem('memory', { id: 'me_mid', title: '盘中新记', category: 'experience', content: '刚聊到的新话题', weight: 70, activation: 'keyword', scope: 'qb_ee' }, epEdgeSt);
+  check(() => assert.equal(Boolean(loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id).qibanMemEpoch.stale), false, 'normal mid-chat memory add preserves frozen epoch (no stale break)'));
+  deleteStructuredItem('memory', 'me_kw', epEdgeSt, { byUser: true, character: epEdgeChar });
+  check(() => assert.equal(Boolean(loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id).qibanMemEpoch.stale), false, 'deleting non-epoch keyword memory does NOT break frozen KV-Cache'));
+
+  // Deleting an epoch-frozen always memory marks active soul conversation epoch stale -> next turn refreshes & removes deleted memory
+  deleteStructuredItem('memory', 'me_always', epEdgeSt, { byUser: true, character: epEdgeChar });
+  const staleConv = loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id);
+  check(() => assert.equal(staleConv.qibanMemEpoch.stale, true, 'deleting frozen/always memory marks active soul conversation epoch stale'));
+  const staleCheck = shouldRefreshEpoch({ conversation: staleConv, rev: staleConv.qibanMemEpoch.rev, lastMessageAt: 3000, date: 4000 });
+  check(() => assert.equal(staleCheck.refresh, true) && assert.equal(staleCheck.reason, 'stale', 'shouldRefreshEpoch refreshes stale epoch on next turn'));
+  const refreshedMsgs = await buildPrivateMessages({
+    conversation: staleConv, character: epEdgeChar, history: epEdgeMsgs, userText: '聊聊别的',
+    searchMemory: async () => '', storage: epEdgeSt, date: new Date(4000)
+  });
+  check(() => assert.ok(!refreshedMsgs[0].content.includes('每天傍晚喝伯爵红茶'), 'next turn after stale delete removes deleted memory from system prefix'));
+  check(() => assert.equal(Boolean(staleConv.qibanMemEpoch.stale), false, 'refreshed epoch clears stale flag so subsequent turns freeze again'));
+
+  // Clearing all structured memories marks active epoch stale as well
+  saveAppStore({ ...loadAppStore(epEdgeSt), conversations: [staleConv] }, epEdgeSt);
+  persistStructuredItems([], 'memory', epEdgeSt);
+  check(() => assert.equal(loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id).qibanMemEpoch.stale, true, 'clearing all memories marks active soul conversation epoch stale'));
+  check(() => assert.equal(markActiveMemoryEpochStale({ storage: makeStorage(), clearedAll: true }), false, 'markActiveMemoryEpochStale safely no-ops on empty storage'));
 }
 clearDiagLogs();
 

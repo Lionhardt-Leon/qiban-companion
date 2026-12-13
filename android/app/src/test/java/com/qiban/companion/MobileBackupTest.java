@@ -150,13 +150,16 @@ public class MobileBackupTest {
                 .put("extraKeysText",secret1+"\n"+secret2+" | https://api.example.com/v1 | gpt-4o")
                 .toString();
         packs.persist("fritia_qiban_group_pool_v1",poolJson);
+        packs.persist("fritia_qiban_native_archive","{\"schemaVersion\":3,\"memories\":\"duplicate\"}");
         packs.persist("fritia_next_chat_store","{\"version\":1,\"conversations\":[]}");
 
         assertTrue(SecretVault.isExcludedFromBackup("fritia_qiban_group_pool_v1"));
+        assertTrue(SecretVault.isExcludedFromBackup("fritia_qiban_native_archive"));
         File backup=new File(root,"stripped.qbackup");
         MobileBackup.exportTo(backup,store,packs,protect);
         String exportedText=new String(Files.readAllBytes(backup.toPath()),StandardCharsets.UTF_8);
         assertFalse(exportedText.contains("fritia_qiban_group_pool_v1"));
+        assertFalse(exportedText.contains("fritia_qiban_native_archive"));
         assertFalse(exportedText.contains(secret1));
         assertFalse(exportedText.contains(secret2));
 
@@ -164,13 +167,16 @@ public class MobileBackupTest {
         assertEquals(3,parsed.getJSONObject("nativeArchive").getInt("schemaVersion"));
         JSONObject chatStorage=parsed.getJSONObject("chatStorage");
         assertFalse(chatStorage.has("fritia_qiban_group_pool_v1"));
+        assertFalse(chatStorage.has("fritia_qiban_native_archive"));
         assertTrue(chatStorage.has("fritia_next_chat_store"));
 
-        // Legacy backup containing fritia_qiban_group_pool_v1 must also be stripped during restore.
+        // Legacy backup containing excluded keys must also be stripped during restore.
         chatStorage.put("fritia_qiban_group_pool_v1",poolJson);
+        chatStorage.put("fritia_qiban_native_archive","{\"schemaVersion\":3}");
         MobileBackup.restore(parsed,store,packs,protect);
         JSONObject afterRestore=packs.storage(protect);
         assertFalse(afterRestore.has("fritia_qiban_group_pool_v1"));
+        assertFalse(afterRestore.has("fritia_qiban_native_archive"));
         assertTrue(afterRestore.has("fritia_next_chat_store"));
     }
 }

@@ -1,6 +1,6 @@
 /* Lightweight native container sync, bulk-TTS guard (>6), suspend hook & safe menu stubs. */
 
-import { signature, reconcileMessages, decorateIdentities } from '../adapter/identity.js';
+import { reconcileMessages, decorateIdentities } from '../adapter/identity.js';
 import { repairContactBindings, recoveredContactID } from '../adapter/contact-repair.js';
 import { pullProactiveMessages } from '../adapter/kv-cache.js';
 import { createThread } from '../adapter/session-ops.js';
@@ -9,6 +9,7 @@ import { getSettings, readRawSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
 import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
+import { buildSlimMirrorEntry, computeMirrorFieldEdits, hashMessageSignature, hashMirrorText, isMessageMirrorChanged, migrateSigHashes, needsMirrorSlimming, pruneMapByIds, slimMirrorsMap } from './mirror_hash.js';
 
 const MIRROR_KEY = 'fritia_qiban_mirrors';
 const HIDDEN_KEY = 'fritia_qiban_hidden_contacts';
@@ -33,6 +34,10 @@ export function onAppSuspend(fn) {
 const playKey = m => `${m.id}:${m.meta?.qibanRevision || 0}`;
 const readJson = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };
 export const shouldSuppressBulkAutoTts = count => Number(count) > 6;
+export function cleanupLegacyNativeArchive(storage = globalThis.localStorage) {
+  try { if (storage?.getItem?.(NATIVE_KEY) != null) { storage.removeItem?.(NATIVE_KEY); return true; } } catch {}
+  return false;
+}
 
 export function installSafeNativeHooks(callbacks = {}) {
   hooks = { ...hooks, ...callbacks };
@@ -92,11 +97,7 @@ export function installSafeNativeHooks(callbacks = {}) {
   };
   api.flush = async () => {
     clearTimeout(syncTimer);
-    if (api.available) {
-      await synchronize();
-      if (dirty) await synchronize();
-      try { const r = await api.call('nativeArchive'); if (r?.archive) localStorage.setItem(NATIVE_KEY, r.archive); } catch {}
-    }
+    if (api.available) { await synchronize(); if (dirty) await synchronize(); }
     await api.flushStorage?.();
   };
 }
@@ -184,25 +185,30 @@ async function syncPass() {
     if (!card) continue;
     if (!conv.qibanSessionId) conv.qibanSessionId = crypto.randomUUID();
     const list = store.messages[conv.id] || [], valid = list.filter(m => ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
-    const allIds = new Set(list.map(m => m.id)), old = mirrors[conv.id] || {};
+    const allIds = new Set(list.map(m => m.id)), validIdSet = new Set(valid.map(m => m.id)), old = mirrors[conv.id] || {};
     const removed = [...new Set([...(old.ids || []).filter(id => !allIds.has(id)), ...(old.pendingRemovedIDs || [])])];
-    const changed = valid.filter(m => old.signatures?.[m.id] !== signature(m));
-    const promptEdited = old.prompt !== undefined ? old.prompt !== card.prompt : !card.qibanId;
-    const examples = card.examples || '', baseEx = old.examples ?? profile?.contacts?.find(c => c.qibanId === card.qibanId)?.examples;
-    const examplesEdited = baseEx !== undefined ? baseEx !== examples : !card.qibanId;
-    const scenario = card.scenario || '', baseSc = old.scenario ?? profile?.contacts?.find(c => c.qibanId === card.qibanId)?.scenario ?? '';
-    const scenarioEdited = old.scenario !== undefined ? old.scenario !== scenario : (baseSc !== scenario || (!card.qibanId && Boolean(scenario)));
-    if (!changed.length && !removed.length && card.name === old.name && old.active === (store.activeConversationId === conv.id) && old.sessionTitle === conv.qibanThreadTitle && !promptEdited && !examplesEdited && !scenarioEdited && old.qibanId) continue;
-    const msgs = changed.slice(0, 200).map(m => ({ id: m.id, role: m.role, text: m.text, createdAt: m.createdAt, spokenJapanese: m.meta?.qibanSpokenJapanese || null, spokenChinese: m.meta?.qibanSpokenChinese ?? null }));
+    const changed = valid.filter(m => isMessageMirrorChanged(m, old));
+    const edits = computeMirrorFieldEdits(old, card, profile);
+    const { prompt, examples, scenario, promptHash, examplesHash, scenarioHash, promptEdited, examplesEdited, scenarioEdited } = edits;
+    if (!changed.length && !removed.length && card.name === old.name && old.active === (store.activeConversationId === conv.id) && old.sessionTitle === conv.qibanThreadTitle && !promptEdited && !examplesEdited && !scenarioEdited && old.qibanId) {
+      if (needsMirrorSlimming(old, validIdSet)) {
+        const newest = readJson(MIRROR_KEY, {});
+        newest[conv.id] = buildSlimMirrorEntry(newest[conv.id] || old, { promptHash, examplesHash, scenarioHash, ids: valid.map(m => m.id), sigHashes: migrateSigHashes(old, validIdSet) }, validIdSet);
+        localStorage.setItem(MIRROR_KEY, JSON.stringify(newest));
+      }
+      continue;
+    }
+    const batch = changed.slice(0, 200);
+    const msgs = batch.map(m => ({ id: m.id, role: m.role, text: m.text, createdAt: m.createdAt, spokenJapanese: m.meta?.qibanSpokenJapanese || null, spokenChinese: m.meta?.qibanSpokenChinese ?? null }));
     const linked = await window.QibanNative.call('syncContact', {
       active: store.activeConversationId === conv.id,
-      contact: { id: card.id, sessionID: conv.qibanSessionId, conversationID: conv.id, sessionTitle: conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? conv.qibanThreadTitle : (list.find(m => m.role === 'user' && m.text)?.text?.slice(0, 36) || '新对话'), qibanId: card.qibanId || old.qibanId || null, name: card.name, prompt: card.prompt || '', examples, examplesEdited, scenario, scenarioEdited, promptEdited, messages: msgs, removedIds: removed.slice(0, 200) }
+      contact: { id: card.id, sessionID: conv.qibanSessionId, conversationID: conv.id, sessionTitle: conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? conv.qibanThreadTitle : (list.find(m => m.role === 'user' && m.text)?.text?.slice(0, 36) || '新对话'), qibanId: card.qibanId || old.qibanId || null, name: card.name, prompt, examples, examplesEdited, scenario, scenarioEdited, promptEdited, messages: msgs, removedIds: removed.slice(0, 200) }
     });
     if (linked?.linked) {
-      const signatures = { ...old.signatures }, nativeIDs = { ...old.nativeIDs };
-      for (const m of msgs) { signatures[m.id] = JSON.stringify([m.text, m.spokenJapanese || undefined, m.spokenChinese ?? undefined]); if (linked.messageIDs?.[m.id]) nativeIDs[m.id] = linked.messageIDs[m.id]; }
+      const sigHashes = migrateSigHashes(old, validIdSet), nativeIDs = pruneMapByIds(old.nativeIDs, validIdSet);
+      for (const m of batch) { sigHashes[m.id] = hashMessageSignature(m); if (linked.messageIDs?.[m.id]) nativeIDs[m.id] = linked.messageIDs[m.id]; }
       const newest = readJson(MIRROR_KEY, {});
-      newest[conv.id] = { ...newest[conv.id], qibanId: linked.qibanId, cardID: card.id, sessionID: linked.sessionID || conv.qibanSessionId, active: store.activeConversationId === conv.id, sessionTitle: conv.qibanThreadTitle, resetToken: old.resetToken || '0', prompt: card.prompt, examples, scenario, name: card.name, ids: valid.map(m => m.id), signatures, nativeIDs, pendingRemovedIDs: (newest[conv.id]?.pendingRemovedIDs || []).filter(id => !removed.includes(id)) };
+      newest[conv.id] = buildSlimMirrorEntry(newest[conv.id], { qibanId: linked.qibanId, cardID: card.id, sessionID: linked.sessionID || conv.qibanSessionId, active: store.activeConversationId === conv.id, sessionTitle: conv.qibanThreadTitle, resetToken: old.resetToken || '0', promptHash, examplesHash, scenarioHash, name: card.name, ids: valid.map(m => m.id), sigHashes, nativeIDs, pendingRemovedIDs: (newest[conv.id]?.pendingRemovedIDs || []).filter(id => !removed.includes(id)) }, validIdSet);
       localStorage.setItem(MIRROR_KEY, JSON.stringify(newest));
     }
   }
@@ -237,6 +243,7 @@ export function handleBecameVisible() {
 
 export async function initNativeSync(callbacks = {}) {
   installSafeNativeHooks(callbacks);
+  cleanupLegacyNativeArchive();
   const api = globalThis.window?.QibanNative, profile = globalThis.window?.QibanProfile;
   if (!api?.available || !profile) return;
   const hidden = new Set(readJson(HIDDEN_KEY, []));
@@ -276,12 +283,13 @@ export async function initNativeSync(callbacks = {}) {
         offset = res.next;
       }
       list.sort((a, b) => a.createdAt - b.createdAt); store.messages[conv.id] = list;
-      mirrors[conv.id] = { ...mirrors[conv.id], qibanId: contact.qibanId, cardID: card.id, sessionID: ses.id, sessionTitle: conv.qibanThreadTitle, resetToken: ses.resetToken || contact.resetToken || '0', prompt: contact.prompt, examples: card.examples || '', scenario: card.scenario || '', name: contact.name, ids: list.map(m => m.id), nativeIDs: rec.nativeIDs };
+      const validIds = new Set(list.map(m => m.id));
+      mirrors[conv.id] = buildSlimMirrorEntry(mirrors[conv.id], { qibanId: contact.qibanId, cardID: card.id, sessionID: ses.id, sessionTitle: conv.qibanThreadTitle, resetToken: ses.resetToken || contact.resetToken || '0', promptHash: hashMirrorText(contact.prompt || ''), examplesHash: hashMirrorText(card.examples || ''), scenarioHash: hashMirrorText(card.scenario || ''), name: contact.name, ids: list.map(m => m.id), sigHashes: migrateSigHashes(mirrors[conv.id], validIds), nativeIDs: rec.nativeIDs }, validIds);
     }
   }
+  mirrors = slimMirrorsMap(mirrors, store.messages);
   store.activeConversationId = store.conversations.some(c => c.id === prevActive) ? prevActive : (store.conversations.find(c => c.memberIds?.[0] === profile.activeId)?.id || store.conversations[0]?.id || '');
   localStorage.setItem(MIRROR_KEY, JSON.stringify(mirrors));
-  if (profile.nativeArchive) localStorage.setItem(NATIVE_KEY, profile.nativeArchive);
   configureManagedProviders(profile);
   const saved = saveAppStore(store);
   for (const list of Object.values(saved.messages || {})) for (const m of list || []) seen.add(playKey(m));

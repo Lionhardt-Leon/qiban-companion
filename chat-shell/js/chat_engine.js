@@ -1,6 +1,6 @@
 /* Clean private chat engine: KV-Cache static prefix + unified/structured memory + state card + assistant isolation. */
 
-import { attachDynamicTail, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
+import { attachDynamicTail, dedupeTailBlock, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
 import { buildStructuredPromptBlock, loadStructuredItems } from '../adapter/kb-memory-core.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore, updateMessage } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
@@ -15,7 +15,7 @@ import { isSoulConversation, loadSoulPrefs, loadSoulVault, personaIdOf } from '.
 import {
   buildTimeContext, deriveStateCard, formatStateTail, isStateCardEnabled, splitStateBlock
 } from './state_card.js';
-import { buildMemDeltaBlock, buildThreadNotesBlock, ensureMemEpoch } from './memory_epoch.js';
+import { buildMemDeltaBlock, buildThreadNotesBlock, ensureMemEpoch, getEpochPromptText } from './memory_epoch.js';
 import { buildRecallLocalTools } from './memory_recall.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
@@ -79,7 +79,18 @@ export async function buildPrivateMessages({
     const stateCardTail = isSoul && isStateCardEnabled(convEff, prefs)
       ? formatStateTail(deriveStateCard(convEff, prior))
       : '';
-    currentContent = attachDynamicTail(currentContent, [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail]);
+    const epochText = isSoul ? getEpochPromptText(convEff) : '';
+    const dedupedDynamicKb = dedupeTailBlock(dynamicKb, [epochText, memDelta, threadNotes, galDynamic]);
+    const dedupedUnified = dedupeTailBlock(unifiedBlock, [epochText, memDelta, threadNotes, galDynamic, dedupedDynamicKb]);
+    currentContent = attachDynamicTail(currentContent, [
+      { text: galDynamic, priority: 50 },
+      { text: dedupedUnified, priority: 20 },
+      { text: dedupedDynamicKb, priority: 35 },
+      { text: memDelta, priority: 70 },
+      { text: threadNotes, priority: 65 },
+      { text: timeCtx, priority: 80 },
+      { text: stateCardTail, priority: 100, preserve: true }
+    ]);
   }
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }

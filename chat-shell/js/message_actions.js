@@ -120,8 +120,13 @@ export function prepareRegenerateSwipe(store, conversationID, messageID, charact
   return { plan, typingId, backupSwipes, backupIndex, nextStore };
 }
 
-export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '', statePatch } = {}) {
-  return updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, createdAt: now(), statePatch }));
+export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '', statePatch, memEpoch } = {}) {
+  const next = updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, createdAt: now(), statePatch }));
+  if (!memEpoch || typeof memEpoch !== 'object') return next;
+  return {
+    ...next,
+    conversations: (next.conversations || []).map(c => (c.id === conversationID ? { ...c, qibanMemEpoch: memEpoch } : c))
+  };
 }
 
 export function rollbackRegenerateSwipe(store, conversationID, typingId, backupSwipes = [], backupIndex = 0, errorText = '') {

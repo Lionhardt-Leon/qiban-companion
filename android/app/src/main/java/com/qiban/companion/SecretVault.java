@@ -21,7 +21,7 @@ final class SecretVault {
     private static final Set<String> SETTING_KEYS = Set.of(
             "fritia-settings", "fritia_archive_sync", "fritia_mcp_tool_config",
             "fritia_settings", "fritia_archive_config", "fritia_mcp_config", "fritia_tool_config");
-    static final Set<String> BACKUP_EXCLUDED_KEYS = Set.of("fritia_qiban_group_pool_v1");
+    static final Set<String> BACKUP_EXCLUDED_KEYS = Set.of("fritia_qiban_group_pool_v1", "fritia_qiban_native_archive");
     static boolean isExcludedFromBackup(String key) { return key != null && BACKUP_EXCLUDED_KEYS.contains(key); }
     interface Settings { String apply(String key,String value)throws Exception; }
     interface WriteSecret { void put(String identity,String value)throws Exception; }

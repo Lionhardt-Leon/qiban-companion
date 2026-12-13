@@ -1,6 +1,7 @@
 /* Kelivo-themed Smart KB & Long-Term Memory sheet (zero direct fetch/storage, Chinese-IME safe search). */
 
 import { escapeHtml } from './markdown.js';
+import { loadAppStore } from './storage.js';
 import { openMemoryArchiveModal } from './ui_memory_archive.js';
 import { openMemoryDirectoryModal } from './ui_memory_directory.js';
 import { countUnreadDiaries } from './bond_diary.js';
@@ -9,6 +10,7 @@ import {
   KB_CATEGORIES,
   MEM_CATEGORIES,
   categoryMeta,
+  computeKbBadgeSummary,
   deleteStructuredItem,
   extractChatMemoryWithAi,
   importStructuredDocs,
@@ -79,9 +81,10 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiv
   const refreshListOnly = () => {
     const ch = getCharacter?.();
     const list = listStructuredItems(activeTab, { character: ch, scopeFilter: filterScope, category: filterCategory, query: searchText });
+    const { allCategoryCount } = computeKbBadgeSummary({ activeTab, character: ch, scopeFilter: filterScope, query: searchText });
     const listBox = modal.querySelector('#kb-list-box');
     const allChip = modal.querySelector('[data-kb-cat="all"]');
-    if (allChip) allChip.textContent = `全部 (${list.length})`;
+    if (allChip) allChip.textContent = `全部 (${allCategoryCount})`;
     if (listBox) listBox.innerHTML = renderCardsHtml(list, activeTab, ch);
   };
 
@@ -89,7 +92,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiv
     const ch = getCharacter?.();
     const charScope = ch?.qibanId || ch?.id || 'global', charName = ch?.name || '当前角色';
     const cats = activeTab === 'memory' ? MEM_CATEGORIES : KB_CATEGORIES;
-    const kbCount = loadStructuredItems('kb').length, memCount = loadStructuredItems('memory').length;
+    const badges = computeKbBadgeSummary({ activeTab, character: ch, scopeFilter: filterScope, query: searchText });
     const unreadDiaries = activeTab === 'memory' ? countUnreadDiaries(personaIdOf(ch) || charScope) : 0;
     const visible = listStructuredItems(activeTab, { character: ch, scopeFilter: filterScope, category: filterCategory, query: searchText });
     const editItem = editingId && editingId !== '__new__' ? loadStructuredItems(activeTab).find(x => x.id === editingId) : null;
@@ -97,8 +100,8 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiv
     modal.innerHTML = `<div class="sheet-panel sheet-wide" role="dialog" aria-label="智能知识库与长期记忆">
       <div class="sheet-head">
         <div class="row-inline">
-          <button type="button" class="tool-pill ${activeTab === 'kb' ? 'is-active' : ''}" data-kb-tab="kb" ${busyText ? 'disabled' : ''}>知识库 (${kbCount})</button>
-          <button type="button" class="tool-pill ${activeTab === 'memory' ? 'is-active' : ''}" data-kb-tab="memory" ${busyText ? 'disabled' : ''}>长期记忆 (${memCount})</button>
+          <button type="button" class="tool-pill ${activeTab === 'kb' ? 'is-active' : ''}" data-kb-tab="kb" ${busyText ? 'disabled' : ''}>知识库 (${badges.kbTabBadge})</button>
+          <button type="button" class="tool-pill ${activeTab === 'memory' ? 'is-active' : ''}" data-kb-tab="memory" ${busyText ? 'disabled' : ''}>长期记忆 (${badges.memTabBadge})</button>
         </div>
         <button type="button" class="btn" data-close ${busyText ? 'disabled' : ''}>完成</button>
       </div>
@@ -121,7 +124,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiv
           </select>
         </div>
         <div class="composer-toolbar">
-          <button type="button" class="tool-pill ${filterCategory === 'all' ? 'is-active' : ''}" data-kb-cat="all">全部 (${visible.length})</button>
+          <button type="button" class="tool-pill ${filterCategory === 'all' ? 'is-active' : ''}" data-kb-cat="all">全部 (${badges.allCategoryCount})</button>
           ${cats.map(c => `<button type="button" class="tool-pill ${filterCategory === c.id ? 'is-active' : ''}" data-kb-cat="${c.id}">${escapeHtml(c.label)}</button>`).join('')}
         </div>
         ${editingId ? renderEditorHtml(editItem, activeTab, charScope, charName) : ''}
@@ -217,7 +220,11 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiv
     const ed = e.target.closest?.('[data-kb-edit]');
     if (ed) { editingId = ed.dataset.kbEdit; render(); return; }
     const del = e.target.closest?.('[data-kb-del]');
-    if (del && confirm('确定删除这条记录？')) { deleteStructuredItem(activeTab, del.dataset.kbDel, undefined, { byUser: true, character: getCharacter?.() }); render(); }
+    if (del && confirm('确定删除这条记录？')) {
+      deleteStructuredItem(activeTab, del.dataset.kbDel, undefined, { byUser: true, character: getCharacter?.() });
+      if (activeTab === 'memory') onStore?.(loadAppStore());
+      render();
+    }
   };
 
   modal.hidden = false;

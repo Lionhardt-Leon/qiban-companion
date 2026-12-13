@@ -97,7 +97,7 @@ export function openMemoryArchiveModal(modal, { getStore, getActiveConv, getChar
     const body = el('div', 'sheet-body');
     if (isSoulConversation(conv)) {
       const epBar = el('section', 'soul-epoch-bar'), curRev = computeMemRev({ directory: bucket.directory || null, memItems: allMems, pid, characterId: charId, now: nowMs });
-      const hasEp = hasValidMemEpoch(conv), stale = !hasEp || conv.qibanMemEpoch.rev !== curRev;
+      const hasEp = hasValidMemEpoch(conv), stale = !hasEp || conv.qibanMemEpoch.stale === true || conv.qibanMemEpoch.rev !== curRev;
       const meta = el('div', 'soul-epoch-meta');
       meta.append(
         el('strong', '', `记忆纪元：${hasEp ? (stale ? '有新变动待并入' : '已与前缀同步') : '尚未冻结（首轮自动建立）'}`),
@@ -177,6 +177,7 @@ export function openMemoryArchiveModal(modal, { getStore, getActiveConv, getChar
         delBtn.onclick = () => {
           if (!confirm(`确定删除「${item.title}」？将同时写入墓碑，防止后台融合重新复活。`)) return;
           deleteStructuredItem('memory', item.id, undefined, { byUser: true, character: ch });
+          onStore?.(loadAppStore());
           flushNativeSettings();
           statusNote = `已删除「${item.title}」并写入墓碑防复活。`;
           render();

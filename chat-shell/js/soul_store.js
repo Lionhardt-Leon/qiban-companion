@@ -127,7 +127,8 @@ export function normalizeConversationSoulFields(conv) {
     const rev = clampStr(conv.qibanMemEpoch.rev || '', 64);
     const builtAt = Math.max(0, Math.floor(Number(conv.qibanMemEpoch.builtAt) || 0));
     const text = clampStr(conv.qibanMemEpoch.text || '', 2600);
-    if (rev || builtAt || text) next.qibanMemEpoch = { rev, builtAt, text };
+    const stale = conv.qibanMemEpoch.stale === true;
+    if (rev || builtAt || text || stale) next.qibanMemEpoch = { rev, builtAt, text, ...(stale ? { stale: true } : {}) };
     else delete next.qibanMemEpoch;
   } else {
     const epoch = Number(conv.qibanMemEpoch);

@@ -792,6 +792,44 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     upserted += 1
                 }
                 return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "upserted": upserted])) ?? Data("{}".utf8))
+            case "api/memory/replace_chat":
+                guard let obj, let list = obj["items"] as? [[String: Any]] else {
+                    return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8))
+                }
+                let nowTS = Int64(Date().timeIntervalSince1970)
+                var records: [MemoryRecord] = []
+                for item in list.prefix(200) {
+                    guard let id = item["id"] as? String, let content = item["content"] as? String else { continue }
+                    records.append(MemoryRecord(
+                        id: id,
+                        personaID: item["persona_id"] as? String ?? "",
+                        scope: item["scope"] as? String ?? "private",
+                        source: "chat",
+                        content: content,
+                        importance: (item["importance"] as? NSNumber)?.doubleValue ?? 1.0,
+                        createdAt: (item["created_at"] as? NSNumber)?.int64Value ?? nowTS
+                    ))
+                }
+                memoryIndex.replaceChatStructured(items: records)
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "replaced": records.count])) ?? Data(#"{"ok":true}"#.utf8))
+            case "api/memory/delete":
+                guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }
+                let ids: [String]
+                if let arr = obj["ids"] as? [String] {
+                    ids = arr
+                } else if let single = obj["id"] as? String {
+                    ids = [single]
+                } else {
+                    return ("400 Bad Request", Data(#"{"error":"missing ids"}"#.utf8))
+                }
+                var deleted = 0
+                for rawID in ids.prefix(200) {
+                    let clean = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { continue }
+                    memoryIndex.delete(id: clean)
+                    deleted += 1
+                }
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "deleted": deleted])) ?? Data(#"{"ok":true}"#.utf8))
             case "api/memory/search":
                 guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }
                 let query = obj["query"] as? String ?? "", pid = obj["persona_id"] as? String ?? "", scope = obj["scope"] as? String ?? "private"

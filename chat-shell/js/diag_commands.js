@@ -1,6 +1,9 @@
 /* Pure zero-DOM, zero-eval whitelist slash-command engine for the on-device diagnostics lab. */
 
-import { categoryMeta, loadStructuredItems, tokenizeCjk } from '../adapter/kb-memory-core.js';
+import {
+  MIN_SEMANTIC_OVERLAP, buildWeightedQueryWindow, categoryMeta, isDuplicateStructuredItem,
+  loadStructuredItems, scoreItemAgainstWindow
+} from '../adapter/kb-memory-core.js';
 import { STATUS_CARD_TOKEN, loadRegexRules, safeRegexReplace } from './regex_engine.js';
 import { getDefaultChatProvider, getSettings } from './settings.js';
 import { THINKING_LEVELS, normalizeEffortForProvider, requestLlmCompletion } from './llm_request.js';
@@ -67,50 +70,47 @@ export function parseDiagCommandLine(rawInput = '') {
   return { ok: true, command, args, kv, restText, raw };
 }
 
-function auditSingleCollection(items, kind, { characterId = '', qibanId = '', query = '', history = [], maxAlways = 6, maxTriggered = 6 } = {}) {
+function auditSingleCollection(items, kind, { characterId = '', qibanId = '', query = '', history = [], maxAlways = 6, maxTriggered = 6, now = Date.now(), seen = null } = {}) {
   const allowedScopes = new Set(['global', 'all', '']);
   if (characterId) allowedScopes.add(characterId);
   if (qibanId) allowedScopes.add(qibanId);
-  const recentText = [String(query || ''), ...(Array.isArray(history) ? history.slice(-4).map(m => String(m?.text || m?.content || '')) : [])].join('\n').toLowerCase();
-  const queryTokens = tokenizeCjk(recentText);
+  const win = buildWeightedQueryWindow(query, history);
   const matched = [], skipped = [], alwaysCands = [], trigCands = [];
   for (const item of items || []) {
     if (!item) continue;
     const base = { kind, id: item.id, title: item.title, category: categoryMeta(item.category, kind).label, scope: item.scope || 'global', activation: item.activation, weight: item.weight };
     if (item.enabled === false) { skipped.push({ ...base, reason: '未启用' }); continue; }
     if (!allowedScopes.has(item.scope || 'global')) { skipped.push({ ...base, reason: `作用域不匹配 (scope=${item.scope})` }); continue; }
+    if (item.expiresAt > 0 && item.expiresAt < now) { skipped.push({ ...base, reason: '已过期' }); continue; }
     if (item.activation === 'always') { alwaysCands.push({ item, base }); continue; }
-    let score = 0;
-    const matchedKeywords = [];
-    for (const kw of item.keywords || []) {
-      const k = String(kw || '').toLowerCase();
-      if (k && recentText.includes(k)) { score += 60; matchedKeywords.push(kw); }
-    }
-    const titleMatched = Boolean(item.title && item.title.length >= 2 && recentText.includes(item.title.toLowerCase()));
-    if (titleMatched) score += 40;
-    const itemTokens = tokenizeCjk(`${item.title} ${String(item.content || '').slice(0, 300)}`);
-    let overlapCount = 0;
-    for (const t of queryTokens) if (itemTokens.has(t)) overlapCount++;
-    if (overlapCount >= 2) score += Math.min(45, overlapCount * 9);
-    if (score > 0) trigCands.push({ item, base, finalScore: Math.round(score * (0.5 + item.weight / 100) * 10) / 10, matchedKeywords, titleMatched, overlapCount });
-    else skipped.push({ ...base, reason: `未命中关键词/标题且语义重合不足 (${overlapCount}/2)` });
+    const s = scoreItemAgainstWindow(item, win);
+    if (s.score > 0) trigCands.push({ item, base, finalScore: s.finalScore, matchedKeywords: s.matchedKeywords, titleMatched: s.titleMatched, overlapCount: s.overlapCount });
+    else skipped.push({ ...base, reason: `未命中关键词/标题且语义重合不足 (${s.overlapCount}/${MIN_SEMANTIC_OVERLAP})` });
   }
+  const acceptOrDedupe = (cand, entry) => {
+    if (seen && isDuplicateStructuredItem(cand.item, seen)) {
+      skipped.push({ ...cand.base, reason: '与前序命中内容重复（跨库去重）' });
+      return;
+    }
+    matched.push(entry);
+  };
   alwaysCands.sort((a, b) => b.item.weight - a.item.weight || b.item.updatedAt - a.item.updatedAt);
   alwaysCands.forEach((c, i) => {
-    if (i < maxAlways) matched.push({ ...c.base, mode: 'always', score: c.item.weight, matchedKeywords: [], titleMatched: false, overlapCount: 0 });
+    if (i < maxAlways) acceptOrDedupe(c, { ...c.base, mode: 'always', score: c.item.weight, matchedKeywords: [], titleMatched: false, overlapCount: 0 });
     else skipped.push({ ...c.base, reason: `被常驻预算截断 (上限 ${maxAlways})` });
   });
   trigCands.sort((a, b) => b.finalScore - a.finalScore || b.item.weight - a.item.weight);
   trigCands.forEach((c, i) => {
-    if (i < maxTriggered) matched.push({ ...c.base, mode: 'keyword', score: c.finalScore, matchedKeywords: c.matchedKeywords, titleMatched: c.titleMatched, overlapCount: c.overlapCount });
+    if (i < maxTriggered) acceptOrDedupe(c, { ...c.base, mode: 'keyword', score: c.finalScore, matchedKeywords: c.matchedKeywords, titleMatched: c.titleMatched, overlapCount: c.overlapCount });
     else skipped.push({ ...c.base, reason: `被触发预算截断 (上限 ${maxTriggered}，得分 ${c.finalScore})` });
   });
   return { matched, skipped };
 }
 
-export function auditKbMatching({ query = '', character = null, history = [], storage = globalThis.localStorage } = {}) {
+export function auditKbMatching({ query = '', character = null, history = [], storage = globalThis.localStorage, now = Date.now() } = {}) {
   const kbs = loadStructuredItems('kb', storage), mems = loadStructuredItems('memory', storage);
-  const opts = { characterId: character?.id || '', qibanId: character?.qibanId || '', query, history };
+  const seen = { keys: new Set(), bodies: [] };
+  const opts = { characterId: character?.id || '', qibanId: character?.qibanId || '', query, history, now, seen };
   const kbRes = auditSingleCollection(kbs, 'kb', opts), memRes = auditSingleCollection(mems, 'memory', opts);
   return { query: String(query || ''), characterName: character?.name || '全局', matched: [...kbRes.matched, ...memRes.matched], skipped: [...kbRes.skipped, ...memRes.skipped], totalKb: kbs.length, totalMemory: mems.length };
 }
@@ -184,7 +184,7 @@ export async function executeDiagCommand(rawInput = '', ctx = {}) {
       const q = parsed.restText.trim();
       if (!q) return done(false, '用法：/kb <测试台词>（例如：/kb 聊聊她的外貌和周末约定）');
       const res = auditKbMatching({ query: q, character: ctx.character || null, history: ctx.history || [], storage });
-      const hitLines = res.matched.map(m => `  + [${m.kind === 'kb' ? '知识库' : '记忆'}|${m.mode === 'always' ? '常驻' : '触发'}|分${m.score}] ${m.title}${m.matchedKeywords.length ? ` (命中词: ${m.matchedKeywords.join('、')})` : ''}${m.titleMatched ? ' (命中标题)' : ''}${m.overlapCount >= 2 ? ` (语义重合:${m.overlapCount})` : ''}`);
+      const hitLines = res.matched.map(m => `  + [${m.kind === 'kb' ? '知识库' : '记忆'}|${m.mode === 'always' ? '常驻' : '触发'}|分${m.score}] ${m.title}${m.matchedKeywords.length ? ` (命中词: ${m.matchedKeywords.join('、')})` : ''}${m.titleMatched ? ' (命中标题)' : ''}${m.overlapCount >= MIN_SEMANTIC_OVERLAP ? ` (语义重合:${m.overlapCount})` : ''}`);
       const skipLines = res.skipped.map(s => `  - [${s.kind === 'kb' ? '知识库' : '记忆'}] ${s.title} -> 跳过：${s.reason}`);
       return done(true, `知识库/记忆干跑（角色：${res.characterName}，共 ${res.totalKb} 条KB / ${res.totalMemory} 条记忆）\n已命中 (${res.matched.length})：\n${hitLines.join('\n') || '  (无命中)'}\n未命中 (${res.skipped.length})：\n${skipLines.join('\n') || '  (无跳过)'}`, res);
     }

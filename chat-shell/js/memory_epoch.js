@@ -90,6 +90,7 @@ export function shouldRefreshEpoch({ conversation, rev = '', lastMessageAt = 0, 
   if (reason === 'compressed') return { refresh: true, reason: 'compressed' };
   if (reason === 'new' || reason === 'fork') return { refresh: true, reason };
   if (!hasValidMemEpoch(conversation)) return { refresh: true, reason: 'initial' };
+  if (conversation.qibanMemEpoch.stale === true) return { refresh: true, reason: 'stale' };
 
   const nowMs = date instanceof Date && !Number.isNaN(date.getTime()) ? date.getTime() : (Number(date) || Date.now());
   const prevTs = Math.max(0, Number(lastMessageAt) || 0);

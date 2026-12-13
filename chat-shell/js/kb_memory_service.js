@@ -18,11 +18,11 @@ import {
   saveStructuredItems,
   splitTextChunks
 } from '../adapter/kb-memory-core.js';
-import { upsertUnifiedMemoryItems } from '../adapter/kv-cache.js';
+import { replaceChatUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { getSettings } from './settings.js';
-import { loadAppStore, saveAppStore } from './storage.js';
-import { isParallelThread, personaIdOf, recordMemoryTombstone } from './soul_store.js';
+import { STORAGE_KEY, loadAppStore, saveAppStore } from './storage.js';
+import { isParallelThread, isSoulConversation, personaIdOf, recordMemoryTombstone } from './soul_store.js';
 
 export {
   KB_CATEGORIES,
@@ -39,10 +39,46 @@ const LEGACY_GRAPH_MEM_KEY = 'fritia_long_term_memory';
 
 export const isLockedMemory = item => Boolean(item && (item.source === 'manual' || item.source === 'user-edit'));
 
+export function markActiveMemoryEpochStale({ storage = globalThis.localStorage, deletedItem = null, clearedAll = false } = {}) {
+  if (!storage?.getItem?.(STORAGE_KEY)) return false;
+  const store = loadAppStore(storage);
+  const conv = (store.conversations || []).find(c => c.id === store.activeConversationId);
+  if (!isSoulConversation(conv) || !conv.qibanMemEpoch || typeof conv.qibanMemEpoch !== 'object') return false;
+  if (conv.qibanMemEpoch.stale === true) return true;
+  const ch = (store.characters || []).find(c => c.id === conv.memberIds?.[0]) || null;
+  if (deletedItem && !clearedAll) {
+    const allowed = new Set(['global', 'all', '']);
+    if (ch?.id) allowed.add(ch.id);
+    if (ch?.qibanId) allowed.add(ch.qibanId);
+    if (conv.memberIds?.[0]) allowed.add(conv.memberIds[0]);
+    if (!allowed.has(String(deletedItem.scope || 'global'))) return false;
+    const epText = String(conv.qibanMemEpoch.text || '');
+    const inEpoch = Boolean(
+      deletedItem.activation === 'always'
+      || deletedItem.facet === 'taboo'
+      || (epText && deletedItem.title && epText.includes(deletedItem.title))
+      || (epText && deletedItem.content && epText.includes(String(deletedItem.content).slice(0, 24)))
+    );
+    if (!inEpoch) return false;
+  }
+  const next = {
+    ...store,
+    conversations: store.conversations.map(c => (c.id === conv.id ? { ...c, qibanMemEpoch: { ...c.qibanMemEpoch, stale: true } } : c))
+  };
+  saveAppStore(next, storage);
+  return true;
+}
+
 export function persistStructuredItems(items, kind = 'kb', storage = globalThis.localStorage) {
   const saved = saveStructuredItems(items, kind, storage);
-  if (kind === 'memory' && storage === globalThis.localStorage) void upsertUnifiedMemoryItems(saved);
+  if (kind === 'memory' && storage === globalThis.localStorage) void replaceChatUnifiedMemoryItems(saved);
+  if (kind === 'memory' && !saved.length) markActiveMemoryEpochStale({ storage, clearedAll: true });
   return saved;
+}
+
+export function reconcileUnifiedChatMemory(storage = globalThis.localStorage, replaceFn = replaceChatUnifiedMemoryItems) {
+  if (typeof replaceFn !== 'function') return Promise.resolve(false);
+  return Promise.resolve(replaceFn(loadStructuredItems('memory', storage))).catch(() => false);
 }
 
 export function listStructuredItems(kind = 'kb', { character = null, scopeFilter = 'current', category = 'all', query = '', storage = globalThis.localStorage } = {}) {
@@ -59,6 +95,25 @@ export function listStructuredItems(kind = 'kb', { character = null, scopeFilter
     }
     return true;
   }).sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
+}
+
+export function computeKbBadgeSummary({
+  activeTab = 'kb', character = null, scopeFilter = 'current', query = '', storage = globalThis.localStorage
+} = {}) {
+  const kbTotal = loadStructuredItems('kb', storage).length;
+  const memTotal = loadStructuredItems('memory', storage).length;
+  const kbScoped = listStructuredItems('kb', { character, scopeFilter, category: 'all', query: '', storage }).length;
+  const memScoped = listStructuredItems('memory', { character, scopeFilter, category: 'all', query: '', storage }).length;
+  const allCategoryCount = listStructuredItems(activeTab, { character, scopeFilter, category: 'all', query, storage }).length;
+  return {
+    kbScoped,
+    kbTotal,
+    memScoped,
+    memTotal,
+    kbTabBadge: kbScoped === kbTotal ? String(kbTotal) : `${kbScoped}/${kbTotal}`,
+    memTabBadge: memScoped === memTotal ? String(memTotal) : `${memScoped}/${memTotal}`,
+    allCategoryCount
+  };
 }
 
 export function upsertStructuredItem(kind = 'kb', raw = {}, storage = globalThis.localStorage, { byUser = false } = {}) {
@@ -82,9 +137,12 @@ export function deleteStructuredItem(kind = 'kb', id = '', storage = globalThis.
   const target = existing.find(x => x.id === id);
   const next = existing.filter(x => x.id !== id);
   const saved = persistStructuredItems(next, kind, storage);
-  if (kind === 'memory' && byUser && target) {
-    const pid = target.scope && target.scope !== 'global' && target.scope !== 'all' ? target.scope : (personaIdOf(character) || 'global');
-    recordMemoryTombstone(pid, target, storage);
+  if (kind === 'memory' && target) {
+    if (byUser) {
+      const pid = target.scope && target.scope !== 'global' && target.scope !== 'all' ? target.scope : (personaIdOf(character) || 'global');
+      recordMemoryTombstone(pid, target, storage);
+    }
+    markActiveMemoryEpochStale({ storage, deletedItem: target, clearedAll: !saved.length });
   }
   return saved;
 }
@@ -125,7 +183,7 @@ export async function importStructuredDocs({
       let parsed = [];
       try {
         const prompt = buildAiOrganizePrompt({ kind, fileName: task.name, characterName, chunkText: task.text });
-        const raw = await requestLlmCompletion({ settings: activeSettings, messages: prompt, reasoningEffort: 'disabled', body: { temperature: 0.2, max_tokens: 2400, stream: false }, fetchImpl });
+        const raw = await requestLlmCompletion({ settings: activeSettings, messages: prompt, reasoningEffort: 'disabled', body: { temperature: 0.2, max_tokens: 2400, stream: false, __qibanDiagKind: 'summary', __qibanBackground: true }, fetchImpl });
         parsed = parseAiOrganizedItems(raw, { kind, scope, source: 'ai-import' });
         if (parsed.length) aiSucceeded++; else lastError = '模型未返回标准 JSON 条目';
       } catch (err) {
@@ -158,7 +216,7 @@ export async function extractChatMemoryWithAi({
     settings: settings || getSettings(storage),
     messages: prompt,
     reasoningEffort: 'disabled',
-    body: { temperature: 0.2, max_tokens: 1800, stream: false, __qibanDepth0: false },
+    body: { temperature: 0.2, max_tokens: 1800, stream: false, __qibanDepth0: false, __qibanDiagKind: 'summary', __qibanBackground: true },
     fetchImpl
   });
   const scope = character.qibanId || character.id || 'global';

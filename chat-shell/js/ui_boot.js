@@ -3,6 +3,7 @@
 import { onStoreUpdated, STORE_UPDATED_EVENT } from './storage.js';
 import { onSettingsUpdated, SETTINGS_UPDATED_EVENT } from './settings.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
+import { reconcileUnifiedChatMemory } from './kb_memory_service.js';
 import { handleAudioRouteEvent } from './group_call_service.js';
 import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState, pauseGalPlayer } from './ui_gal.js';
 import { mountStateCard } from './ui_state_card.js';
@@ -33,6 +34,7 @@ try {
   if (window.QibanNative?.initialize) await window.QibanNative.initialize();
   const { initApp } = await import('./ui.js');
   await initApp();
+  void reconcileUnifiedChatMemory();
   mountStateCard();
   if (window.QibanNative?.available) await window.QibanNative.call('ready');
 } catch (error) {
