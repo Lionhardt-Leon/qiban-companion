@@ -1,5 +1,7 @@
 /* Minimal isomorphic store for fritia_next_chat_store (lossless schema compatibility). */
 
+import { normalizeConversationSoulFields } from './soul_store.js';
+
 export const STORAGE_KEY = 'fritia_next_chat_store';
 export const STORE_UPDATED_EVENT = 'fritia-next-chat-store-updated';
 
@@ -126,7 +128,7 @@ export function normalizeConversationRecord(raw = {}) {
   }
   if (typeof raw.mcpEnabled === 'boolean') next.mcpEnabled = raw.mcpEnabled;
   else delete next.mcpEnabled;
-  return next;
+  return normalizeConversationSoulFields(next);
 }
 
 export function normalizeAppStore(raw = {}) {

@@ -7,6 +7,8 @@ import { requestCharacterReply } from './chat_engine.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { applyCharacterStickerReply } from './sticker_service.js';
 import { extractActiveGalExpression } from './gal_service.js';
+import { isSoulConversation, loadSoulPrefs } from './soul_store.js';
+import { isStateCardEnabled, splitStateBlock } from './state_card.js';
 import {
   commitRegenerateSwipe, deleteMessage, editMessageWithSwipe, forkConversationAt,
   prepareRegenerateSwipe, rollbackRegenerateSwipe
@@ -63,10 +65,17 @@ export function createMessageActionHandler({
         state.store = saveAppStore(prep.nextStore); state.busy = true; state.abortCtrl = new AbortController(); renderAll();
         const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, text: prep.plan.user.text, signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
         const raw = String(res.text || '').trim();
-        const galRes = extractActiveGalExpression(isAssist ? raw : stripAssistantTags(raw), ch, { isAssistant: isAssist });
+        const afterAct = isAssist ? raw : stripAssistantTags(raw);
+        const prefs = isSoulConversation(conv) ? loadSoulPrefs() : null;
+        const cardOn = Boolean(prefs && isStateCardEnabled(conv, prefs));
+        const stateRes = cardOn ? splitStateBlock(afterAct, prefs) : { text: afterAct, patch: null };
+        const galRes = extractActiveGalExpression(stateRes.text, ch, { isAssistant: isAssist });
         const stkRes = applyCharacterStickerReply(galRes.text, ch, { isAssistant: isAssist });
         if (!isAssist) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });
-        state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, { text: stkRes.text, reasoning: res.reasoning, model: res.model }));
+        state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, {
+          text: stkRes.text, reasoning: res.reasoning, model: res.model,
+          ...(cardOn ? { statePatch: stateRes.patch } : {})
+        }));
       } catch (e) {
         if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));
         if (e?.name !== 'AbortError') showToast(e?.message || '重生成失败');

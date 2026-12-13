@@ -16,12 +16,14 @@ const stripStaleSpeech = (meta = {}) => {
 
 function normalizeSwipeEntry(entry = {}, fallbackTs = now()) {
   if (!entry || typeof entry !== 'object') return null;
-  return {
+  const out = {
     text: String(entry.text ?? ''),
     reasoning: String(entry.reasoning ?? ''),
     model: String(entry.model ?? ''),
     createdAt: Number(entry.createdAt) || fallbackTs
   };
+  if (Object.prototype.hasOwnProperty.call(entry, 'statePatch')) out.statePatch = entry.statePatch;
+  return out;
 }
 
 export function getMessageSwipes(message) {
@@ -44,9 +46,13 @@ export function getMessageSwipes(message) {
   };
 }
 
-export function appendSwipeVersion(message, { text = '', reasoning = '', model = '', createdAt = now() } = {}) {
+export function appendSwipeVersion(message, { text = '', reasoning = '', model = '', createdAt = now(), statePatch } = {}) {
   const { swipes } = getMessageSwipes(message);
-  const entry = { text: String(text || ''), reasoning: String(reasoning || ''), model: String(model || ''), createdAt: Number(createdAt) || now() };
+  const hasPatch = Boolean(statePatch && typeof statePatch === 'object' && Object.keys(statePatch).length);
+  const entry = {
+    text: String(text || ''), reasoning: String(reasoning || ''), model: String(model || ''), createdAt: Number(createdAt) || now(),
+    ...(statePatch !== undefined ? { statePatch: hasPatch ? statePatch : null } : {})
+  };
   const nextSwipes = [...swipes, entry];
   const nextIndex = nextSwipes.length - 1;
   const meta = {
@@ -58,6 +64,8 @@ export function appendSwipeVersion(message, { text = '', reasoning = '', model =
     modelReplySucceeded: true,
     qibanRegenerating: false
   };
+  if (hasPatch) meta.qibanStatePatch = statePatch;
+  else if (statePatch !== undefined) delete meta.qibanStatePatch;
   return { ...message, text: entry.text, status: 'sent', meta };
 }
 
@@ -72,6 +80,8 @@ export function switchMessageSwipe(store, conversationID, messageID, indexOrDelt
   return updateMessage(store, conversationID, messageID, m => {
     const meta = { ...stripStaleSpeech(m.meta), swipes, swipeIndex: targetIdx, reasoning: chosen.reasoning || '' };
     if (chosen.model) meta.model = chosen.model; else delete meta.model;
+    if (chosen.statePatch && typeof chosen.statePatch === 'object' && Object.keys(chosen.statePatch).length) meta.qibanStatePatch = chosen.statePatch;
+    else if (swipes.some(s => Object.prototype.hasOwnProperty.call(s, 'statePatch'))) delete meta.qibanStatePatch;
     return { ...clearSpeech(m), text: chosen.text, status: 'sent', meta };
   });
 }
@@ -110,8 +120,8 @@ export function prepareRegenerateSwipe(store, conversationID, messageID, charact
   return { plan, typingId, backupSwipes, backupIndex, nextStore };
 }
 
-export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '' } = {}) {
-  return updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, createdAt: now() }));
+export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '', statePatch } = {}) {
+  return updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, createdAt: now(), statePatch }));
 }
 
 export function rollbackRegenerateSwipe(store, conversationID, typingId, backupSwipes = [], backupIndex = 0, errorText = '') {
@@ -182,17 +192,20 @@ export function buildContinueMessages(messages = [], instruction = CONTINUE_INST
   return copy;
 }
 
-export function mergeContinuedReply(message, extraText = '', extraReasoning = '') {
+export function mergeContinuedReply(message, extraText = '', extraReasoning = '', extraStatePatch = null) {
   const baseText = String(message?.text || '');
   const added = String(extraText || '');
   const mergedText = added ? (baseText + added) : baseText;
   const baseReasoning = String(message?.meta?.reasoning || '');
   const addedReasoning = String(extraReasoning || '');
   const mergedReasoning = addedReasoning ? (baseReasoning ? `${baseReasoning}\n\n${addedReasoning}` : addedReasoning) : baseReasoning;
+  const hasExtraPatch = Boolean(extraStatePatch && typeof extraStatePatch === 'object' && Object.keys(extraStatePatch).length);
   const { swipes, swipeIndex } = getMessageSwipes(message);
+  const prevPatch = swipes[swipeIndex]?.statePatch || message?.meta?.qibanStatePatch || null;
+  const mergedPatch = hasExtraPatch ? { ...(prevPatch || {}), ...extraStatePatch } : prevPatch;
   const nextSwipes = swipes.length
-    ? swipes.map((s, i) => (i === swipeIndex ? { ...s, text: mergedText, reasoning: mergedReasoning } : s))
-    : [{ text: mergedText, reasoning: mergedReasoning, model: String(message?.meta?.model || ''), createdAt: Number(message?.createdAt) || now() }];
+    ? swipes.map((s, i) => (i === swipeIndex ? { ...s, text: mergedText, reasoning: mergedReasoning, ...(mergedPatch ? { statePatch: mergedPatch } : {}) } : s))
+    : [{ text: mergedText, reasoning: mergedReasoning, model: String(message?.meta?.model || ''), createdAt: Number(message?.createdAt) || now(), ...(mergedPatch ? { statePatch: mergedPatch } : {}) }];
   const nextIdx = swipes.length ? swipeIndex : 0;
   return {
     ...message,
@@ -203,6 +216,7 @@ export function mergeContinuedReply(message, extraText = '', extraReasoning = ''
       swipes: nextSwipes,
       swipeIndex: nextIdx,
       reasoning: mergedReasoning,
+      ...(mergedPatch ? { qibanStatePatch: mergedPatch } : {}),
       modelReplySucceeded: true,
       qibanRegenerating: false
     }

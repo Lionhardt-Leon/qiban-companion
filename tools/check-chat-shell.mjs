@@ -48,12 +48,58 @@ import {
   parseSseStream,
   requestLlmCompletion
 } from '../chat-shell/js/llm_request.js';
-import { buildContinueContext, buildPrivateMessages, completePrivateMessageReply, continuePrivateMessageReply, requestCharacterReply } from '../chat-shell/js/chat_engine.js';
+import {
+  buildContinueContext,
+  buildPrivateMessages,
+  buildSystemPrompt,
+  completePrivateMessageReply,
+  continuePrivateMessageReply,
+  formatUserContentForModel,
+  requestCharacterReply
+} from '../chat-shell/js/chat_engine.js';
+import {
+  buildSystemPrompt as directBuildSystemPrompt,
+  formatUserContentForModel as directFormatUserContentForModel
+} from '../chat-shell/js/prompt_builder.js';
+import {
+  buildContinueContext as directBuildContinueContext,
+  continuePrivateMessageReply as directContinuePrivateMessageReply
+} from '../chat-shell/js/chat_continue.js';
+import {
+  DEFAULT_SOUL_PREFS,
+  SOUL_PREFS_KEY,
+  SOUL_SYNC_KEYS,
+  SOUL_VAULT_KEY,
+  estimateSoulFootprint,
+  isParallelThread,
+  isSoulConversation,
+  loadSoulPrefs,
+  loadSoulVault,
+  normalizeConversationSoulFields,
+  personaIdOf,
+  saveSoulPrefs,
+  saveSoulVault
+} from '../chat-shell/js/soul_store.js';
+import {
+  AUTO_REBASE_THRESHOLD,
+  DEFAULT_STATE_FIELDS,
+  buildStateProtocol,
+  buildTimeContext,
+  deriveStateCard,
+  formatStateTail,
+  getCompactFields,
+  isStateCardEnabled,
+  maskStreamingState,
+  patchOf,
+  rebaseStateCard,
+  splitStateBlock
+} from '../chat-shell/js/state_card.js';
 import { configureManagedProviders, handleCallTurnDetail, handleSuspend, installSafeNativeHooks, shouldSuppressBulkAutoTts } from '../chat-shell/js/native_sync.js';
 import {
   CONTINUE_INSTRUCTION,
   buildContinueMessages,
   commitRegenerateSwipe,
+  deleteMessage,
   deleteThread,
   editMessageWithSwipe,
   forkConversationAt,
@@ -2909,6 +2955,297 @@ clearDiagLogs();
   check(() => assert.ok(speechSrc.includes('func beginStreamingSpeak') && speechSrc.includes('func enqueueStreamingSentence') && speechSrc.includes('func finishStreamingSpeak'), 'iOS CompanionSpeech exposes streaming sentence queue API'));
   check(() => assert.ok(networkBrokerSrc.includes('if(!keepAlive)c.disconnect()') && !networkBrokerSrc.includes('finally{connections.remove(ticket,c);c.disconnect();}') && !networkBrokerSrc.includes('finally{connections.remove(id,c);c.disconnect();}'), 'Android NetworkBroker preserves HTTP/2 Keep-Alive connection pool on drained streams'));
   check(() => assert.ok(networkBrokerSrc.includes('setInstanceFollowRedirects(false)') && networkBrokerSrc.includes('isBlockedHost('), 'Android NetworkBroker retains 3xx disable & SSRF protections'));
+}
+
+// 24. Phase 5.5A: Engine slimming re-exports, soul_store, elastic state_card, rollback, KV-Cache proof, time awareness & parallel thread toggle
+{
+  // 24A. chat_engine.js slimming re-exports zero regression
+  check(() => assert.equal(formatUserContentForModel, directFormatUserContentForModel, 'chat_engine re-exports formatUserContentForModel'));
+  check(() => assert.equal(buildSystemPrompt, directBuildSystemPrompt, 'chat_engine re-exports buildSystemPrompt'));
+  check(() => assert.equal(buildContinueContext, directBuildContinueContext, 'chat_engine re-exports buildContinueContext'));
+  check(() => assert.equal(continuePrivateMessageReply, directContinuePrivateMessageReply, 'chat_engine re-exports continuePrivateMessageReply'));
+
+  // 24B. soul_store keys, scope single source of truth, prefs, vault skeleton & footprint
+  check(() => assert.equal(SOUL_PREFS_KEY, 'fritia_qiban_soul_prefs_v1'));
+  check(() => assert.equal(SOUL_VAULT_KEY, 'fritia_qiban_memory_vault_v1'));
+  check(() => assert.deepEqual([...SOUL_SYNC_KEYS], [SOUL_PREFS_KEY, SOUL_VAULT_KEY]));
+  check(() => assert.ok(SOUL_SYNC_KEYS.every(k => k.length <= 200)));
+  check(() => assert.equal(personaIdOf({ id: 'c1', qibanId: 'qb_enya' }), 'qb_enya'));
+  check(() => assert.equal(personaIdOf({ id: 'c1' }), 'c1'));
+  check(() => assert.equal(personaIdOf(null), ''));
+
+  const compConv = { id: 'private:c55', type: 'private', mode: 'companion', memberIds: ['c55'] };
+  const parConv = { ...compConv, qibanMemoryMode: 'parallel' };
+  const offConv = { id: 'private:c55_off', type: 'private', mode: 'assistant', memberIds: ['c55'], qibanMemoryMode: 'parallel' };
+  const grpConv = { id: 'group:g55', type: 'group', mode: 'companion', memberIds: ['c55'], qibanMemoryMode: 'parallel' };
+  check(() => assert.equal(isSoulConversation(compConv), true));
+  check(() => assert.equal(isSoulConversation(offConv), false, 'office mode excluded from soul scope'));
+  check(() => assert.equal(isSoulConversation(grpConv), false, 'group chat excluded from soul scope'));
+  check(() => assert.equal(isParallelThread(compConv), false));
+  check(() => assert.equal(isParallelThread(parConv), true));
+  check(() => assert.equal(isParallelThread(offConv), false));
+  check(() => assert.equal(isParallelThread(grpConv), false));
+
+  const soulMem = makeStorage();
+  const defPrefs = loadSoulPrefs(soulMem);
+  check(() => assert.deepEqual(defPrefs, DEFAULT_SOUL_PREFS));
+  const savedPrefs = saveSoulPrefs({ stateCardMode: 'detailed', customStateFields: ['好感度', '体力', '好感度', '超长字段名称超过十二个字符会被丢弃'] }, soulMem);
+  check(() => assert.equal(savedPrefs.stateCardMode, 'detailed'));
+  check(() => assert.deepEqual(savedPrefs.customStateFields, ['好感度', '体力']));
+  check(() => assert.equal(loadSoulPrefs(soulMem).stateCardMode, 'detailed'));
+
+  const savedVault = saveSoulVault({ personas: { qb_enya: { memories: [{ id: 'm1', fact: '喜欢红茶' }], apiKey: 'LEAK', token: 'LEAK' } } }, soulMem);
+  check(() => assert.equal(savedVault.v, 1));
+  check(() => assert.equal('apiKey' in savedVault.personas.qb_enya, false, 'vault strips secret keys'));
+  check(() => assert.equal(loadSoulVault(soulMem).personas.qb_enya.memories[0].fact, '喜欢红茶'));
+  const fp = estimateSoulFootprint(soulMem);
+  check(() => assert.ok(fp.prefsBytes > 0 && fp.vaultBytes > 0 && fp.totalBytes === fp.prefsBytes + fp.vaultBytes));
+
+  // 24C. splitStateBlock (compact/detailed/unclosed/full-width/code-fence/mid-body/legacy panel) & maskStreamingState
+  check(() => assert.deepEqual([...DEFAULT_STATE_FIELDS], ['场景', '穿着', '身体', '心境']));
+  check(() => assert.deepEqual(getCompactFields({ customStateFields: ['手持物', '场景'] }), ['场景', '穿着', '身体', '心境', '手持物']));
+  check(() => assert.equal(buildStateProtocol({ stateCard: false }), ''));
+  check(() => assert.ok(buildStateProtocol({ stateCard: true, stateCardMode: 'compact' }).includes('<state>')));
+  check(() => assert.ok(buildStateProtocol({ stateCard: true, stateCardMode: 'detailed' }).includes('最多 16 项')));
+
+  const compactRes = splitStateBlock('嗯，喝口热茶吧。\n<state>\n场景：书房窗边\n穿着: 白色针织衫\n心境: 同上\n未知字段: 不应通过\n</state>', { stateCardMode: 'compact' });
+  check(() => assert.equal(compactRes.matched, true));
+  check(() => assert.equal(compactRes.text, '嗯，喝口热茶吧。'));
+  check(() => assert.deepEqual(compactRes.patch, { 场景: '书房窗边', 穿着: '白色针织衫' }, 'compact filters non-whitelisted keys & no-change values'));
+
+  const customCompactRes = splitStateBlock('递给你一把伞。\n<state>\n手持物：透明雨伞\n</state>', { stateCardMode: 'compact', customStateFields: ['手持物'] });
+  check(() => assert.deepEqual(customCompactRes.patch, { 手持物: '透明雨伞' }));
+
+  const detailedFields = Array.from({ length: 18 }, (_, i) => `属性${i + 1}: 数值${i + 1}`).join('\n');
+  const detailedRes = splitStateBlock(`战斗结束，她轻轻喘气。\n\`\`\`xml\n<state>\n${detailedFields}\n</state>\n\`\`\``, { stateCardMode: 'detailed' });
+  check(() => assert.equal(detailedRes.matched, true));
+  check(() => assert.equal(detailedRes.text, '战斗结束，她轻轻喘气。'));
+  check(() => assert.equal(Object.keys(detailedRes.patch).length, 16, 'detailed mode accepts arbitrary fields capped at 16'));
+  check(() => assert.equal(detailedRes.patch['属性1'], '数值1') && assert.equal(detailedRes.patch['属性16'], '数值16'));
+
+  const unclosedRes = splitStateBlock('夜风有点凉。\n<state>\n场景：露台\n心境：平静', { stateCardMode: 'compact' });
+  check(() => assert.equal(unclosedRes.matched, true));
+  check(() => assert.equal(unclosedRes.text, '夜风有点凉。'));
+  check(() => assert.deepEqual(unclosedRes.patch, { 场景: '露台', 心境: '平静' }, 'unclosed trailing <state> parsed and stripped'));
+
+  const midBody = '她指着笔记说：\n<state>\n场景: 示例房间\n</state>\n这就是我昨天记下来的格式，我们继续聊吧。';
+  const midRes = splitStateBlock(midBody, { stateCardMode: 'compact' });
+  check(() => assert.equal(midRes.matched, false) && assert.equal(midRes.text, midBody) && assert.equal(midRes.patch, null, 'mid-body <state> never stripped'));
+
+  const legacyPanelRes = splitStateBlock('她把围巾绕在你脖子上。\n\n【当前状态面板】\n场景：车站月台\n心境：舍不得\n好感度：92', { stateCardMode: 'detailed' });
+  check(() => assert.equal(legacyPanelRes.matched, true));
+  check(() => assert.equal(legacyPanelRes.text, '她把围巾绕在你脖子上。'));
+  check(() => assert.deepEqual(legacyPanelRes.patch, { 场景: '车站月台', 心境: '舍不得', 好感度: '92' }));
+
+  const legacyBareRes = splitStateBlock('我先坐一会儿。\n场景：客厅沙发\n穿着：居家卫衣', { stateCardMode: 'compact' });
+  check(() => assert.equal(legacyBareRes.matched, true) && assert.equal(legacyBareRes.text, '我先坐一会儿。') && assert.deepEqual(legacyBareRes.patch, { 场景: '客厅沙发', 穿着: '居家卫衣' }));
+
+  const normalDialogue = '恩雅：“晚上好。”\n你：“晚上好！”';
+  check(() => assert.equal(splitStateBlock(normalDialogue, { stateCardMode: 'detailed' }).matched, false, 'normal dialogue lines not falsely stripped'));
+
+  check(() => assert.equal(maskStreamingState('晚安。\n<sta'), '晚安。'));
+  check(() => assert.equal(maskStreamingState('晚安。<stat'), '晚安。'));
+  check(() => assert.equal(maskStreamingState('晚安。\n<'), '晚安。'));
+  check(() => assert.equal(maskStreamingState('晚安。\n```xml\n<state>\n场景: 卧室'), '晚安。'));
+  check(() => assert.equal(maskStreamingState('如果 x < y 且 y > 0'), '如果 x < y 且 y > 0'));
+  check(() => assert.equal(maskStreamingState(midBody), midBody, 'maskStreamingState preserves mid-body <state>'));
+
+  // 24D. deriveStateCard & rebaseStateCard: swipe sync, delete rollback, non-locking inline edit, >30 auto-fold
+  const cDerive = { id: 'private:c_der', type: 'private', mode: 'companion', memberIds: ['c_der'] };
+  const charDer = { id: 'c_der', name: '恩雅', prompt: '温柔细腻的伙伴。' };
+  let derStore = {
+    version: 1,
+    characters: [charDer],
+    conversations: [cDerive],
+    messages: {
+      'private:c_der': [
+        { id: 'u1', role: 'user', text: '去咖啡馆吧', createdAt: 1000, status: 'sent', meta: {} },
+        {
+          id: 'a1', role: 'assistant', text: '好呀，靠窗坐吧。', createdAt: 2000, status: 'sent',
+          meta: {
+            qibanStatePatch: { 场景: '咖啡馆窗边', 穿着: '米色毛衣', 心境: '放松' },
+            swipes: [{ text: '好呀，靠窗坐吧。', reasoning: '', model: 'm1', createdAt: 2000, statePatch: { 场景: '咖啡馆窗边', 穿着: '米色毛衣', 心境: '放松' } }],
+            swipeIndex: 0
+          }
+        }
+      ]
+    },
+    activeConversationId: 'private:c_der'
+  };
+  check(() => assert.deepEqual(deriveStateCard(cDerive, derStore.messages['private:c_der']), { 场景: '咖啡馆窗边', 穿着: '米色毛衣', 心境: '放松' }));
+
+  // Swipe regenerate & switch联动
+  const pReg = prepareRegenerateSwipe(derStore, 'private:c_der', 'a1', charDer);
+  derStore = commitRegenerateSwipe(pReg.nextStore, 'private:c_der', pReg.typingId, {
+    text: '去书店二楼吧。', model: 'm1', statePatch: { 场景: '旧书店二楼', 心境: '好奇' }
+  });
+  check(() => assert.deepEqual(patchOf(derStore.messages['private:c_der'][1]), { 场景: '旧书店二楼', 心境: '好奇' }));
+  check(() => assert.deepEqual(deriveStateCard(cDerive, derStore.messages['private:c_der']), { 场景: '旧书店二楼', 心境: '好奇' }));
+  derStore = switchMessageSwipe(derStore, 'private:c_der', 'a1', 0);
+  check(() => assert.deepEqual(deriveStateCard(cDerive, derStore.messages['private:c_der']), { 场景: '咖啡馆窗边', 穿着: '米色毛衣', 心境: '放松' }, 'switching swipe rolls state card back to swipe 0'));
+
+  // Add second turn & test delete rollback
+  derStore = appendMessage(derStore, 'private:c_der', { id: 'u2', role: 'user', text: '外面下雨了', createdAt: 3000, status: 'sent', meta: {} });
+  derStore = appendMessage(derStore, 'private:c_der', {
+    id: 'a2', role: 'assistant', text: '那我们撑伞回去吧。', createdAt: 4000, status: 'sent',
+    meta: { qibanStatePatch: { 场景: '雨中街道', 心境: '依恋' }, swipes: [{ text: '那我们撑伞回去吧。', reasoning: '', model: 'm1', createdAt: 4000, statePatch: { 场景: '雨中街道', 心境: '依恋' } }], swipeIndex: 0 }
+  });
+  check(() => assert.deepEqual(deriveStateCard(cDerive, derStore.messages['private:c_der']), { 场景: '雨中街道', 穿着: '米色毛衣', 心境: '依恋' }));
+  const afterDel = deleteMessage(derStore, 'private:c_der', 'a2');
+  check(() => assert.deepEqual(deriveStateCard(cDerive, afterDel.messages['private:c_der']), { 场景: '咖啡馆窗边', 穿着: '米色毛衣', 心境: '放松' }, 'deleting last assistant message auto-rolls back state card'));
+
+  // Inline edit rebase: folds base, advances baseMsgId, NEVER permanently locks field!
+  const editedCard = rebaseStateCard(cDerive, derStore.messages['private:c_der'], { 穿着: '深蓝风衣', 心境: '' });
+  check(() => assert.equal(editedCard.baseMsgId, 'a2'));
+  check(() => assert.deepEqual(editedCard.base, { 场景: '雨中街道', 穿着: '深蓝风衣' }, 'inline edit updates value & empty deletes field'));
+  const withNextAi = [...derStore.messages['private:c_der'], {
+    id: 'a3', role: 'assistant', text: '风衣下摆有点湿了。', createdAt: 5000, status: 'sent',
+    meta: { qibanStatePatch: { 穿着: '微湿的深蓝风衣', 心境: '安心' } }
+  }];
+  check(() => assert.deepEqual(deriveStateCard(cDerive, withNextAi), { 场景: '雨中街道', 穿着: '微湿的深蓝风衣', 心境: '安心' }, 'rebased field is NOT permanently locked — AI naturally continues from user-corrected state'));
+  check(() => assert.deepEqual(deriveStateCard(cDerive, derStore.messages['private:c_der']), { 场景: '雨中街道', 穿着: '深蓝风衣' }, 'deleting a3 rolls back cleanly to user-edited baseline'));
+
+  // >30 accumulated patches auto-rebase
+  const cAuto = { id: 'private:c_auto', type: 'private', mode: 'companion', memberIds: ['c_der'] };
+  const manyMsgs = Array.from({ length: AUTO_REBASE_THRESHOLD + 3 }, (_, i) => ({
+    id: `auto_a_${i + 1}`, role: 'assistant', text: `第${i + 1}轮`, createdAt: 10_000 + i * 1000, status: 'sent',
+    meta: { qibanStatePatch: { 心境: `心境_${i + 1}`, ...(i === 0 ? { 场景: '初始客厅' } : {}) } }
+  }));
+  const folded = deriveStateCard(cAuto, manyMsgs);
+  check(() => assert.deepEqual(folded, { 场景: '初始客厅', 心境: `心境_${AUTO_REBASE_THRESHOLD + 3}` }));
+  check(() => assert.equal(cAuto.qibanStateCard?.baseMsgId, `auto_a_${AUTO_REBASE_THRESHOLD + 3}`, '>30 patches automatically rebase qibanStateCard'));
+
+  // 24E. KV-Cache ironclad proof: messages[0] byte-identical across state card & time changes; dynamic tail carries changes
+  const kv55Storage = makeStorage();
+  const kvConv1 = { id: 'private:c_kv55', type: 'private', mode: 'companion', memberIds: ['c_der'], qibanStateCard: { base: { 场景: '宿舍', 心境: '慵懒' }, baseMsgId: 'a1', updatedAt: 1000 } };
+  const kvConv2 = { id: 'private:c_kv55', type: 'private', mode: 'companion', memberIds: ['c_der'], qibanStateCard: { base: { 场景: '海边咖啡馆', 穿着: '亚麻衬衣', 心境: '明朗' }, baseMsgId: 'a2', updatedAt: 2000 } };
+  const kvHist = [{ id: 'a1', role: 'assistant', text: '早安', createdAt: new Date(2026, 11, 13, 7, 0).getTime(), status: 'sent', meta: {} }];
+  const kvTurn1 = await buildPrivateMessages({
+    conversation: kvConv1, character: charDer, history: kvHist, userText: '早上好',
+    searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, galContextBuilder: null, galDynamicBuilder: null,
+    storage: kv55Storage, date: new Date(2026, 11, 13, 9, 0)
+  });
+  const kvTurn2 = await buildPrivateMessages({
+    conversation: kvConv2, character: charDer, history: kvHist, userText: '下午喝点什么',
+    searchMemory: null, kbBuilder: null, stickerPromptBuilder: null, galContextBuilder: null, galDynamicBuilder: null,
+    storage: kv55Storage, date: new Date(2026, 11, 13, 14, 30)
+  });
+  check(() => assert.equal(kvTurn1[0].content, kvTurn2[0].content, 'KV-Cache ironclad: messages[0] is byte-identical across state card & time transitions'));
+  check(() => assert.ok(kvTurn1[0].content.includes('<state>'), 'companion static prefix includes state protocol'));
+  check(() => assert.ok(!kvTurn1[0].content.includes('宿舍') && !kvTurn2[0].content.includes('海边咖啡馆') && !kvTurn1[0].content.includes('现实时间'), 'messages[0] contains zero dynamic state values or timestamps'));
+  check(() => assert.ok(kvTurn1.at(-1).content.includes('【现实时间感知】') && kvTurn1.at(-1).content.includes('场景: 宿舍')));
+  check(() => assert.ok(kvTurn2.at(-1).content.includes('下午 14:30') && kvTurn2.at(-1).content.includes('场景: 海边咖啡馆') && kvTurn2.at(-1).content.includes('穿着: 亚麻衬衣')));
+  check(() => assert.ok(formatStateTail(kvConv2.qibanStateCard).startsWith('【当前状态卡（权威记录，用户可能已手动校正，请自然延续；有变化时按协议在末尾输出<state>）】')));
+
+  // 24F. buildTimeContext period/gap boundaries + assistant mode full skip (no protocol/time/card, no <state> strip)
+  const tCases = [[2, '深夜'], [6, '清晨'], [9, '上午'], [12, '中午'], [15, '下午'], [18, '傍晚'], [21, '夜晚'], [23, '深夜']];
+  for (const [hr, label] of tCases) {
+    const out = buildTimeContext({ conversation: compConv, messages: [], date: new Date(2026, 11, 13, hr, 15) });
+    check(() => assert.ok(out.includes(label) && !out.includes('距上次互动已过'), `hour ${hr} maps to ${label} and omits gap without history`));
+  }
+  const baseT = new Date(2026, 11, 13, 14, 0);
+  const gap29 = buildTimeContext({ conversation: compConv, messages: [{ role: 'user', status: 'sent', createdAt: baseT.getTime() - 29 * 60_000 }], date: baseT });
+  const gap30 = buildTimeContext({ conversation: compConv, messages: [{ role: 'user', status: 'sent', createdAt: baseT.getTime() - 30 * 60_000 }], date: baseT });
+  const gap2h = buildTimeContext({ conversation: compConv, messages: [{ role: 'assistant', status: 'sent', createdAt: baseT.getTime() - 150 * 60_000 }], date: baseT });
+  const gap3d = buildTimeContext({ conversation: compConv, messages: [{ role: 'assistant', status: 'sent', createdAt: baseT.getTime() - 3 * 24 * 3600_000 }], date: baseT });
+  const galDedup = buildTimeContext({ conversation: compConv, messages: [], date: baseT, galHasTimeHint: true });
+  check(() => assert.ok(!gap29.includes('距上次互动已过'), '<30 min omits gap line'));
+  check(() => assert.ok(gap30.includes('约 30 分钟'), '30 min includes gap line'));
+  check(() => assert.ok(gap2h.includes('约 2 小时 30 分钟')));
+  check(() => assert.ok(gap3d.includes('约 3 天')));
+  check(() => assert.ok(!galDedup.includes('下午') && galDedup.includes('14:00'), 'galHasTimeHint avoids duplicate period'));
+  check(() => assert.equal(buildTimeContext({ conversation: offConv, messages: [], date: baseT }), '', 'office mode returns empty time context'));
+  check(() => assert.equal(buildTimeContext({ conversation: grpConv, messages: [], date: baseT }), '', 'group mode returns empty time context'));
+
+  // End-to-end completePrivateMessageReply + continuePrivateMessageReply: companion strips & stores patch; assistant skips completely
+  const e2eStorage = makeStorage();
+  const e2eChar = { id: 'c_e2e55', name: '恩雅', prompt: '温柔伙伴' };
+  const e2eComp = { id: 'private:c_e2e55', type: 'private', title: '恩雅', memberIds: ['c_e2e55'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+  const e2eOff = { id: 'private:c_e2e55_off', type: 'private', title: '恩雅办公', memberIds: ['c_e2e55'], mode: 'assistant', createdAt: 1, updatedAt: 1 };
+  let e2eStore = saveAppStore({
+    version: 1,
+    characters: [e2eChar],
+    conversations: [e2eComp, e2eOff],
+    messages: {
+      'private:c_e2e55': [{ id: 'u55_1', role: 'user', text: '我们去露台吹风吧', createdAt: 100, status: 'sent', meta: {} }],
+      'private:c_e2e55_off': [{ id: 'u55_off', role: 'user', text: '写一段 XML 状态示例', createdAt: 100, status: 'sent', meta: {} }]
+    },
+    activeConversationId: 'private:c_e2e55'
+  }, e2eStorage);
+  const compFinal = await completePrivateMessageReply({
+    store: e2eStore, conversation: e2eComp, character: e2eChar,
+    userMessage: e2eStore.messages['private:c_e2e55'][0], text: '我们去露台吹风吧',
+    chatSettings: { ...testChatSettings, stream: false }, storage: e2eStorage,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: '好呀，今晚的风很舒服。\n<state>\n场景: 屋顶露台\n心境: 惬意\n</state>' } }] })
+    })
+  });
+  check(() => assert.equal(compFinal, '好呀，今晚的风很舒服。', 'companion reply strips <state> from body'));
+  e2eStore = loadAppStore(e2eStorage);
+  const savedCompMsg = e2eStore.messages['private:c_e2e55'].at(-1);
+  check(() => assert.deepEqual(savedCompMsg.meta.qibanStatePatch, { 场景: '屋顶露台', 心境: '惬意' }));
+  check(() => assert.deepEqual(savedCompMsg.meta.swipes[0].statePatch, { 场景: '屋顶露台', 心境: '惬意' }));
+
+  const contFinal = await continuePrivateMessageReply({
+    store: e2eStore, conversation: e2eComp, character: e2eChar, messageId: savedCompMsg.id,
+    chatSettings: { ...testChatSettings, stream: false }, storage: e2eStorage,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: '远处还有星星。\n<state>\n穿着: 披着针织披肩\n</state>' } }] })
+    })
+  });
+  check(() => assert.equal(contFinal, '好呀，今晚的风很舒服。远处还有星星。', 'continuation strips <state> cleanly'));
+  const afterContMsg = loadAppStore(e2eStorage).messages['private:c_e2e55'].at(-1);
+  check(() => assert.deepEqual(afterContMsg.meta.qibanStatePatch, { 场景: '屋顶露台', 心境: '惬意', 穿着: '披着针织披肩' }));
+  check(() => assert.deepEqual(afterContMsg.meta.swipes[0].statePatch, { 场景: '屋顶露台', 心境: '惬意', 穿着: '披着针织披肩' }));
+
+  const offMsgs = await buildPrivateMessages({
+    conversation: e2eOff, character: e2eChar, history: [], userText: '写一段 XML 状态示例',
+    storage: e2eStorage, date: baseT
+  });
+  check(() => assert.ok(!offMsgs[0].content.includes('<state>') && !offMsgs[0].content.includes('状态卡协议'), 'assistant system skips state protocol'));
+  check(() => assert.equal(offMsgs.at(-1).content, '写一段 XML 状态示例', 'assistant user tail skips time & state card'));
+  const offRawXml = '示例输出如下：\n<state>\n场景: 办公室\n</state>';
+  const offFinal = await completePrivateMessageReply({
+    store: loadAppStore(e2eStorage), conversation: e2eOff, character: e2eChar,
+    userMessage: e2eStore.messages['private:c_e2e55_off'][0], text: '写一段 XML 状态示例',
+    chatSettings: { ...testChatSettings, stream: false }, storage: e2eStorage,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: offRawXml } }] })
+    })
+  });
+  check(() => assert.equal(offFinal, offRawXml, 'assistant mode NEVER strips <state> from technical replies'));
+  check(() => assert.equal(loadAppStore(e2eStorage).messages['private:c_e2e55_off'].at(-1).meta.qibanStatePatch, undefined));
+
+  // 24G. Main / Parallel thread normalization & idempotency + UI/HTML/CSS static guardrails
+  const normMain = normalizeConversationSoulFields({
+    id: 'private:t1', type: 'private', mode: 'companion', qibanMemoryMode: 'main',
+    qibanStateCard: { base: { 场景: 'x'.repeat(220) }, baseMsgId: 'm1', updatedAt: 10 },
+    qibanStateCardEnabled: true, qibanMemEpoch: 3.9, qibanRolloutUpToId: 'r_9',
+    qibanThreadNotes: Array.from({ length: 15 }, (_, i) => `笔记${i}_${'y'.repeat(180)}`)
+  });
+  check(() => assert.equal('qibanMemoryMode' in normMain, false, 'main thread omits qibanMemoryMode'));
+  check(() => assert.equal(normMain.qibanStateCard.base['场景'].length, 160));
+  check(() => assert.equal(normMain.qibanStateCardEnabled, true));
+  check(() => assert.equal(normMain.qibanMemEpoch, 3));
+  check(() => assert.equal(normMain.qibanRolloutUpToId, 'r_9'));
+  check(() => assert.equal(normMain.qibanThreadNotes.length, 12) && assert.equal(normMain.qibanThreadNotes[0].length, 160));
+  check(() => assert.deepEqual(normalizeConversationSoulFields(normMain), normMain, 'normalization is idempotent'));
+
+  const normPar = normalizeConversationSoulFields({ ...normMain, qibanMemoryMode: 'parallel' });
+  check(() => assert.equal(normPar.qibanMemoryMode, 'parallel') && assert.equal(isParallelThread(normPar), true));
+  check(() => assert.deepEqual(normalizeConversationSoulFields(normPar), normPar, 'parallel normalization is idempotent'));
+  check(() => assert.equal(isStateCardEnabled({ ...normMain, qibanStateCardEnabled: false }, { stateCard: true }), false));
+  check(() => assert.equal(isStateCardEnabled({ ...normMain, qibanStateCardEnabled: true }, { stateCard: false }), true));
+
+  const indexHtml55 = await readFile(join(SHELL, 'index.html'), 'utf-8');
+  const uiStateCardSrc = await readFile(join(SHELL, 'js', 'ui_state_card.js'), 'utf-8');
+  const soulCssSrc = await readFile(join(SHELL, 'css', 'companion_soul.css'), 'utf-8');
+  check(() => assert.ok(indexHtml55.includes('<head>') && indexHtml55.includes('css/companion_soul.css'), 'index.html retains literal <head> and loads companion_soul.css'));
+  check(() => assert.ok(!uiStateCardSrc.includes('.innerHTML') && !uiStateCardSrc.includes('localStorage.') && !/\bfetch\s*\(/.test(uiStateCardSrc), 'ui_state_card.js uses zero innerHTML/localStorage/fetch'));
+  check(() => assert.ok(soulCssSrc.includes('font-size: 16px') && !soulCssSrc.includes('!important'), 'companion_soul.css enforces 16px inputs and zero !important'));
 }
 clearDiagLogs();
 

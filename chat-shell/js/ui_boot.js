@@ -5,6 +5,7 @@ import { onSettingsUpdated, SETTINGS_UPDATED_EVENT } from './settings.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
 import { handleAudioRouteEvent } from './group_call_service.js';
 import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState, pauseGalPlayer } from './ui_gal.js';
+import { mountStateCard } from './ui_state_card.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
 onStoreUpdated(detail => {
@@ -32,6 +33,7 @@ try {
   if (window.QibanNative?.initialize) await window.QibanNative.initialize();
   const { initApp } = await import('./ui.js');
   await initApp();
+  mountStateCard();
   if (window.QibanNative?.available) await window.QibanNative.call('ready');
 } catch (error) {
   const message = error?.message || String(error);

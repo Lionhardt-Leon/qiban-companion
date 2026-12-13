@@ -2,9 +2,11 @@
 
 import { getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
-import { getConversationMessages, normalizeCharacterRecord, now } from './storage.js';
+import { getConversationMessages, normalizeCharacterRecord, now, saveAppStore } from './storage.js';
+import { flushNativeSettings } from './settings.js';
 import { listThreads, threadTitle } from './message_actions.js';
 import { buildContactsDirectory } from './contacts_directory.js';
+import { isParallelThread, isSoulConversation } from './soul_store.js';
 
 const mediaCache = new Map();
 
@@ -39,7 +41,7 @@ export function renderConversationList(listEl, { store, searchQuery = '', convCh
     btn.type = 'button'; btn.className = `conv-item ${conv.id === store.activeConversationId ? 'is-active' : ''}`; btn.setAttribute('role', 'listitem');
     const av = document.createElement('div'); av.className = 'avatar'; setAvatar(av, ch?.avatar || conv.avatar, ch?.name || conv.title);
     const body = document.createElement('div'); body.className = 'conv-item-body';
-    const badge = conv.type === 'group' ? '群聊' : (conv.mode === 'assistant' ? '办公' : '伴侣');
+    const badge = conv.type === 'group' ? '群聊' : (conv.mode === 'assistant' ? '办公' : (isParallelThread(conv) ? '番外' : '伴侣'));
     const sub = conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? ` · ${conv.qibanThreadTitle}` : '';
     body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml((ch?.name || conv.title || '未命名') + sub)}</span><span class="conv-item-badge">${badge}</span></div><div class="conv-item-preview">${escapeHtml(preview.slice(0, 48))}</div>`;
     btn.append(av, body);
@@ -122,7 +124,7 @@ function formatTime(ts) {
   try { return new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch { return ''; }
 }
 
-export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onNew, onRename, onDelete, onOpenSummary, showToast } = {}) {
+export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onNew, onRename, onDelete, onOpenSummary, onStore, showToast } = {}) {
   if (!modal) return;
   const render = () => {
     const store = getStore?.(), conv = getActiveConv?.();
@@ -133,12 +135,16 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
       const id = escapeHtml(t.id);
       const isBranch = Boolean(t.qibanThreadRoot && t.qibanThreadRoot !== t.id);
       const hasSummary = Boolean(t.qibanContextSummary?.trim());
+      const soul = isSoulConversation(t);
+      const parallel = isParallelThread(t);
+      const memToggle = soul ? `<button type="button" class="soul-mode-pill ${parallel ? 'is-parallel' : ''}" data-toggle-mem="${id}" title="切换主线同步或平行番外">${parallel ? '番外' : '主线'}</button>` : '';
       return `<div class="provider-item thread-item ${t.id === conv.id ? 'is-active' : ''}">
         <div class="thread-main" data-pick-t="${id}">
           <div class="row-inline"><strong class="thread-title">${escapeHtml(threadTitle(store, t))}</strong>${t.id === conv.id ? '<span class="mode-badge">当前</span>' : ''}${isBranch ? '<span class="conv-item-badge">分支</span>' : ''}${hasSummary ? '<span class="conv-item-badge">已压缩摘要</span>' : ''}</div>
           <div class="hint-text">${t.messageCount} 条消息 · ${escapeHtml(formatTime(t.updatedAt))} · ${escapeHtml(String(t.preview || '').slice(0, 32))}</div>
         </div>
         <div class="row-inline">
+          ${memToggle}
           <button type="button" class="btn" data-ren-t="${id}">改名</button>
           <button type="button" class="btn btn-danger" data-del-t="${id}" ${canDelete ? '' : 'disabled'}>删除</button>
         </div>
@@ -160,6 +166,25 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
     if (e.target.closest?.('[data-new-t]')) { onNew?.(); modal.hidden = true; return; }
     const pick = e.target.closest?.('[data-pick-t]');
     if (pick) { onSelect?.(pick.dataset.pickT); modal.hidden = true; return; }
+    const memBtn = e.target.closest?.('[data-toggle-mem]');
+    if (memBtn) {
+      const store = getStore?.(); if (!store) return;
+      const tid = memBtn.dataset.toggleMem;
+      let toParallel = false;
+      const conversations = (store.conversations || []).map(c => {
+        if (c.id !== tid || !isSoulConversation(c)) return c;
+        const next = { ...c };
+        if (isParallelThread(c)) delete next.qibanMemoryMode;
+        else { next.qibanMemoryMode = 'parallel'; toParallel = true; }
+        return next;
+      });
+      const saved = saveAppStore({ ...store, conversations });
+      flushNativeSettings();
+      onStore?.(saved);
+      showToast?.(toParallel ? '已切换为平行番外线程' : '已切换为主线同步线程');
+      render();
+      return;
+    }
     const ren = e.target.closest?.('[data-ren-t]');
     if (ren) {
       const nextName = prompt('输入新的对话线程名称');

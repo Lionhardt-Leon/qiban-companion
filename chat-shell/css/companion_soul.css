@@ -1,0 +1,118 @@
+/* Phase 5.5A Companion Soul: floating collapsible State Card & thread Main/Parallel badge. */
+
+.chat-main { position: relative; }
+
+.soul-card-dock {
+  position: absolute; top: 52px; right: 12px; z-index: 15;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+  max-width: min(328px, calc(100% - 24px)); pointer-events: none;
+}
+.soul-card-dock[hidden] { display: none; }
+.soul-card-dock > * { pointer-events: auto; }
+
+.soul-card-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(var(--bg-surface-rgb), 0.9); color: var(--text-primary);
+  font-size: 12px; font-weight: 600;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.soul-card-pill:hover, .soul-card-pill.is-open { border-color: var(--accent); color: var(--accent); }
+.soul-card-pill.is-off { opacity: 0.62; color: var(--text-secondary); }
+
+.soul-card-panel {
+  width: min(320px, calc(100vw - 24px)); max-height: min(56dvh, 420px);
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 11px; border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(var(--bg-surface-rgb), 0.96);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14); overflow: hidden;
+}
+.soul-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding-bottom: 6px; border-bottom: 1px solid var(--border-hairline);
+}
+.soul-card-title-wrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.soul-card-title { font-size: 13px; font-weight: 700; color: var(--text-primary); }
+.soul-card-head-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+.soul-mini-tag {
+  font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent);
+}
+.soul-mini-tag.is-parallel { background: rgba(183, 121, 66, 0.16); color: #b77942; }
+
+.soul-chip-btn {
+  border: 1px solid var(--border-hairline); background: var(--bg-elevated); color: var(--text-secondary);
+  font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 8px; white-space: nowrap;
+}
+.soul-chip-btn:hover { border-color: var(--accent); color: var(--accent); }
+.soul-chip-btn.is-on {
+  background: var(--accent-soft); color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-hairline));
+}
+.soul-card-hint { margin: 2px 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+.soul-field-list {
+  display: flex; flex-direction: column; gap: 5px;
+  overflow-y: auto; -webkit-overflow-scrolling: touch; padding-right: 2px;
+}
+.soul-field-row {
+  display: grid; grid-template-columns: minmax(48px, 76px) 1fr auto;
+  align-items: center; gap: 6px; padding: 4px 6px; border-radius: 9px;
+  background: var(--bg-elevated); border: 1px solid transparent;
+}
+.soul-field-row:focus-within { border-color: var(--accent); background: var(--bg-surface); }
+
+.soul-field-key {
+  font-size: 12px; font-weight: 600; color: var(--text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.soul-field-val {
+  border: none; background: transparent; padding: 3px 4px; border-radius: 6px;
+  text-align: left; font-size: 13px; line-height: 1.4; color: var(--text-primary); word-break: break-word;
+}
+.soul-field-val:hover { background: var(--bg-subtle); }
+.soul-field-val.is-empty { color: var(--text-secondary); opacity: 0.72; }
+
+/* Redline #1: force 16px on inline inputs to prevent iOS focus auto-zoom */
+.soul-field-input, .soul-add-key {
+  width: 100%; min-width: 0; font-size: 16px; line-height: 1.35;
+  padding: 4px 7px; border-radius: 7px; border: 1px solid var(--accent);
+  background: var(--bg-surface); color: var(--text-primary); outline: none;
+}
+
+.soul-field-del {
+  border: none; background: transparent; width: 22px; height: 22px; border-radius: 6px;
+  color: var(--text-secondary); font-size: 14px; line-height: 1;
+  display: grid; place-items: center; padding: 0;
+}
+.soul-field-del:hover { background: rgba(220, 38, 38, 0.12); color: var(--danger); }
+
+.soul-add-form {
+  display: flex; align-items: center; gap: 6px;
+  padding-top: 6px; border-top: 1px solid var(--border-hairline);
+}
+.soul-add-key { flex: 1; border-color: var(--border-hairline); }
+.soul-add-key:focus { border-color: var(--accent); }
+.soul-add-btn {
+  flex-shrink: 0; border: 1px solid var(--border-hairline); background: var(--bg-surface);
+  color: var(--accent); font-size: 12px; font-weight: 600;
+  padding: 6px 10px; border-radius: 8px; white-space: nowrap;
+}
+.soul-add-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+/* Thread Main / Parallel lightweight toggle pill in ui_sessions */
+.soul-mode-pill {
+  border: 1px solid var(--border-hairline); background: var(--accent-soft); color: var(--accent);
+  font-size: 11px; font-weight: 700; padding: 4px 8px; border-radius: 999px; white-space: nowrap;
+}
+.soul-mode-pill.is-parallel {
+  background: rgba(183, 121, 66, 0.16); border-color: rgba(183, 121, 66, 0.38); color: #b77942;
+}
+
+[data-theme="dark"] .soul-card-pill { background: rgba(21, 25, 35, 0.9); box-shadow: 0 3px 14px rgba(0, 0, 0, 0.35); }
+[data-theme="dark"] .soul-card-panel { background: rgba(21, 25, 35, 0.96); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5); }
+[data-theme="dark"] .soul-mode-pill.is-parallel, [data-theme="dark"] .soul-mini-tag.is-parallel { color: #e6a868; }

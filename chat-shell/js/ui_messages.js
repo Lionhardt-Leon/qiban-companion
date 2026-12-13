@@ -4,6 +4,7 @@ import { getConversationMessages } from './storage.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationSummaryInfo } from './context_summary.js';
 import { buildActionBarEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
+import { maskStreamingState } from './state_card.js';
 
 export const MESSAGE_PAGE_SIZE = 50;
 const visibleLimitByConv = new Map();
@@ -178,8 +179,10 @@ function flushLiveDeltas() {
       if (pill) pill.textContent = `思考中…（已思考 ${delta.reasoningLen} 字）`;
     }
     if (delta.text) {
-      const clean = String(delta.text).replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
-      const nextText = clean || delta.text;
+      const isAssist = listEl?._lastCtx?.conv?.mode === 'assistant';
+      const masked = isAssist ? String(delta.text) : maskStreamingState(delta.text);
+      const clean = masked.replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
+      const nextText = clean || masked;
       if (content.textContent !== nextText) content.textContent = nextText;
     }
   }
