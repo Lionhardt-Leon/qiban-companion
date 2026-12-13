@@ -1,6 +1,7 @@
 /* Bounded LLM <-> remote MCP tool-calling loop (KV-Cache prefix safe, Depth 0 safe, abortable). */
 
 import { requestLlmCompletion } from './llm_request.js';
+import { recordDiagEvent } from './diag_logger.js';
 import {
   DEFAULT_MCP_MAX_STEPS,
   loadMcpConfig,
@@ -188,6 +189,7 @@ export async function runLlmWithMcpTools({
       traceItem.resultText = resultText;
       traceItem.isError = isError;
       traceItem.durationMs = Date.now() - startedAt;
+      recordDiagEvent({ kind: 'mcp', ok: !isError, totalMs: traceItem.durationMs, detail: `${traceItem.serverName}/${traceItem.toolName} · ${resultText.length}字`, error: isError ? resultText.slice(0, 200) : '' });
       onDelta?.({ text: '', reasoning: finalReasoning, reasoningLen: finalReasoning.length, toolCalls: [...toolTrace] });
       loopMessages.push({ role: 'tool', tool_call_id: tc.id, name: fnName, content: resultText });
     }

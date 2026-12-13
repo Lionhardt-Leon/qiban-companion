@@ -147,7 +147,7 @@
         const result=await call('fileChunk',{id:opened.id,offset,data:base64(data)});
         if(result.written!==offset+data.length) throw new Error('导出写入进度不一致。');
       }
-      return await call('finishFile',{id:opened.id});
+      return await call('finishFile',{id:opened.id,mime});
     }catch(error){await call('cancelFile',{id:opened.id}).catch(()=>{});throw error;}
   }
   async function speak(fields) {

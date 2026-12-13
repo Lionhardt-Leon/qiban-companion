@@ -56,3 +56,18 @@ export async function deleteMedia(refOrId) {
     return true;
   } catch { return false; }
 }
+
+export async function countMediaItems() {
+  if (typeof indexedDB === 'undefined') return { available: false, count: null, error: 'IndexedDB 不可用' };
+  try {
+    const db = await openMediaDb();
+    const count = await new Promise((res, rej) => {
+      const req = db.transaction(MEDIA_STORE_NAME, 'readonly').objectStore(MEDIA_STORE_NAME).count();
+      req.onsuccess = () => res(Number(req.result) || 0);
+      req.onerror = () => rej(req.error || new Error('统计媒体库失败'));
+    });
+    return { available: true, count, error: '' };
+  } catch (err) {
+    return { available: false, count: null, error: String(err?.message || err) };
+  }
+}

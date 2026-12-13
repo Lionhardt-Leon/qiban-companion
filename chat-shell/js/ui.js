@@ -34,6 +34,7 @@ import { openGroupTtsModal } from './ui_group_tts.js';
 import { openMcpModal } from './ui_mcp.js';
 import { openWebDavModal } from './ui_webdav.js';
 import { openSummaryModal } from './ui_summary.js';
+import { openDiagnosticsModal } from './ui_diagnostics.js';
 
 const state = { store: null, sidebarTab: 'chats', searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -186,7 +187,8 @@ const openWebDavSheet = () => openWebDavModal($('webdav-modal'), { showToast, on
 const openSummarySheet = () => openSummaryModal($('summary-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), onStore: next => { state.store = next; renderAll(); }, showToast });
 const openRegexSheet = () => openRegexModal($('regex-modal'), { onUpdated: renderAll, showToast });
 const openInspectorSheet = () => openInspectorModal($('inspector-modal'), { showToast });
-const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet });
+const openDiagSheet = () => openDiagnosticsModal($('diag-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), showToast });
+const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet });
 const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
 const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
 const openStickersSheet = () => openStickersModal($('stickers-modal'), { showToast, getCharacter: () => convChar(activeConv()), onSendSticker: s => { if (!state.busy) void dispatchUserMessage('', [stickerToAttachment(s)]); } });

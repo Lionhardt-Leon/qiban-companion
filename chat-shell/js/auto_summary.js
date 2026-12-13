@@ -9,6 +9,7 @@ import {
   getAdvancedSettings
 } from './settings.js';
 import { compressConversationHistory, getValidHistoryMessages } from './context_summary.js';
+import { recordDiagEvent } from './diag_logger.js';
 
 const inFlightByConv = new Set();
 
@@ -103,6 +104,7 @@ export async function maybeRunAutoSummary({
   if (inFlightByConv.has(conv.id)) return { triggered: false, reason: 'in-flight', evaluation: evalRes };
 
   inFlightByConv.add(conv.id);
+  const startedAt = Date.now();
   try {
     const res = await compressConversationHistory({
       store: curStore,
@@ -115,8 +117,10 @@ export async function maybeRunAutoSummary({
     });
     flushNativeSettings();
     onCompressed?.(res);
+    recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason})` });
     return { triggered: true, reason: evalRes.reason, evaluation: evalRes, ...res };
-  } catch {
+  } catch (err) {
+    recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
     // Silent failure: never disturb the user or mutate any original history bubbles.
     return { triggered: false, failed: true, reason: 'error', evaluation: evalRes };
   } finally {

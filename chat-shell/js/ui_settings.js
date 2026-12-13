@@ -30,7 +30,7 @@ export async function applyTheme(theme = getThemeSettings()) {
   document.body.classList.remove('has-bg');
 }
 
-export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary } = {}) {
+export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
   let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config(), proCfg = getProOverrideConfig();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
   let pendingSettingsPatch = null, pendingThemePatch = null, pendingDepth0 = null, sliderTimer = 0;
@@ -136,6 +136,10 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
             <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
           </div>
         </section>
+        <section class="card-section"><h3>真机自检与性能实验室</h3>
+          <p class="hint-text">内置黑匣子运行遥测、本地存储/语音/摄像头/API 专项体检、白名单命令台与一键脱敏日志导出（绝不泄露任何密钥）。</p>
+          <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-set-diag">打开自检日志与测试台</button></div>
+        </section>
       </div></div>`;
 
     for (const s of depth0.slots) { const ta = container.querySelector(`[data-d0-txt="${s.id}"]`); if (ta) ta.value = s.content; }
@@ -212,6 +216,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     if (q('#btn-set-summary')) q('#btn-set-summary').onclick = () => { commitPendingNow(); container.hidden = true; onOpenSummary?.(); };
     if (q('#btn-set-regex')) q('#btn-set-regex').onclick = () => { commitPendingNow(); container.hidden = true; onOpenRegex?.(); };
     if (q('#btn-set-inspector')) q('#btn-set-inspector').onclick = () => { commitPendingNow(); container.hidden = true; onOpenInspector?.(); };
+    if (q('#btn-set-diag')) q('#btn-set-diag').onclick = () => { commitPendingNow(); container.hidden = true; onOpenDiagnostics?.(); };
   };
 
   container.onclick = e => { if (e.target === container) closeSheet(); };

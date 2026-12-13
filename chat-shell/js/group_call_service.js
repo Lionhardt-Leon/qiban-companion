@@ -7,6 +7,7 @@ import { getConversationMessages, loadAppStore, saveAppStore } from './storage.j
 import { getSettings } from './settings.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
 import { acquireMobileCameraStream, buildCameraConstraints, registerMediaStream, stopRegisteredStreams } from './call_camera.js';
+import { recordDiagEvent } from './diag_logger.js';
 
 export { buildCameraConstraints, cleanSpokenCallLine, loadGroupTtsConfig, matchLocalVoiceForCharacter, registerMediaStream, saveGroupTtsConfig };
 
@@ -67,8 +68,13 @@ export async function startCameraStream({ facing = callState.cameraFacing, media
   callState.cameraLoading = true;
   emit();
   let stream = null;
+  const camStart = Date.now();
   try {
     stream = await acquireMobileCameraStream({ facing: callState.cameraFacing, mediaDevices });
+    recordDiagEvent({ kind: 'camera', ok: Boolean(stream), totalMs: Date.now() - camStart, detail: `group-call ${callState.cameraFacing}` });
+  } catch (err) {
+    recordDiagEvent({ kind: 'camera', ok: false, totalMs: Date.now() - camStart, error: String(err?.message || err) });
+    throw err;
   } finally {
     if (ticket === cameraTicket) callState.cameraLoading = false;
   }
@@ -217,15 +223,17 @@ export async function sendGroupCallTurn({
       }
       emit();
       if (typeof globalThis.window === 'undefined') continue;
+      const ttsStart = Date.now();
       const job = ttsEngine.enqueueSpeech({
         id: msg.id, character: sp, speakerIndex: idx, totalSpeakers: callState.members.length, text: msg.text,
         onSynthStart: () => { if (ticket === callTicket) { callState.tiles[sp.id] = { ...(callState.tiles[sp.id] || {}), status: '合成语音…' }; emit(); } },
         onPlayStart: dur => {
+          recordDiagEvent({ kind: 'tts', ok: true, totalMs: Date.now() - ttsStart, detail: `群通话 ${sp.name || msg.speakerName} · ${Number(dur || 0).toFixed(1)}s` });
           trackActivePlayback({ convId: conv.id, msgId: msg.id, originalText: msg.text, totalSec: Number(dur) || Math.max(0.8, [...msg.text].length / 4.8), startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now() });
           if (ticket === callTicket) { callState.tiles[sp.id] = { ...(callState.tiles[sp.id] || {}), status: '正在说话' }; emit(); }
         },
         onLevel: level => { if (ticket === callTicket) { callState.tiles[sp.id] = { ...(callState.tiles[sp.id] || {}), level }; emit(); } },
-        onPlayEnd: ok => { if (ok) activePlayback.delete(msg.id); if (ticket === callTicket) { callState.tiles[sp.id] = { ...(callState.tiles[sp.id] || {}), status: '在线', level: 0 }; emit(); } }
+        onPlayEnd: ok => { if (!ok) recordDiagEvent({ kind: 'tts', ok: false, totalMs: Date.now() - ttsStart, detail: `群通话 ${sp.name || msg.speakerName}`, error: '播放中断或跳过' }); if (ok) activePlayback.delete(msg.id); if (ticket === callTicket) { callState.tiles[sp.id] = { ...(callState.tiles[sp.id] || {}), status: '在线', level: 0 }; emit(); } }
       });
       audioJobs.push(job.playPromise);
     }

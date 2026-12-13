@@ -83,3 +83,40 @@
 /* Wallpaper translucent bubble overlay (zero per-bubble backdrop-filter!) */
 body.has-bg .message-row.is-assistant .msg-bubble { background: rgba(var(--bg-surface-rgb), 0.9); }
 body.has-bg .scenario-banner, body.has-bg .summary-banner, body.has-bg .load-more-btn { background: rgba(var(--bg-surface-rgb), 0.88); }
+
+/* Phase 4.6B Diagnostics Lab modal */
+.diag-panel { max-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - 8px); }
+.diag-toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 6px; border-bottom: 1px solid var(--border-hairline); }
+.diag-toolbar .btn { padding: 6px 10px; font-size: 12.5px; }
+.diag-feedback { padding: 6px 14px; font-size: 12px; color: var(--accent); background: var(--accent-soft); }
+.diag-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 10px 14px 0; padding: 3px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
+.diag-body { gap: 10px; padding-top: 10px; }
+.diag-filter-row, .diag-tpl-row { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+.diag-filter-row::-webkit-scrollbar, .diag-tpl-row::-webkit-scrollbar { display: none; }
+.diag-bench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.diag-list { display: flex; flex-direction: column; gap: 8px; }
+.diag-card { padding: 10px 11px; border-radius: 12px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); display: flex; flex-direction: column; gap: 6px; }
+.diag-card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.diag-model { font-size: 12.5px; color: var(--text-primary); }
+.diag-time { margin-left: auto; font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.diag-detail { font-size: 12.5px; color: var(--text-primary); line-height: 1.48; word-break: break-word; }
+.diag-err { font-size: 12px; color: var(--danger); line-height: 1.45; word-break: break-word; }
+.diag-pill { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }
+.diag-pill.is-pass { background: rgba(22, 163, 74, 0.16); color: #15803d; }
+.diag-pill.is-warn { background: rgba(217, 119, 6, 0.18); color: #b45309; }
+.diag-pill.is-fail { background: rgba(220, 38, 38, 0.16); color: var(--danger); }
+[data-theme="dark"] .diag-pill.is-pass { color: #4ade80; }
+[data-theme="dark"] .diag-pill.is-warn { color: #fbbf24; }
+.diag-subbox { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--border-hairline); font-size: 11.5px; color: var(--text-secondary); }
+.diag-kv-row { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.diag-kv-row code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text-primary); }
+.diag-cmd-row { display: flex; align-items: flex-end; gap: 8px; }
+.diag-cmd-input { flex: 1; font-size: 16px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border-hairline); background: var(--bg-elevated); resize: vertical; outline: none; }
+.diag-cmd-input:focus { border-color: var(--accent); }
+.diag-term { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding: 10px; border-radius: 12px; background: var(--code-bg); color: var(--code-fg); }
+.diag-term-item { display: flex; flex-direction: column; gap: 5px; padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+.diag-term-item:last-child { border-bottom: none; padding-bottom: 0; }
+.diag-term-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: #93c5fd; word-break: break-all; }
+.diag-mini-btn { padding: 2px 8px; font-size: 11px; background: rgba(255, 255, 255, 0.08); color: var(--code-fg); border-color: rgba(255, 255, 255, 0.16); }
+.diag-term-pre { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.diag-term-empty { font-size: 12px; color: #94a3b8; line-height: 1.55; }

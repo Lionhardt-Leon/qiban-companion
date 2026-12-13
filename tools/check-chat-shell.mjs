@@ -198,6 +198,34 @@ import {
   evaluateAutoSummaryTrigger,
   maybeRunAutoSummary
 } from '../chat-shell/js/auto_summary.js';
+import {
+  DIAG_SCHEMA,
+  MAX_DIAG_LOGS,
+  buildDiagnosticsJson,
+  buildDiagnosticsMarkdown,
+  clearDiagLogs,
+  getDiagLogs,
+  recordDiagEvent,
+  redactDiagText,
+  redactDiagValue
+} from '../chat-shell/js/diag_logger.js';
+import {
+  VAULT_PROTECTED_KEYS,
+  copyDiagnosticsText,
+  exportDiagnosticsFile,
+  formatDiagFilename,
+  runApiBench,
+  runBridgeAudit,
+  runCameraBench,
+  runStorageAudit,
+  runTtsBench
+} from '../chat-shell/js/diag_runner.js';
+import {
+  auditKbMatching,
+  auditRegexRules,
+  executeDiagCommand,
+  parseDiagCommandLine
+} from '../chat-shell/js/diag_commands.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -2364,5 +2392,334 @@ check(() => assert.ok(apiClientSwift.includes('static func makeSession') && apiC
 check(() => assert.ok(voiceCallSwift.includes('callSession') && voiceCallSwift.includes('session: self.activeCallSession()') && voiceCallSwift.includes('callSession?.invalidateAndCancel()'), 'VoiceCallManager reuses pooled callSession and invalidates on hangUp/deinit'));
 check(() => assert.ok(!chatCtrlSwift.includes('let session=ServiceClient.session()'), 'ChatModuleController Japanese translation reuses long-lived httpSession'));
 check(() => assert.ok(sensesSwift.includes('asrSession') && sensesSwift.includes('activeASRSession()') && sensesSwift.includes('asrSession?.invalidateAndCancel()'), 'CompanionSenses remote ASR reuses pooled asrSession'));
+
+// 22. Phase 4.6B: Built-in Diagnostics Lab (in-memory ring logger, secret redaction, benches, whitelist commands, native chunked export)
+// 22A. diag_logger.js: 100-entry FIFO ring cap, zero localStorage I/O, full secret redaction & MD/JSON report formats
+clearDiagLogs();
+for (let i = 1; i <= 125; i++) {
+  recordDiagEvent({ kind: i % 2 === 0 ? 'chat' : 'probe', ok: true, model: `m-${i}`, totalMs: i * 10, detail: `entry #${i}` });
+}
+const ringLogs = getDiagLogs();
+check(() => assert.equal(MAX_DIAG_LOGS, 100));
+check(() => assert.equal(ringLogs.length, 100, 'ring buffer caps strictly at 100 entries'));
+check(() => assert.equal(ringLogs[0].model, 'm-26', 'oldest 25 entries evicted FIFO'));
+check(() => assert.equal(ringLogs.at(-1).model, 'm-125', 'newest entry retained'));
+
+const bigImgB64 = 'A'.repeat(1600);
+const dirtySample = [
+  'Authorization: Bearer sk-live-supersecret999',
+  'X-Qiban-Api-Key: qiban-vault:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  'apiKey=sk-abc123456789 password=myPass123 token=tok_secret_888 max_tokens=48',
+  'https://alice:hunter2@dav.example.com/dav?api_key=k1&token=t2&secret=s3&auth=a4&page=1',
+  `img=data:image/jpeg;base64,${bigImgB64}`
+].join('\n');
+const cleanText = redactDiagText(dirtySample);
+for (const leaked of ['sk-live-supersecret999', '0123456789abcdef', 'qiban-vault:', 'sk-abc123456789', 'myPass123', 'tok_secret_888', 'alice:hunter2', 'api_key=k1', 'token=t2', 'secret=s3', 'auth=a4', 'A'.repeat(200)]) {
+  check(() => assert.ok(!cleanText.includes(leaked), `redactDiagText must strip ${leaked}`));
+}
+check(() => assert.ok(cleanText.includes('[base64:1200B]'), 'Base64 data URL replaced with byte length placeholder'));
+check(() => assert.ok(cleanText.includes('max_tokens=48') && cleanText.includes('page=1'), 'non-secret numeric/query fields preserved'));
+
+const dirtyObj = redactDiagValue({
+  headers: { Authorization: 'Bearer sk-hdr-999', 'X-Qiban-Api-Key': 'qiban-vault:deadbeef' },
+  apiKey: 'sk-obj-secret', password: 'pw-secret', token: 'tok-obj', promptTokens: 320, cacheHitTokens: 280,
+  audioBase64: 'B'.repeat(400)
+});
+check(() => assert.equal(dirtyObj.headers.Authorization, '***'));
+check(() => assert.equal(dirtyObj.headers['X-Qiban-Api-Key'], '***'));
+check(() => assert.equal(dirtyObj.apiKey, '***'));
+check(() => assert.equal(dirtyObj.password, '***'));
+check(() => assert.equal(dirtyObj.token, '***'));
+check(() => assert.equal(dirtyObj.promptTokens, 320) && assert.equal(dirtyObj.cacheHitTokens, 280));
+check(() => assert.equal(dirtyObj.audioBase64, '[base64:300B]'));
+
+clearDiagLogs();
+recordDiagEvent({
+  kind: 'chat', ok: true, status: 200, protocol: 'openai-chat', model: 'deepseek-v4',
+  ttftMs: 180, totalMs: 920, tokPerSec: 42.5, promptTokens: 1000, cacheHitTokens: 900, cacheRate: 90,
+  completionTokens: 32, reqBytes: 4096, detail: 'leaky key sk-should-never-appear in detail'
+});
+const mdReport = buildDiagnosticsMarkdown({
+  env: { platform: 'iPhone', userAgent: 'WebKit', viewport: '390×844', dpr: 3, nativeAvailable: true, origin: 'http://127.0.0.1:49157' },
+  settingsSummary: { providerName: 'DeepSeek', providerType: 'custom', protocol: 'openai-chat', model: 'deepseek-v4', reasoningEffort: 'low', temperature: 0.8, historyLimit: 80, autoSummaryEnabled: true, autoSummaryMsgThreshold: 60, autoSummaryTokenThreshold: 20000, autoSummaryKeepRecent: 20, apiKey: 'sk-settings-leak' },
+  suiteResults: [{ id: 'storage', title: '本地存储体检', status: 'pass', totalMs: 4.2, summary: '主存档 12.0 KB' }],
+  commandHistory: [{ input: '/probe text="hi"', ok: true, totalMs: 120, output: 'OK qiban-vault:abcdef012345' }],
+  generatedAt: new Date('2026-12-13T05:00:00.000Z')
+});
+const jsonReportRaw = buildDiagnosticsJson({
+  env: { platform: 'iPhone', apiKey: 'sk-env-leak' },
+  settingsSummary: { model: 'deepseek-v4', password: 'dav-password-leak' },
+  suiteResults: [], commandHistory: [], generatedAt: new Date('2026-12-13T05:00:00.000Z')
+});
+const jsonReportObj = JSON.parse(jsonReportRaw);
+check(() => assert.equal(jsonReportObj.schema, DIAG_SCHEMA));
+check(() => assert.ok(mdReport.includes('qiban-diag/1') && mdReport.includes('deepseek-v4') && mdReport.includes('90%')));
+check(() => assert.ok(!mdReport.includes('sk-should-never-appear') && !mdReport.includes('sk-settings-leak') && !mdReport.includes('qiban-vault:')));
+check(() => assert.ok(!jsonReportRaw.includes('sk-env-leak') && !jsonReportRaw.includes('dav-password-leak') && !jsonReportRaw.includes('sk-should-never-appear')));
+
+// 22B. diag_runner.js: storage audit (Top 8 + Vault flags), bridge audit (Android 404 graceful degrade), TTS bench & camera bench track cleanup
+function makeInspectableStorage(seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return {
+    get length() { return map.size; },
+    key: i => [...map.keys()][i] ?? null,
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k)
+  };
+}
+const diagStorage = makeInspectableStorage({
+  [STORAGE_KEY]: JSON.stringify({
+    version: 1,
+    characters: [{ id: 'c_d1', qibanId: 'q_d1', name: '恩雅', prompt: '银发温柔' }],
+    conversations: [
+      { id: 'private:c_d1', type: 'private', title: '恩雅', memberIds: ['c_d1'], mode: 'companion' },
+      { id: 'group:g_d1', type: 'group', title: '茶会', memberIds: ['c_d1'] }
+    ],
+    messages: { 'private:c_d1': [{ id: 'm1', role: 'user', text: 'hello' }, { id: 'm2', role: 'assistant', text: 'world' }], 'group:g_d1': [{ id: 'm3', role: 'user', text: 'hi' }] },
+    activeConversationId: 'private:c_d1'
+  }),
+  [SETTINGS_KEY]: JSON.stringify({ chatProviders: [dsProvider], defaultChatProviderId: 'ds', temperature: 0.8 }),
+  fritia_archive_sync: JSON.stringify({ url: 'https://dav.example.com', password: 'qiban-vault:' + 'f'.repeat(64) }),
+  fritia_mcp_tool_config: JSON.stringify({ enabled: true, servers: [] }),
+  fritia_qiban_group_pool_v1: JSON.stringify({ extraKeysText: 'sk-pool-secret' }),
+  fritia_qiban_theme_v1: JSON.stringify({ mode: 'dark' }),
+  fritia_qiban_regex_v1: JSON.stringify(DEFAULT_REGEX_RULES),
+  fritia_qiban_depth0_v1: JSON.stringify(d0Config),
+  fritia_qiban_stickers_v1: 'X'.repeat(400),
+  non_fritia_other: 'Y'.repeat(5000)
+});
+const storageAudit = await runStorageAudit({ storage: diagStorage, countMedia: async () => ({ available: true, count: 14, error: '' }) });
+check(() => assert.equal(storageAudit.status, 'pass'));
+check(() => assert.equal(storageAudit.characterCount, 1) && assert.equal(storageAudit.conversationCount, 2) && assert.equal(storageAudit.messageCount, 3));
+check(() => assert.equal(storageAudit.media.count, 14));
+check(() => assert.equal(storageAudit.topKeys.length, 8, 'storage audit reports Top 8 fritia_* keys'));
+check(() => assert.ok(storageAudit.topKeys.every(k => k.key.startsWith('fritia_') || k.key.startsWith('fritia-')), 'excludes non-fritia keys'));
+check(() => assert.ok(storageAudit.topKeys[0].bytes >= storageAudit.topKeys[1].bytes, 'Top 8 sorted descending'));
+check(() => assert.equal(VAULT_PROTECTED_KEYS.has('fritia_settings'), true));
+check(() => assert.equal(storageAudit.topKeys.find(k => k.key === 'fritia_settings')?.vaultProtected, true));
+check(() => assert.equal(storageAudit.topKeys.find(k => k.key === 'fritia_qiban_group_pool_v1')?.backupExcluded, true));
+
+let flushCalled = 0;
+const bridge404 = await runBridgeAudit({
+  native: { available: true, call: async () => ({}), flush: async () => { flushCalled++; }, ttsEnabled: () => true, appSpeechEnabled: () => true },
+  profile: { contacts: [{ id: 'c1' }] },
+  locationObj: { protocol: 'https:', origin: 'https://chat.qiban.local' },
+  fetchImpl: async () => ({ ok: false, status: 404 }),
+  storage: diagStorage
+});
+check(() => assert.equal(flushCalled, 1));
+check(() => assert.equal(bridge404.status, 'pass', 'Android 404 memory search is graceful degradation, not error'));
+check(() => assert.equal(bridge404.memoryProbe.state, 'degraded') && assert.ok(bridge404.memoryProbe.label.includes('平台优雅降级')));
+
+// TTS bench: offline synthesis success + non-native graceful degradation
+const fakeWav = new Uint8Array(6444);
+fakeWav.set([0x52, 0x49, 0x46, 0x46], 0);
+new DataView(fakeWav.buffer).setUint32(28, 3200, true);
+const fakeWavB64 = Buffer.from(fakeWav).toString('base64');
+let ttsSynthReq = null;
+const ttsPass = await runTtsBench('测试语音延迟', {
+  character: { id: 'c_d1', name: '恩雅' },
+  storage: diagStorage,
+  native: {
+    available: true,
+    call: async (cmd, body) => {
+      if (cmd === 'listVoices') return { language: 'zh', voices: [{ id: 'enya_hq', title: '恩雅', language: 'zh' }], fastVoices: [] };
+      if (cmd === 'synthesizeVoice') { ttsSynthReq = body; return { audioBase64: fakeWavB64, mime: 'audio/wav', source: 'offline' }; }
+      return {};
+    }
+  }
+});
+check(() => assert.equal(ttsPass.status, 'pass'));
+check(() => assert.equal(ttsSynthReq.voiceID, 'hq:enya_hq'));
+check(() => assert.equal(ttsPass.audioBytes, 6444) && assert.equal(ttsPass.estDurationSec, 2));
+check(() => assert.ok(!JSON.stringify(ttsPass).includes(fakeWavB64.slice(0, 40)), 'TTS bench never leaks raw base64 into result'));
+const ttsDegrade = await runTtsBench('测试', { native: { available: false } });
+check(() => assert.equal(ttsDegrade.status, 'warn') && assert.equal(ttsDegrade.degraded, true));
+
+// Camera bench: verifies 480x640@15fps constraints + unconditional track stop in finally (both pass & error)
+let camTracksStopped = 0, camCleanupCalled = 0, camConstraintsSeen = null;
+const mockCamDevices = {
+  getUserMedia: async c => {
+    camConstraintsSeen = c;
+    return { getTracks: () => [{ stop: () => { camTracksStopped++; } }] };
+  }
+};
+const camPass = await runCameraBench(() => ({
+  video: { readyState: 2, videoWidth: 480, videoHeight: 640, play: async () => {}, pause: () => {} },
+  canvas: { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => `data:image/jpeg;base64,${'C'.repeat(400)}` },
+  cleanup: () => { camCleanupCalled++; }
+}), { mediaDevices: mockCamDevices });
+check(() => assert.equal(camPass.status, 'pass'));
+check(() => assert.equal(camConstraintsSeen.video.width.ideal, 480) && assert.equal(camConstraintsSeen.video.frameRate.ideal, 15));
+check(() => assert.equal(camPass.jpegBytes, 300) && assert.ok(camTracksStopped >= 1) && assert.equal(camCleanupCalled, 1));
+
+let camErrStopped = 0, camErrCleaned = 0;
+const camFail = await runCameraBench(() => ({
+  video: { readyState: 0, play: async () => {}, pause: () => {} },
+  cleanup: () => { camErrCleaned++; }
+}), {
+  timeoutMs: 60,
+  mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => { camErrStopped++; } }] }) }
+});
+check(() => assert.equal(camFail.status, 'fail') && assert.ok(camErrStopped >= 1, 'camera tracks always stopped on error/timeout') && assert.equal(camErrCleaned, 1));
+
+// 22C. diag_commands.js: all 8 whitelist commands, /kb hit & skip reasons, /regex dual-channel, /raw cap & security rejection
+const parsedProbe = parseDiagCommandLine('/probe model=deepseek-v4 temp=0.3 thinking=high depth0=1 max_tokens=48 text="你好 世界"');
+check(() => assert.equal(parsedProbe.ok, true) && assert.equal(parsedProbe.command, '/probe'));
+check(() => assert.equal(parsedProbe.kv.model, 'deepseek-v4') && assert.equal(parsedProbe.kv.text, '你好 世界') && assert.equal(parsedProbe.kv.depth0, '1'));
+
+const helpRes = await executeDiagCommand('/help', { storage: diagStorage });
+check(() => assert.equal(helpRes.ok, true) && assert.ok(helpRes.output.includes('/probe') && helpRes.output.includes('/raw')));
+
+const unknownRes = await executeDiagCommand('/eval alert(1)', { storage: diagStorage });
+check(() => assert.equal(unknownRes.ok, false) && assert.ok(unknownRes.output.includes('未知命令') && unknownRes.output.includes('/help')));
+
+// /kb: test matched keywords, always budget truncation (>6), disabled, scope mismatch, unmatched keyword
+const kbTestStorage = makeInspectableStorage({
+  [KB_STORAGE_KEY]: JSON.stringify([
+    ...Array.from({ length: 7 }, (_, i) => ({ id: `alw_${i}`, title: `常驻${i + 1}`, content: `核心设定${i + 1}`, activation: 'always', weight: 95 - i, scope: 'c_d1', enabled: true })),
+    { id: 'kw_hit', title: '红茶偏好', content: '她最喜欢大吉岭红茶', keywords: ['红茶', '下午茶'], activation: 'keyword', weight: 80, scope: 'c_d1', enabled: true },
+    { id: 'kw_off', title: '禁用项', content: '红茶', keywords: ['红茶'], activation: 'keyword', weight: 80, scope: 'c_d1', enabled: false },
+    { id: 'kw_scope', title: '他人设定', content: '红茶', keywords: ['红茶'], activation: 'keyword', weight: 80, scope: 'other_char', enabled: true },
+    { id: 'kw_miss', title: '星际飞船', content: '完全无关的宇宙战舰设定', keywords: ['曲率引擎'], activation: 'keyword', weight: 70, scope: 'global', enabled: true }
+  ]),
+  [MEM_STORAGE_KEY]: JSON.stringify([
+    { id: 'mem_hit', title: '周五红茶约定', content: '约定周五一起喝红茶', keywords: ['红茶'], activation: 'keyword', weight: 85, scope: 'global', enabled: true }
+  ])
+});
+const kbCmd = await executeDiagCommand('/kb 今天下午想喝红茶', { character: { id: 'c_d1', qibanId: 'q_d1', name: '恩雅' }, storage: kbTestStorage });
+check(() => assert.equal(kbCmd.ok, true));
+check(() => assert.ok(kbCmd.data.matched.some(m => m.title === '红茶偏好' && m.matchedKeywords.includes('红茶')), '/kb reports matched keywords'));
+check(() => assert.ok(kbCmd.data.matched.some(m => m.kind === 'memory' && m.title === '周五红茶约定'), '/kb also dry-runs structured memory'));
+check(() => assert.ok(kbCmd.data.skipped.some(s => s.title === '禁用项' && s.reason.includes('未启用')), '/kb reports disabled skip reason'));
+check(() => assert.ok(kbCmd.data.skipped.some(s => s.title === '他人设定' && s.reason.includes('作用域不匹配')), '/kb reports scope mismatch reason'));
+check(() => assert.ok(kbCmd.data.skipped.some(s => s.title === '星际飞船' && s.reason.includes('未命中关键词')), '/kb reports unmatched keyword reason'));
+check(() => assert.ok(kbCmd.data.skipped.some(s => s.title === '常驻7' && s.reason.includes('预算截断')), '/kb reports always-budget truncation reason'));
+
+// /regex: dual-channel comparison
+const regexCmd = await executeDiagCommand('/regex <think>秘密思考</think>[状态：心情愉快] 晚安呀！', { storage: diagStorage });
+check(() => assert.equal(regexCmd.ok, true));
+check(() => assert.equal(regexCmd.data.display.hits.length, 1) && assert.ok(regexCmd.data.display.after.includes('[状态胶囊:心情愉快]')));
+check(() => assert.equal(regexCmd.data.speech.hits.length, 1) && assert.equal(regexCmd.data.speech.after, '晚安呀！'));
+
+// /storage command
+const storageCmd = await executeDiagCommand('/storage', { storage: diagStorage, countMedia: async () => ({ available: true, count: 5, error: '' }) });
+check(() => assert.equal(storageCmd.ok, true) && assert.ok(storageCmd.output.includes('Top 8') && storageCmd.output.includes('Vault保护')));
+
+// /probe & /cache & /raw against mock LLM fetch (verifying non-persistence, cache bust mutation, max_tokens 256 cap & SSRF block)
+const diagFetchBodies = [];
+const diagMockFetch = async (_url, init) => {
+  const b = JSON.parse(init.body);
+  diagFetchBodies.push(b);
+  const idx = diagFetchBodies.length;
+  const hit = idx === 2 ? 120 : (idx === 3 ? 0 : 0);
+  return {
+    ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({
+      choices: [{ message: { content: `OK-${idx}` } }],
+      usage: { prompt_tokens: 150, completion_tokens: 12, prompt_cache_hit_tokens: hit }
+    })
+  };
+};
+const storeBeforeBench = diagStorage.getItem(STORAGE_KEY);
+const cacheCmd = await executeDiagCommand('/cache rounds=3 mutate_last=1', { settings: { ...testChatSettings, stream: false }, fetchImpl: diagMockFetch, storage: diagStorage });
+check(() => assert.equal(cacheCmd.ok, true) && assert.equal(cacheCmd.data.rounds.length, 3));
+check(() => assert.equal(diagFetchBodies[0].messages[0].content, diagFetchBodies[1].messages[0].content, 'rounds 1 & 2 share identical KV-Cache system prefix'));
+check(() => assert.notEqual(diagFetchBodies[1].messages[0].content, diagFetchBodies[2].messages[0].content, 'mutate_last=1 alters final round prefix for cache-bust comparison'));
+check(() => assert.equal(cacheCmd.data.rounds[1].cacheRate, 80, 'round 2 cache hit rate computed accurately (120/150=80%)'));
+check(() => assert.equal(diagStorage.getItem(STORAGE_KEY), storeBeforeBench, 'API bench never mutates fritia_next_chat_store'));
+
+const probeCmd = await executeDiagCommand('/probe model=deepseek-pro temp=0.4 thinking=high depth0=0 max_tokens=32 text="ping"', { settings: { ...testChatSettings, stream: false }, fetchImpl: diagMockFetch, storage: diagStorage });
+check(() => assert.equal(probeCmd.ok, true));
+check(() => assert.equal(diagFetchBodies.at(-1).model, 'deepseek-pro') && assert.equal(diagFetchBodies.at(-1).temperature, 0.4) && assert.equal(diagFetchBodies.at(-1).max_tokens, 32) && assert.equal(diagFetchBodies.at(-1).reasoning_effort, 'high'));
+
+const rawValid = await executeDiagCommand('/raw {"action":"chat","max_tokens":9999,"temperature":0.1,"messages":[{"role":"user","content":"ping"}],"extra_body":{"top_p":0.9}}', { settings: { ...testChatSettings, stream: false }, fetchImpl: diagMockFetch, storage: diagStorage });
+check(() => assert.equal(rawValid.ok, true));
+check(() => assert.equal(rawValid.data.maxTokens, 256, '/raw enforces hard max_tokens cap at 256'));
+check(() => assert.equal(diagFetchBodies.at(-1).max_tokens, 256) && assert.equal(diagFetchBodies.at(-1).top_p, 0.9));
+
+const rawBadJson = await executeDiagCommand('/raw {bad-json', { storage: diagStorage });
+check(() => assert.equal(rawBadJson.ok, false) && assert.ok(rawBadJson.output.includes('JSON 语法无效')));
+
+const rawSsrf = await executeDiagCommand('/raw {"action":"chat","url":"http://127.0.0.1:8080/admin"}', { storage: diagStorage });
+check(() => assert.equal(rawSsrf.ok, false) && assert.ok(rawSsrf.output.includes('安全策略拒绝')));
+
+const rawSecretExtra = await executeDiagCommand('/raw {"action":"chat","extra_body":{"apiKey":"sk-leak"}}', { storage: diagStorage });
+check(() => assert.equal(rawSecretExtra.ok, false) && assert.ok(rawSecretExtra.output.includes('受限字段')));
+
+// 22D. exportDiagnosticsFile: native beginFile/fileChunk/finishFile chunked channel (multi-chunk + zero plaintext secrets) & Web fallback
+const nativeExportCalls = [];
+let nativeBuf = [];
+const mockNativeExport = {
+  available: true,
+  call: async (cmd, fields) => {
+    nativeExportCalls.push({ cmd, fields });
+    if (cmd === 'beginFile') { nativeBuf = []; return { id: 'exp_1', chunkBytes: 65536 }; }
+    if (cmd === 'fileChunk') {
+      const chunk = Buffer.from(fields.data, 'base64');
+      nativeBuf.push(chunk);
+      const written = nativeBuf.reduce((s, b) => s + b.length, 0);
+      return { written };
+    }
+    if (cmd === 'finishFile') return { saved: true };
+    return { cancelled: true };
+  }
+};
+const bigDetail = 'diagnostics-line '.repeat(5000) + ' sk-secret-in-export-9999 qiban-vault:abcdef1234567890';
+const expMd = await exportDiagnosticsFile('md', {
+  env: { platform: 'iOS', apiKey: 'sk-export-env-secret' },
+  settingsSummary: { model: 'deepseek-v4', password: 'export-password-secret' },
+  suiteResults: [{ id: 's1', title: '测试', status: 'pass', summary: bigDetail }],
+  commandHistory: [],
+  logs: []
+}, { native: mockNativeExport, now: new Date(2026, 11, 13, 14, 5, 9) });
+const reassembledMd = Buffer.concat(nativeBuf).toString('utf-8');
+check(() => assert.equal(expMd.method, 'native'));
+check(() => assert.equal(expMd.name, 'qiban-diag-20261213-140509.md'));
+check(() => assert.equal(nativeExportCalls[0].cmd, 'beginFile') && assert.equal(nativeExportCalls[0].fields.mime, 'text/markdown'));
+check(() => assert.ok(nativeExportCalls.filter(c => c.cmd === 'fileChunk').length >= 2, 'large report split cleanly across multiple 64KB native fileChunks'));
+check(() => assert.equal(nativeExportCalls.at(-1).cmd, 'finishFile'));
+check(() => assert.ok(!reassembledMd.includes('sk-secret-in-export-9999') && !reassembledMd.includes('sk-export-env-secret') && !reassembledMd.includes('export-password-secret') && !reassembledMd.includes('qiban-vault:'), 'exported .md contains zero plaintext secrets'));
+
+const expJson = await exportDiagnosticsFile('json', {
+  env: { platform: 'Android' },
+  settingsSummary: { model: 'deepseek-v4', apiKey: 'sk-json-secret-123' },
+  suiteResults: [], commandHistory: [], logs: []
+}, { native: mockNativeExport, now: new Date(2026, 11, 13, 14, 5, 10) });
+const reassembledJson = Buffer.concat(nativeBuf).toString('utf-8');
+check(() => assert.equal(expJson.name, 'qiban-diag-20261213-140510.json'));
+check(() => assert.equal(JSON.parse(reassembledJson).schema, DIAG_SCHEMA));
+check(() => assert.ok(!reassembledJson.includes('sk-json-secret-123'), 'exported .json contains zero plaintext secrets'));
+
+let webDownloaded = null;
+const expWeb = await exportDiagnosticsFile('md', { env: {}, settingsSummary: {}, suiteResults: [], commandHistory: [], logs: [] }, {
+  native: { available: false },
+  downloadBlob: info => { webDownloaded = info; },
+  now: new Date(2026, 11, 13, 14, 5, 11)
+});
+check(() => assert.equal(expWeb.method, 'web') && assert.equal(webDownloaded.name, 'qiban-diag-20261213-140511.md'));
+
+let copiedText = '';
+const copyRes = await copyDiagnosticsText('Bearer sk-copy-secret-1234', { native: { available: false }, clipboard: { writeText: async t => { copiedText = t; } } });
+check(() => assert.equal(copyRes.ok, true) && assert.ok(!copiedText.includes('sk-copy-secret-1234')));
+
+// 22E. UI & architecture guardrails: entry only at bottom of Settings, 16px command input, ChatModuleServer.swift untouched
+const diagUiSettingsSrc = await readFile(join(SHELL, 'js/ui_settings.js'), 'utf-8');
+const diagPolishCssSrc = await readFile(join(SHELL, 'styles/polish.css'), 'utf-8');
+check(() => assert.ok(indexHtml.includes('id="diag-modal"') && !indexHtml.includes('id="btn-diag"'), 'diagnostics modal mounted without cluttering chat top bar'));
+check(() => assert.ok(diagUiSettingsSrc.includes('btn-set-diag') && diagUiSettingsSrc.lastIndexOf('btn-set-diag') > diagUiSettingsSrc.indexOf('btn-set-inspector'), 'diagnostics entry placed at bottom of Settings page'));
+check(() => assert.ok(diagPolishCssSrc.includes('.diag-cmd-input') && diagPolishCssSrc.includes('font-size: 16px'), 'command input enforces 16px to prevent iOS focus zoom'));
+check(() => assert.equal(formatDiagFilename('json', new Date(2026, 0, 2, 3, 4, 5)), 'qiban-diag-20260102-030405.json'));
+
+// 22F. Telemetry hooks present in runtime logs after probes/commands (without writing to localStorage)
+const postLogs = getDiagLogs();
+check(() => assert.ok(postLogs.some(e => e.kind === 'probe'), 'requestLlmCompletion records probe telemetry'));
+check(() => assert.ok(postLogs.some(e => e.kind === 'command'), 'executeDiagCommand records command telemetry'));
+check(() => assert.ok(postLogs.some(e => e.kind === 'storage'), 'runStorageAudit records storage telemetry'));
+check(() => assert.ok(postLogs.some(e => e.kind === 'bridge'), 'runBridgeAudit records bridge telemetry'));
+check(() => assert.ok(postLogs.some(e => e.kind === 'tts'), 'runTtsBench records tts telemetry'));
+check(() => assert.ok(postLogs.some(e => e.kind === 'camera'), 'runCameraBench records camera telemetry'));
+clearDiagLogs();
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

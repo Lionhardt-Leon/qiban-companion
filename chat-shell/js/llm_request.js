@@ -3,6 +3,7 @@
 import { applyDepth0Tail, loadDepth0Config } from '../adapter/kv-cache.js';
 import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.js';
 import { extractResponsesToolCalls, mapResponsesToolMessage, mapResponsesTools, mergeChatToolCallDeltas, mergeResponsesToolSse, normalizeToolCalls } from './llm_tools.js';
+import { recordDiagEvent } from './diag_logger.js';
 
 export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high', 'max'];
 export const DEEPSEEK_THINKING_LEVELS = ['disabled', 'low', 'high', 'max'];
@@ -214,11 +215,11 @@ export function buildProviderRequest({ provider, settings = getSettings(), messa
   if (!active || !active.baseUrl) throw new Error('尚未配置可用对话模型，请先打开设置配置接口。');
   const protocol = inferProtocol(active);
   const handler = PROTOCOL_TABLE[protocol] || PROTOCOL_TABLE['openai-chat'];
-  const { __qibanDepth0, __qibanProOverride, ...cleanBody } = body || {};
+  const { __qibanDepth0, __qibanProOverride, __qibanDiagKind, ...cleanBody } = body || {};
   const finalMessages = applyDepth0Tail(messages, { enabled: __qibanDepth0 === true, config: depth0Config || undefined });
   const payload = handler.buildBody({ provider: active, settings, messages: finalMessages, cleanBody, reasoningEffort, depth0Config });
   if (!payload.model) throw new Error('请先在设置中填写模型名称。');
-  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload, proOverride: __qibanProOverride === true, _messages: finalMessages };
+  return { protocol, provider: active, url: handler.endpoint(active), headers: handler.headers(active), body: payload, proOverride: __qibanProOverride === true, diagKind: __qibanDiagKind || 'chat', _messages: finalMessages };
 }
 
 export async function parseSseStream(response, protocol = 'openai-chat', { onDelta = null } = {}) {
@@ -265,30 +266,34 @@ export async function requestLlmCompletion({
 } = {}) {
   const req = buildProviderRequest({ provider, settings, messages, body, reasoningEffort, depth0Config });
   const snap = recordRequestSnapshot(req, req._messages || messages);
+  const bodyJson = JSON.stringify(req.body), reqBytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(bodyJson).length : bodyJson.length;
   const startedAt = Date.now();
+  let firstTokenAt = 0;
+  const wrappedDelta = d => { if (!firstTokenAt && (d?.text || d?.reasoning)) firstTokenAt = Date.now(); onDelta?.(d); };
   try {
-    const response = await fetchImpl(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: signal || undefined });
+    const response = await fetchImpl(req.url, { method: 'POST', headers: req.headers, body: bodyJson, signal: signal || undefined });
     snap.httpStatus = response.status;
     if (!response.ok) {
-      let detail = '';
-      try { detail = (await response.text()).slice(0, 220); } catch {}
-      snap.status = 'error';
-      snap.durationMs = Date.now() - startedAt;
+      let detail = ''; try { detail = (await response.text()).slice(0, 220); } catch {}
+      snap.status = 'error'; snap.durationMs = Date.now() - startedAt;
       const httpErr = new Error(`模型请求失败（HTTP ${response.status}）${detail ? '：' + detail : ''}`);
-      httpErr.status = response.status;
-      throw httpErr;
+      httpErr.status = response.status; throw httpErr;
     }
     const result = req.body.stream
-      ? await parseSseStream(response, req.protocol, { onDelta })
+      ? await parseSseStream(response, req.protocol, { onDelta: wrappedDelta })
       : (PROTOCOL_TABLE[req.protocol] || PROTOCOL_TABLE['openai-chat']).parseJson(await response.json());
-    snap.usage = result.usage || null;
-    snap.status = 'ok';
-    snap.durationMs = Date.now() - startedAt;
-    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, tool_calls: result.toolCalls || [], usage: result.usage || null, model: req.body.model }, req.provider);
+    const totalMs = Date.now() - startedAt, ttftMs = firstTokenAt ? firstTokenAt - startedAt : totalMs;
+    const u = result.usage || null, compTok = u?.completion_tokens ?? null;
+    const decMs = firstTokenAt && totalMs > ttftMs + 15 ? totalMs - ttftMs : totalMs;
+    const tokPerSec = compTok > 0 && decMs > 0 ? Math.round((compTok / (decMs / 1000)) * 10) / 10 : null;
+    snap.usage = u; snap.status = 'ok'; snap.durationMs = totalMs;
+    const metrics = { httpStatus: response.status, protocol: req.protocol, model: req.body.model, ttftMs, totalMs, tokPerSec, reqBytes, usage: u };
+    recordDiagEvent({ kind: req.diagKind, ok: true, status: response.status, protocol: req.protocol, model: req.body.model, ttftMs, totalMs, tokPerSec, promptTokens: u?.prompt_tokens, cacheHitTokens: u?.prompt_cache_hit_tokens, cacheRate: u?.cache_hit_rate, completionTokens: compTok, reqBytes, detail: req.proOverride ? 'pro-override' : (req.body.stream ? 'sse' : 'json') });
+    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, tool_calls: result.toolCalls || [], usage: u, model: req.body.model }, req.provider, metrics);
     return result.text;
   } catch (err) {
-    snap.status = err?.name === 'AbortError' ? 'aborted' : 'error';
-    snap.durationMs = Date.now() - startedAt;
+    snap.status = err?.name === 'AbortError' ? 'aborted' : 'error'; snap.durationMs = Date.now() - startedAt;
+    recordDiagEvent({ kind: req.diagKind, ok: false, status: err?.status ?? snap.httpStatus, protocol: req.protocol, model: req.body.model, totalMs: snap.durationMs, reqBytes, error: err?.message || String(err) });
     throw err;
   }
 }

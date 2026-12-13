@@ -11,6 +11,7 @@ import { applyCharacterStickerReply, buildCharacterStickerPrompt, dispatchFollow
 import { extractActiveGalExpression, getGalDynamicContext, getGalSystemContext } from './gal_service.js';
 import { buildSummaryAnchorMessages, sliceHistoryWithSummary } from './context_summary.js';
 import { runLlmWithMcpTools } from './mcp_loop.js';
+import { recordDiagEvent } from './diag_logger.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -131,6 +132,7 @@ export async function completePrivateMessageReply({
   };
   let nextStore = appendMessage(store, conversation.id, typingMsg);
   onStore?.(nextStore, { phase: 'typing' });
+  const turnStart = Date.now();
   try {
     let lastTick = 0, sawText = false;
     const result = await requestCharacterReply({
@@ -182,9 +184,11 @@ export async function completePrivateMessageReply({
     if (!isAssistant && globalThis.window?.QibanNative?.available) {
       globalThis.window.QibanNative.call('recordInteraction', { cardID: character?.qibanId || '', characterName: character?.name || '', userText: text || userMessage?.text || '' }).catch(() => {});
     }
+    recordDiagEvent({ kind: 'chat', ok: true, model: result.model || '', totalMs: Date.now() - turnStart, detail: `${isAssistant ? 'office' : 'companion'} · ${replyText.length}字${result.toolCalls?.length ? ` · MCP×${result.toolCalls.length}` : ''}` });
     return finalText;
   } catch (error) {
     const isAbort = error?.name === 'AbortError';
+    recordDiagEvent({ kind: 'chat', ok: false, totalMs: Date.now() - turnStart, error: isAbort ? 'aborted' : String(error?.message || error) });
     const loaded = loadAppStore(storage);
     const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
     nextStore = saveAppStore(upsertMessage(baseStore, conversation.id, {

@@ -17,6 +17,7 @@ import {
 import {
   buildGroupMessages, buildGroupSystemPrompt, formatGroupMemoryScope, getGroupPlayerName, requestPooledCompletion
 } from './roundtable_context.js';
+import { recordDiagEvent } from './diag_logger.js';
 
 export { buildGroupMessages, buildGroupSystemPrompt, formatGroupMemoryScope };
 
@@ -205,7 +206,7 @@ export async function runRoundtableTurn({
       onStore?.(nextStore, { phase: 'typing' });
       const waveCompleted = [];
       const results = await Promise.all(runnable.map(async task => {
-        const ctrl = new AbortController();
+        const ctrl = new AbortController(), turnStart = Date.now();
         rt.activeControllers.add(ctrl);
         const onOuterAbort = () => ctrl.abort();
         signal?.addEventListener?.('abort', onOuterAbort, { once: true });
@@ -218,7 +219,7 @@ export async function runRoundtableTurn({
           const res = await requestPooledCompletion({
             settings, provider, proApplied, messages: msgs, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
             depth0Config, speakerId: task.speaker.id, speakerIndex: task.speakerIndex, signal: ctrl.signal, fetchImpl, storage,
-            body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: allowDepth0, __qibanProOverride: proApplied },
+            body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: allowDepth0, __qibanProOverride: proApplied, __qibanDiagKind: 'roundtable' },
             onDelta: delta => {
               const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
               if (t - lastEmit < 50) return;
@@ -239,9 +240,11 @@ export async function runRoundtableTurn({
             ...task.typingMsg, text: finalText, status: 'sent', createdAt: now(),
             meta: { modelReplySucceeded: true, intent: payload.intent, emotion: payload.emotion, targetId: payload.targetId, ...(res.model ? { model: res.model } : {}), ...(proApplied ? { proOverride: true } : {}), ...(res.reasoning ? { reasoning: res.reasoning } : {}) }
           });
+          recordDiagEvent({ kind: 'roundtable', ok: true, model: res.model || '', totalMs: Date.now() - turnStart, detail: `${task.speaker.name} (${payload.intent}) · ${finalText.length}字` });
           return { task, ok: true, payload, text: finalText };
         } catch (err) {
           const aborted = err?.name === 'AbortError';
+          recordDiagEvent({ kind: 'roundtable', ok: false, totalMs: Date.now() - turnStart, detail: task.speaker.name, error: aborted ? 'aborted' : String(err?.message || err) });
           commitPersisted({
             ...task.typingMsg, text: aborted ? '已停止生成。' : `发言失败：${err?.message || '未知错误'}`, status: 'error', meta: { error: String(err?.message || err) }
           });
