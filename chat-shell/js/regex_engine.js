@@ -1,6 +1,7 @@
 /* Dual-channel (display / speech) lightweight regex engine (zero-DOM, XSS-safe, mode-isolated). */
 
 import { escapeHtml, renderMarkdown } from './markdown.js';
+import { applyRpTypography } from './rp_typography.js';
 
 export const REGEX_STORAGE_KEY = 'fritia_qiban_regex_v1';
 export const STATUS_CARD_TOKEN = '__QIBAN_STATUS_CARD__';
@@ -175,7 +176,7 @@ export function applySpeechRegex(rawText = '', { isAssistant = false, rules = nu
 
 export function renderSafeDisplayHtml(rawText = '', { isAssistant = false, rules = null, storage = globalThis.localStorage, renderMd = renderMarkdown } = {}) {
   const { text, cards } = applyDisplayRegex(rawText, { isAssistant, rules, storage });
-  let html = renderMd(text);
+  let html = applyRpTypography(renderMd(text), { isAssistant });
   for (const card of cards) {
     const preview = card.body.split('\n')[0].slice(0, 26);
     const cardHtml = `<details class="status-capsule"><summary><span class="status-capsule-dot"></span><span>${escapeHtml(card.title)}</span><span class="status-capsule-preview">${escapeHtml(preview)}</span></summary><div class="status-capsule-body">${escapeHtml(card.body).replace(/\n/g, '<br>')}</div></details>`;

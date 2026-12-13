@@ -5,21 +5,34 @@ import {
   ACCENT_PRESETS, flushNativeSettings, getAdvancedSettings, getProOverrideConfig, getSettings, getThemeSettings,
   saveAdvancedSettings, saveProOverrideConfig, saveSettings, saveThemeSettings
 } from './settings.js';
+import { pairedAccentForMode, resolveThemeVisuals } from './theme_tokens.js';
 import { deleteMedia, getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { escapeHtml } from './markdown.js';
 import { canExtractPdfNative } from './pdf_service.js';
+import { iconSvg } from './ui_icons.js';
 import { getMcpSummaryLabel } from './ui_mcp.js';
 import { getWebDavSummaryLabel } from './ui_webdav.js';
 
-export async function applyTheme(theme = getThemeSettings()) {
+export async function applyTheme(theme = getThemeSettings(), { syncNative = true } = {}) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.dataset.theme = theme.mode === 'dark' ? 'dark' : 'light';
-  const preset = ACCENT_PRESETS.find(p => p.id === theme.accentId);
-  root.style.setProperty('--accent', theme.accentId === 'custom' ? theme.customAccent : (preset?.color || '#5b6cf0'));
+  const vis = resolveThemeVisuals(theme);
+  root.dataset.theme = vis.mode;
+  root.style.setProperty('--accent', vis.accent);
+  root.style.setProperty('--accent-ink', vis.accentInk);
   root.style.setProperty('--bg-scrim-alpha', String(theme.bgOpacity));
   root.style.setProperty('--bg-blur', `${theme.bgBlur}px`);
+  const toggleBtn = document.getElementById('btn-sidebar-theme');
+  if (toggleBtn) {
+    const isPaper = vis.mode === 'paper';
+    toggleBtn.innerHTML = iconSvg(isPaper ? 'moon' : 'sun', 16);
+    toggleBtn.title = isPaper ? '切换至暗夜丝绒（Obsidian）' : '切换至暖调宣纸（Paper）';
+    toggleBtn.setAttribute('aria-label', toggleBtn.title);
+  }
+  if (syncNative) {
+    void globalThis.window?.QibanNative?.setThemeMode?.(vis.mode, { accentId: theme.accentId, accentColor: vis.accent })?.catch?.(() => {});
+  }
   const bg = document.getElementById('app-bg');
   if (!bg) return;
   if (isMediaRef(theme.bgMediaRef)) {
@@ -112,12 +125,12 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
           <div class="row-inline">${[0, 1, 2, 3].map(s => `<button type="button" class="tool-pill ${depth0.activeSlot === s ? 'is-active' : ''}" data-d0-act="${s}">${s === 0 ? '关闭' : `槽 ${s}`}</button>`).join('')}</div>
           ${depth0.slots.map(s => `<div style="display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid var(--border-hairline)"><div class="row-inline"><strong style="font-size:12.5px">槽 ${s.id}</strong><input type="text" data-d0-name="${s.id}" value="${escapeHtml(s.name)}" style="flex:1;padding:6px 8px;border:1px solid var(--border-hairline);border-radius:8px;background:var(--bg-surface)"><button type="button" class="btn" data-d0-clr="${s.id}">清空</button></div><textarea data-d0-txt="${s.id}" rows="3" placeholder="粘贴任意长度预设（不限字数）" style="width:100%;padding:8px;border:1px solid var(--border-hairline);border-radius:10px;background:var(--bg-surface);resize:vertical"></textarea></div>`).join('')}
         </section>
-        <section class="card-section"><h3>外观与 Kelivo 主题引擎</h3>
+        <section class="card-section"><h3>双态高定视觉主题</h3>
           <div class="row-inline">
-            <button type="button" class="btn ${theme.mode === 'light' ? 'btn-primary' : ''}" data-t-mode="light">浅色模式</button>
-            <button type="button" class="btn ${theme.mode === 'dark' ? 'btn-primary' : ''}" data-t-mode="dark">暗黑夜间</button>
+            <button type="button" class="btn ${theme.mode === 'obsidian' ? 'btn-primary' : ''}" data-t-mode="obsidian">暗夜丝绒 Obsidian</button>
+            <button type="button" class="btn ${theme.mode === 'paper' ? 'btn-primary' : ''}" data-t-mode="paper">暖调宣纸 Paper</button>
           </div>
-          <div class="field-label">简约强调色<div class="swatch-row">${ACCENT_PRESETS.map(p => `<button type="button" class="swatch ${theme.accentId === p.id ? 'is-active' : ''}" style="background:${p.color}" title="${escapeHtml(p.name)}" data-acc="${p.id}"></button>`).join('')}<input id="acc-custom" type="color" value="${escapeHtml(theme.customAccent)}" title="自定义取色" style="width:36px;height:30px;border:none;background:transparent;padding:0"></div></div>
+          <div class="field-label">主题强调色<div class="swatch-row">${ACCENT_PRESETS.map(p => `<button type="button" class="swatch ${theme.accentId === p.id ? 'is-active' : ''}" style="background:${p.color}" title="${escapeHtml(p.name)}" data-acc="${p.id}"></button>`).join('')}<input id="acc-custom" type="color" value="${escapeHtml(theme.customAccent)}" title="自定义取色" style="width:36px;height:30px;border:none;background:transparent;padding:0"></div></div>
           <div class="row-inline"><input id="bg-file" type="file" accept="image/*" hidden><button type="button" class="btn" id="btn-pick-bg">导入全 App 背景图片（存 IDB）</button>${theme.bgMediaRef ? '<button type="button" class="btn btn-danger" id="btn-clr-bg">移除背景图</button>' : ''}</div>
           <label class="field-label">背景遮罩透明度：<strong id="val-op">${Math.round(theme.bgOpacity * 100)}%</strong><input id="set-op" type="range" min="0.2" max="0.96" step="0.02" value="${theme.bgOpacity}"></label>
           <label class="field-label">底层壁纸模糊度：<strong id="val-blur">${theme.bgBlur}px</strong><input id="set-blur" type="range" min="0" max="28" step="1" value="${theme.bgBlur}"></label>
@@ -196,7 +209,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     container.querySelectorAll('[data-d0-name],[data-d0-txt]').forEach(el => { el.oninput = saveD0; el.onchange = () => { saveD0(); flushNativeSettings(); }; });
     container.querySelectorAll('[data-d0-clr]').forEach(b => { b.onclick = () => { const ta = q(`[data-d0-txt="${b.dataset.d0Clr}"]`); if (ta) ta.value = ''; saveD0(); flushNativeSettings(); }; });
 
-    container.querySelectorAll('[data-t-mode]').forEach(b => { b.onclick = () => { theme = saveThemeSettings({ mode: b.dataset.tMode }); flushNativeSettings(); void applyTheme(theme); render(); }; });
+    container.querySelectorAll('[data-t-mode]').forEach(b => { b.onclick = () => { const nextMode = b.dataset.tMode; const nextAcc = pairedAccentForMode(theme.accentId, nextMode); theme = saveThemeSettings({ mode: nextMode, accentId: nextAcc }); flushNativeSettings(); void applyTheme(theme); render(); }; });
     container.querySelectorAll('[data-acc]').forEach(b => { b.onclick = () => { theme = saveThemeSettings({ accentId: b.dataset.acc }); flushNativeSettings(); void applyTheme(theme); render(); }; });
     q('#acc-custom').oninput = e => { theme = saveThemeSettings({ accentId: 'custom', customAccent: e.target.value }); void applyTheme(theme); };
     q('#acc-custom').onchange = () => flushNativeSettings();

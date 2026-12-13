@@ -31,9 +31,40 @@
     arState = { active: false, placed: false, scalePreset: 'tabletop' },
     arAdjustOpen = false,
     cleanDesk = false,
+    hudHidden = false,
+    captionExpanded = false,
     lastNormalModel = '',
     pendingChibiVariant = '',
     timer;
+  const ACCENT_PRESETS = [
+    { id: 'champagne', name: '香槟金', color: '#DFC191', mode: 'obsidian' },
+    { id: 'amethyst', name: '柔紫晶', color: '#9B87F5', mode: 'obsidian' },
+    { id: 'daiblue', name: '黛蓝', color: '#3B5B8C', mode: 'paper' },
+    { id: 'plum', name: '绛紫', color: '#7C4D6B', mode: 'paper' },
+    { id: 'sage', name: '苔雾绿', color: '#4D8B72', mode: 'both' },
+    { id: 'slate', name: '雾蓝灰', color: '#5B6B8C', mode: 'both' }
+  ];
+  function applyHomeTheme(modeRaw, accentId, accentColor) {
+    const mode = (modeRaw === 'paper' || modeRaw === 'light') ? 'paper' : 'obsidian';
+    const root = document.documentElement;
+    if (root?.dataset) root.dataset.theme = mode;
+    const preset = ACCENT_PRESETS.find(p => p.id === accentId);
+    const color = (accentColor && /^#[0-9a-f]{6}$/i.test(accentColor))
+      ? accentColor
+      : (preset?.color || (mode === 'paper' ? '#3B5B8C' : '#DFC191'));
+    const num = parseInt(color.slice(1), 16);
+    const luma = (0.299 * ((num >> 16) & 255) + 0.587 * ((num >> 8) & 255) + 0.114 * (num & 255)) / 255;
+    root?.style?.setProperty?.('--accent', color);
+    root?.style?.setProperty?.('--indigo', color);
+    root?.style?.setProperty?.('--accent-ink', luma >= 0.68 ? '#111218' : '#FFFDF9');
+  }
+  function toggleHud(force) {
+    if (cleanDesk || (arState.active && (!arState.placed || arAdjustOpen))) return;
+    hudHidden = typeof force === 'boolean' ? force : !hudHidden;
+    document.body?.classList?.toggle('hud-hidden', hudHidden);
+    const btn = $('#hud-restore');
+    if (btn) btn.hidden = !hudHidden;
+  }
   const SNOWBREAK_IDS = ['Enya', 'Fenny', 'Katya', 'Cherno', 'Longyan', 'Nerida', 'Mia', 'Clarina', 'HeimdallQ'];
   const CHARACTER_NAMES = {
     Enya: '恩雅护士',
@@ -246,6 +277,7 @@
     state = await call('bootstrap');
     archive = state.archive;
     if (state.arState && typeof state.arState.active === 'boolean') arState = state.arState;
+    applyHomeTheme(state.preferences?.uiThemeMode, state.preferences?.uiAccentId, state.preferences?.accentColor);
     applyTouchPolicy();
     render();
     syncARUI();
@@ -284,6 +316,8 @@
   function render() {
     if(!archive)return;
     const last=archive.messages.at(-1),reply=last?.role==='assistant'?last:null;
+    const wrap=$('#caption-wrap');
+    if(wrap)wrap.hidden=!reply;
     $('#caption').hidden=!reply;$('#caption').textContent=display(reply);
     $('#thinking').hidden=!busy;$('#connect-api').hidden=busy||Boolean(archive.settings.endpoint);
     $('#search').hidden=!archive.settings.services?.search?.enabled;
@@ -369,13 +403,38 @@
   function modelName(){return readyData?.displayName||(CHARACTER_NAMES[state?.selectedModel]||'本地伙伴');}
   function settings(){
     const selected=state.selectedModel,prefs=state.preferences||{},snow=isSnowbreak(selected),perf=['performance','balanced','powersave'].includes(state.renderer)?state.renderer:'balanced';
-    panel('设置',`<button data-do="close" class="circle" aria-label="返回陪伴">${icon('chevron.left')}</button><h1 class="large-title">设置</h1><div class="grid settings-shortcuts settings-gap">${[['chat','通讯','bubble.left.and.bubble.right'],['game','游戏','suit.spade.fill']].map(([id,t,i])=>`<button data-do="${id}">${icon(i)}${t}</button>`).join('')}</div><button data-do="new-conversation" class="settings-link">${icon('plus.bubble')}开启新对话</button><button data-do="history" class="settings-link settings-gap">${icon('bubble.left.and.bubble.right')}历史对话／切换对话</button><div class="muted" style="margin:0 0 10px">我的伙伴</div><div class="section hero">${icon('person.crop.circle')}<h3>${escape(role().name||modelName())}</h3>${options('current-model','当前伙伴',state.models.map(m=>[m.id,m.name||(CHARACTER_NAMES[m.id]||m.id)]),state.selectedModel)}${snow?check('source-voice',modelName()+'原声',prefs.snowbreakVoice!==false):''}<button data-do="appearance" class="switch-model full">${icon('arrow.triangle.2.circlepath')}切换 / 导入伙伴</button></div><div class="section group">${check('show-background','显示背景',prefs.showSceneBackground!==false)}${(readyData?.backgrounds||[]).length?options('background-name','场景',readyData.backgrounds.map(n=>[n,({Morning_BG:'清晨',SunnyDay_BG:'晴天',Night_BG:'夜晚'}[n]||n)]),prefs.sceneBackgroundName||'Morning_BG'):''}${check('deferred-interaction','按住拖动结束后再回应',prefs.deferredInteraction!==false)}${check('desk-keep-awake','常亮不息屏（桌宠显示器）',Boolean(prefs.deskPetKeepAwake))}${options('perf-mode','性能与画质调度',[['performance','性能模式 · 4K原画（满血打光）'],['balanced','普通模式 · 2K均衡（日常推荐）'],['powersave','省电模式 · 1K低功耗']],perf)}<button data-do="release-memory" class="nav-row">${icon('arrow.triangle.2.circlepath')}<span class="row-copy">释放显存与贴图缓存<small>切换高精模型后可手动回收 GPU 与解码缓存</small></span></button></div><div class="section group">${nav('snowbreak','导入尘白角色与 AR 动作包','person.crop.rectangle.stack')}${!snow?nav('embodiment','身体、触碰与光照','sun.max'):`<p class="muted">采用 4K PBR / MatCap 光照与实时地面投影，兼容全部尘白角色与官方海姆达尔 Q 版小人。</p>`}${nav('api','模型与自定义 API','slider.horizontal.3')}${nav('chat','通讯聊天 · 会话与群聊','bubble.left.and.bubble.right')}${nav('game','游戏 · 大富翁牌桌','suit.spade.fill')}${nav('persona','人设与陪伴','person.text.rectangle')}${nav('speech','离线语音与中／日配音','speaker.wave.2')}${nav('messages','聊天记录','bubble.left.and.bubble.right')}${nav('memories','记忆','heart.text.square')}${nav('diary','日记','book')}</div><p class="muted">本地保存 · 自定义服务 · Android 1 GB 模型流式引擎<br>人设、聊天与记忆随角色卡保存。语音、AR 现实投射和后置识图按需开启。</p>`,'settings');
+    const ori=prefs.appOrientationMode||'auto',prop=prefs.proportionMode||'normal',uiTheme=prefs.uiThemeMode||'obsidian';
+    const uiAccent=prefs.uiAccentId||(uiTheme==='paper'?'daiblue':'champagne');
+    const t=prefs.taptic||{hapticEnabled:true,hapticStrength:0.75,soundEnabled:true,soundVolume:0.35,soundTimbre:'crystal',triggerEdge:'right'};
+    const hStr=Number(t.hapticStrength??0.75),sVol=Number(t.soundVolume??0.35);
+    const swatchHtml=`<div class="tuning-block"><span style="font-size:15px">主题强调色</span><div class="swatch-grid">${ACCENT_PRESETS.map(p=>`<button type="button" class="swatch-btn${uiAccent===p.id?' active':''}" data-accent="${p.id}" aria-label="${p.name}"><span class="swatch-dot" style="background:${p.color}"></span><small>${p.name}</small></button>`).join('')}</div></div>`;
+    const tapticHtml=`${options('trigger-edge','边缘快切触发侧',[['right','右边缘'],['left','左边缘'],['both','双侧边缘']],t.triggerEdge||'right')}`
+      +`${check('taptic-haptic-on','交互震动反馈（六段式）',t.hapticEnabled!==false)}`
+      +`<div class="tuning-block">${slider('taptic-haptic-str','震动强度',hStr,0,1,.05)}<div class="preset-row">${[['轻盈 0.45',0.45],['均衡 0.75',0.75],['机械 1.00',1.0]].map(([lbl,val])=>`<button type="button" class="preset-pill${Math.abs(hStr-val)<0.04?' active':''}" data-haptic-preset="${val}">${lbl}</button>`).join('')}</div></div>`
+      +`${check('taptic-sound-on','交互微音效（与音乐共存 · 播音自动静默）',t.soundEnabled!==false)}`
+      +`<div class="tuning-block">${slider('taptic-sound-vol','微音效音量',sVol,0,1,.05)}${options('taptic-sound-timbre','微音效音色',[['crystal','晶石（清脆）'],['wood','木质（温润）']],t.soundTimbre||'crystal')}</div>`
+      +`<div class="tuning-block"><span style="font-size:13px;color:var(--muted)">六段节奏试听面板</span><div class="audition-grid">${[['reveal','1.拉出'],['tick','2.刻度'],['homeAnchor','3.归位'],['confirm','4.确认'],['cancel','5.取消'],['boundary','6.越界']].map(([cue,lbl])=>`<button type="button" class="audition-btn" data-taptic-cue="${cue}">${lbl}</button>`).join('')}</div></div>`;
+    panel('设置',`<button data-do="close" class="circle" aria-label="返回陪伴">${icon('chevron.left')}</button><h1 class="large-title">设置</h1><div class="grid settings-shortcuts settings-gap">${[['chat','通讯','bubble.left.and.bubble.right'],['game','游戏','suit.spade.fill']].map(([id,t,i])=>`<button data-do="${id}">${icon(i)}${t}</button>`).join('')}</div><button data-do="new-conversation" class="settings-link">${icon('plus.bubble')}开启新对话</button><button data-do="history" class="settings-link settings-gap">${icon('bubble.left.and.bubble.right')}历史对话／切换对话</button><div class="muted" style="margin:0 0 10px">我的伙伴</div><div class="section hero">${icon('person.crop.circle')}<h3>${escape(role().name||modelName())}</h3>${options('current-model','当前伙伴',state.models.map(m=>[m.id,m.name||(CHARACTER_NAMES[m.id]||m.id)]),state.selectedModel)}${snow?check('source-voice',modelName()+'原声',prefs.snowbreakVoice!==false):''}<button data-do="appearance" class="switch-model full">${icon('arrow.triangle.2.circlepath')}切换 / 导入伙伴</button></div>`
+      +`${heading('外观与交互')}<div class="section group">${options('ui-theme-mode','外观主题（双态联动）',[['obsidian','暗夜丝绒（Obsidian）'],['paper','暖调宣纸（Paper）'],['system','跟随系统']],uiTheme)}${swatchHtml}${tapticHtml}${check('show-background','显示背景',prefs.showSceneBackground!==false)}${(readyData?.backgrounds||[]).length?options('background-name','场景',readyData.backgrounds.map(n=>[n,({Morning_BG:'清晨',SunnyDay_BG:'晴天',Night_BG:'夜晚'}[n]||n)]),prefs.sceneBackgroundName||'Morning_BG'):''}${options('orient-mode','屏幕方向（桌宠显示器）',[['auto','自动跟随旋转'],['portrait','锁定竖屏'],['landscape','锁定横屏']],ori)}${check('desk-keep-awake','常亮不息屏（桌宠显示器）',Boolean(prefs.deskPetKeepAwake))}${options('prop-mode','3D 角色比例',[['normal','1:1 原比例'],['chibi','Q版大头身']],prop)}${check('deferred-interaction','按住拖动结束后再回应',prefs.deferredInteraction!==false)}</div>`
+      +`${heading('引擎与模型')}<div class="section group">${nav('api','模型与自定义 API（含密钥保险箱）','slider.horizontal.3')}${nav('persona','人设与陪伴','person.text.rectangle')}${nav('appearance','2D 立绘／3D 展示切换','person.crop.rectangle.stack')}${nav('snowbreak','导入尘白角色与 AR 动作包','person.crop.rectangle.stack')}${!snow?nav('embodiment','身体、触碰与光照','sun.max'):`<p class="muted">采用 4K PBR / MatCap 光照与实时地面投影，兼容全部尘白角色与官方海姆达尔 Q 版小人。</p>`}${options('perf-mode','性能与画质调度',[['performance','性能模式 · 4K原画（满血打光）'],['balanced','普通模式 · 2K均衡（日常推荐）'],['powersave','省电模式 · 1K低功耗']],perf)}${nav('speech','离线语音与中／日配音','speaker.wave.2')}</div>`
+      +`${heading('数据与同步')}<div class="section group">${nav('backup','导出 .qbackup 完整备份','square.and.arrow.up.on.square')}${nav('restore','从 .qbackup / JSON 恢复备份','arrow.triangle.2.circlepath')}${nav('assets','本地素材库管理','person.crop.rectangle.stack')}${nav('chat','WebDAV 云同步','globe','前往通讯 → 设置 → WebDAV 同步')}<details class="group-item"><summary>旧版数据与兼容（原生记忆 / 日记）</summary><div class="stack"><p class="muted" style="padding:0">通讯页已启用 5.5 伴侣灵魂（状态卡、情绪印象档案、总目录与羁绊手信）。下方旧版主页记录仅作兼容保留，不再与新档案冲突。</p>${nav('chat','前往通讯查看 5.5 情绪印象档案','sparkles')}${nav('messages','主页聊天记录','bubble.left.and.bubble.right')}${nav('memories','旧版原生记忆（仅主页兼容）','heart.text.square')}${nav('diary','旧版原生日记（仅主页兼容）','book')}</div></details></div>`
+      +`${heading('自检与诊断')}<div class="section group"><p class="muted" style="padding:14px 16px 8px">设备：${escape(state.device||'Android')} · 版本 ${escape(state.version||'')}</p><button data-do="release-memory" class="nav-row">${icon('arrow.triangle.2.circlepath')}<span class="row-copy">释放显存与贴图缓存<small>切换高精模型后可手动回收 GPU 与解码缓存</small></span></button>${nav('network','手机本地与 UU 联机诊断','network')}${nav('chat','通讯自检日志与性能实验室','sparkles','前往通讯 → 设置 → 自检日志与测试台')}</div>`
+      +`<p class="muted">本地保存 · 自定义服务 · Android 1 GB 模型流式引擎<br>人设、聊天与记忆随角色卡保存。语音、AR 现实投射和后置识图按需开启。</p>`,'settings');
     $('#current-model').onchange=e=>{const id=e.target.value;return run(()=>selectModel(id));};
     if($('#source-voice'))$('#source-voice').onchange=e=>run(async()=>{await preference('snowbreakVoice',e.target.checked);stage({type:'voice',enabled:e.target.checked});});
     $('#show-background').onchange=e=>run(async()=>{await preference('showSceneBackground',e.target.checked);stage({type:snow?'scene':'background',visible:e.target.checked,name:prefs.sceneBackgroundName||'Morning_BG'});});
     if($('#background-name'))$('#background-name').onchange=e=>run(async()=>{await preference('sceneBackgroundName',e.target.value);stage({type:'background',visible:$('#show-background').checked,name:e.target.value});});
+    if($('#orient-mode'))$('#orient-mode').onchange=e=>run(async()=>{await preference('appOrientationMode',e.target.value);notice('屏幕方向设置已保存。');});
+    if($('#prop-mode'))$('#prop-mode').onchange=e=>run(async()=>{await preference('proportionMode',e.target.value);if(isSnowbreak(state?.selectedModel)&&state.selectedModel!=='HeimdallQ')stage({type:'proportionMode',mode:e.target.value});notice('3D 角色比例已更新。');});
     if($('#deferred-interaction'))$('#deferred-interaction').onchange=e=>run(async()=>{await preference('deferredInteraction',e.target.checked);stage({type:'deferredFeedback',enabled:e.target.checked});notice(e.target.checked?'已开启：拖动互动松手后再自然回应。':'已关闭延迟回应。');});
     if($('#desk-keep-awake'))$('#desk-keep-awake').onchange=e=>run(async()=>{await preference('deskPetKeepAwake',e.target.checked);notice(e.target.checked?'已开启常亮不息屏（桌宠模式）。':'已恢复系统自动息屏。');});
+    if($('#ui-theme-mode'))$('#ui-theme-mode').onchange=e=>run(async()=>{await preference('uiThemeMode',e.target.value);await refresh();settings();notice('已切换外观主题并同步全应用。');});
+    if($('#trigger-edge'))$('#trigger-edge').onchange=e=>run(async()=>{await preference('triggerEdge',e.target.value);state.preferences.taptic={...(state.preferences.taptic||{}),triggerEdge:e.target.value};call('tapticTest',{cue:'tick'}).catch(()=>{});});
+    if($('#taptic-haptic-on'))$('#taptic-haptic-on').onchange=e=>run(async()=>{await preference('hapticEnabled',e.target.checked);state.preferences.taptic={...(state.preferences.taptic||{}),hapticEnabled:e.target.checked};});
+    if($('#taptic-haptic-str'))$('#taptic-haptic-str').onchange=e=>run(async()=>{const v=Number(e.target.value);await preference('hapticStrength',v);state.preferences.taptic={...(state.preferences.taptic||{}),hapticStrength:v};call('tapticTest',{cue:'homeAnchor'}).catch(()=>{});});
+    if($('#taptic-sound-on'))$('#taptic-sound-on').onchange=e=>run(async()=>{await preference('soundEnabled',e.target.checked);state.preferences.taptic={...(state.preferences.taptic||{}),soundEnabled:e.target.checked};});
+    if($('#taptic-sound-vol'))$('#taptic-sound-vol').onchange=e=>run(async()=>{const v=Number(e.target.value);await preference('soundVolume',v);state.preferences.taptic={...(state.preferences.taptic||{}),soundVolume:v};call('tapticTest',{cue:'confirm'}).catch(()=>{});});
+    if($('#taptic-sound-timbre'))$('#taptic-sound-timbre').onchange=e=>run(async()=>{await preference('soundTimbre',e.target.value);state.preferences.taptic={...(state.preferences.taptic||{}),soundTimbre:e.target.value};call('tapticTest',{cue:'confirm'}).catch(()=>{});});
     if($('#perf-mode'))$('#perf-mode').onchange=e=>run(async()=>{const r=await call('renderQuality',{value:e.target.value});state.renderer=r.value||e.target.value;notice('已切换至：'+({performance:'性能模式（4K）',balanced:'普通模式（2K）',powersave:'省电模式（1K）'}[state.renderer]||state.renderer));});
   }
   function api(){const s=archive.settings;panel('设置',`<form id="api-form"><div class="section group">${nav('services','独立功能接口','network')}<p class="muted">分别配置识图、联网搜索、TTS 和语音识别。未启用的功能沿用原设置。</p></div>${heading('主对话 API')}<div class="section">${field('endpoint','HTTPS 接口地址',s.endpoint)}${field('main-key','API Key（留空保留本设备密钥）','',false,'password')}${field('model-name','模型名称',s.model)}${slider('temperature','温度',s.temperature,0,2,.1)}</div><p class="hint">支持 OpenAI 兼容的 Chat Completions。填写完整接口路径或以 /v1 结尾的地址；当前仅支持 HTTPS。密钥保存在本机安全存储，不包含在备份中。</p><div class="section"><p class="muted">系统提示词、用户身份、AI 角色卡与身体能力，请在主页设置 → 人设与陪伴中管理。</p></div><div class="section group"><button class="full" id="save-api">保存设置</button></div>${heading('数据')}<div class="section group">${button('native-backup','导出本地备份')}${button('restore','从备份恢复')}</div><p class="hint">备份包含聊天、记忆、日记、人设和接口地址，不含密钥。恢复前自动保留当前资料快照。备份文件为明文，请妥善保管。</p><p class="hint">仅在发起对话时连接你配置的服务。最近最多 30 条消息及人设、记忆用于上下文；日记不会自动发送。没有官方登录或自动更新。</p></form>`,'api');$('#api-form').onsubmit=e=>run(async()=>{e.preventDefault();const settings=structuredClone(archive.settings);Object.assign(settings,{endpoint:$('#endpoint').value.trim(),model:$('#model-name').value.trim(),temperature:Number($('#temperature').value)});await call('saveSettings',{settings,mainKey:$('#main-key').value});await refresh();$('#save-api').textContent='已保存';notice('设置已保存。');});}
@@ -448,13 +507,13 @@
     notice(next === 'chibi' ? '已切换为程序化 Q 版比例（导入 HeimdallRush-Chibi-4K-v1.snowbreak 可解锁官方 Q 版小人）。' : '已恢复 1:1 原比例。');
   }
   function embodiment(){const p=state.preferences||{};panel('身体与光照',`${heading('身体反馈')}<div class="section">${check('body-breathing','自然呼吸',p.bodyBreathing!==false)}${check('body-physics','胸部与臀部惯性',p.bodyPhysics!==false)}${slider('body-strength','物理强度',p.bodyStrength??.65,0,1.5)}${check('touch-ai','触碰时让 AI 回应',state.touchAI!==false)}${check('touch-haptics','手机轻振反馈',p.touchHaptics!==false)}<p class="muted">触碰额头、脸颊、手臂等位置可触发反馈。AI 回应使用你配置的 API。</p></div>${heading('打光与着色')}<div class="section"><div class="inline">${button('light-soft','柔和')}${button('light-sunset','夕阳')}${button('light-cool','清冷')}</div>${[['lightAzimuth','主光左右',34,-90,90],['lightElevation','主光高度',38,5,85],['lightKey','主光强度',1,0,1.8],['lightFill','环境补光',.7,.1,1.2],['lightWarmth','冷暖',.12,-1,1],['lightSoftness','阴影柔和度',.18,.02,.5],['lightRim','边缘光',.12,0,.5]].map(([k,t,d,min,max])=>slider(k,t,p[k]??d,min,max)).join('')}<p class="muted">返回主屏后应用。使用角色原贴图、MatCap 和脸部阴影，叠加可调卡通打光。</p>${button('save-embodiment','保存身体与光照','primary')}</div>`,'embodiment');}
-  function images(){panel('图片与自身形象',`<div class="section group">${button('choose-photo','从相册发送图片')}${button('choose-photo','从文件发送图片')}${button('local-vision','本机识图（已选照片／后摄）')}${button('self-portrait','附上自身模型画面')}</div><div class="section">${options('self-image-policy','自身形象输入',[['off','仅身体状态文字'],['questions','问及外观时附模型画面'],['always','每轮附模型画面（需识图 API）']],state.preferences?.selfAppearanceImagePolicy||'questions')}</div>`,'images');$('#self-image-policy').onchange=e=>run(()=>preference('selfAppearanceImagePolicy',e.target.value));}
+  function images(){panel('相机与识图',`<div class="section group">${button('camera',camera?'关闭后置主摄视频':'开启后置主摄视频')}${button('choose-photo','从相册发送图片')}${button('choose-photo','从文件发送图片')}${button('local-vision','本机识图（已选照片／后摄）')}${button('self-portrait','附上自身模型画面')}</div><div class="section">${options('self-image-policy','自身形象输入',[['off','仅身体状态文字'],['questions','问及外观时附模型画面'],['always','每轮附模型画面（需识图 API）']],state.preferences?.selfAppearanceImagePolicy||'questions')}</div>`,'images');$('#self-image-policy').onchange=e=>run(()=>preference('selfAppearanceImagePolicy',e.target.value));}
   function showAttachment(){const p=$('#image-preview');p.hidden=!attachedImage;p.innerHTML=attachedImage?`<img alt="待发送的图片" src="${attachedImage.dataURL}"><span>${attachedImage.source==='selfPortrait'?'自身模型截图':'用户附图'}\n发送时交给当前识图 API，不写入备份</span>${button('remove-image','移除')}`:'';render();}
   async function portrait(){if(!ready)throw Error('请先加载角色。');const dataURL=await new Promise((resolve,reject)=>{const ticket=crypto.randomUUID();const timeout=setTimeout(()=>{window.removeEventListener('message',receive);reject(Error('模型截图超时，请重试。'));},8000);function receive(e){if(e.origin!==location.origin||e.source!==$('#model').contentWindow||e.data?.qibanPortrait?.ticket!==ticket)return;clearTimeout(timeout);window.removeEventListener('message',receive);const r=e.data.qibanPortrait;if(r.error)reject(Error(r.error));else resolve(r.dataURL);}window.addEventListener('message',receive);stage({type:'androidPortrait',ticket});});if(!/^data:image\/jpeg;base64,/.test(dataURL)||dataURL.length>5e6)throw Error('模型截图无效。');return {dataURL,source:'selfPortrait'};}
   async function photo(file){if(!file)return;if(file.size>20e6)throw Error('图片超过20MB。');const bitmap=await createImageBitmap(file),ratio=Math.min(1,1024/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*ratio));canvas.height=Math.max(1,Math.round(bitmap.height*ratio));canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();attachedImage={dataURL:canvas.toDataURL('image/jpeg',.78),source:'user'};close();showAttachment();}
   function mood(){const m=archive.moods?.[archive.personaSessionKey]||{emotion:'calm',intensity:.25,closeness:.25,reason:'初次见面，平静陪伴。'},name={calm:'平静',happy:'开心',shy:'害羞',affectionate:'亲近',curious:'好奇',sad:'低落',uncomfortable:'不自在'}[m.emotion]||'平静';panel('心情与行为状态',`<div class="section"><h3>${name}</h3><p>${escape(m.reason)}</p><label>心情强度 ${Math.round(m.intensity*100)}%<div class="mood-meter"><i style="width:${m.intensity*100}%"></i></div></label><label>亲近度 ${Math.round(m.closeness*100)}%<div class="mood-meter"><i style="width:${m.closeness*100}%"></i></div></label></div><p class="hint">心情由本轮对话决定，动作以播放器身体实况为准。每段对话分别保存状态。</p>`,'mood');}
   function bodyInspector(){stage({type:'bodyState'});panel('当前身体状态',`<pre id="body-inspector" class="preview-code">${escape(JSON.stringify(bodyState,null,2))}</pre>`,'body-state');}
-  function actions(){if(selected.startsWith('portrait:')){panel('官方2D表情与动作',`<div class="section"><p>播放素材自带的骨骼动画。</p>${(readyData?.animations||[]).map(id=>`<button data-action="${escape(id)}" class="full">${escape(id.replace(/^sp_girl\d+_/,''))}</button>`).join('')}${button('stop','恢复待机')}</div>`,'actions');return;}const r=readyData||{},items=(ids)=>ids.map(id=>`<button data-action="${escape(id)}" class="full">${escape(labels[id]||id)}</button>`).join(''),body=r.bodyActions||[],gestures=body.filter(id=>id.startsWith('gesture_'));const variantLabel=v=>v.label||((v.mode==='standing'?'看板娘（站立）':state.selectedModel==='Fenny'?'皮肤互动':'皮肤互动（坐姿）')+' · '+({normal:state.selectedModel==='Fenny'?'原婚纱':'正常服饰',nude:'果体版',underwear:'婚纱内衣版'}[v.outfit]||v.outfit));panel('动作',`<div class="section"><details><summary>身体控制</summary>${items(body.filter(id=>!id.startsWith('gesture_')))}</details><details><summary>更多肢体动作</summary>${items(gestures)}</details>${button('toggle-chibi',state.selectedModel==='HeimdallQ'?'切回 1:1 原比例':'切换海姆达尔 Q 版小人')}${button('body-state','查看当前身体状态')}${button('mood','心情与行为状态')}${button('hearing',voiceCall?'停止环境聆听':'环境声音反馈（本机）')}</div>${state.models.filter(m=>m.id!==state.selectedModel).map(m=>`<div class="section group"><button data-model="${escape(m.id)}">切换到${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</button></div>`).join('')}${(r.variants||[]).length?heading(state.selectedModel==='HeimdallQ'?'海姆达尔小人切换':'陪伴模式与服饰')+`<div class="section group">${r.variants.map(v=>`<button data-action="variant:${escape(v.id)}">${escape((r.selection?.mode===v.mode&&r.selection?.outfit===v.outfit?'✓ ':'')+variantLabel(v))}</button>`).join('')}</div>`:''}${universalActions.length?heading('通用 3D / AR 动作（全角色可用）')+`<div class="section group">${universalActions.map(a=>`<button data-action="universal:${escape(a.id)}">${escape(a.label||a.id)}</button>`).join('')}</div>`:''}<div class="section group">${(r.samples||[]).map(id=>`<button data-action="sample:${escape(id)}">${escape(r.sampleLabels?.[id]||labels[id]||id)}</button>`).join('')}${(r.learned||[]).filter(id=>!id.startsWith('mmd_')&&!id.startsWith('ar_')).map(id=>`<button data-action="learned:${escape(id)}">${escape(r.learnedLabels?.[id]||id.replace('yuki_',''))}</button>`).join('')}</div><div class="section group">${[['edit','精细触碰表面标注'],['officialTouchPoints','显示／隐藏原作触点'],['modelEdit','仅移动角色（场景不动）'],['frameEdit','整体场景与镜头编辑'],['lightingEdit','采光与材质'],['danceEdit','舞蹈幅度与节奏']].map(([id,t])=>button('stage-'+id,t)).join('')}${button('stage-stop','停止动作')}</div>`,'actions');}
+  function actions(){if(selected.startsWith('portrait:')){panel('舞台与2D表情',`<div class="section"><p>播放素材自带的骨骼动画。</p>${(readyData?.animations||[]).map(id=>`<button data-action="${escape(id)}" class="full">${escape(id.replace(/^sp_girl\d+_/,''))}</button>`).join('')}${button('stop','恢复待机')}${button('display-menu','旋转与桌宠模式')}${button('diary','陪伴日记')}</div>`,'actions');return;}const r=readyData||{},items=(ids)=>ids.map(id=>`<button data-action="${escape(id)}" class="full">${escape(labels[id]||id)}</button>`).join(''),body=r.bodyActions||[],gestures=body.filter(id=>id.startsWith('gesture_'));const variantLabel=v=>v.label||((v.mode==='standing'?'看板娘（站立）':state.selectedModel==='Fenny'?'皮肤互动':'皮肤互动（坐姿）')+' · '+({normal:state.selectedModel==='Fenny'?'原婚纱':'正常服饰',nude:'果体版',underwear:'婚纱内衣版'}[v.outfit]||v.outfit));panel('舞台与动作',`<div class="section"><details><summary>身体控制</summary>${items(body.filter(id=>!id.startsWith('gesture_')))}</details><details><summary>更多肢体动作</summary>${items(gestures)}</details>${button('toggle-chibi',state.selectedModel==='HeimdallQ'?'切回 1:1 原比例':'切换海姆达尔 Q 版小人')}${button('body-state','查看当前身体状态')}${button('mood','心情与行为状态')}${button('hearing',voiceCall?'停止环境聆听':'环境声音反馈（本机）')}${button('display-menu','旋转与桌宠展示')}${button('diary','陪伴日记')}</div>${state.models.filter(m=>m.id!==state.selectedModel).map(m=>`<div class="section group"><button data-model="${escape(m.id)}">切换到${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</button></div>`).join('')}${(r.variants||[]).length?heading(state.selectedModel==='HeimdallQ'?'海姆达尔小人切换':'陪伴模式与服饰')+`<div class="section group">${r.variants.map(v=>`<button data-action="variant:${escape(v.id)}">${escape((r.selection?.mode===v.mode&&r.selection?.outfit===v.outfit?'✓ ':'')+variantLabel(v))}</button>`).join('')}</div>`:''}${universalActions.length?heading('通用 3D / AR 动作（全角色可用）')+`<div class="section group">${universalActions.map(a=>`<button data-action="universal:${escape(a.id)}">${escape(a.label||a.id)}</button>`).join('')}</div>`:''}<div class="section group">${(r.samples||[]).map(id=>`<button data-action="sample:${escape(id)}">${escape(r.sampleLabels?.[id]||labels[id]||id)}</button>`).join('')}${(r.learned||[]).filter(id=>!id.startsWith('mmd_')&&!id.startsWith('ar_')).map(id=>`<button data-action="learned:${escape(id)}">${escape(r.learnedLabels?.[id]||id.replace('yuki_',''))}</button>`).join('')}</div><div class="section group">${[['edit','精细触碰表面标注'],['officialTouchPoints','显示／隐藏原作触点'],['modelEdit','仅移动角色（场景不动）'],['frameEdit','整体场景与镜头编辑'],['lightingEdit','采光与材质'],['danceEdit','舞蹈幅度与节奏']].map(([id,t])=>button('stage-'+id,t)).join('')}${button('stage-stop','停止动作')}</div>`,'actions');}
   function assets() {
     panel('本地素材库', `<div class="section">${button('import', '导入素材包', 'primary')}<p class="muted">.snowbreak：4K 尘白角色、海姆达尔 Q 版小人、原作动作与录音（最高 1 GB）<br>.qmotion：通用 3D / AR 动作包（${state.hasUniversalMotions ? '已导入' : '待导入'}）<br>.qcards：原版牌桌视听包、尘白与自定义立绘<br>完整通讯：已随 App 内置（零导包，点击下方即可打开）<br>.qvoice：中文／日文离线克隆配音<br>.qbackup / JSON：恢复历史、人设与设置</p>${button('backup', '导出完整文字备份')}</div><div class="section">${button('chat', '打开完整通讯')}${button('game', '打开原版牌桌')}</div>`, 'assets');
   }
@@ -584,11 +643,14 @@
         return notice(search ? '本轮开启联网搜索。' : '已关闭本轮联网搜索。');
       case 'camera':
         {
+          close();
           const r = await call('camera');
           camera = r.enabled;
-          $('#camera').classList.toggle('on',camera);$('#camera').innerHTML=icon(camera?'video.fill':'video.slash');$('#camera').ariaLabel=camera?'关闭后置视频':'开启后置视频';
+          $('#camera').classList?.toggle('on',camera);$('#camera').innerHTML=icon(camera?'video.fill':'photo.badge.plus');$('#camera').ariaLabel=camera?'关闭后置视频':'相机与识图';
           return;
         }
+      case 'toggle-hud':
+        return toggleHud();
       case 'listen':if(!archive.settings.endpoint)return api();voiceCall=!voiceCall;return call('voiceCall',{enabled:voiceCall});
       case 'hearing':
         return call('hearing');
@@ -743,6 +805,30 @@
     const b = e.target.closest('button');
     if (!b) return;
     if(b.dataset.personaTab){collectPersona();personaTab=b.dataset.personaTab;return personaEditor();}
+    if(b.dataset.accent){
+      run(async()=>{
+        await preference('uiAccentId',b.dataset.accent);
+        const p=ACCENT_PRESETS.find(x=>x.id===b.dataset.accent);
+        applyHomeTheme(state.preferences?.uiThemeMode,b.dataset.accent,p?.color);
+        call('tapticTest',{cue:'tick'}).catch(()=>{});
+        settings();
+      });
+      return;
+    }
+    if(b.dataset.hapticPreset!=null){
+      run(async()=>{
+        const v=Number(b.dataset.hapticPreset);
+        await preference('hapticStrength',v);
+        state.preferences.taptic={...(state.preferences.taptic||{}),hapticStrength:v};
+        call('tapticTest',{cue:'homeAnchor'}).catch(()=>{});
+        settings();
+      });
+      return;
+    }
+    if(b.dataset.tapticCue){
+      call('tapticTest',{cue:b.dataset.tapticCue}).catch(()=>{});
+      return;
+    }
     if(b.dataset.greeting!=null){run(async()=>{const r=await call('insertGreeting',{index:Number(b.dataset.greeting)});archive=r.archive;render();close();});return;}
     if (b.dataset.do) {
       e.preventDefault();
@@ -795,6 +881,20 @@
   });
   async function sendHome(value,fromHome=true,arVision=false){let text=value.trim();if(busy)return;const images=[];if(attachedImage)images.push(attachedImage);const policy=state.preferences?.selfAppearanceImagePolicy||'questions';if(ready&&(policy==='always'||policy==='questions'&&/(穿|衣服|外貌|样子|形象|头发|头髮|打扮|看.{0,4}你|你的.{0,5}(眼睛|身材|姿势))/.test(text))&&!images.some(i=>i.source==='selfPortrait'))images.push(await portrait());if(!text&&images.length)text=images[0].source==='selfPortrait'?'这是你自己的模型画面，看看你现在的样子。':'请看看这张图片，告诉我你看到了什么。';if(!text)return;const useARVision=arVision||(arState.active&&/(镜头|看到|看看|现实|前面|眼前|周围|房间|桌上|手里)/.test(text));const r=await call('send',{text,search,images,arVision:useARVision});archive=r.archive;busy=true;attachedImage=null;$('#input').value='';if($('#history-input'))$('#history-input').value='';showAttachment();render();}
   $('#panel').addEventListener('click',e=>{if(e.target===$('#panel')&&['actions','images','greetings','persona-transfer','display-menu'].includes(currentPane)){const r=$('#panel').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close();}});
+  const capWrap=$('#caption-wrap');
+  if(capWrap?.addEventListener){
+    let capStartY=null,capMoved=false;
+    capWrap.addEventListener('touchstart',e=>{capStartY=e.touches?.[0]?.clientY??null;capMoved=false;},{passive:true});
+    capWrap.addEventListener('touchmove',e=>{if(capStartY!=null&&Math.abs((e.touches?.[0]?.clientY??capStartY)-capStartY)>14)capMoved=true;},{passive:true});
+    capWrap.addEventListener('touchend',e=>{
+      if(capStartY==null)return;
+      const dy=(e.changedTouches?.[0]?.clientY??capStartY)-capStartY;
+      capStartY=null;
+      if(dy<-20&&!captionExpanded){captionExpanded=true;capWrap.classList?.add('expanded');}
+      else if(dy>20&&captionExpanded){captionExpanded=false;capWrap.classList?.remove('expanded');}
+    },{passive:true});
+    capWrap.addEventListener('click',()=>{if(!capMoved)run(()=>messages());});
+  }
   $('#composer').onsubmit=e=>run(async()=>{e.preventDefault();await sendHome($('#input').value);});
   $('#input').oninput=()=>{const e=$('#input');e.style.height='50px';e.style.height=Math.min(126,Math.max(50,e.scrollHeight))+'px';render();};
   $('#photo-file').onchange=e=>run(()=>photo(e.target.files[0]));
@@ -832,6 +932,7 @@
         $('#model-label').textContent = readyData.displayName + ' · 官方2D动态立绘';
         call('portraitReady', {nonce, animations: m.animations}).catch(e => notice(e.message));
       }
+      if (m.type === 'blankTap') { if (!$('#panel')?.open) toggleHud(); return; }
       if (m.type === 'error') notice(m.message);
       return;
     }
@@ -843,6 +944,10 @@
       return;
     }
     if (value.nonce !== nonce) return;
+    if (value.type === 'blankTap') {
+      if (!$('#panel')?.open) toggleHud();
+      return;
+    }
     if (value.type === 'ready') {
       ready = true;
       readyData = value;
@@ -901,6 +1006,23 @@
         render();
       }
       if (event.type === 'refresh') await refresh();
+      if (event.type === 'themeSync') {
+        if (state?.preferences) {
+          state.preferences.uiThemeMode = event.mode || state.preferences.uiThemeMode;
+          state.preferences.uiAccentId = event.accentId || state.preferences.uiAccentId;
+          state.preferences.accentColor = event.accentColor || state.preferences.accentColor;
+        }
+        applyHomeTheme(event.mode, event.accentId, event.accentColor);
+      }
+      if (event.type === 'openPane') {
+        if (hudHidden) toggleHud(false);
+        await refresh();
+        close(false);
+        ({ appearance, actions, settings }[event.pane] || settings)();
+      }
+      if (event.type === 'toggleAR') {
+        run(() => handle('ar-toggle'));
+      }
       if (event.type === 'arState' && event.state) {
         arState = event.state;
         if (!arState.active) {
@@ -945,7 +1067,7 @@
       if(event.type==='cameraDescribe')run(()=>sendHome('看看镜头里的内容，告诉我你看到了什么。'));
       if (event.type === 'camera') {
         camera = event.enabled;
-        $('#camera').classList?.toggle('on',camera);$('#camera').innerHTML=icon(camera?'video.fill':'video.slash');$('#camera').ariaLabel=camera?'关闭后置视频':'开启后置视频';
+        $('#camera').classList?.toggle('on',camera);$('#camera').innerHTML=icon(camera?'video.fill':'photo.badge.plus');$('#camera').ariaLabel=camera?'关闭后置视频':'相机与识图';
       }
       if (event.type === 'transcript') {
         $('#input').value = event.text;
@@ -988,8 +1110,8 @@
     },
     async resume() {
       if (state) {
-        await refresh();
         if(!$('#panel').open)stage({type:'resume'});
+        await refresh();
       }
     },
     back() {

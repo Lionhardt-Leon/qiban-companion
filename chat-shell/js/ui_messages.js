@@ -5,6 +5,7 @@ import { escapeHtml } from './markdown.js';
 import { getConversationSummaryInfo } from './context_summary.js';
 import { buildActionBarEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
 import { maskStreamingState } from './state_card.js';
+import { renderStreamingRpHtml } from './rp_typography.js';
 
 export const MESSAGE_PAGE_SIZE = 50;
 const visibleLimitByConv = new Map();
@@ -183,7 +184,10 @@ function flushLiveDeltas() {
       const masked = isAssist ? String(delta.text) : maskStreamingState(delta.text);
       const clean = masked.replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
       const nextText = clean || masked;
-      if (content.textContent !== nextText) content.textContent = nextText;
+      if (content._lastLiveRaw !== nextText) {
+        content._lastLiveRaw = nextText;
+        content.innerHTML = renderStreamingRpHtml(nextText, { isAssistant: isAssist });
+      }
     }
   }
   for (const [listEl, wasNearBottom] of scrollState) {

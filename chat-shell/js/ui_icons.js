@@ -1,6 +1,7 @@
 /* Unified monochrome inline SVG icon set (Kelivo minimalist stroke style, zero emoji clutter). */
 
 export const ICONS = Object.freeze({
+  arrowLeft: '<path d="m15 18-6-6 6-6"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   phone: '<path d="M22 16.9v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 11.2 19a19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.4 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>',
   video: '<rect x="2.5" y="6" width="13.5" height="12" rx="2.5"/><path d="m16 10 5.5-3v10L16 14"/>',
@@ -21,10 +22,17 @@ export const ICONS = Object.freeze({
   cloud: '<path d="M7.5 18h9.8a3.7 3.7 0 0 0 .5-7.3A5.5 5.5 0 0 0 7.1 9.1 4.2 4.2 0 0 0 7.5 18Z"/>',
   bolt: '<path d="M13 2 4.5 13h6.5L10 22l9.5-11H13L13 2Z"/>',
   volume: '<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/>',
+  volumeOff: '<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m22 9-6 6M16 9l6 6"/>',
+  shield: '<path d="M12 3 5 6v6c0 4.6 3 7.8 7 9 4-1.2 7-4.4 7-9V6l-7-3Z"/><path d="M9.5 12l1.8 1.8 3.5-3.6"/>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="m21 16-5-5-6 6-2.5-2.5L3 19"/>',
+  card: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 9.5h6M7 13.5h10"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m4 7 8 6 8-6"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"/>',
   paperclip: '<path d="M21 11.5 12.2 20.3a5.2 5.2 0 0 1-7.4-7.4L14.2 3.5a3.5 3.5 0 0 1 5 5l-9.2 9.2a1.8 1.8 0 0 1-2.5-2.5l8.4-8.4"/>',
   send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
-  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>'
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
+  moon: '<path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'
 });
 
 export function iconSvg(name, size = 18) {
@@ -34,9 +42,11 @@ export function iconSvg(name, size = 18) {
 
 export function mountChromeIcons() {
   const map = {
-    'btn-open-drawer': ['menu', 19], 'btn-new-group': ['users', 16], 'btn-new-contact': ['plus', 17],
-    'btn-sidebar-settings': ['settings', 16], 'btn-call': ['phone', 18], 'btn-gal': ['sparkles', 18],
-    'btn-group-voice': ['phone', 18], 'btn-edit-contact': ['sliders', 18], 'btn-more': ['more', 19],
+    'btn-return-home': ['arrowLeft', 19], 'btn-open-drawer': ['menu', 19],
+    'btn-sidebar-theme': ['sun', 16],
+    'btn-new-group': ['users', 16], 'btn-new-contact': ['plus', 17],
+    'btn-sidebar-settings': ['settings', 16], 'btn-call': ['phone', 18],
+    'btn-group-voice': ['phone', 18], 'btn-tts-mute': ['volume', 17], 'btn-more': ['more', 19],
     'btn-attach': ['paperclip', 17], 'btn-stickers': ['smile', 18]
   };
   for (const [id, [name, sz]] of Object.entries(map)) {

@@ -23,10 +23,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     let library=ChatModuleLibrary()
     let store:LocalStore
     let speech:CompanionSpeech
-    let appearance:String
+    var appearance:String
+    var keepAliveOnClose = false
     var selectedCardID:UUID?
     var onClose:(()->Void)?
     var onStartCall:((VoiceCallMode,UUID?,String,String,Bool,[String])->Void)?
+    var onOpenCallTheme:(()->Void)?
     private(set) var webView:WKWebView?
     private var server:ChatModuleServer?
     private var requests:[String:Task<Void,Never>]=[:]
@@ -76,7 +78,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
             config.allowsInlineMediaPlayback=true;config.mediaTypesRequiringUserActionForPlayback=[]
             let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.uiDelegate=self
-            view.scrollView.contentInsetAdjustmentBehavior = .never;view.isOpaque=false;view.backgroundColor = .white
+            view.scrollView.contentInsetAdjustmentBehavior = .never;view.isOpaque=false
+            let canvasBG = QibanThemeTokens.uiCanvasColor(for: UserDefaults.standard.string(forKey: "uiThemeMode"))
+            view.backgroundColor = canvasBG;view.scrollView.backgroundColor = canvasBG
             webView=view
             observation=speech.$busy.combineLatest(speech.$status).sink{[weak self] busy,status in
                 Task{@MainActor [weak self] in try? await self?.emit(["type":"speech","busy":busy,"status":status,"id":self?.currentSpeechID ?? ""])}
@@ -140,6 +144,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func setSpeechEnabled(_ enabled:Bool){do{try store.setSpeechEnabled(enabled);speechEnabled=enabled;if !enabled{stopSpeech()}}catch{self.error=error.localizedDescription}}
     func close() {
         guard !closing else { return }
+        if keepAliveOnClose {
+            prepareBackgroundHide()
+            onClose?()
+            return
+        }
         closing = true
         Task {
             defer { closing = false }
@@ -156,6 +165,34 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             }
             dispose();onClose?()
         }
+    }
+    func prepareBackgroundHide() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        webView?.endEditing(true)
+        if let view = webView, !contentProcessTerminated {
+            Task {
+                _ = try? await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();", arguments: [:], in: nil, contentWorld: .page)
+            }
+        }
+    }
+    func prepareForegroundShow(appearance updatedAppearance: String? = nil) {
+        if let updatedAppearance { self.appearance = updatedAppearance }
+        let mode = QibanThemeTokens.normalize(UserDefaults.standard.string(forKey: "uiThemeMode"))
+        let accentId = UserDefaults.standard.string(forKey: QibanThemeTokens.accentDefaultsKey) ?? QibanThemeTokens.defaultAccentId(for: mode)
+        let customHex = UserDefaults.standard.string(forKey: QibanThemeTokens.customAccentDefaultsKey) ?? ""
+        applyThemeToWebView(mode: mode, accentId: accentId, customAccent: customHex)
+        Task { try? await emit(["type": "reconcileLayout"]) }
+    }
+    func applyThemeToWebView(mode: String, accentId: String, customAccent: String = "") {
+        let normalized = QibanThemeTokens.normalize(mode)
+        let bg = QibanThemeTokens.uiCanvasColor(for: normalized)
+        webView?.isOpaque = false
+        webView?.backgroundColor = bg
+        webView?.scrollView.backgroundColor = bg
+        guard ready else { return }
+        var payload: [String: Any] = ["type": "themeSync", "mode": normalized, "accentId": accentId]
+        if !customAccent.isEmpty { payload["customAccent"] = customAccent }
+        Task { try? await emit(payload) }
     }
     func dispose() {
         GameOrientation.setGame(false)
@@ -225,6 +262,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "bootstrap":
             var result=try store.chatBootstrap();let library=self.library
             result["appearance"]=appearance
+            result["themeMode"]=QibanThemeTokens.normalize(UserDefaults.standard.string(forKey: "uiThemeMode"))
             let storage: [String:String]
             do { storage=try await Task.detached{try library.state()}.value; canRecoverState=false }
             catch {
@@ -271,7 +309,30 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return ["prewarming":ids.count]
         case "synthesizeVoice":return try await synthesizeVoice(body)
         case "audioRoute":return configureAudioRoute(body)
-        case "setTTSEnabled":setSpeechEnabled(body["enabled"] as? Bool ?? false);return ["enabled":speechEnabled]
+        case "setTTSEnabled":setSpeechEnabled(body["enabled"] as? Bool ?? false);return ["enabled":speechEnabled,"muted":!speechEnabled]
+        case "toggleGlobalTtsMute":
+            let next:Bool = (body["muted"] as? Bool).map{!$0} ?? (body["enabled"] as? Bool) ?? !speechEnabled
+            setSpeechEnabled(next)
+            return ["enabled":speechEnabled,"muted":!speechEnabled]
+        case "getGlobalTtsState":
+            return ["enabled":speechEnabled,"muted":!speechEnabled]
+        case "returnToHome","returnToCompanion":
+            close();return ["ok":true]
+        case "openCallTheme":
+            onOpenCallTheme?();return ["opened":true,"supported":true]
+        case "setThemeMode":
+            let mode = QibanThemeTokens.normalize(body["mode"] as? String)
+            UserDefaults.standard.set(mode, forKey: "uiThemeMode")
+            if let accentId = body["accentId"] as? String, !accentId.isEmpty {
+                UserDefaults.standard.set(accentId, forKey: QibanThemeTokens.accentDefaultsKey)
+                if accentId == "custom", let hex = body["accentColor"] as? String, !hex.isEmpty {
+                    UserDefaults.standard.set(hex, forKey: QibanThemeTokens.customAccentDefaultsKey)
+                }
+            }
+            let bg = QibanThemeTokens.uiCanvasColor(for: mode)
+            webView?.backgroundColor = bg
+            webView?.scrollView.backgroundColor = bg
+            return ["mode": mode]
         case "speechText":return ["text":try dialogueText(body)]
         case "stopSpeech":stopSpeech();return ["stopped":true]
         case "open":

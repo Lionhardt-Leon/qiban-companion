@@ -10,7 +10,21 @@ import {
   deriveStateCard, getCompactFields, isStateCardEnabled, rebaseStateCard
 } from './state_card.js';
 
-let dockEl = null, editingKey = '', mounted = false;
+let dockEl = null, editingKey = '', mounted = false, pendingCollapsed = null, persistTimer = 0;
+
+function scheduleCollapsedPersist(nextCollapsed) {
+  pendingCollapsed = nextCollapsed;
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = 0;
+    const val = pendingCollapsed;
+    pendingCollapsed = null;
+    if (typeof val === 'boolean') {
+      saveSoulPrefs({ cardCollapsed: val });
+      flushNativeSettings();
+    }
+  }, 240);
+}
 
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
@@ -115,7 +129,7 @@ function buildPanel(conv, derived, prefs, cardOn) {
 
   const foldBtn = el('button', 'soul-chip-btn', '收起');
   foldBtn.type = 'button';
-  foldBtn.onclick = () => { editingKey = ''; saveSoulPrefs({ cardCollapsed: true }); flushNativeSettings(); };
+  foldBtn.onclick = () => { editingKey = ''; scheduleCollapsedPersist(true); renderStateCard(); };
 
   actions.append(modeBtn, convBtn, foldBtn);
   head.append(titleWrap, actions);
@@ -162,17 +176,32 @@ export function renderStateCard() {
     editingKey = ''; dockEl.hidden = true; dockEl.replaceChildren(); return;
   }
   dockEl.hidden = false;
+  const collapsed = typeof pendingCollapsed === 'boolean' ? pendingCollapsed : Boolean(prefs.cardCollapsed);
   const cardOn = isStateCardEnabled(conv, prefs);
   const derived = cardOn ? deriveStateCard(conv, msgs) : {};
-  const count = Object.keys(derived).length;
-  const label = !cardOn ? '状态卡 · 关' : (count ? `状态卡 · ${count}` : '状态卡');
+  const entries = Object.entries(derived);
+  const label = !cardOn ? '状态卡 · 关' : (entries.length ? `状态卡 · ${entries.length}` : '状态卡');
+  const preview = !cardOn
+    ? '当前会话已暂停自动更新'
+    : (entries.length ? entries.slice(0, 2).map(([k, v]) => `${k}: ${v}`).join(' · ') : '点击展开编辑场景与心境');
 
-  const pill = el('button', `soul-card-pill ${cardOn ? '' : 'is-off'} ${!prefs.cardCollapsed ? 'is-open' : ''}`, label);
-  pill.type = 'button'; pill.setAttribute('aria-expanded', String(!prefs.cardCollapsed));
-  pill.onclick = () => { editingKey = ''; saveSoulPrefs({ cardCollapsed: !prefs.cardCollapsed }); flushNativeSettings(); };
+  const trigger = el('button', `soul-bar-trigger ${cardOn ? '' : 'is-off'} ${!collapsed ? 'is-open' : ''}`);
+  trigger.type = 'button';
+  trigger.setAttribute('aria-expanded', String(!collapsed));
+  trigger.append(
+    el('span', 'soul-bar-dot'),
+    el('span', 'soul-bar-label', label),
+    el('span', 'soul-bar-preview', preview),
+    el('span', 'soul-bar-chev', '▾')
+  );
+  trigger.onclick = () => {
+    editingKey = '';
+    scheduleCollapsedPersist(!collapsed);
+    renderStateCard();
+  };
 
-  if (prefs.cardCollapsed) dockEl.replaceChildren(pill);
-  else dockEl.replaceChildren(pill, buildPanel(conv, derived, prefs, cardOn));
+  if (collapsed) dockEl.replaceChildren(trigger);
+  else dockEl.replaceChildren(trigger, buildPanel(conv, derived, prefs, cardOn));
 }
 
 export function mountStateCard() {
@@ -180,11 +209,41 @@ export function mountStateCard() {
   const host = document.querySelector('.chat-main');
   if (!host) return;
   mounted = true;
-  dockEl = el('div', 'soul-card-dock');
-  dockEl.id = 'soul-state-card-dock';
-  dockEl.hidden = true;
-  host.appendChild(dockEl);
+  dockEl = document.getElementById('soul-state-bar');
+  if (!dockEl) {
+    dockEl = el('div', 'soul-state-bar');
+    dockEl.id = 'soul-state-bar';
+    dockEl.hidden = true;
+    const header = host.querySelector('.chat-header');
+    if (header) header.after(dockEl);
+    else host.prepend(dockEl);
+  }
+  document.addEventListener('click', e => {
+    if (!dockEl || dockEl.hidden) return;
+    const collapsed = typeof pendingCollapsed === 'boolean' ? pendingCollapsed : Boolean(loadSoulPrefs().cardCollapsed);
+    if (!collapsed && !dockEl.contains(e.target)) {
+      editingKey = '';
+      scheduleCollapsedPersist(true);
+      renderStateCard();
+    }
+  });
   onStoreUpdated(() => renderStateCard());
   onSoulPrefsUpdated(() => renderStateCard());
   renderStateCard();
+}
+
+export function openStateCardPanel() {
+  const { conv, prefs } = activeContext();
+  if (!conv || !isSoulConversation(conv)) {
+    return { ok: false, reason: '当前为办公或群聊会话，切换至伴侣私聊后即可打开状态卡' };
+  }
+  clearTimeout(persistTimer);
+  persistTimer = 0;
+  pendingCollapsed = null;
+  if (!prefs.stateCard) saveSoulPrefs({ stateCard: true, cardCollapsed: false });
+  else if (prefs.cardCollapsed) saveSoulPrefs({ cardCollapsed: false });
+  if (conv.qibanStateCardEnabled === false) toggleConversationCard(conv.id, true);
+  else flushNativeSettings();
+  renderStateCard();
+  return { ok: true };
 }

@@ -110,6 +110,7 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
       load:()=>{try{return JSON.parse(safeStorageGet(labelKey)||'{}');}catch{return {};}},save:value=>safeStorageSet(labelKey,JSON.stringify(value)),
       tracker:createTouchTracker({modelId:opened.manifest.skinId,source:'skinned-surface'}),enabled:()=>!paused,
       onInteracting:setInteracting,
+      onBlankTap:()=>{if(ticket===generation&&!paused)emit({type:'blankTap'});},
       onEvent:async event=>{
         if(ticket!==generation||paused)return;emit({type:'touch',region:event.region,label:event.regionLabel,gesture:event.gesture,confidence:event.confidence,source:event.regionSource,durationMs:event.durationMs,frequency:event.frequency,completed:true});
         if(!aiControlledTouch)await adapter.dispatchSurfaceTouch(event,{withVoice:voiceEnabled});
@@ -209,7 +210,7 @@ async function command(value){
   if(value.type==='danceEdit'){danceControls.toggle();return;}
   if(value.type==='speechLevel'){display.embodiment.setSpeechLevel(value.value);return;}
   if(value.type==='gaze'){display.setGaze(value.x,value.y);return;}
-  if(value.type==='pause'){if(paused)return;voices?.stop?.();modelEditor?.close();danceControls.close();const suspended=adapter.snapshot();pausedScene=suspended.sceneId?{id:suspended.sceneId,time:suspended.sceneTime}:null;display.sceneInteractions.suspend();display.embodiment.reset();display.resetSenses();learned=null;paused=true;lighting?.close();presentation?.close();canvas.dataset.snowbreakPaused='true';adapter.stop('background');closeEditor();return;}
+  if(value.type==='pause'){if(paused)return;voices?.stop?.();modelEditor?.close();danceControls.close();const suspended=adapter.snapshot();pausedScene=suspended.sceneId?{id:suspended.sceneId,time:suspended.sceneTime}:null;display.sceneInteractions.suspend();display.embodiment.reset();display.resetSenses();learned=null;paused=true;lighting?.close();presentation?.close();canvas.dataset.snowbreakPaused='true';display?.pauseLoop?.();adapter.stop('background');closeEditor();return;}
   if(value.type==='resume'){
     const wasPaused=paused;
     paused=false;canvas.dataset.snowbreakPaused='false';last=performance.now();

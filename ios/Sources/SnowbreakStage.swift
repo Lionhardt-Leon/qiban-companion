@@ -317,6 +317,7 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     @Published private(set) var ready = false
     @Published private(set) var isEditing=false
     @Published private(set) var isInteracting=false
+    @Published private(set) var blankTapCount=0
     @Published private(set) var arModeEnabled=false
     @Published private(set) var proportionMode="normal"
     @Published private(set) var error: String?
@@ -581,6 +582,8 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
                 interactionRevision += 1;touch = SnowbreakTouchEvent(label:label,gesture:String((body["gesture"] as? String ?? "tap").prefix(24)),confidence:confidence,source:String((body["source"] as? String ?? "manual-skinned-triangle").prefix(60)),held:body["held"] as? Bool == true)
                 if UserDefaults.standard.object(forKey:"touchHaptics") as? Bool ?? true {UIImpactFeedbackGenerator(style:.light).impactOccurred()}
             }
+        case "blankTap":
+            if !paused { blankTapCount += 1 }
         case "error":
             error = String((body["message"] as? String ?? "角色加载失败。").prefix(500));ready = false
             if let failed = staged { try? FileManager.default.removeItem(at:failed);staged = nil }

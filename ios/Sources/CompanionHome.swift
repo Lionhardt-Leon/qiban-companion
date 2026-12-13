@@ -21,9 +21,23 @@ struct CompanionHome: View {
     @AppStorage("deskPetKeepAwake") private var deskPetKeepAwake = false
     @AppStorage("proportionMode") private var proportionMode = "normal"
     @AppStorage("deferredInteraction") private var deferredInteraction = true
+    @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
+    @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
+    @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
+    @State private var showLegacyDataCompat = false
+    @State private var diagCacheNotice = ""
     @State private var arPlacementMode = false
     @State private var arVisionAttach = false
     @State private var cleanDeskMode = false
+    @State private var hudHidden = false
+    @State private var captionExpanded = false
+    @State private var showingStageSheet = false
+    @State private var hotChatController: ChatModuleController?
+    @State private var chatVisible = false
+    private var activePalette: QibanThemePalette {
+        QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
+    }
+    private var isHomeActive: Bool { scenePhase == .active && sheet == nil && !chatVisible }
     @State private var lastNormalCharacterID: String?
     @State private var lastPinchScale: CGFloat = 1
     @State private var lastRotateAngle: Angle = .zero
@@ -85,9 +99,59 @@ struct CompanionHome: View {
     private func stopReading(){waitingBodyAction=nil;touchTicket=UUID();pendingTouches.removeAll();speech.stop();senses.resumeAfterPlayback()}
     private func stopAction() {waitingBodyAction=nil; if isPortrait {portrait.stop()} else if isSnowbreak { snowbreak.stop() } else { stage.stopAction() } }
     private func performMotion(_ event:DialogueActionEvent){if isPortrait{portrait.play(event.action)}else if isSnowbreak{snowbreak.play(event.action,withVoice:false,automatic:true)}else{stage.performDialogueAction(event.action,motion:event.motion)}}
-    private func greetIfReady(){guard isSnowbreak,sheet==nil,scenePhase == .active,!greetedModels.contains(modelKey),let action=CompanionBehavior.greeting(actions:availableActions,mode:snowbreak.companionMode) else{return};greetedModels.insert(modelKey);if isSnowbreak{snowbreak.play(action,withVoice:snowbreakVoice,automatic:true)}else{stage.performDialogueAction(action)}}
+    private func greetIfReady(){guard isSnowbreak,isHomeActive,!greetedModels.contains(modelKey),let action=CompanionBehavior.greeting(actions:availableActions,mode:snowbreak.companionMode) else{return};greetedModels.insert(modelKey);if isSnowbreak{snowbreak.play(action,withVoice:snowbreakVoice,automatic:true)}else{stage.performDialogueAction(action)}}
+    private func pauseHomeRenderers() {
+        clearTouches();camera.stop();ar.pauseSession();senses.suspend()
+        if !callManager.active { speech.stop() }
+        stage.stop();snowbreak.pause();portrait.pause()
+    }
+    private func openHotChat() {
+        let appearanceText = "载体：" + modelLabel + "；" + companionContext("即时通讯").bodyStatus
+        pauseHomeRenderers()
+        sheet = nil
+        showingStageSheet = false
+        if let existing = hotChatController {
+            existing.prepareForegroundShow(appearance: appearanceText)
+        } else {
+            let controller = ChatModuleController(store: store, speech: speech, appearance: appearanceText)
+            controller.keepAliveOnClose = true
+            controller.onClose = { closeHotChat() }
+            hotChatController = controller
+        }
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+            chatVisible = true
+        }
+    }
+    private func closeHotChat() {
+        hotChatController?.prepareBackgroundHide()
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+            chatVisible = false
+        }
+        resumeStage()
+    }
+    private func handleRailSlot(_ slot: EdgeQuickRailSlot) {
+        switch slot {
+        case .chat: openHotChat()
+        case .partner: sheet = .character
+        case .stage: showingStageSheet = true
+        case .ar:
+            if isSnowbreak { toggleAR() }
+            else { store.error = "请先切换至 3D 尘白角色再开启 AR 现实投射。" }
+        case .table: sheet = .games
+        case .settings: sheet = .settings
+        }
+    }
+    private func syncThemeToHotChat() {
+        hotChatController?.applyThemeToWebView(mode: uiThemeMode, accentId: uiAccentId, customAccent: uiCustomAccentHex)
+    }
+    private func toggleHudVisibility() {
+        guard !cleanDeskMode, !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            hudHidden.toggle()
+        }
+    }
     private func resumeStage() {
-        guard scenePhase == .active, sheet == nil else { return }
+        guard isHomeActive else { return }
         if isPortrait {
             if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
             stage.stop()
@@ -123,188 +187,124 @@ struct CompanionHome: View {
 
     @ViewBuilder
     private var stageAndHudView: some View {
+        let palette = activePalette
         ZStack {
-            if isSnowbreak && ar.active {
-                SnowbreakARCameraView(controller: ar).ignoresSafeArea()
-            } else {
-                background.ignoresSafeArea()
-            }
-            if isPortrait {
-                PortraitCharacterView(stage:portrait).ignoresSafeArea().accessibilityIdentifier("portraitScene")
-                if let error=portrait.error{VStack{Text(error);Button("重新载入"){portrait.select(portrait.selectedID)}}.padding(20).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:18))}
-                else if portrait.models.isEmpty {VStack(spacing:16){Text("导入官方2D动态立绘素材");Button("选择 .qstage 素材包"){sheet = .portraits}}}
-                else if !portrait.ready {ProgressView("正在加载官方2D角色…")}
-            } else if isSnowbreak {
-                SnowbreakCharacterView(stage:snowbreak).id("snowbreak-renderer").ignoresSafeArea().accessibilityIdentifier("snowbreakScene")
-                if ar.active && (!ar.placed || arPlacementMode) {
-                    arPlacementOverlay.ignoresSafeArea()
+            palette.canvas.ignoresSafeArea()
+
+            // Home 3D / 2D Stage Layer (upper half 100% pure character — zero floating top circles)
+            ZStack {
+                if isSnowbreak && ar.active {
+                    SnowbreakARCameraView(controller: ar).ignoresSafeArea()
+                } else {
+                    background.ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleHudVisibility() }
                 }
-                if let error = snowbreak.error {
-                    VStack { Text(error);Button("返回原伙伴") { engine = "native" } }.padding(24).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:20))
-                } else if !snowbreak.ready { ProgressView("正在加载本地角色…").accessibilityIdentifier("snowbreakLoading") }
-            } else if let scene = stage.scene {
-                ImmersiveCharacterView(scene: scene, backgroundImage: selectedBackground, showBackground: showBackground,
-                    onTouch:nativeEditing ? nil : handleTouch,onEdit:nativeEditing ? editNativeGesture : nil,onView:stage.attachSnapshotView).id("native-renderer").ignoresSafeArea()
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(stage.name).accessibilityIdentifier("companionScene")
-            } else {
-                VStack(spacing: 18) {
-                    if stage.loading { ProgressView("正在唤醒伙伴…") }
-                    else {
-                        Image(systemName: "person.crop.circle").font(.system(size: 64))
-                        Text(stage.error ?? "把你的伙伴带到这里").multilineTextAlignment(.center)
-                        Button("导入伙伴") { sheet = .character }.buttonStyle(.borderedProminent)
+                if isPortrait {
+                    PortraitCharacterView(stage: portrait).ignoresSafeArea().accessibilityIdentifier("portraitScene")
+                    if let error = portrait.error {
+                        VStack { Text(error); Button("重新载入") { portrait.select(portrait.selectedID) } }
+                            .padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    } else if portrait.models.isEmpty {
+                        VStack(spacing: 16) { Text("导入官方2D动态立绘素材"); Button("选择 .qstage 素材包") { sheet = .portraits } }
+                    } else if !portrait.ready {
+                        ProgressView("正在加载官方2D角色…")
                     }
-                }.foregroundStyle(.white).padding(32)
-            }
-            if cleanDeskMode {
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button {
-                            cleanDeskMode = false
-                        } label: {
-                            Image(systemName: "eye.slash").font(.system(size: 16))
-                                .foregroundStyle(.white.opacity(0.8))
-                                .frame(width: 38, height: 38)
-                                .background(.black.opacity(0.35), in: Circle())
-                        }.accessibilityLabel("显示界面").padding(.trailing, 16).padding(.top, 10)
+                } else if isSnowbreak {
+                    SnowbreakCharacterView(stage: snowbreak).id("snowbreak-renderer").ignoresSafeArea().accessibilityIdentifier("snowbreakScene")
+                    if ar.active && (!ar.placed || arPlacementMode) {
+                        arPlacementOverlay.ignoresSafeArea()
                     }
-                    Spacer()
-                }
-            } else if isSnowbreak && ar.active {
-                arTopHUD
-            } else {
-            VStack {
-                HStack(alignment: .top) {
-                    VStack(spacing: 12) {
-                        circle("gearshape", label: "设置") { sheet = .settings }
-                        Menu {
-                            Menu("身体控制") {
-                                ForEach(BodyCommand.allCases.filter{availableActions.contains($0.rawValue)},id:\.rawValue){command in
-                                    Button(command.label){Task{await performBody(command)}}
-                                }
-                            }
-                            Menu("更多肢体动作") {
-                                ForEach(BodyGesture.ids.filter{availableActions.contains($0)},id:\.self){id in
-                                    Button(BodyGesture.catalog.first{$0.id==id}?.meaning ?? id){
-                                        if isSnowbreak {snowbreak.play(id,withVoice:false)}
-                                        else {stage.performManualGesture(id)}
-                                    }
-                                }
-                            }
-                            Button("查看当前身体状态"){showingBodyState = true}
-                            Button("心情与行为状态"){showingMood=true}
-                            Button(senses.environment ? "停止环境聆听" : "环境声音反馈（本机）") { speech.stop();senses.toggleEnvironment() }
-                            if isPortrait {ForEach(portrait.actions,id:\.self){id in Button(DialogueMotion.portraitActionLabel(id)){portrait.play(id)}}}
-                            else if isSnowbreak {
-                                ForEach(snowbreak.savedCharacters,id:\.self){id in Button("切换到\(SnowbreakStage.displayName(for: id))"){snowbreak.selectCharacter(id)}}
-                                Section("形态与比例") {
-                                    Button(!isChibiActive ? "✓ 1:1 原比例" : "1:1 原比例") { toggleChibiMode(wantChibi: false) }
-                                    Button(isChibiActive ? "✓ 海姆达尔 Q版小人" : (hasHeimdallQPack ? "海姆达尔 Q版小人（官方小人）" : "Q版大头身（导入海姆达尔包享官方小人）")) { toggleChibiMode(wantChibi: true) }
-                                }
-                                if snowbreak.availableModes.count > 1 {
-                                    Section("陪伴模式") {
-                                        Button(snowbreak.companionMode == "standing" ? "✓ 看板娘（站立）" : "看板娘（站立）") { snowbreak.selectVariant(mode:"standing") }
-                                        Button(snowbreak.companionMode == "interaction" ? "✓ "+interactionModeLabel : interactionModeLabel) { snowbreak.selectVariant(mode:"interaction") }
-                                    }
-                                }
-                                if snowbreak.availableOutfits.count > 1 {
-                                    Section(isHeimdallQ ? "切换海姆达尔 Q版小人" : "服饰／形态") {
-                                        ForEach(snowbreak.availableOutfits, id:\.self) { outfit in
-                                            let title = outfitDisplayLabel(outfit)
-                                            Button(snowbreak.companionOutfit == outfit ? "✓ \(title)" : title) { snowbreak.selectVariant(outfit:outfit) }
-                                        }
-                                    }
-                                }
-                                ForEach(snowbreak.actions,id:\.self) { id in
-                                    Button(sourceActionLabel(id)) { snowbreak.play(id,withVoice:snowbreakVoice) }
-                                }
-                                Button("精细触碰表面标注") { snowbreak.editTouch() }
-                                Button("显示／隐藏原作触点") {snowbreak.officialTouchPoints()}
-                                Button("仅移动角色（场景不动）") {snowbreak.editModel()}
-                                Button("整体场景与镜头编辑") { snowbreak.editFrame() }
-                                Button("采光与材质") { snowbreak.editLighting() }
-                                Button("舞蹈幅度与节奏") {snowbreak.editDance()}
-                            } else {
-                            ForEach(stage.actions) { action in Button(action.name) { stage.playAction(action.id) } }
-                            if stage.supportsProcedural { Button("自由动作示范：抬手") { stage.demoMotion() } }
-                            Button("展示编辑：移动 / 旋转 / 缩放") { stage.stopAction();nativeEditing.toggle() }
-                            }
-                            Button("停止动作") { stopAction() }
-                        } label: {
-                            Image(systemName: "figure.dance").font(.system(size: 22)).foregroundStyle(.white)
-                                .frame(width: 46, height: 46).background(.ultraThinMaterial, in: Circle())
-                                .overlay(Circle().stroke(.white.opacity(0.23)))
-                        }.accessibilityLabel("动作").accessibilityIdentifier("characterActions").disabled(availableActions.isEmpty)
-                        if isSnowbreak {
-                            circle("arkit", label: "AR 现实投射模式") { toggleAR() }
+                    if let error = snowbreak.error {
+                        VStack { Text(error); Button("返回原伙伴") { engine = "native" } }
+                            .padding(24).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    } else if !snowbreak.ready {
+                        ProgressView("正在加载本地角色…").accessibilityIdentifier("snowbreakLoading")
+                    }
+                } else if let scene = stage.scene {
+                    ImmersiveCharacterView(
+                        scene: scene, backgroundImage: selectedBackground, showBackground: showBackground,
+                        onTouch: nativeEditing ? nil : handleTouch,
+                        onEdit: nativeEditing ? editNativeGesture : nil,
+                        onView: stage.attachSnapshotView
+                    ).id("native-renderer").ignoresSafeArea()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(stage.name).accessibilityIdentifier("companionScene")
+                } else {
+                    VStack(spacing: 18) {
+                        if stage.loading {
+                            ProgressView("正在唤醒伙伴…")
+                        } else {
+                            Image(systemName: "person.crop.circle").font(.system(size: 64)).foregroundStyle(palette.accent)
+                            Text(stage.error ?? "把你的伙伴带到这里").multilineTextAlignment(.center)
+                            Button("导入伙伴") { sheet = .character }.buttonStyle(.borderedProminent)
                         }
+                    }.foregroundStyle(palette.primaryText).padding(32)
+                }
+
+                if cleanDeskMode {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                cleanDeskMode = false
+                            } label: {
+                                Image(systemName: "eye.slash").font(.system(size: 16))
+                                    .foregroundStyle(palette.primaryText.opacity(0.85))
+                                    .frame(width: 38, height: 38)
+                                    .background(palette.hudGlass, in: Circle())
+                            }.accessibilityLabel("显示界面").padding(.trailing, 16).padding(.top, 10)
+                        }
+                        Spacer()
                     }
-                    Spacer()
-                    VStack(spacing: 2) {
-                        Text("栖伴").font(.system(size: 24, weight: .semibold, design: .rounded))
-                        Text("LOCAL").font(.system(size: 8, weight: .medium)).tracking(3).opacity(0.6)
-                    }.padding(.top, 8)
-                    Spacer()
-                    VStack(alignment:.trailing,spacing: 12) {
-                        circle("person.crop.circle", label: "日记") { sheet = .diary }
-                        Menu {
-                            Button("从相册发送图片"){senses.suspend();photoPicker = true}
-                            Button("从文件发送图片"){senses.suspend();imageFilePicker = true}
-                            Button(localVisionBusy ? "正在本机识图…":"本机识图（已选照片／后摄）"){analyzeLocally()}.disabled(localVisionBusy || (attachedImage == nil && !camera.enabled && !ar.active)).accessibilityIdentifier("analyzeLocally")
-                            Button("附上自身模型画面"){Task{do{attachedImage = try await ownPortrait()}catch{store.error = error.localizedDescription}}}
-                            Picker("自身形象输入",selection:$selfAppearanceImagePolicy) {
-                                Text("仅身体状态文字").tag("off")
-                                Text("问及外观时附模型画面").tag("questions")
-                                Text("每轮附模型画面（需识图 API）").tag("always")
-                            }
-                        } label:{Image(systemName:"photo.badge.plus").font(.system(size:22)).foregroundStyle(.white).frame(width:46,height:46).background(.ultraThinMaterial,in:Circle())}
-                            .accessibilityLabel("图片与自身形象").disabled(preparingSend)
-                        Menu {
-                            Section("屏幕方向（桌宠显示器）") {
-                                ForEach(AppOrientationMode.allCases) { mode in
-                                    Button(orientationMode == mode ? "✓ \(mode.label)" : mode.label) {
-                                        orientationModeRaw = mode.rawValue
-                                        GameOrientation.setUserMode(mode)
+                } else if isSnowbreak && ar.active {
+                    arTopHUD
+                } else if camera.enabled, let session = camera.session {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            VStack(spacing: 6) {
+                                RearCameraPreview(session: session).frame(width: 112, height: 164)
+                                    .background(.black).clipShape(RoundedRectangle(cornerRadius: 18))
+                                    .overlay(alignment: .topLeading) {
+                                        Text("后置主摄 · 1×").font(.system(size: 9)).padding(5)
+                                            .background(.black.opacity(0.5), in: Capsule()).padding(5)
                                     }
-                                }
-                            }
-                            Button(deskPetKeepAwake ? "✓ 桌宠屏幕常亮" : "桌宠屏幕常亮（防息屏）") {
-                                deskPetKeepAwake.toggle()
-                                GameOrientation.setKeepAwake(deskPetKeepAwake)
-                            }
-                            if isSnowbreak {
-                                Divider()
-                                Button(isChibiActive ? "切换回 1:1 原比例" : "切换为海姆达尔 Q版小人") {
-                                    toggleChibiMode(wantChibi: !isChibiActive)
-                                }
-                            }
-                            Divider()
-                            Button("纯净桌宠显示（隐藏界面）") { cleanDeskMode = true }
-                        } label: {
-                            Image(systemName: orientationMode.icon).font(.system(size: 19)).foregroundStyle(.white)
-                                .frame(width: 46, height: 46).background(.ultraThinMaterial, in: Circle())
-                                .overlay(Circle().stroke(.white.opacity(0.23)))
-                        }.accessibilityLabel("屏幕方向与桌宠模式")
-                        if camera.enabled, let session = camera.session {
-                            VStack(spacing:6) {
-                                RearCameraPreview(session:session).frame(width:112,height:164)
-                                    .background(.black).clipShape(RoundedRectangle(cornerRadius:18))
-                                    .overlay(alignment:.topLeading) { Text("后置主摄 · 1×").font(.system(size:9)).padding(5).background(.black.opacity(0.5),in:Capsule()).padding(5) }
                                     .accessibilityLabel("后置主摄实时预览").accessibilityIdentifier("rearCameraPreview")
                                 Button("看看镜头") { send("看看镜头里的内容，告诉我你看到了什么。") }
-                                    .font(.caption).padding(7).background(.ultraThinMaterial,in:Capsule())
+                                    .font(.caption).padding(7).background(palette.hudGlass, in: Capsule())
+                                    .foregroundStyle(palette.primaryText)
                                     .disabled(store.busy || preparingSend).accessibilityIdentifier("analyzeCameraFrame")
-                            }
+                            }.padding(.trailing, 16).padding(.top, 10)
                         }
-                    }.frame(width:46,alignment:.trailing)
-                }.padding(.horizontal, 18).padding(.top, 8)
-                Spacer()
+                        Spacer()
+                    }
+                }
             }
+            .scaleEffect(chatVisible ? 0.97 : 1.0)
+            .opacity(chatVisible ? 0.0 : 1.0)
+            .allowsHitTesting(!chatVisible)
+
+            // 0ms Hot-Keepalive Communications Container (never destroyed on Home <-> Chat switch)
+            if let chatCtrl = hotChatController {
+                ChatModuleView(controller: chatCtrl, isVisible: chatVisible, disposeOnDisappear: false)
+                    .offset(x: chatVisible ? 0 : 48)
+                    .opacity(chatVisible ? 1.0 : 0.0)
+                    .allowsHitTesting(chatVisible)
+                    .zIndex(20)
             }
+
+            // Independent Edge Quick Rail Overlay (<=26pt edge hot zone, 100% zero 3D conflict)
+            EdgeQuickRailView(
+                palette: palette,
+                enabled: sheet == nil && !chatVisible && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)),
+                onSelect: handleRailSlot
+            )
+            .zIndex(30)
         }
-        .preferredColorScheme(.dark)
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: chatVisible)
+        .preferredColorScheme(palette.colorScheme)
+        .tint(palette.accent)
     }
 
     private func withSheets<V: View>(_ content: V) -> some View {
@@ -330,8 +330,87 @@ struct CompanionHome: View {
                 }catch{store.error = error.localizedDescription}
             }
         }
+        .sheet(isPresented: $showingStageSheet) {
+            HomeStageSheetView(
+                palette: activePalette,
+                isPortrait: isPortrait,
+                isSnowbreak: isSnowbreak,
+                isHeimdallQ: isHeimdallQ,
+                hasHeimdallQPack: hasHeimdallQPack,
+                isChibiActive: isChibiActive,
+                interactionModeLabel: interactionModeLabel,
+                availableActions: availableActions,
+                portraitActions: portrait.actions,
+                snowbreakSavedCharacters: snowbreak.savedCharacters,
+                snowbreakAvailableModes: snowbreak.availableModes,
+                snowbreakCompanionMode: snowbreak.companionMode,
+                snowbreakAvailableOutfits: snowbreak.availableOutfits,
+                snowbreakCompanionOutfit: snowbreak.companionOutfit,
+                snowbreakActions: snowbreak.actions,
+                stageActions: stage.actions,
+                supportsProcedural: stage.supportsProcedural,
+                environmentActive: senses.environment,
+                orientationMode: orientationMode,
+                deskPetKeepAwake: deskPetKeepAwake,
+                outfitDisplayLabel: outfitDisplayLabel,
+                sourceActionLabel: sourceActionLabel,
+                onClose: { showingStageSheet = false },
+                onBodyCommand: { cmd in Task { await performBody(cmd) } },
+                onBodyGesture: { id in
+                    if isSnowbreak { snowbreak.play(id, withVoice: false) }
+                    else { stage.performManualGesture(id) }
+                },
+                onShowBodyState: { showingBodyState = true },
+                onShowMood: { showingMood = true },
+                onToggleEnvironment: { speech.stop(); senses.toggleEnvironment() },
+                onPortraitAction: { portrait.play($0) },
+                onSelectSnowbreakChar: { snowbreak.selectCharacter($0) },
+                onToggleChibi: { toggleChibiMode(wantChibi: $0) },
+                onSelectMode: { snowbreak.selectVariant(mode: $0) },
+                onSelectOutfit: { snowbreak.selectVariant(outfit: $0) },
+                onPlaySnowbreakAction: { snowbreak.play($0, withVoice: snowbreakVoice) },
+                onEditTouch: { snowbreak.editTouch() },
+                onOfficialTouchPoints: { snowbreak.officialTouchPoints() },
+                onEditModel: { snowbreak.editModel() },
+                onEditFrame: { snowbreak.editFrame() },
+                onEditLighting: { snowbreak.editLighting() },
+                onEditDance: { snowbreak.editDance() },
+                onNativeAction: { stage.playAction($0) },
+                onDemoMotion: { stage.demoMotion() },
+                onToggleNativeEdit: { stage.stopAction(); nativeEditing.toggle() },
+                onStopAction: { stopAction() },
+                onSelectOrientation: { mode in
+                    orientationModeRaw = mode.rawValue
+                    GameOrientation.setUserMode(mode)
+                },
+                onToggleKeepAwake: {
+                    deskPetKeepAwake.toggle()
+                    GameOrientation.setKeepAwake(deskPetKeepAwake)
+                },
+                onEnterCleanDesk: { cleanDeskMode = true },
+                onOpenDiary: { sheet = .diary }
+            )
+            .presentationDetents([.medium, .large])
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !cleanDeskMode && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) { composer }
+            if !chatVisible && !cleanDeskMode && !hudHidden && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) {
+                composer
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if !chatVisible && !cleanDeskMode && hudHidden && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) {
+                Button {
+                    toggleHudVisibility()
+                } label: {
+                    Capsule()
+                        .fill(activePalette.accent.opacity(0.42))
+                        .frame(width: 44, height: 4)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("显示底部控制栏")
+                .transition(.opacity)
+            }
         }
         .fullScreenCover(item: $sheet, onDismiss: {
             depth0Slot = Depth0Store.activeSlot(); depth0Label = Depth0Store.activeLabel()
@@ -355,11 +434,11 @@ struct CompanionHome: View {
             case .snowbreak: withClose { SnowbreakImportView(stage:snowbreak) }
             case .persona: PersonaView(modelKey:modelKey,modelName:modelLabel,actions:availableActions,onClose:{sheet = nil})
             case .speech: withClose {SpeechSettingsView()}
-            case .messenger: ChatModuleView(store:store,speech:speech,appearance:"载体："+modelLabel+"；"+companionContext("即时通讯").bodyStatus,onClose:{sheet=nil})
+            case .messenger: EmptyView().onAppear { openHotChat() }
             case .games: CardGameView(store:store,onClose:{sheet=nil})
             }
         }
-        .onChange(of: sheet) { _, newValue in if newValue != nil { clearTouches();camera.stop();ar.pauseSession();senses.suspend();if !callManager.active { speech.stop() };stage.stop();snowbreak.pause();portrait.pause() } }
+        .onChange(of: sheet) { _, newValue in if newValue != nil { pauseHomeRenderers() } }
     }
 
     private func withConversationObservers<V: View>(_ content: V) -> some View {
@@ -373,7 +452,7 @@ struct CompanionHome: View {
             store.send("[环境聆听] "+event.text,actions:availableActions,context:companionContext("环境声音分类"));pendingMotionRevision=currentRevision
         }
         .onChange(of:store.replyForSpeech?.id) { _, _ in
-            guard sheet == nil,scenePhase == .active,let reply=store.replyForSpeech else{return}
+            guard isHomeActive,let reply=store.replyForSpeech else{return}
             let emotion=store.replyEmotion
             if emotion != .neutral,store.dialogueAction == nil {
                 if isPortrait {portrait.applyEmotion(emotion)} else if isSnowbreak {snowbreak.applyEmotion(emotion)}
@@ -395,7 +474,7 @@ struct CompanionHome: View {
         .onChange(of:store.archive.settings.endpoint) { _, _ in snowbreak.setTouchPolicy(touchAI && !store.archive.settings.endpoint.isEmpty)}
         .onChange(of:store.dialogueAction?.id){ _, _ in
             guard let event=store.dialogueAction else{return}
-            if sheet==nil,scenePhase == .active,!modelEditing,pendingMotionRevision==currentRevision {
+            if isHomeActive,!modelEditing,pendingMotionRevision==currentRevision {
                 if event.action != "stop",let reply=store.replyForSpeech {
                     let pending=WaitingBodyAction(event:event,messageID:reply.id,conversationID:store.conversationID,revision:currentRevision)
                     if pending.needsSpeechStart(speechBusy:speech.busy,started:speech.playbackStarted){waitingBodyAction=pending}else{performMotion(event)}
@@ -404,7 +483,7 @@ struct CompanionHome: View {
         }
         .onChange(of:speech.playbackStarted?.id){ _, _ in
             guard let started=speech.playbackStarted,let pending=waitingBodyAction else{return};waitingBodyAction=nil
-            if sheet==nil,scenePhase == .active,!modelEditing,speech.busy,pending.matches(messageID:started.messageID,conversationID:store.conversationID,revision:currentRevision){performMotion(pending.event)}
+            if isHomeActive,!modelEditing,speech.busy,pending.matches(messageID:started.messageID,conversationID:store.conversationID,revision:currentRevision){performMotion(pending.event)}
         }
         .onChange(of:speech.busy){ _, newValue in if !newValue {waitingBodyAction=nil;scheduleTouches()}}
     }
@@ -418,6 +497,12 @@ struct CompanionHome: View {
         .alert("心情与行为状态",isPresented:$showingMood){Button("关闭",role:.cancel){}}message:{Text(store.mood.summary+"\n当前动作："+(activeAction ?? "待机")+"\n"+store.behaviorStatus+"\n非结构化回复会补一次动作决策请求。行为在语音实际开始时启动。")}
         .onChange(of:snowbreak.touch?.id) { _, _ in
             guard isSnowbreak,let touch=snowbreak.touch else{return};queueTouch(touch.message)
+        }
+        .onChange(of:snowbreak.blankTapCount) { _, _ in
+            guard isSnowbreak, isHomeActive else { return }; toggleHudVisibility()
+        }
+        .onChange(of:portrait.blankTapCount) { _, _ in
+            guard isPortrait, isHomeActive else { return }; toggleHudVisibility()
         }
         .onChange(of:portrait.selectedID){ _, _ in if isPortrait{speech.stop();resumeStage()}}
     }
@@ -446,10 +531,15 @@ struct CompanionHome: View {
         .onReceive(NotificationCenter.default.publisher(for:AppleHardwareBudget.modeChangedNotification)){_ in stage.applyHardwareBudget()}
         .task {
             GameOrientation.applySaved()
+            let cm = callManager
+            let sp = speech
+            TapticAudioEngine.shared.isVoiceOrSpeechActive = { [weak cm, weak sp] in
+                (cm?.active ?? false) || (sp?.busy ?? false)
+            }
             resumeStage()
             DailyInteractionTracker.shared.autoGenerateIfDue(store: store)
         }
-        .onDisappear { localVisionTicket=UUID();localVisionBusy=false;waitingBodyAction=nil;clearTouches();camera.stop();ar.stop();senses.suspend();speech.stop();stage.stop();snowbreak.pause();portrait.pause() }
+        .onDisappear { localVisionTicket=UUID();localVisionBusy=false;waitingBodyAction=nil;clearTouches();camera.stop();ar.stop();senses.suspend();speech.stop();stage.stop();snowbreak.pause();portrait.pause();hotChatController?.dispose();hotChatController=nil }
         .onChange(of: attachedImage?.jpeg) { _, data in
             attachedThumbnail = data.flatMap { UIImage(data: $0) }
         }
@@ -459,19 +549,19 @@ struct CompanionHome: View {
             if !active { arVisionAttach = false }
         }
         .onChange(of: scenePhase) { _, phase in
-            if sheet == nil { callManager.handleScenePhase(phase) }
+            if sheet == nil && !chatVisible { callManager.handleScenePhase(phase) }
             switch phase {
             case .active:
                 let returningFromBg = wasBackgrounded
                 wasBackgrounded = false
-                if sheet == nil {
+                if sheet == nil && !chatVisible {
                     if returningFromBg || !isSnowbreak {
                         resumeStage()
                     }
                     if isSnowbreak {
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 180_000_000)
-                            guard sheet == nil, scenePhase == .active else { return }
+                            guard isHomeActive else { return }
                             snowbreak.ensureRunning()
                         }
                     }
@@ -490,7 +580,7 @@ struct CompanionHome: View {
                 break
             }
         }
-        .overlay { if sheet == nil { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
+        .overlay { if sheet == nil && !chatVisible { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
     }
 
     private func analyzeLocally(){
@@ -766,79 +856,175 @@ struct CompanionHome: View {
     }
 
     private var composer: some View {
-        VStack(spacing: 10) {
-            if store.archive.settings.services?.search.enabled==true {SearchToggle(enabled:$useSearch).foregroundStyle(.white).padding(.horizontal)}
-            if let image = attachedImage,let thumbnail = attachedThumbnail {
-                HStack(spacing:12){Image(uiImage:thumbnail).resizable().scaledToFit().frame(width:64,height:64);Text(image.source.label+"\n发送时交给当前识图 API，不写入备份").font(.caption);Spacer();Button("移除"){attachedImage = nil}}
-                    .padding(10).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:16)).padding(.horizontal,18).accessibilityIdentifier("pendingChatImage")
+        let palette = activePalette
+        return VStack(spacing: 10) {
+            if store.archive.settings.services?.search.enabled == true {
+                SearchToggle(enabled: $useSearch).foregroundStyle(palette.primaryText).padding(.horizontal)
             }
-            if store.archive.messages.isEmpty,let card = store.currentCard,!card.firstMessages.isEmpty {
+            if let image = attachedImage, let thumbnail = attachedThumbnail {
+                HStack(spacing: 12) {
+                    Image(uiImage: thumbnail).resizable().scaledToFit().frame(width: 64, height: 64)
+                    Text(image.source.label + "\n发送时交给当前识图 API，不写入备份").font(.caption).foregroundStyle(palette.primaryText)
+                    Spacer()
+                    Button("移除") { attachedImage = nil }.foregroundStyle(palette.accent)
+                }
+                .padding(10).background(palette.hudGlass, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.borderHairline))
+                .padding(.horizontal, 18).accessibilityIdentifier("pendingChatImage")
+            }
+            if store.archive.messages.isEmpty, let card = store.currentCard, !card.firstMessages.isEmpty {
                 Menu("使用角色开场白") {
-                    ForEach(card.firstMessages.indices,id:\.self){index in
-                        Button(String(card.firstMessages[index].prefix(60))){do{try store.insertGreeting(index)}catch{store.error = error.localizedDescription}}
+                    ForEach(card.firstMessages.indices, id: \.self) { index in
+                        Button(String(card.firstMessages[index].prefix(60))) {
+                            do { try store.insertGreeting(index) } catch { store.error = error.localizedDescription }
+                        }
                     }
-                }.font(.caption).accessibilityIdentifier("personaGreeting")
+                }.font(.caption).foregroundStyle(palette.accent).accessibilityIdentifier("personaGreeting")
             }
-            if !isSnowbreak,nativeEditing {
-                NativePresentationPanel(value:$nativePresentation,rotating:$nativeRotating) { nativeEditing = false;nativePresentation.save() }
+            if !isSnowbreak, nativeEditing {
+                NativePresentationPanel(value: $nativePresentation, rotating: $nativeRotating) { nativeEditing = false; nativePresentation.save() }
             }
-            if isSnowbreak,snowbreak.ready {
-                Text(snowbreak.variantIDs.count >= 2 ? "\(snowbreak.characterName) · \(snowbreak.companionMode == "standing" ? "看板娘" : "皮肤互动") · \(snowbreak.outfitLabel)" : snowbreak.characterName+"已就绪").font(.caption2).foregroundStyle(.white.opacity(0.6)).accessibilityIdentifier("snowbreakReady")
+            if isSnowbreak, snowbreak.ready {
+                Text(snowbreak.variantIDs.count >= 2 ? "\(snowbreak.characterName) · \(snowbreak.companionMode == "standing" ? "看板娘" : "皮肤互动") · \(snowbreak.outfitLabel)" : snowbreak.characterName + "已就绪")
+                    .font(.caption2).foregroundStyle(palette.secondaryText).accessibilityIdentifier("snowbreakReady")
             }
-            if isSnowbreak,let notice = snowbreak.notice { Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-            if !isSnowbreak,let status = stage.touchStatus {
-                Text(status).font(.caption).padding(8).background(.ultraThinMaterial,in:Capsule())
+            if isSnowbreak, let notice = snowbreak.notice {
+                Text(notice).font(.caption).foregroundStyle(palette.secondaryText).padding(.horizontal)
+            }
+            if !isSnowbreak, let status = stage.touchStatus {
+                Text(status).font(.caption).foregroundStyle(palette.primaryText).padding(8)
+                    .background(palette.hudGlass, in: Capsule())
+                    .overlay(Capsule().stroke(palette.borderHairline))
                     .accessibilityIdentifier("characterTouchStatus")
             }
             if let action = activeAction {
                 Button("正在播放：\(action) · 点击停止") { stopAction() }
-                    .font(.caption).foregroundStyle(.white).padding(8)
-                    .background(.ultraThinMaterial, in: Capsule()).accessibilityIdentifier("activeCharacterAction")
+                    .font(.caption).foregroundStyle(palette.primaryText).padding(8)
+                    .background(palette.hudGlass, in: Capsule())
+                    .overlay(Capsule().stroke(palette.borderHairline))
+                    .accessibilityIdentifier("activeCharacterAction")
             }
             if let reply = store.archive.messages.last, reply.role == "assistant" {
-                Button { sheet = .history } label: {
-                    Text(reply.displayContent).font(.system(size: 16)).lineLimit(5)
-                        .foregroundStyle(.white).padding(14)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-                }.accessibilityIdentifier("latestCompanionReply").padding(.horizontal, 24)
-                if let sources=reply.sources,!sources.isEmpty {
-                    Menu {ForEach(sources){source in if let url=source.link {Link(source.title,destination:url)}}} label:{Label("本轮检索来源（\(sources.count)）",systemImage:"link")}.font(.caption).foregroundStyle(.white)
+                VStack(spacing: 6) {
+                    Capsule()
+                        .fill(palette.accent.opacity(captionExpanded ? 0.85 : 0.45))
+                        .frame(width: 32, height: 3)
+                        .padding(.top, 6)
+                    if captionExpanded {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            Text(reply.displayContent)
+                                .font(.system(size: 16))
+                                .foregroundStyle(palette.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 12)
+                        }
+                        .frame(maxHeight: 280)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            Text(reply.displayContent)
+                                .font(.system(size: 16))
+                                .foregroundStyle(palette.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 12)
+                        }
+                        .frame(maxHeight: 112)
+                    }
+                }
+                .background(palette.hudGlass, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.borderHairline))
+                .contentShape(Rectangle())
+                .onTapGesture { sheet = .history }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 14)
+                        .onEnded { value in
+                            if value.translation.height < -20 && !captionExpanded {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) { captionExpanded = true }
+                            } else if value.translation.height > 20 && captionExpanded {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) { captionExpanded = false }
+                            }
+                        }
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(reply.displayContent)
+                .accessibilityHint("上下轻滑展开或收起全文，轻点查看历史对话")
+                .accessibilityIdentifier("latestCompanionReply")
+                .padding(.horizontal, 20)
+                if let sources = reply.sources, !sources.isEmpty {
+                    Menu {
+                        ForEach(sources) { source in
+                            if let url = source.link { Link(source.title, destination: url) }
+                        }
+                    } label: {
+                        Label("本轮检索来源（\(sources.count)）", systemImage: "link")
+                    }.font(.caption).foregroundStyle(palette.accent)
                 }
             }
             if store.busy {
-                Button("正在思考… 点击停止") { store.cancel() }.font(.subheadline).foregroundStyle(.white)
+                Button("正在思考… 点击停止") { store.cancel() }.font(.subheadline).foregroundStyle(palette.accent)
             } else if store.archive.settings.endpoint.isEmpty {
-                Button("在设置中连接你的 API") { sheet = .api }.font(.footnote).foregroundStyle(.white.opacity(0.8))
+                Button("在设置中连接你的 API") { sheet = .api }.font(.footnote).foregroundStyle(palette.secondaryText)
             }
-            if !senses.status.isEmpty {Text(senses.status).font(.caption).foregroundStyle(.white).lineLimit(2)}
-            if !speech.status.isEmpty {Text(speech.status).font(.caption).foregroundStyle(.white).lineLimit(2).padding(.horizontal)}
-            if speech.busy {Button("停止朗读"){stopReading()}.font(.caption)}
-            if !camera.status.isEmpty {Text(camera.status).font(.caption2).foregroundStyle(.white).lineLimit(2).padding(.horizontal)}
+            if !senses.status.isEmpty { Text(senses.status).font(.caption).foregroundStyle(palette.primaryText).lineLimit(2) }
+            if !speech.status.isEmpty { Text(speech.status).font(.caption).foregroundStyle(palette.primaryText).lineLimit(2).padding(.horizontal) }
+            if speech.busy { Button("停止朗读") { stopReading() }.font(.caption).foregroundStyle(palette.accent) }
+            if !camera.status.isEmpty { Text(camera.status).font(.caption2).foregroundStyle(palette.secondaryText).lineLimit(2).padding(.horizontal) }
             HStack(spacing: 8) {
                 Button {
                     let res = Depth0Store.cycleSlot()
                     depth0Slot = res.slot; depth0Label = res.label
-                    if let note = res.notice { depth0Notice = note; DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { if depth0Notice == note { depth0Notice = "" } } }
+                    if let note = res.notice {
+                        depth0Notice = note
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { if depth0Notice == note { depth0Notice = "" } }
+                    }
                 } label: {
                     Text(depth0Label).font(.caption2.weight(.semibold)).lineLimit(1)
-                        .foregroundStyle(depth0Slot > 0 ? .white : .white.opacity(0.68))
+                        .foregroundStyle(depth0Slot > 0 ? QibanThemeTokens.accentInk(for: palette.accentHex) : palette.secondaryText)
                         .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(depth0Slot > 0 ? Color.indigo.opacity(0.85) : Color.white.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().stroke(depth0Slot > 0 ? Color.indigo.opacity(0.95) : .white.opacity(0.2)))
+                        .background(depth0Slot > 0 ? palette.accent : palette.hudGlass, in: Capsule())
+                        .overlay(Capsule().stroke(depth0Slot > 0 ? palette.accent : palette.borderHairline))
                 }.accessibilityIdentifier("homeDepth0Toggle")
-                if !depth0Notice.isEmpty { Text(depth0Notice).font(.caption2).foregroundStyle(.yellow).lineLimit(1) }
+                if !depth0Notice.isEmpty { Text(depth0Notice).font(.caption2).foregroundStyle(palette.accent).lineLimit(1) }
                 Spacer()
             }.padding(.horizontal, 16)
             HStack(spacing: 8) {
                 circle("paperplane", label: "发送消息", enabled: !store.busy && !preparingSend && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil)) { send() }
                 TextField("输入消息……", text: $draft, axis: .vertical).lineLimit(1...4)
-                    .foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 14)
-                    .background(.ultraThinMaterial, in: Capsule()).overlay(Capsule().stroke(.white.opacity(0.2)))
+                    .foregroundStyle(palette.primaryText)
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+                    .background(palette.hudGlass, in: Capsule())
+                    .overlay(Capsule().stroke(palette.borderHairline))
                     .accessibilityIdentifier("homeMessageInput")
-                circle(ar.active ? (arVisionAttach ? "eye.fill" : "eye") : (camera.enabled ? "video.fill" : "video.slash"),
-                       label: ar.active ? (arVisionAttach ? "关闭对话自动带AR画面" : "对话自动附带AR现实画面") : (camera.enabled || camera.starting ? "关闭后置视频" : "开启后置视频")) {
-                    if ar.active { arVisionAttach.toggle() } else { camera.toggle() }
+                Menu {
+                    Button(ar.active ? (arVisionAttach ? "关闭对话自动带AR画面" : "对话自动附带AR现实画面") : (camera.enabled || camera.starting ? "关闭后置视频" : "开启后置视频")) {
+                        if ar.active { arVisionAttach.toggle() } else { camera.toggle() }
+                    }
+                    Divider()
+                    Button("从相册发送图片") { senses.suspend(); photoPicker = true }
+                    Button("从文件发送图片") { senses.suspend(); imageFilePicker = true }
+                    Button(localVisionBusy ? "正在本机识图…" : "本机识图（已选照片／后摄）") { analyzeLocally() }
+                        .disabled(localVisionBusy || (attachedImage == nil && !camera.enabled && !ar.active))
+                        .accessibilityIdentifier("analyzeLocally")
+                    Button("附上自身模型画面") {
+                        Task { do { attachedImage = try await ownPortrait() } catch { store.error = error.localizedDescription } }
+                    }
+                    Picker("自身形象输入", selection: $selfAppearanceImagePolicy) {
+                        Text("仅身体状态文字").tag("off")
+                        Text("问及外观时附模型画面").tag("questions")
+                        Text("每轮附模型画面（需识图 API）").tag("always")
+                    }
+                } label: {
+                    Image(systemName: ar.active ? (arVisionAttach ? "eye.fill" : "eye") : (camera.enabled ? "video.fill" : "camera.viewfinder"))
+                        .font(.system(size: 21, weight: .regular))
+                        .foregroundStyle((camera.enabled || arVisionAttach) ? palette.accent : palette.primaryText)
+                        .frame(width: 46, height: 46)
+                        .background(palette.hudGlass, in: Circle())
+                        .overlay(Circle().stroke((camera.enabled || arVisionAttach) ? palette.accent : palette.borderHairline))
                 }
+                .accessibilityLabel("图片与自身形象")
+                .disabled(preparingSend)
                 if callManager.active {
                     circle("phone.down.fill", label: "挂断语音通话") { callManager.hangUp() }
                 } else {
@@ -855,20 +1041,24 @@ struct CompanionHome: View {
                         } label: { Label("通话主题／头像与仅蓝牙设置", systemImage: "paintbrush.pointed") }
                     } label: {
                         Image(systemName: "phone.fill").font(.system(size: 21, weight: .regular))
-                            .foregroundStyle(.white).frame(width: 46, height: 46)
-                            .background(.ultraThinMaterial, in: Circle()).overlay(Circle().stroke(.white.opacity(0.23)))
+                            .foregroundStyle(palette.primaryText).frame(width: 46, height: 46)
+                            .background(palette.hudGlass, in: Circle())
+                            .overlay(Circle().stroke(palette.borderHairline))
                     }.accessibilityLabel("开始语音通话")
                 }
             }.padding(.horizontal, 14)
-        }.padding(.top, 28).padding(.bottom, 12)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.6)], startPoint: .top, endPoint: .bottom))
+        }
+        .padding(.top, 24).padding(.bottom, 12)
+        .background(LinearGradient(colors: [.clear, palette.hudScrimBottom], startPoint: .top, endPoint: .bottom))
     }
 
     private func circle(_ icon: String, label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let palette = activePalette
+        return Button(action: action) {
             Image(systemName: icon).font(.system(size: 22, weight: .regular))
-                .foregroundStyle(.white).frame(width: 46, height: 46)
-                .background(.ultraThinMaterial, in: Circle()).overlay(Circle().stroke(.white.opacity(0.23)))
+                .foregroundStyle(palette.primaryText).frame(width: 46, height: 46)
+                .background(palette.hudGlass, in: Circle())
+                .overlay(Circle().stroke(palette.borderHairline))
         }.accessibilityLabel(label).disabled(!enabled).opacity(enabled ? 1 : 0.4)
     }
 
@@ -890,7 +1080,7 @@ struct CompanionHome: View {
                 if ar.active && (arVisionAttach || explicitText?.contains("镜头") == true), let arFrame = ar.captureFrame() { images.append(arFrame) }
                 else if let frame = try await camera.frame(){images.append(frame)}
                 if (selfAppearanceImagePolicy == "always" || selfAppearanceImagePolicy == "questions" && BodyCommand.asksAppearance(text)),!images.contains(where:{$0.source == .selfPortrait}) {images.append(try await ownPortrait())}
-                guard sheet == nil,scenePhase == .active,!store.busy,store.conversationID == conversationID else { return }
+                guard isHomeActive,!store.busy,store.conversationID == conversationID else { return }
                 let before = store.archive.messages.count
                 senses.prepareReply()
                 store.send(text, actions:availableActions, image:images.first,images:Array(images.dropFirst()),context:companionContext(origin),search:useSearch && store.archive.settings.services?.search.enabled==true)
@@ -928,24 +1118,28 @@ struct CompanionHome: View {
     }
 
     private func handleTouch(_ view: SCNView, _ point: CGPoint, _ kind: String) {
-        stage.gaze(x:point.x/max(1,view.bounds.width)*2-1,y:1-point.y/max(1,view.bounds.height)*2,touch:true)
-        guard sheet == nil, scenePhase == .active, let touch = stage.touch(in:view,point:point,kind:kind) else { return }
-        queueTouch(touch.message)
+        stage.gaze(x: point.x / max(1, view.bounds.width) * 2 - 1, y: 1 - point.y / max(1, view.bounds.height) * 2, touch: true)
+        guard isHomeActive else { return }
+        if let touch = stage.touch(in: view, point: point, kind: kind) {
+            queueTouch(touch.message)
+        } else if kind == "轻触" {
+            toggleHudVisibility()
+        }
     }
     private func clearTouches(){touchTicket=UUID();pendingTouches.removeAll();lastTouchAt=0;lastTouchSummary="尚无本轮触碰记录"}
     private func queueTouch(_ message:String){
-        guard sheet == nil,scenePhase == .active else{return}
+        guard isHomeActive else{return}
         DailyInteractionTracker.shared.recordTouch(cardID: store.currentCard?.id, characterName: store.currentCard?.name ?? modelLabel, rawSummary: message)
         guard touchAI else{return};lastTouchSummary=message;lastTouchAt=ProcessInfo.processInfo.systemUptime
         guard !store.archive.settings.endpoint.isEmpty else{return}
         pendingTouches.append(message);scheduleTouches()
     }
     private func scheduleTouches(){
-        guard !pendingTouches.isEmpty,!store.busy,!preparingSend,!speech.busy,!modelEditing,!snowbreak.isInteracting,sheet == nil,scenePhase == .active else{return}
+        guard !pendingTouches.isEmpty,!store.busy,!preparingSend,!speech.busy,!modelEditing,!snowbreak.isInteracting,isHomeActive else{return}
         let ticket=UUID(),conversation=store.conversationID;touchTicket=ticket
         Task{@MainActor in
             try? await Task.sleep(nanoseconds:400_000_000)
-            guard ticket==touchTicket,conversation==store.conversationID,!store.busy,!preparingSend,!snowbreak.isInteracting,sheet == nil,scenePhase == .active,touchAI,!pendingTouches.isEmpty else{return}
+            guard ticket==touchTicket,conversation==store.conversationID,!store.busy,!preparingSend,!snowbreak.isInteracting,isHomeActive,touchAI,!pendingTouches.isEmpty else{return}
             let batch=pendingTouches.drain(chatBusy:store.busy,speechBusy:speech.busy,editing:modelEditing || snowbreak.isInteracting);guard !batch.isEmpty else{return};let records=batch.joined(separator:"\n")
             store.send(records,actions:availableActions,context:companionContext("屏幕触碰事件，已合并连续触碰"));pendingMotionRevision=currentRevision
         }
@@ -970,51 +1164,71 @@ struct CompanionHome: View {
     }
 
     private var homeSettings: some View {
-        ScrollView {
+        let palette = activePalette
+        return ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 circle("chevron.left", label: "返回陪伴") { sheet = nil }
                 Text("设置").font(.system(size: 34, weight: .bold))
-                HStack(spacing:12) {
-                    Button{sheet = .messenger}label:{Label("通讯",systemImage:"bubble.left.and.bubble.right").font(.headline).frame(maxWidth:.infinity).padding(16).background(.white.opacity(0.10),in:RoundedRectangle(cornerRadius:16))}.accessibilityIdentifier("openMessenger")
-                    Button{sheet = .games}label:{Label("游戏",systemImage:"suit.spade.fill").font(.headline).frame(maxWidth:.infinity).padding(16).background(.white.opacity(0.10),in:RoundedRectangle(cornerRadius:16))}.accessibilityIdentifier("openCardGames")
+                HStack(spacing: 12) {
+                    Button { openHotChat() } label: {
+                        Label("通讯", systemImage: "bubble.left.and.bubble.right").font(.headline)
+                            .frame(maxWidth: .infinity).padding(16)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.borderHairline))
+                    }.accessibilityIdentifier("openMessenger")
+                    Button { sheet = .games } label: {
+                        Label("游戏", systemImage: "suit.spade.fill").font(.headline)
+                            .frame(maxWidth: .infinity).padding(16)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.borderHairline))
+                    }.accessibilityIdentifier("openCardGames")
                 }
                 RestartConversationButton {
-                    senses.suspend();speech.stop();pendingMotionRevision = nil;draft = "";attachedImage = nil
+                    senses.suspend(); speech.stop(); pendingMotionRevision = nil; draft = ""; attachedImage = nil
                 }
-                Button{sheet = .sessions}label:{Label("历史对话／切换对话",systemImage:"bubble.left.and.text.bubble.right")}
+                Button { sheet = .sessions } label: { Label("历史对话／切换对话", systemImage: "bubble.left.and.text.bubble.right") }
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("我的伙伴").foregroundStyle(.secondary)
+                    Text("我的伙伴").foregroundStyle(palette.secondaryText)
                     VStack(spacing: 16) {
-                        Image(systemName: "person.crop.circle.fill").font(.system(size: 64)).foregroundStyle(.white.opacity(0.9))
+                        Image(systemName: "person.crop.circle.fill").font(.system(size: 64)).foregroundStyle(palette.accent)
                         Text(store.currentCard?.name ?? modelLabel).font(.title.bold())
-                        Picker("当前伙伴",selection:Binding(get:{engine},set:{ value in
+                        Picker("当前伙伴", selection: Binding(get: { engine }, set: { value in
                             if value == "portrait" {
                                 guard let selection = portrait.selected,
-                                      store.activatePortrait(id:selection.id,name:selection.name) else { return }
+                                      store.activatePortrait(id: selection.id, name: selection.name) else { return }
                             }
                             engine = value
                         })) {
                             Text("本地伙伴").tag("native")
-                            if !portrait.models.isEmpty {Text("官方 2D · "+portrait.name).tag("portrait")}
+                            if !portrait.models.isEmpty { Text("官方 2D · " + portrait.name).tag("portrait") }
                             if snowbreak.library.hasCurrent || isSnowbreak { Text(snowbreak.characterName).tag("snowbreak") }
                         }
-                        if isSnowbreak { Toggle(snowbreak.characterName+"原声",isOn:$snowbreakVoice).tint(.green) }
-                        if isSnowbreak,CharacterLibrary().hasCurrent {
+                        if isSnowbreak { Toggle(snowbreak.characterName + "原声", isOn: $snowbreakVoice).tint(palette.accent) }
+                        if isSnowbreak, CharacterLibrary().hasCurrent {
                             Button("显示已保存的 Yuki / 本地伙伴") { engine = "native" }
                                 .accessibilityIdentifier("switchToNative")
                         }
-                        if !isSnowbreak,snowbreak.library.hasCurrent {
-                            Button("显示"+snowbreak.characterName) { engine = "snowbreak" }.accessibilityIdentifier("switchToSnowbreak")
+                        if !isSnowbreak, snowbreak.library.hasCurrent {
+                            Button("显示" + snowbreak.characterName) { engine = "snowbreak" }.accessibilityIdentifier("switchToSnowbreak")
                         }
                         Button { sheet = .character } label: {
                             Label("切换 / 导入伙伴", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.headline).foregroundStyle(.black).frame(maxWidth: .infinity).padding(14)
-                                .background(.white, in: Capsule())
+                                .font(.headline).foregroundStyle(QibanThemeTokens.accentInk(for: palette.accentHex))
+                                .frame(maxWidth: .infinity).padding(14)
+                                .background(palette.accent, in: Capsule())
                         }.accessibilityIdentifier("manageCharacter")
-                    }.frame(maxWidth: .infinity).padding(20).modifier(SettingsCard())
+                    }.frame(maxWidth: .infinity).padding(20).modifier(SettingsCard(palette: palette))
                 }
-                VStack(spacing: 0) {
-                    Toggle(isOn: $showBackground) { Label("显示背景", systemImage: "person.and.background.dotted") }.tint(.green).padding(16).accessibilityIdentifier("showBackground")
+                settingsSection("外观与交互") {
+                    AppearanceAndTapticConsoleView(
+                        uiThemeMode: $uiThemeMode,
+                        uiAccentId: $uiAccentId,
+                        uiCustomAccentHex: $uiCustomAccentHex,
+                        palette: palette,
+                        onThemeChanged: syncThemeToHotChat
+                    )
+                    Divider().padding(.leading, 50)
+                    Toggle(isOn: $showBackground) { Label("显示背景", systemImage: "person.and.background.dotted") }.tint(palette.accent).padding(16).accessibilityIdentifier("showBackground")
                     Divider().padding(.leading, 50)
                     Picker("屏幕方向（桌宠显示器）", selection: Binding(get: { orientationMode }, set: { mode in
                         orientationModeRaw = mode.rawValue
@@ -1028,71 +1242,113 @@ struct CompanionHome: View {
                     Toggle(isOn: Binding(get: { deskPetKeepAwake }, set: { val in
                         deskPetKeepAwake = val
                         GameOrientation.setKeepAwake(val)
-                    })) { Label("桌宠模式屏幕常亮", systemImage: "sun.max.fill") }.tint(.green).padding(16)
+                    })) { Label("桌宠模式屏幕常亮", systemImage: "sun.max.fill") }.tint(palette.accent).padding(16)
                     Divider().padding(.leading, 50)
                     Picker("3D 角色比例", selection: Binding(get: { proportionMode }, set: { setProportion($0) })) {
                         Text("1:1 原比例").tag("normal")
                         Text("Q版大头身").tag("chibi")
                     }.padding(16)
                     Divider().padding(.leading, 50)
-                    Toggle(isOn: $deferredInteraction) { Label("互动松手后回应（允许自由拉动）", systemImage: "hand.draw") }.tint(.green).padding(16)
-                    Divider().padding(.leading, 50)
+                    Toggle(isOn: $deferredInteraction) { Label("互动松手后回应（允许自由拉动）", systemImage: "hand.draw") }.tint(palette.accent).padding(16)
                     if !stage.backgrounds.isEmpty {
+                        Divider().padding(.leading, 50)
                         Picker("场景", selection: $backgroundName) {
                             ForEach(stage.backgrounds.keys.sorted(), id: \.self) { key in
                                 Text(backgroundLabel(key)).tag(key)
                             }
                         }.padding(16)
-                        Divider().padding(.leading, 50)
                     }
-                    Label("画中画 · 接入中", systemImage: "pip").frame(maxWidth: .infinity, alignment: .leading).foregroundStyle(.secondary).padding(16)
+                }
+                settingsSection("引擎与模型") {
+                    settingsRow("模型与自定义 API（含密钥保险箱）", icon: "slider.horizontal.3", identifier: "模型与自定义 API") { sheet = .api }
                     Divider().padding(.leading, 50)
-                    Label("音乐 · 接入中", systemImage: "music.note").frame(maxWidth: .infinity, alignment: .leading).foregroundStyle(.secondary).padding(16)
-                }.modifier(SettingsCard())
-                VStack(spacing: 0) {
-                    settingsRow("官方2D立绘／3D展示切换",icon:"person.crop.rectangle"){sheet = .portraits}
-                    Divider().padding(.leading,50)
-                    settingsRow("导入尘白角色", icon:"person.crop.rectangle.stack") { sheet = .snowbreak }
-                    Divider().padding(.leading,50)
+                    settingsRow("人设与陪伴", icon: "person.text.rectangle") { sheet = .persona }
+                    Divider().padding(.leading, 50)
+                    settingsRow("官方2D立绘／3D展示切换", icon: "person.crop.rectangle") { sheet = .portraits }
+                    Divider().padding(.leading, 50)
+                    settingsRow("导入尘白角色", icon: "person.crop.rectangle.stack") { sheet = .snowbreak }
+                    Divider().padding(.leading, 50)
                     if !isSnowbreak { settingsRow("身体、触碰与光照", icon: "sun.max") { sheet = .embodiment } }
-                    else { Text("恩雅沿用旧项目的材质、原作动作与病房打光。").font(.caption).foregroundStyle(.secondary).padding(16) }
+                    else { Text("尘白角色沿用原生 PBR / MatCap 材质、原作动作与场景打光。").font(.caption).foregroundStyle(palette.secondaryText).padding(16) }
                     Divider().padding(.leading, 50)
-                    settingsRow("模型与自定义 API", icon: "slider.horizontal.3") { sheet = .api }
-                    Divider().padding(.leading,50)
-                    settingsRow("通讯聊天 · 会话与群聊",icon:"bubble.left.and.bubble.right") {sheet = .messenger}
-                    Divider().padding(.leading,50)
-                    settingsRow("游戏 · 大富翁牌桌",icon:"suit.spade.fill") {sheet = .games}
-                    Divider().padding(.leading,50)
-                    settingsRow("人设与陪伴",icon:"person.text.rectangle") {sheet = .persona}
-                    Divider().padding(.leading,50)
-                    settingsRow("离线语音与中／日配音",icon:"speaker.wave.2") {sheet = .speech}
+                    settingsRow("离线语音与中／日配音", icon: "speaker.wave.2") { sheet = .speech }
+                }
+                settingsSection("数据与同步") {
+                    settingsRow(".qbackup / JSON 本地备份与恢复", icon: "externaldrive") { sheet = .api }
                     Divider().padding(.leading, 50)
-                    settingsRow("聊天记录", icon: "bubble.left.and.bubble.right") { sheet = .history }
+                    settingsRow("WebDAV 云同步（在通讯设置中管理）", icon: "icloud") { openHotChat() }
                     Divider().padding(.leading, 50)
-                    settingsRow("记忆", icon: "heart.text.square") { sheet = .memory }
+                    DisclosureGroup(isExpanded: $showLegacyDataCompat) {
+                        VStack(spacing: 0) {
+                            Text("通讯页已启用 5.5 伴侣灵魂（状态卡、情绪印象档案、总目录与羁绊手信）。下方旧版主页记录仅作兼容保留，不再与新档案冲突。")
+                                .font(.caption).foregroundStyle(palette.secondaryText).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 10)
+                            Divider().padding(.leading, 50)
+                            settingsRow("前往通讯查看 5.5 情绪印象档案", icon: "sparkles") { openHotChat() }
+                            Divider().padding(.leading, 50)
+                            settingsRow("主页聊天记录", icon: "bubble.left.and.bubble.right") { sheet = .history }
+                            Divider().padding(.leading, 50)
+                            settingsRow("旧版原生记忆（仅主页兼容）", icon: "heart.text.square") { sheet = .memory }
+                            Divider().padding(.leading, 50)
+                            settingsRow("旧版原生日记（仅主页兼容）", icon: "book") { sheet = .diary }
+                        }
+                    } label: {
+                        Label("旧版数据与兼容（记忆 / 日记）", systemImage: "archivebox").foregroundStyle(palette.primaryText)
+                    }.padding(16)
+                }
+                settingsSection("自检与诊断") {
+                    HStack {
+                        Text("主进程内存：\(String(format: "%.1f", AppleHardwareBudget.memoryFootprintMB)) MB")
+                        Spacer()
+                        Text("热状态：\(AppleHardwareBudget.thermalLabel)")
+                    }.font(.caption.monospacedDigit()).foregroundStyle(palette.secondaryText).padding(16)
                     Divider().padding(.leading, 50)
-                    settingsRow("日记", icon: "book") { sheet = .diary }
-                }.modifier(SettingsCard())
+                    settingsRow("释放网络与渲染临时缓存", icon: "arrow.triangle.2.circlepath") {
+                        URLCache.shared.removeAllCachedResponses()
+                        NotificationCenter.default.post(name: AppleHardwareBudget.releaseMemoryNotification, object: nil, userInfo: ["reload": false])
+                        diagCacheNotice = "已触发临时缓存与贴图索引回收。"
+                    }
+                    if !diagCacheNotice.isEmpty {
+                        Text(diagCacheNotice).font(.caption).foregroundStyle(palette.accent).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 10)
+                    }
+                    Divider().padding(.leading, 50)
+                    settingsRow("通讯自检日志与黑匣子实验室", icon: "stethoscope") { openHotChat() }
+                }
                 Text("本地保存 · 自定义服务\n人设、聊天与记忆随角色卡保存。语音和后置识图按需开启。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(palette.secondaryText)
             }.padding(20)
-        }.background(Color(red: 0.06, green: 0.05, blue: 0.07)).foregroundStyle(.white)
+        }
+        .background(palette.canvas)
+        .foregroundStyle(palette.primaryText)
+        .preferredColorScheme(palette.colorScheme)
+        .tint(palette.accent)
+    }
+
+    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let palette = activePalette
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(palette.secondaryText).padding(.horizontal, 6)
+            VStack(spacing: 0) { content() }.modifier(SettingsCard(palette: palette))
+        }
     }
 
     private func backgroundLabel(_ key: String) -> String {
         ["Morning_BG": "清晨", "SunnyDay_BG": "晴天", "Night_BG": "夜晚"][key] ?? key
     }
-    private func settingsRow(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack { Label(title, systemImage: icon); Spacer(); Image(systemName: "chevron.right").foregroundStyle(.secondary) }.padding(16)
-        }.foregroundStyle(.white)
+    private func settingsRow(_ title: String, icon: String, identifier: String? = nil, action: @escaping () -> Void) -> some View {
+        let palette = activePalette
+        return Button(action: action) {
+            HStack { Label(title, systemImage: icon); Spacer(); Image(systemName: "chevron.right").foregroundStyle(palette.secondaryText) }.padding(16)
+        }
+        .foregroundStyle(palette.primaryText)
+        .accessibilityIdentifier(identifier ?? title)
     }
 }
 
 private struct SettingsCard: ViewModifier {
+    let palette: QibanThemePalette
     func body(content: Content) -> some View {
-        content.background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 24))
-            .overlay(RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.09)))
+        content.background(palette.surface, in: RoundedRectangle(cornerRadius: 24))
+            .overlay(RoundedRectangle(cornerRadius: 24).stroke(palette.borderHairline))
     }
 }
 

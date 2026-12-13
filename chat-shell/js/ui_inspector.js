@@ -18,7 +18,7 @@ function renderUsageSection(usage) {
   const hitRate = usage.cache_hit_rate;
   const hitLabel = hitRate != null ? `${hitRate}%` : '—';
   const barHtml = hitRate != null
-    ? `<div class="cache-bar"><div class="cache-bar-fill" style="width:${Math.max(0, Math.min(100, hitRate))}%"></div></div>`
+    ? `<div class="cache-bar"><div class="cache-bar-fill" style="transform:scaleX(${(Math.max(0, Math.min(100, hitRate)) / 100).toFixed(4)})"></div></div>`
     : '';
   return `<div class="card-section">
     <h3>Token 与 KV-Cache 统计</h3>

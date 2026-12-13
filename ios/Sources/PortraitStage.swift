@@ -33,6 +33,7 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     @Published var ready=false
     @Published var error:String?
     @Published var activeAction:String?
+    @Published var blankTapCount=0
     private(set) var interactionRevision=0
     private var view:WKWebView?
     private var hostReady = false
@@ -129,6 +130,8 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
                   body["loadToken"] as? String == request.token else { return }
             ready = true
             send(["type":"pause","value":paused])
+        case "blankTap":
+            if !paused { blankTapCount += 1 }
         default: break
         }
     }
