@@ -103,7 +103,21 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return "private"
     }
 
+    private static let singleCharCjkStopWords: Set<String> = [
+        "的", "了", "吗", "呢", "啊", "吧", "哦", "呀", "嘛", "嗯", "哈",
+        "我", "你", "他", "她", "它", "这", "那", "是", "在", "有", "和",
+        "与", "就", "都", "也", "很", "太", "真", "不", "着", "过", "得", "地"
+    ]
+
+    private static func isCjkWord(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { v in
+            (0x4E00...0x9FFF).contains(v.value) || (0x3400...0x4DBF).contains(v.value)
+        }
+    }
+
     /// Segment CJK / JA / EN text into whitespace-delimited tokens for FTS5 indexing & search.
+    /// Augments CFStringTokenizer output with CJK bigrams for out-of-lexicon 1-char CJK runs
+    /// (e.g. "抹茶千层") and 3+ char CJK compounds so short domain phrases always recall reliably.
     static func tokenize(_ text: String) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -111,11 +125,42 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let locale = Locale(identifier: "zh_Hans_CN") as CFLocale
         guard let tok = CFStringTokenizerCreate(kCFAllocatorDefault, cf, CFRangeMake(0, CFStringGetLength(cf)), kCFStringTokenizerUnitWord, locale) else { return [] }
         var out: [String] = []
+        var seen = Set<String>()
+        var extraBigrams: [String] = []
+        var prevSingle: String? = nil
+        var prevEnd: CFIndex = -1
         while CFStringTokenizerAdvanceToNextToken(tok) != [] {
             let r = CFStringTokenizerGetCurrentTokenRange(tok)
             guard r.length > 0, let sub = CFStringCreateWithSubstring(kCFAllocatorDefault, cf, r) as String? else { continue }
             let clean = String(sub.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-            if !clean.isEmpty { out.append(clean) }
+            if clean.isEmpty {
+                prevSingle = nil
+                prevEnd = -1
+                continue
+            }
+            out.append(clean)
+            seen.insert(clean)
+            let cjk = isCjkWord(clean)
+            if cjk && clean.count == 1 && !singleCharCjkStopWords.contains(clean) {
+                if let prev = prevSingle, r.location == prevEnd {
+                    extraBigrams.append(prev + clean)
+                }
+                prevSingle = clean
+                prevEnd = r.location + r.length
+            } else {
+                prevSingle = nil
+                prevEnd = -1
+                if cjk && clean.count >= 3 {
+                    let chars = Array(clean)
+                    for i in 0..<(chars.count - 1) {
+                        extraBigrams.append(String(chars[i]) + String(chars[i + 1]))
+                    }
+                }
+            }
+        }
+        for bg in extraBigrams where !seen.contains(bg) {
+            seen.insert(bg)
+            out.append(bg)
         }
         return out
     }
