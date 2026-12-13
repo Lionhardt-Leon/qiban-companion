@@ -1,4 +1,4 @@
-/* Stable native/web message identities. GPL-3.0-or-later. */
+/* Stable native/web message identities. Copyright (c) Qiban Companion. */
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const signature=message=>JSON.stringify([message.text,message.meta?.qibanSpokenJapanese,message.meta?.qibanSpokenChinese]);
 export async function nativeMessageID(contactID,messageID){

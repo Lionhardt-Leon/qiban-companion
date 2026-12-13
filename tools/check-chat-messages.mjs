@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {nativeMessageID,reconcileMessages,decorateIdentities} from '../chat-adapter/identity.js';
 import {editMessage,deleteMessage,regenerationPlan,applyRegenerated,invalidateMessageMemory,restrictMemoryReferences,createDraft,keepDraft,endDraft} from '../chat-adapter/message-ops.js';
-import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems,stripAssistantTags,dispatchAssistantActions,pullProactiveMessages,wrapDepth0Brackets,cycleDepth0Slot,applyDepth0Tail} from '../chat-adapter/kv-cache.js';
+import {attachDynamicTail,searchUnifiedMemory,upsertUnifiedMemoryItems,stripAssistantTags,dispatchAssistantActions,pullProactiveMessages,wrapDepth0Brackets,cycleDepth0Slot,applyDepth0Tail,isLocalMemoryRouteUnsupported,resetLocalMemoryCircuitBreaker} from '../chat-adapter/kv-cache.js';
 
 const card='char_test',nativeID=await nativeMessageID(card,'msg_one');
 const user={id:'msg_one',role:'user',speakerName:'分析员',text:'你好',createdAt:1,meta:{qibanSpokenChinese:'旧台词'},attachments:[{id:'pic',type:'image',dataRef:'idb-media:test'},{source:'tts-reply',type:'audio'}]};
@@ -67,14 +67,21 @@ check(()=>assert.equal(noLocUpsert,false,'no-location upsert silently skips'));
 const prevLoc=globalThis.location,prevFetch=globalThis.fetch;
 try{
   globalThis.location={protocol:'http:'};
-  globalThis.fetch=async()=>({ok:false,status:404,json:async()=>({})});
+  resetLocalMemoryCircuitBreaker();
+  let calls404=0;
+  globalThis.fetch=async()=>{calls404++;return {ok:false,status:404,json:async()=>({})};};
   const s404=await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'});
   check(()=>assert.equal(s404,'','Android 404 silently skips'));
+  check(()=>assert.equal(isLocalMemoryRouteUnsupported('api/memory/search'),true,'first 404 trips circuit breaker'));
+  const s404Again=await searchUnifiedMemory({query:'再次查询',personaId:'qiban_enya'});
+  check(()=>assert.equal(s404Again,'')&&assert.equal(calls404,1,'subsequent search skipped without extra 404 fetch'));
   const u404=await upsertUnifiedMemoryItems([{id:'m1',content:'喜欢拿铁',scope:'global'}]);
   check(()=>assert.equal(u404,false,'Android 404 upsert silently skips'));
+  resetLocalMemoryCircuitBreaker();
   globalThis.fetch=async(_u,opt)=>new Promise((_res,rej)=>{opt?.signal?.addEventListener('abort',()=>rej(new Error('aborted')));});
   const sTimeout=await searchUnifiedMemory({query:'草莓拿铁',personaId:'qiban_enya'});
   check(()=>assert.equal(sTimeout,'','300ms timeout silently skips'));
+  check(()=>assert.equal(isLocalMemoryRouteUnsupported('api/memory/search'),false,'transient timeout does not trip 404 breaker'));
   const seen=[];
   globalThis.fetch=async(url,opt)=>{
     seen.push({url,body:JSON.parse(opt.body)});

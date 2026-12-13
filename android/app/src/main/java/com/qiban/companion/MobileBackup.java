@@ -60,6 +60,17 @@ final class MobileBackup {
         }
     }
 
+    static JSONObject sanitizeChatStorageForExport(JSONObject chat)throws Exception {
+        JSONObject clean=new JSONObject();
+        if(chat==null)return clean;
+        for(Iterator<String> keys=chat.keys();keys.hasNext();) {
+            String key=keys.next();
+            if(SecretVault.isExcludedFromBackup(key))continue;
+            clean.put(key,chat.get(key));
+        }
+        return clean;
+    }
+
     static void exportTo(File destination,ArchiveStore store,PackLibrary packs,SecretVault.Settings settings)throws Exception {
         synchronized(store) {
             synchronized(packs) {
@@ -67,13 +78,14 @@ final class MobileBackup {
                     writer.write("{\"schema\":\""+SCHEMA+"\",\"nativeArchive\":");
                     writer.write(store.snapshot().toString());
                     writer.write(",\"chatStorage\":");
-                    JSONObject chat=packs.storage(settings);
+                    JSONObject chat=sanitizeChatStorageForExport(packs.storage(settings));
                     writer.write('{');
-                    Iterator<String> keys=chat.keys();
-                    while(keys.hasNext()) {
+                    boolean first=true;
+                    for(Iterator<String> keys=chat.keys();keys.hasNext();) {
                         String key=keys.next();
+                        if(!first)writer.write(',');
+                        first=false;
                         writer.write(JSONObject.quote(key));writer.write(':');writer.write(JSONObject.quote(chat.getString(key)));
-                        if(keys.hasNext())writer.write(',');
                     }
                     writer.write('}');
                     String game=packs.game();
@@ -107,6 +119,7 @@ final class MobileBackup {
                     long total=0;
                     for(Iterator<String> keys=chat.keys();keys.hasNext();) {
                         String key=keys.next();
+                        if(SecretVault.isExcludedFromBackup(key))continue;
                         if(!(chat.get(key) instanceof String))throw new IOException("通讯记录值格式无效。");
                         String safe=settings.apply(key,chat.getString(key));
                         File file=PackLibrary.recordFile(chatDir,key);

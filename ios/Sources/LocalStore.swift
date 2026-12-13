@@ -146,9 +146,9 @@ enum APIKeyStore {
 
     init(directory: URL? = nil, readKey: (() throws -> String)? = nil,
          replyProvider: @escaping ReplyProvider = { settings, key, history, memories, actions in
-             try await APIClient.reply(settings: settings, key: key, history: history, memories: memories, actions: actions)
+             try await APIClient.reply(settings: settings, key: key, history: history, memories: memories, actions: actions, session: APIClient.sharedSession)
          }, visionReplyProvider: @escaping VisionReplyProvider = { settings,key,history,memories,actions,image in
-             try await APIClient.reply(settings:settings,key:key,history:history,memories:memories,actions:actions,image:image)
+             try await APIClient.reply(settings:settings,key:key,history:history,memories:memories,actions:actions,image:image,session:APIClient.sharedSession)
          }) {
         self.injectedKey = readKey
         self.replyProvider = replyProvider
@@ -520,7 +520,11 @@ enum APIKeyStore {
         }
     }
     func deleteDiary(at offsets: IndexSet) throws {
+        let removedIDs = offsets.compactMap { archive.diary.indices.contains($0) ? archive.diary[$0].id.uuidString : nil }
         var next = archive; next.diary.remove(atOffsets: offsets); try commit(next)
+        if usesSharedMemoryIndex {
+            for id in removedIDs { UnifiedMemoryIndex.shared.delete(id: "diary:\(id)") }
+        }
     }
     static let backupByteLimit = 100 * 1024 * 1024
 

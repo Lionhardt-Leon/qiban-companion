@@ -1,0 +1,200 @@
+/* Settings & theme persistence (compatible with native ChatModuleVault / SecretVault). */
+
+export const SETTINGS_KEY = 'fritia_settings';
+export const ADVANCED_SETTINGS_KEY = 'fritia_advanced_settings';
+export const THEME_KEY = 'fritia_qiban_theme_v1';
+export const PRO_OVERRIDE_KEY = 'fritia_qiban_pro_override_v1';
+export const SETTINGS_UPDATED_EVENT = 'fritia-settings-updated';
+
+let proOnceArmed = false;
+
+const settingsListeners = new Set();
+export function onSettingsUpdated(fn) {
+  if (typeof fn === 'function') settingsListeners.add(fn);
+  return () => settingsListeners.delete(fn);
+}
+
+export const ACCENT_PRESETS = [
+  { id: 'slate', name: '雾蓝灰', color: '#5b6b8c' },
+  { id: 'indigo', name: '栖夜靛', color: '#5b6cf0' },
+  { id: 'sage', name: '苔雾绿', color: '#4d8b72' },
+  { id: 'amber', name: '暖陶棕', color: '#b77942' },
+  { id: 'rose', name: '浅绯玫瑰', color: '#b85d75' }
+];
+
+export const DEFAULT_AUTO_SUMMARY_ENABLED = true;
+export const DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD = 60;
+export const DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD = 20_000;
+export const DEFAULT_AUTO_SUMMARY_KEEP_RECENT = 20;
+
+const clampNum = (v, min, max, fb) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : fb);
+const readObj = (s, k) => { try { return JSON.parse(s?.getItem?.(k) || '{}') || {}; } catch { return {}; } };
+export const readRawSettings = (storage = globalThis.localStorage) => readObj(storage, SETTINGS_KEY);
+
+export function flushNativeSettings() {
+  try {
+    const p = globalThis.window?.QibanNative?.flush?.();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    return p;
+  } catch { return null; }
+}
+
+export function inferProtocol(provider = {}) {
+  if (['qiban-app', 'openai-chat', 'openai-responses'].includes(provider.protocol)) return provider.protocol;
+  const base = String(provider.baseUrl || '').trim().toLowerCase();
+  if (provider.id === 'qiban-app' || base.includes('://qiban.app')) return 'qiban-app';
+  return /\/responses\/?$/.test(base) ? 'openai-responses' : 'openai-chat';
+}
+
+function normProvider(raw = {}, idx = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || `provider_${idx + 1}`).trim().slice(0, 80);
+  const baseUrl = String(raw.baseUrl || '').trim();
+  return { ...raw, id, name: String(raw.name || (id === 'qiban-app' ? '栖伴 App 托管接口' : id)).trim().slice(0, 80), protocol: inferProtocol(raw), baseUrl, apiKey: baseUrl ? String(raw.apiKey || '').trim() : '', model: String(raw.model || '').trim() };
+}
+
+function normalizeSettingsObj(raw = {}) {
+  const chatProviders = Array.isArray(raw.chatProviders) ? raw.chatProviders.map(normProvider).filter(Boolean) : [];
+  if (!chatProviders.length && (raw.baseUrl || raw.model)) chatProviders.push(normProvider({ id: 'default', name: '默认接口', baseUrl: raw.baseUrl, apiKey: raw.apiKey, model: raw.model }, 0));
+  const defaultChatProviderId = chatProviders.some(p => p.id === raw.defaultChatProviderId) ? raw.defaultChatProviderId : (chatProviders[0]?.id || 'qiban-app');
+  const active = chatProviders.find(p => p.id === defaultChatProviderId) || chatProviders[0] || { baseUrl: '', apiKey: '', model: '' };
+  return {
+    ...raw, chatProviders, defaultChatProviderId,
+    baseUrl: active.baseUrl || String(raw.baseUrl || ''),
+    apiKey: active.baseUrl ? (active.apiKey || '') : '',
+    model: active.model || String(raw.model || ''),
+    ttsProviders: Array.isArray(raw.ttsProviders) ? raw.ttsProviders : [],
+    defaultTtsProviderId: String(raw.defaultTtsProviderId || ''),
+    defaultImageCaptionProviderId: String(raw.defaultImageCaptionProviderId || ''),
+    temperature: clampNum(raw.temperature, 0, 2, 0.8),
+    frequencyPenalty: clampNum(raw.frequencyPenalty, 0, 1, 0),
+    presencePenalty: clampNum(raw.presencePenalty, 0, 1, 0),
+    reasoningEffort: ['disabled', 'low', 'medium', 'high', 'max'].includes(raw.reasoningEffort) ? raw.reasoningEffort : 'disabled',
+    stream: raw.stream !== false
+  };
+}
+
+export const getSettings = (storage = globalThis.localStorage) => normalizeSettingsObj(readObj(storage, SETTINGS_KEY));
+
+export function saveSettings(next = {}, storage = globalThis.localStorage) {
+  const clean = normalizeSettingsObj({ ...getSettings(storage), ...next });
+  storage?.setItem?.(SETTINGS_KEY, JSON.stringify(clean));
+  for (const fn of settingsListeners) { try { fn(clean); } catch {} }
+  return clean;
+}
+
+export const getDefaultChatProvider = (s = getSettings()) =>
+  (s?.chatProviders || []).find(p => p.id === s.defaultChatProviderId) || (s?.chatProviders || []).find(p => p.id !== 'qiban-app-vision') || s?.chatProviders?.[0] || null;
+export const getDefaultTtsProvider = (s = getSettings()) =>
+  (s?.ttsProviders || []).find(p => p.id === s.defaultTtsProviderId) || s?.ttsProviders?.[0] || null;
+
+export const getAdvancedSettings = (storage = globalThis.localStorage) => {
+  const raw = readObj(storage, ADVANCED_SETTINGS_KEY);
+  return {
+    ...raw,
+    historyLimit: Math.round(clampNum(raw.historyLimit, 4, 240, 80)),
+    roundtableMaxParticipants: Math.round(clampNum(raw.roundtableMaxParticipants, 2, 20, 6)),
+    roundtableFollowUpRate: Math.round(clampNum(raw.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
+    roundtableCallLimit: Math.round(clampNum(raw.roundtableCallLimit, 1, 500, 240)),
+    roundtableTokenHardLimit: Math.round(clampNum(raw.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
+    autoSummaryEnabled: raw.autoSummaryEnabled !== false,
+    autoSummaryMsgThreshold: Math.round(clampNum(raw.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryTokenThreshold: Math.round(clampNum(raw.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
+    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
+  };
+};
+export function saveAdvancedSettings(next = {}, storage = globalThis.localStorage) {
+  const prev = getAdvancedSettings(storage);
+  const clean = {
+    ...prev,
+    ...next,
+    historyLimit: Math.round(clampNum(next.historyLimit ?? prev.historyLimit, 4, 240, 80)),
+    roundtableMaxParticipants: Math.round(clampNum(next.roundtableMaxParticipants ?? prev.roundtableMaxParticipants, 2, 20, 6)),
+    roundtableFollowUpRate: Math.round(clampNum(next.roundtableFollowUpRate ?? prev.roundtableFollowUpRate, 0, 1, 0.55) * 100) / 100,
+    roundtableCallLimit: Math.round(clampNum(next.roundtableCallLimit ?? prev.roundtableCallLimit, 1, 500, 240)),
+    roundtableTokenHardLimit: Math.round(clampNum(next.roundtableTokenHardLimit ?? prev.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
+    autoSummaryEnabled: (next.autoSummaryEnabled ?? prev.autoSummaryEnabled) !== false,
+    autoSummaryMsgThreshold: Math.round(clampNum(next.autoSummaryMsgThreshold ?? prev.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryTokenThreshold: Math.round(clampNum(next.autoSummaryTokenThreshold ?? prev.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
+    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
+  };
+  storage?.setItem?.(ADVANCED_SETTINGS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function getProOverrideConfig(storage = globalThis.localStorage) {
+  const raw = readObj(storage, PRO_OVERRIDE_KEY);
+  return {
+    providerId: String(raw.providerId || '').trim().slice(0, 80),
+    modelId: String(raw.modelId || '').trim().slice(0, 120)
+  };
+}
+
+export function saveProOverrideConfig(next = {}, storage = globalThis.localStorage) {
+  const clean = {
+    providerId: String(next?.providerId ?? '').trim().slice(0, 80),
+    modelId: String(next?.modelId ?? '').trim().slice(0, 120)
+  };
+  storage?.setItem?.(PRO_OVERRIDE_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function isProOverrideConfigured(cfg = getProOverrideConfig(), settings = getSettings()) {
+  if (cfg?.modelId) return true;
+  if (!cfg?.providerId) return false;
+  const p = (settings?.chatProviders || []).find(x => x.id === cfg.providerId);
+  return Boolean(p && p.baseUrl && p.model);
+}
+
+export function resolveEffectiveChatSettings(baseSettings = getSettings(), { proOnce = false, proConfig = null, storage = globalThis.localStorage } = {}) {
+  const fallbackProvider = getDefaultChatProvider(baseSettings);
+  if (!proOnce) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const cfg = proConfig || getProOverrideConfig(storage);
+  if (!cfg.providerId && !cfg.modelId) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const providers = Array.isArray(baseSettings?.chatProviders) ? baseSettings.chatProviders : [];
+  const baseProvider = (cfg.providerId ? providers.find(p => p.id === cfg.providerId) : null) || fallbackProvider;
+  if (!baseProvider) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const targetModel = cfg.modelId || baseProvider.model || baseSettings?.model || '';
+  if (!targetModel) return { settings: baseSettings, provider: fallbackProvider, proApplied: false, proLabel: '' };
+  const overrideProvider = { ...baseProvider, model: targetModel };
+  const nextProviders = providers.some(p => p.id === overrideProvider.id)
+    ? providers.map(p => (p.id === overrideProvider.id ? overrideProvider : p))
+    : [overrideProvider, ...providers];
+  const overriddenSettings = {
+    ...baseSettings,
+    chatProviders: nextProviders,
+    defaultChatProviderId: overrideProvider.id,
+    baseUrl: overrideProvider.baseUrl || baseSettings.baseUrl,
+    apiKey: overrideProvider.baseUrl ? (overrideProvider.apiKey || '') : '',
+    model: overrideProvider.model
+  };
+  return { settings: overriddenSettings, provider: overrideProvider, proApplied: true, proLabel: overrideProvider.model };
+}
+
+export const isProOnceArmed = () => proOnceArmed;
+export function setProOnceArmed(armed) {
+  proOnceArmed = Boolean(armed);
+  return proOnceArmed;
+}
+export function consumeProOnce(baseSettings = getSettings(), { proOnce = null, proConfig = null, storage = globalThis.localStorage } = {}) {
+  const shouldApply = proOnce === null ? proOnceArmed : Boolean(proOnce);
+  proOnceArmed = false;
+  return resolveEffectiveChatSettings(baseSettings, { proOnce: shouldApply, proConfig, storage });
+}
+
+export function getThemeSettings(storage = globalThis.localStorage) {
+  const raw = readObj(storage, THEME_KEY), valid = [...ACCENT_PRESETS.map(p => p.id), 'custom'];
+  return {
+    mode: raw.mode === 'dark' ? 'dark' : 'light',
+    accentId: valid.includes(raw.accentId) ? raw.accentId : 'indigo',
+    customAccent: /^#[0-9a-f]{6}$/i.test(raw.customAccent || '') ? raw.customAccent : '#5b6cf0',
+    bgMediaRef: typeof raw.bgMediaRef === 'string' && raw.bgMediaRef.startsWith('idb-media:') ? raw.bgMediaRef : '',
+    bgOpacity: clampNum(raw.bgOpacity, 0.2, 0.96, 0.78),
+    bgBlur: Math.round(clampNum(raw.bgBlur, 0, 28, 12))
+  };
+}
+export function saveThemeSettings(next = {}, storage = globalThis.localStorage) {
+  const clean = getThemeSettings({ getItem: () => JSON.stringify({ ...getThemeSettings(storage), ...next }) });
+  storage?.setItem?.(THEME_KEY, JSON.stringify(clean));
+  return clean;
+}

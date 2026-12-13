@@ -147,7 +147,8 @@ final class CompanionAssistantTests: XCTestCase {
         let d0Msgs = try XCTUnwrap(d0JSON["messages"] as? [[String: Any]])
         XCTAssertEqual(baseMsgs[0]["content"] as? String, d0Msgs[0]["content"] as? String) // KV-Cache prefix intact
         let lastContent = try XCTUnwrap(d0Msgs.last?["content"] as? String)
-        XCTAssertTrue(lastContent.hasPrefix("今天吃什么\n（"))
+        XCTAssertTrue(lastContent.hasPrefix("今天吃什么"))
+        XCTAssertTrue(lastContent.hasSuffix("\n（\(longText)）"))
         XCTAssertTrue(lastContent.contains(longText))
 
         // DeepSeek V4.1 Flash explicit thinking disabled + non-DeepSeek untouched

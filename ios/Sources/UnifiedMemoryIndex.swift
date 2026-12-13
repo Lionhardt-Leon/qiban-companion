@@ -103,7 +103,21 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return "private"
     }
 
+    private static let singleCharCjkStopWords: Set<String> = [
+        "的", "了", "吗", "呢", "啊", "吧", "哦", "呀", "嘛", "嗯", "哈",
+        "我", "你", "他", "她", "它", "这", "那", "是", "在", "有", "和",
+        "与", "就", "都", "也", "很", "太", "真", "不", "着", "过", "得", "地"
+    ]
+
+    private static func isCjkWord(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { v in
+            (0x4E00...0x9FFF).contains(v.value) || (0x3400...0x4DBF).contains(v.value)
+        }
+    }
+
     /// Segment CJK / JA / EN text into whitespace-delimited tokens for FTS5 indexing & search.
+    /// Augments CFStringTokenizer output with CJK bigrams for out-of-lexicon 1-char CJK runs
+    /// (e.g. "抹茶千层") and 3+ char CJK compounds so short domain phrases always recall reliably.
     static func tokenize(_ text: String) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -111,23 +125,79 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let locale = Locale(identifier: "zh_Hans_CN") as CFLocale
         guard let tok = CFStringTokenizerCreate(kCFAllocatorDefault, cf, CFRangeMake(0, CFStringGetLength(cf)), kCFStringTokenizerUnitWord, locale) else { return [] }
         var out: [String] = []
+        var seen = Set<String>()
+        var extraBigrams: [String] = []
+        var prevSingle: String? = nil
+        var prevEnd: CFIndex = -1
         while CFStringTokenizerAdvanceToNextToken(tok) != [] {
             let r = CFStringTokenizerGetCurrentTokenRange(tok)
             guard r.length > 0, let sub = CFStringCreateWithSubstring(kCFAllocatorDefault, cf, r) as String? else { continue }
             let clean = String(sub.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-            if !clean.isEmpty { out.append(clean) }
+            if clean.isEmpty {
+                prevSingle = nil
+                prevEnd = -1
+                continue
+            }
+            out.append(clean)
+            seen.insert(clean)
+            let cjk = isCjkWord(clean)
+            if cjk && clean.count == 1 && !singleCharCjkStopWords.contains(clean) {
+                if let prev = prevSingle, r.location == prevEnd {
+                    extraBigrams.append(prev + clean)
+                }
+                prevSingle = clean
+                prevEnd = r.location + r.length
+            } else {
+                prevSingle = nil
+                prevEnd = -1
+                if cjk && clean.count >= 3 {
+                    let chars = Array(clean)
+                    for i in 0..<(chars.count - 1) {
+                        extraBigrams.append(String(chars[i]) + String(chars[i + 1]))
+                    }
+                }
+            }
+        }
+        for bg in extraBigrams where !seen.contains(bg) {
+            seen.insert(bg)
+            out.append(bg)
         }
         return out
     }
 
-    func count() -> Int {
-        lock.lock(); defer { lock.unlock() }
-        openIfNeededLocked()
+    private static let searchStopWords: Set<String> = [
+        "什么", "怎么", "为什么", "这个", "那个", "这些", "那些", "我们", "你们", "他们", "她们", "它们",
+        "自己", "大家", "这里", "那里", "现在", "今天", "刚才", "一下", "一点", "一些", "已经", "可以",
+        "没有", "不是", "就是", "还是", "或者", "因为", "所以", "如果", "虽然", "但是", "然后", "不过",
+        "其实", "应该", "可能", "觉得", "知道", "记得", "时候", "东西", "事情", "这样", "那样", "非常",
+        "真的", "有点", "比较", "一起", "一直", "这么", "那么", "是不是", "有没有", "好不好", "怎么样",
+        "你好", "您好", "谢谢", "再见", "好的", "嗯嗯", "哈哈", "呵呵", "呜呜", "啊啊",
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had", "was", "were",
+        "are", "been", "being", "will", "would", "could", "should", "can", "may", "might", "not",
+        "but", "you", "your", "yours", "they", "them", "their", "she", "her", "his", "him", "its",
+        "our", "ours", "who", "what", "when", "where", "why", "how", "all", "any", "some", "more",
+        "very", "just", "than", "then", "now", "here", "there", "also", "too", "about", "into",
+        "out", "off", "over", "under", "again", "only", "own", "same", "such", "or", "in", "on",
+        "at", "to", "of", "is", "it", "be", "as", "by", "an", "do", "no", "so", "up", "if", "me",
+        "my", "we", "he", "hi", "ok", "yes", "hello", "thanks", "please", "near"
+    ]
+
+    private static func isAsciiOnly(_ s: String) -> Bool {
+        s.unicodeScalars.allSatisfy { $0.isASCII }
+    }
+
+    private func countLocked() -> Int {
         guard let db else { return 0 }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM memory_items;", -1, &stmt, nil) == SQLITE_OK else { return 0 }
         defer { sqlite3_finalize(stmt) }
         return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    }
+
+    func count() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        openIfNeededLocked()
+        return countLocked()
     }
 
     func upsert(id: String, personaID: String, scope: String, source: String, content: String, importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
@@ -165,6 +235,90 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         } else {
             _ = execLocked("ROLLBACK;")
         }
+    }
+
+    func delete(id: String) {
+        let cleanID = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+        guard !cleanID.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        openIfNeededLocked()
+        guard let db else { return }
+        _ = execLocked("BEGIN IMMEDIATE;")
+        var d1: OpaquePointer?, d2: OpaquePointer?
+        defer { sqlite3_finalize(d1); sqlite3_finalize(d2) }
+        guard sqlite3_prepare_v2(db, "DELETE FROM memory_fts WHERE id = ?;", -1, &d1, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, "DELETE FROM memory_items WHERE id = ?;", -1, &d2, nil) == SQLITE_OK else {
+            _ = execLocked("ROLLBACK;"); return
+        }
+        Self.bindText(d1, 1, cleanID)
+        Self.bindText(d2, 1, cleanID)
+        if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
+            _ = execLocked("COMMIT;")
+        } else {
+            _ = execLocked("ROLLBACK;")
+        }
+    }
+
+    /// Replace structured chat memories (`source = 'chat'` except `chat:rol_*` rollouts) atomically.
+    /// Strictly preserves `chat:rol_*`, `call:*`, `diary:*`, `memory`, and `sess:*` rows.
+    func replaceChatStructured(items: [MemoryRecord]) {
+        struct Prepared {
+            let id: String, personaID: String, scope: String, source: String
+            let content: String, importance: Double, createdAt: Int64, tokens: String
+        }
+        var prepared: [Prepared] = []
+        let fallbackTS = Int64(Date().timeIntervalSince1970)
+        for rec in items.prefix(200) {
+            let cleanID = String(rec.id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+            let cleanContent = String(rec.content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
+            guard !cleanID.isEmpty, !cleanContent.isEmpty else { continue }
+            let toks = Self.tokenize(cleanContent)
+            guard !toks.isEmpty else { continue }
+            let normScope = Self.normalizeScope(rec.scope)
+            let normPersona = normScope == "global" ? "global" : Self.normalizePersonaID(rec.personaID)
+            let normImp = rec.importance.isFinite ? max(0.1, min(5.0, rec.importance)) : 1.0
+            let ts = rec.createdAt > 0 ? rec.createdAt : fallbackTS
+            prepared.append(Prepared(
+                id: cleanID, personaID: normPersona, scope: normScope, source: "chat",
+                content: cleanContent, importance: normImp, createdAt: ts, tokens: toks.joined(separator: " ")
+            ))
+        }
+        lock.lock(); defer { lock.unlock() }
+        openIfNeededLocked()
+        guard let db else { return }
+        _ = execLocked("BEGIN IMMEDIATE;")
+        let delFts = "DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_items WHERE source = 'chat' AND id NOT LIKE 'chat:rol\\_%' ESCAPE '\\');"
+        let delItems = "DELETE FROM memory_items WHERE source = 'chat' AND id NOT LIKE 'chat:rol\\_%' ESCAPE '\\';"
+        guard execLocked(delFts), execLocked(delItems) else {
+            _ = execLocked("ROLLBACK;"); return
+        }
+        if prepared.isEmpty {
+            _ = execLocked("COMMIT;"); return
+        }
+        var s1: OpaquePointer?, s2: OpaquePointer?, s3: OpaquePointer?
+        defer { sqlite3_finalize(s1); sqlite3_finalize(s2); sqlite3_finalize(s3) }
+        let q1 = "INSERT OR REPLACE INTO memory_items(id,persona_id,scope,source,content,importance,created_at) VALUES(?,?,?,?,?,?,?);"
+        let q2 = "DELETE FROM memory_fts WHERE id = ?;"
+        let q3 = "INSERT INTO memory_fts(id,tokens) VALUES(?,?);"
+        guard sqlite3_prepare_v2(db, q1, -1, &s1, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, q2, -1, &s2, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, q3, -1, &s3, nil) == SQLITE_OK else {
+            _ = execLocked("ROLLBACK;"); return
+        }
+        for p in prepared {
+            _ = sqlite3_reset(s1); _ = sqlite3_clear_bindings(s1)
+            _ = sqlite3_reset(s2); _ = sqlite3_clear_bindings(s2)
+            _ = sqlite3_reset(s3); _ = sqlite3_clear_bindings(s3)
+            Self.bindText(s1, 1, p.id); Self.bindText(s1, 2, p.personaID); Self.bindText(s1, 3, p.scope)
+            Self.bindText(s1, 4, p.source); Self.bindText(s1, 5, p.content)
+            sqlite3_bind_double(s1, 6, p.importance); sqlite3_bind_int64(s1, 7, p.createdAt)
+            Self.bindText(s2, 1, p.id)
+            Self.bindText(s3, 1, p.id); Self.bindText(s3, 2, p.tokens)
+            guard sqlite3_step(s1) == SQLITE_DONE, sqlite3_step(s2) == SQLITE_DONE, sqlite3_step(s3) == SQLITE_DONE else {
+                _ = execLocked("ROLLBACK;"); return
+            }
+        }
+        _ = execLocked("COMMIT;")
     }
 
     func upsertLines(_ text: String, personaID: String, scope: String = "private", source: String = "memory", importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
@@ -217,18 +371,20 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     }
 
     func search(query: String, personaID: String, scope: String = "private", limit: Int = 5, now: Int64 = Int64(Date().timeIntervalSince1970)) -> [MemoryRecord] {
-        let qTokens = Array(NSOrderedSet(array: Self.tokenize(query)).compactMap { $0 as? String }.prefix(16))
+        let filtered = Self.tokenize(query).filter { $0.count >= 2 && !Self.searchStopWords.contains($0) }
+        let qTokens = Array(NSOrderedSet(array: filtered).compactMap { $0 as? String }.prefix(12))
         guard !qTokens.isEmpty else { return [] }
-        let matchExpr = qTokens.map { $0.count >= 2 ? "\"\($0)\"*" : "\"\($0)\"" }.joined(separator: " OR ")
+        let matchExpr = qTokens.map { (!Self.isAsciiOnly($0) || $0.count >= 3) ? "\"\($0)\"*" : "\"\($0)\"" }.joined(separator: " OR ")
         let normScope = Self.normalizeScope(scope), normPersona = Self.normalizePersonaID(personaID)
         let cap = max(1, min(10, limit))
         let isGroup = normScope.hasPrefix("group:")
         let sql = isGroup
-            ? "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts) FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND (m.scope='global' OR m.scope=?2) ORDER BY bm25(memory_fts) LIMIT 40;"
-            : "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts) FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND ((m.scope='global' AND (m.persona_id='global' OR m.persona_id='' OR m.persona_id=?2)) OR (m.scope='private' AND m.persona_id=?2)) ORDER BY bm25(memory_fts) LIMIT 40;"
+            ? "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND (m.scope='global' OR m.scope=?2) ORDER BY bm25(memory_fts) LIMIT 40;"
+            : "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND ((m.scope='global' AND (m.persona_id='global' OR m.persona_id='' OR m.persona_id=?2)) OR (m.scope='private' AND m.persona_id=?2)) ORDER BY bm25(memory_fts) LIMIT 40;"
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
         guard let db else { return [] }
+        let totalDocs = countLocked()
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
@@ -241,14 +397,33 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
                 source: Self.colText(stmt, 3), content: Self.colText(stmt, 4),
                 importance: sqlite3_column_double(stmt, 5), createdAt: sqlite3_column_int64(stmt, 6)
             )
-            let bm25Rel = max(0.05, -sqlite3_column_double(stmt, 7))
+            let rawBM25 = max(0.0, -sqlite3_column_double(stmt, 7))
+            let docTokens = Self.colText(stmt, 8).split(separator: " ").map(String.init)
+            var matchedTerms = 0
+            for qt in qTokens {
+                let prefixOK = !Self.isAsciiOnly(qt) || qt.count >= 3
+                if docTokens.contains(where: { prefixOK ? $0.hasPrefix(qt) : $0 == qt }) {
+                    matchedTerms += 1
+                }
+            }
+            guard matchedTerms >= 1 else { continue }
+            if totalDocs > 10 {
+                if rawBM25 < 0.35 { continue }
+                if qTokens.count >= 3 && matchedTerms < 2 && rawBM25 < 1.2 { continue }
+            } else if qTokens.count >= 3 && rawBM25 > 0.001 && matchedTerms < 2 && rawBM25 < 0.6 {
+                continue
+            }
+            let bm25Rel = max(0.05, rawBM25)
+            let coverageBoost = 1.0 + 0.35 * Double(matchedTerms - 1)
             let ageDays = max(0.0, Double(now - rec.createdAt) / 86_400.0)
             let decay = 1.0 / (1.0 + ageDays / 30.0)
-            scored.append((rec, bm25Rel * decay * max(0.1, rec.importance)))
+            scored.append((rec, bm25Rel * coverageBoost * decay * max(0.1, rec.importance)))
         }
         scored.sort { $0.1 > $1.1 }
+        let minScore = (totalDocs > 10 && qTokens.count >= 2) ? ((scored.first?.1 ?? 0.0) * 0.15) : 0.0
         var seen = Set<String>(), out: [MemoryRecord] = []
-        for (rec, _) in scored {
+        for (rec, score) in scored {
+            if score < minScore { break }
             let sig = rec.content.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
             if seen.insert(sig).inserted { out.append(rec); if out.count >= cap { break } }
         }

@@ -1,4 +1,4 @@
-/* Per-character AI sticker packs, streaming 1GB ZIP extraction, vision metadata & two-step follow-up decision. GPL-3.0-or-later. */
+/* Per-character AI sticker packs, streaming 1GB ZIP extraction, vision metadata & two-step follow-up decision. Copyright (c) Qiban Companion. */
 
 export const MAX_STICKERS_PER_CHARACTER = 500;
 export const MAX_STICKER_IMAGE_BYTES = 20 * 1024 * 1024;

@@ -1060,6 +1060,7 @@ struct CompanionHome: View {
                     settingsRow("模型与自定义 API", icon: "slider.horizontal.3") { sheet = .api }
                     Divider().padding(.leading,50)
                     settingsRow("通讯聊天 · 会话与群聊",icon:"bubble.left.and.bubble.right") {sheet = .messenger}
+                    Divider().padding(.leading,50)
                     settingsRow("游戏 · 大富翁牌桌",icon:"suit.spade.fill") {sheet = .games}
                     Divider().padding(.leading,50)
                     settingsRow("人设与陪伴",icon:"person.text.rectangle") {sheet = .persona}

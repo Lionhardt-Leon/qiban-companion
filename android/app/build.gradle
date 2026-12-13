@@ -1,7 +1,56 @@
 plugins { id 'com.android.application' }
 def root = rootProject.projectDir.parentFile
-def chatSource = new File(root, 'ios/Sources/ChatModuleLibrary.swift').text
-def chatDigest = (chatSource =~ /packageSHA256\s*=\s*"([a-f0-9]{64})"/)[0][1]
+def chatShellAdapterFiles = [
+    'bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js',
+    'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js',
+    'roundtable-pool.js', 'group-tts.js'
+]
+def chatShellStage2dFiles = ['player.mjs', 'skeleton.mjs']
+def chatShellAssetsDir = layout.buildDirectory.dir('generated/chat-shell-assets')
+
+tasks.register('stageChatShellAssets', Sync) {
+    into chatShellAssetsDir.map { it.dir('chat-shell') }
+    from(new File(root, 'chat-shell')) {
+        exclude 'RULES.md', 'adapter/**', 'stage2d/**'
+    }
+    into('adapter') {
+        from(new File(root, 'chat-adapter')) {
+            include chatShellAdapterFiles
+        }
+    }
+    into('stage2d') {
+        from(new File(root, 'web/stage2d')) {
+            include chatShellStage2dFiles
+        }
+    }
+    doLast {
+        def outRoot = chatShellAssetsDir.get().dir('chat-shell').asFile
+        def idx = new File(outRoot, 'index.html')
+        if (!idx.isFile() || !idx.getText('UTF-8').contains('<head>')) {
+            throw new GradleException('Staged chat-shell/index.html missing literal <head> tag')
+        }
+        chatShellAdapterFiles.each { name ->
+            if (!new File(outRoot, "adapter/${name}").isFile()) {
+                throw new GradleException("Missing staged chat-shell/adapter/${name}")
+            }
+        }
+        chatShellStage2dFiles.each { name ->
+            if (!new File(outRoot, "stage2d/${name}").isFile()) {
+                throw new GradleException("Missing staged chat-shell/stage2d/${name}")
+            }
+        }
+        if (new File(outRoot, 'RULES.md').exists()) {
+            throw new GradleException('RULES.md must not be bundled in Android chat-shell assets')
+        }
+        outRoot.eachFileRecurse(groovy.io.FileType.FILES) { f ->
+            def text = f.getText('UTF-8')
+            if (text.contains('../../chat-adapter') || text.contains('../../web/stage2d')) {
+                throw new GradleException("Unreplaced dev shim found in Android chat-shell asset: ${f.name}")
+            }
+        }
+    }
+}
+
 android {
     namespace 'com.qiban.companion'
     compileSdk 36
@@ -13,7 +62,6 @@ android {
         targetSdk 36
         versionCode 83
         versionName '0.49.0'
-        buildConfigField 'String', 'CHAT_SHA256', '"' + chatDigest + '"'
         ndk { abiFilters 'arm64-v8a' }
         if (!project.hasProperty('javaOnly')) { externalNativeBuild { cmake { arguments '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON', '-DROOT=' + root.absolutePath.replace('\\','/'); cppFlags '-std=c++17' } } }
     }
@@ -32,9 +80,12 @@ android {
     }
     buildTypes { release { minifyEnabled false; signingConfig signingConfigs.release } }
     packaging { jniLibs { useLegacyPackaging false }; resources.excludes += ['META-INF/INDEX.LIST','META-INF/DEPENDENCIES'] }
-    sourceSets.main.assets.srcDirs += ['../../ios/WebAssets','../../games']
+    sourceSets.main.assets.srcDirs += ['../../ios/WebAssets','../../games',chatShellAssetsDir]
     testOptions { unitTests.returnDefaultValues = true }
     lint { abortOnError true; disable 'TypographyDashes','TypographyQuotes','SetTextI18n','UnusedResources','ObsoleteSdkInt' }
+}
+tasks.matching { it.name == 'preBuild' || (it.name.startsWith('merge') && it.name.endsWith('Assets')) || it.name.startsWith('lint') }.configureEach {
+    dependsOn(tasks.named('stageChatShellAssets'))
 }
 dependencies {
     implementation 'androidx.webkit:webkit:1.14.0'

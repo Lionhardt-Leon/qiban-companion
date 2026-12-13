@@ -1,4 +1,4 @@
-/* Qiban Multi-Speaker Concurrent TTS & Spatial WebAudio Mixer. GPL-3.0-or-later. */
+/* Qiban Multi-Speaker Concurrent TTS & Spatial WebAudio Mixer. Copyright (c) Qiban Companion. */
 
 export const GROUP_TTS_STORAGE_KEY = 'fritia_qiban_group_tts_v1';
 

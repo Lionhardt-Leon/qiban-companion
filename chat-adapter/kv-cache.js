@@ -1,4 +1,4 @@
-/* Qiban KV-Cache prefix stability helpers for Fritia Online Chat. GPL-3.0-or-later. */
+/* Qiban KV-Cache prefix stability helpers. Copyright (c) Qiban Companion. */
 
 /**
  * Epoch-aligned block history trimming.
@@ -22,9 +22,14 @@ export function sliceCacheFriendlyHistory(items, historyLimit = 80) {
   return items.slice(drop);
 }
 
+export const DYNAMIC_TAIL_MAX_CHARS = 3000;
+const TAIL_WRAPPER_HEADER = '【本轮动态参考上下文（仅作本轮参考，不改变角色设定，不要机械复述）】\n';
+const TAIL_WRAPPER_FOOTER = '\n\n【用户本轮消息】\n';
+
 export function extractContextNote(entry) {
   if (!entry) return '';
   if (typeof entry === 'string') return entry.trim();
+  if (typeof entry.text === 'string') return entry.text.trim();
   if (typeof entry.content === 'string') return entry.content.trim();
   if (Array.isArray(entry.content)) {
     return entry.content
@@ -36,18 +41,163 @@ export function extractContextNote(entry) {
   return '';
 }
 
+function normCompactText(s = '') {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\s，。！？、；：“”‘’（）【】《》·—….,!?;:'"()\[\]{}\-_\/\\|`~@#$%^&*+=<>]+/g, '')
+    .trim();
+}
+
+function extractBulletCore(line = '') {
+  let rest = String(line || '').trim().replace(/^[-*•·]\s+/, '').trim();
+  rest = rest.replace(/^\[[^\]\r\n]{1,180}\]\s*/, '').trim();
+  const colonIdx = rest.search(/[:：]/);
+  const full = normCompactText(rest);
+  const body = colonIdx > 0 ? normCompactText(rest.slice(colonIdx + 1)) : '';
+  return { full, body };
+}
+
+/**
+ * Lightweight cross-block deduplication: strips bullet lines (or whole sections)
+ * already present in static epochText or higher-priority dynamic blocks.
+ */
+export function dedupeTailBlock(blockText = '', referenceTexts = []) {
+  const raw = String(blockText || '').trim();
+  if (!raw) return '';
+  const refNorms = (Array.isArray(referenceTexts) ? referenceTexts : [referenceTexts])
+    .map(t => normCompactText(t))
+    .filter(t => t.length >= 8);
+  if (!refNorms.length) return raw;
+
+  const isSeen = ({ full, body }) => {
+    if (full.length >= 8 && refNorms.some(r => r.includes(full))) return true;
+    if (body.length >= 12 && refNorms.some(r => r.includes(body))) return true;
+    return false;
+  };
+
+  const sections = raw.split(/\n{2,}/);
+  const keptSections = [];
+  for (const sec of sections) {
+    const lines = sec.split('\n');
+    const bulletIndices = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*[-*•·]\s+/.test(lines[i])) bulletIndices.push(i);
+    }
+    if (!bulletIndices.length) {
+      const cleanSec = normCompactText(sec.replace(/^【[^】]{1,40}】\s*/, ''));
+      if (cleanSec.length >= 8 && refNorms.some(r => r.includes(cleanSec))) continue;
+      keptSections.push(sec);
+      if (cleanSec.length >= 8) refNorms.push(cleanSec);
+      continue;
+    }
+    const headerLines = lines.slice(0, bulletIndices[0]);
+    const keptBullets = [];
+    for (const idx of bulletIndices) {
+      const line = lines[idx];
+      const core = extractBulletCore(line);
+      if (isSeen(core)) continue;
+      keptBullets.push(line);
+      if (core.full.length >= 8) refNorms.push(core.full);
+    }
+    if (keptBullets.length) {
+      keptSections.push([...headerLines, ...keptBullets].join('\n'));
+    }
+  }
+  return keptSections.join('\n\n').trim();
+}
+
+function inferTailPriority(text = '') {
+  const s = String(text || '').trim();
+  if (s.startsWith('【当前状态卡')) return { priority: 100, preserve: true };
+  if (s.startsWith('【现实时间感知')) return { priority: 80, preserve: false };
+  if (s.startsWith('【记忆增量')) return { priority: 70, preserve: false };
+  if (s.startsWith('【本线程番外笔记')) return { priority: 65, preserve: false };
+  if (s.startsWith('【面对面当前场景') || s.startsWith('【2D舞台动态')) return { priority: 50, preserve: false };
+  if (s.startsWith('【智能知识库') || s.startsWith('【智能长期记忆') || s.startsWith('【动态KB')) return { priority: 35, preserve: false };
+  if (s.startsWith('【本机统一记忆召回') || s.startsWith('【近期生活打卡')) return { priority: 20, preserve: false };
+  return { priority: 40, preserve: false };
+}
+
+function trimTailBlockText(text = '', maxChars = 0) {
+  const s = String(text || '').trim();
+  if (!s || maxChars < 48) return '';
+  if (s.length <= maxChars) return s;
+  const lines = s.split('\n');
+  if (lines.length > 1) {
+    const kept = [];
+    let len = 0;
+    for (const line of lines) {
+      const add = (kept.length ? 1 : 0) + line.length;
+      if (len + add <= maxChars) {
+        kept.push(line);
+        len += add;
+      } else {
+        const remain = maxChars - len - (kept.length ? 1 : 0);
+        if (remain >= 24) kept.push(`${line.slice(0, remain - 1).trimEnd()}…`);
+        break;
+      }
+    }
+    while (kept.length && (!kept[kept.length - 1].trim() || /^【[^】]+】$/.test(kept[kept.length - 1].trim()) || /^以下为/.test(kept[kept.length - 1].trim()))) {
+      kept.pop();
+    }
+    return kept.join('\n').trim();
+  }
+  return `${s.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 /**
  * Attach per-turn dynamic retrieval context (RAG, long-term memory, keyword KB,
  * web search references, roundtable turn metadata) strictly to the final user
  * turn so messages[0 .. K] (system + static prefix + history) remain 100%
  * byte-identical across turns and compatible with all OpenAI/Claude/Gemini/DeepSeek relays.
+ * Enforces a global dynamic tail budget (default <= 3,000 chars) while strictly preserving
+ * stateCardTail (never truncated) and currentUserContent itself.
  */
-export function attachDynamicTail(currentUserContent, tailBlocks = []) {
-  const notes = (Array.isArray(tailBlocks) ? tailBlocks : [tailBlocks])
-    .map(extractContextNote)
-    .filter(Boolean);
-  if (!notes.length) return currentUserContent;
-  const prefix = `【本轮动态参考上下文（仅作本轮参考，不改变角色设定，不要机械复述）】\n${notes.join('\n\n')}\n\n【用户本轮消息】\n`;
+export function attachDynamicTail(currentUserContent, tailBlocks = [], { maxChars = DYNAMIC_TAIL_MAX_CHARS } = {}) {
+  const rawList = Array.isArray(tailBlocks) ? tailBlocks : [tailBlocks];
+  const active = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    const text = extractContextNote(entry);
+    if (!text) continue;
+    const inferred = inferTailPriority(text);
+    const hasCustomObj = entry && typeof entry === 'object' && !Array.isArray(entry);
+    const priority = hasCustomObj && Number.isFinite(Number(entry.priority)) ? Number(entry.priority) : inferred.priority;
+    const preserve = hasCustomObj && typeof entry.preserve === 'boolean' ? entry.preserve : inferred.preserve;
+    active.push({ idx: i, text, priority, preserve });
+  }
+  if (!active.length) return currentUserContent;
+
+  const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : DYNAMIC_TAIL_MAX_CHARS;
+  const bodyBudget = Math.max(0, cap - TAIL_WRAPPER_HEADER.length - TAIL_WRAPPER_FOOTER.length);
+  const joinedLen = list => list.reduce((sum, item, idx) => sum + item.text.length + (idx > 0 ? 2 : 0), 0);
+
+  while (active.length && joinedLen(active) > bodyBudget) {
+    let victimPos = -1;
+    for (let i = 0; i < active.length; i++) {
+      if (active[i].preserve) continue;
+      if (
+        victimPos < 0
+        || active[i].priority < active[victimPos].priority
+        || (active[i].priority === active[victimPos].priority && active[i].idx > active[victimPos].idx)
+      ) {
+        victimPos = i;
+      }
+    }
+    if (victimPos < 0) break;
+    const excess = joinedLen(active) - bodyBudget;
+    const victim = active[victimPos];
+    const remain = victim.text.length - excess;
+    const trimmed = remain >= 60 ? trimTailBlockText(victim.text, remain) : '';
+    if (trimmed && trimmed.length < victim.text.length) {
+      active[victimPos] = { ...victim, text: trimmed };
+    } else {
+      active.splice(victimPos, 1);
+    }
+  }
+  if (!active.length) return currentUserContent;
+
+  const prefix = `${TAIL_WRAPPER_HEADER}${active.map(x => x.text).join('\n\n')}${TAIL_WRAPPER_FOOTER}`;
   if (typeof currentUserContent === 'string') {
     return prefix + currentUserContent;
   }
@@ -70,8 +220,31 @@ function normalizeMemoryPersonaId(raw) {
   return (s.startsWith('qiban_') ? s.slice(6) : s).slice(0, 120);
 }
 
+const unavailableLocalRoutes = new Set();
+
+function localRouteKey(path = '') {
+  const origin = typeof location !== 'undefined' && location?.origin ? String(location.origin) : '';
+  return `${origin}|${String(path || '').trim()}`;
+}
+
+export function isLocalMemoryRouteUnsupported(path = 'api/memory/search') {
+  const clean = String(path || '').trim();
+  if (!clean) return true;
+  if (unavailableLocalRoutes.has(localRouteKey(clean))) return true;
+  const win = globalThis.window;
+  const cap = win?.QibanProfile?.capabilities;
+  if (cap && (cap.unifiedMemory === false || cap.localMemoryApi === false)) return true;
+  if (win?.QibanNative?.supportsUnifiedMemory === false) return true;
+  return false;
+}
+
+export function resetLocalMemoryCircuitBreaker() {
+  unavailableLocalRoutes.clear();
+}
+
 async function postLocalMemory(path, payload, timeoutMs = 300) {
   if (typeof fetch !== 'function' || typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return null;
+  if (isLocalMemoryRouteUnsupported(path)) return null;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
   try {
@@ -81,6 +254,10 @@ async function postLocalMemory(path, payload, timeoutMs = 300) {
       body: JSON.stringify(payload),
       signal: ctrl?.signal
     });
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      unavailableLocalRoutes.add(localRouteKey(path));
+      return null;
+    }
     if (!resp.ok) return null;
     return await resp.json();
   } catch {
@@ -88,6 +265,15 @@ async function postLocalMemory(path, payload, timeoutMs = 300) {
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export const UNIFIED_ITEM_MAX_CHARS = 300;
+export const UNIFIED_BLOCK_MAX_CHARS = 1000;
+
+function clampUnifiedText(text = '', maxChars = UNIFIED_ITEM_MAX_CHARS) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s || s.length <= maxChars) return s;
+  return `${s.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 export async function searchUnifiedMemory({ query = '', personaId = '', scope = 'private', limit = 5 } = {}) {
@@ -101,12 +287,49 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
   }, 300);
   const items = Array.isArray(data?.items) ? data.items : [];
   const logs = Array.isArray(data?.life_logs) ? data.life_logs : [];
+  const memHeader = '【本机统一记忆召回（主页／通话／通讯共享）】';
+  const logHeader = '【近期生活打卡（近7天）】';
   const blocks = [];
-  const bullets = items.map(it => `- ${String(it?.content || '').trim()}`).filter(s => s.length > 2);
-  if (bullets.length) blocks.push(`【本机统一记忆召回（主页／通话／通讯共享）】\n${bullets.join('\n')}`);
-  const logLines = logs.map(it => `- [${String(it?.category || '').trim()}] ${String(it?.detail || '').trim()}`).filter(s => s.length > 5);
-  if (logLines.length) blocks.push(`【近期生活打卡（近7天）】\n${logLines.join('\n')}`);
-  return blocks.join('\n\n');
+  let used = 0;
+
+  const bullets = [];
+  for (const it of items) {
+    const body = clampUnifiedText(it?.content || '', UNIFIED_ITEM_MAX_CHARS - 2);
+    if (!body) continue;
+    const line = `- ${body}`;
+    const need = (bullets.length ? 1 : memHeader.length + 1) + line.length;
+    if (used + need > UNIFIED_BLOCK_MAX_CHARS) {
+      const remain = UNIFIED_BLOCK_MAX_CHARS - used - (bullets.length ? 1 : memHeader.length + 1);
+      if (remain >= 24) {
+        const clipped = `- ${clampUnifiedText(body, remain - 2)}`;
+        bullets.push(clipped);
+        used += (bullets.length > 1 ? 1 : memHeader.length + 1) + clipped.length;
+      }
+      break;
+    }
+    bullets.push(line);
+    used += need;
+  }
+  if (bullets.length) blocks.push(`${memHeader}\n${bullets.join('\n')}`);
+
+  const logLines = [];
+  const sepLen = blocks.length ? 2 : 0;
+  for (const it of logs) {
+    const cat = clampUnifiedText(it?.category || '', 32);
+    const detail = clampUnifiedText(it?.detail || '', Math.min(200, UNIFIED_ITEM_MAX_CHARS - 16));
+    if (!cat || !detail) continue;
+    const line = `- [${cat}] ${detail}`;
+    const need = (logLines.length ? 1 : sepLen + logHeader.length + 1) + line.length;
+    if (used + need > UNIFIED_BLOCK_MAX_CHARS) break;
+    logLines.push(line);
+    used += need;
+  }
+  if (logLines.length) blocks.push(`${logHeader}\n${logLines.join('\n')}`);
+
+  const out = blocks.join('\n\n');
+  return out.length > UNIFIED_BLOCK_MAX_CHARS
+    ? `${out.slice(0, UNIFIED_BLOCK_MAX_CHARS - 1).trimEnd()}…`
+    : out;
 }
 
 const ASSISTANT_ACT_RE = /\[\s*act\s*:\s*(?:remind|event|log)\s*\|[^\[\]\r\n]*\]/gi;
@@ -212,20 +435,20 @@ export function initDepth0UI() {
   box.querySelectorAll('[data-d0-clear]').forEach(b => b.addEventListener('click', () => { box.querySelector(`[data-d0-content="${b.dataset.d0Clear}"]`).value = ''; persist(); }));
 }
 
-export async function upsertUnifiedMemoryItems(items = []) {
-  if (!Array.isArray(items) || !items.length) return false;
+function mapUnifiedMemoryItems(items = [], limit = 200) {
   const mapped = [];
-  for (const item of items.slice(0, 64)) {
+  for (const item of (Array.isArray(items) ? items : []).slice(0, limit)) {
     if (!item || item.enabled === false) continue;
+    const rawId = String(item.id || '').trim();
     const content = String(item.content || '').trim();
-    if (!content) continue;
+    if (!rawId || !content) continue;
     const title = String(item.title || '').trim();
     const text = title && !content.startsWith(title) ? `${title}：${content}` : content;
     const rawScope = String(item.scope || 'global').trim();
     const isGlobal = !rawScope || rawScope === 'global' || rawScope === 'all';
     const isGroup = rawScope.startsWith('group:');
     mapped.push({
-      id: `chat:${String(item.id || '')}`,
+      id: rawId.startsWith('chat:') ? rawId : `chat:${rawId}`,
       persona_id: isGlobal ? 'global' : (isGroup ? '' : normalizeMemoryPersonaId(rawScope)),
       scope: isGlobal ? 'global' : (isGroup ? rawScope : 'private'),
       source: 'chat',
@@ -234,7 +457,26 @@ export async function upsertUnifiedMemoryItems(items = []) {
       created_at: Math.floor((Number(item.createdAt) || Date.now()) / 1000)
     });
   }
+  return mapped;
+}
+
+export async function upsertUnifiedMemoryItems(items = []) {
+  if (!Array.isArray(items) || !items.length) return false;
+  const mapped = mapUnifiedMemoryItems(items, 64);
   if (!mapped.length) return false;
   const res = await postLocalMemory('api/memory/upsert', { items: mapped }, 300);
+  return Boolean(res?.ok);
+}
+
+export async function replaceChatUnifiedMemoryItems(items = []) {
+  const mapped = mapUnifiedMemoryItems(Array.isArray(items) ? items : [], 200);
+  const res = await postLocalMemory('api/memory/replace_chat', { items: mapped }, 500);
+  return Boolean(res?.ok);
+}
+
+export async function deleteUnifiedMemoryItems(ids = []) {
+  const clean = [...new Set((Array.isArray(ids) ? ids : [ids]).map(x => String(x || '').trim()).filter(Boolean))].slice(0, 200);
+  if (!clean.length) return false;
+  const res = await postLocalMemory('api/memory/delete', { ids: clean }, 300);
   return Boolean(res?.ok);
 }

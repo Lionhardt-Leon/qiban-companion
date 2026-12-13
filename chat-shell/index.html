@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>栖伴通讯</title>
+  <link rel="stylesheet" href="styles/theme.css">
+  <link rel="stylesheet" href="styles/gal.css">
+  <link rel="stylesheet" href="styles/group.css">
+  <link rel="stylesheet" href="styles/office.css">
+  <link rel="stylesheet" href="styles/polish.css">
+  <link rel="stylesheet" href="css/companion_soul.css">
+</head>
+<body>
+  <div id="app-bg" aria-hidden="true"></div>
+  <div id="app-bg-scrim" aria-hidden="true"></div>
+  <div id="app">
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+    <aside id="sidebar" class="sidebar" aria-label="会话列表">
+      <div class="sidebar-head">
+        <div class="brand-mark"><strong>栖伴</strong><span class="brand-tag">内置</span></div>
+        <div class="sidebar-actions">
+          <button type="button" id="btn-new-group" class="icon-btn" title="新建圆桌群聊" aria-label="新建圆桌群聊"></button>
+          <button type="button" id="btn-new-contact" class="icon-btn" title="新建角色" aria-label="新建角色"></button>
+          <button type="button" id="btn-sidebar-settings" class="icon-btn" title="设置" aria-label="设置"></button>
+        </div>
+      </div>
+      <div class="sidebar-search"><input id="conv-search" type="search" placeholder="搜索联系人或会话…" autocomplete="off" spellcheck="false"></div>
+      <div id="sidebar-tabs" class="sidebar-tabs" role="tablist" aria-label="列表切换">
+        <button type="button" id="tab-chats" class="seg-tab is-active" role="tab" aria-selected="true">会话</button>
+        <button type="button" id="tab-contacts" class="seg-tab" role="tab" aria-selected="false">通讯录</button>
+      </div>
+      <div id="conv-list" class="conv-list" role="list"></div>
+    </aside>
+    <main class="chat-main">
+      <header class="chat-header">
+        <button type="button" id="btn-open-drawer" class="icon-btn mobile-only" aria-label="打开会话列表"></button>
+        <div id="header-avatar" class="avatar avatar-sm"></div>
+        <div class="header-meta">
+          <div class="header-title-row"><h1 id="header-title">栖伴通讯</h1><span id="header-mode-badge" class="mode-badge">伴侣</span></div>
+          <p id="header-subtitle" class="header-subtitle">选择或新建会话开始对话</p>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="btn-call" class="icon-btn" title="语音通话" aria-label="语音通话" hidden></button>
+          <button type="button" id="btn-gal" class="icon-btn" title="面对面 2D Gal" aria-label="面对面 2D Gal" hidden></button>
+          <button type="button" id="btn-group-voice" class="icon-btn" title="群语音通话" aria-label="群语音通话" hidden></button>
+          <button type="button" id="btn-edit-contact" class="icon-btn" title="群设置" aria-label="群设置" hidden></button>
+          <button type="button" id="btn-more" class="icon-btn" title="更多功能" aria-label="更多功能"></button>
+        </div>
+      </header>
+      <section id="message-list" class="message-list" aria-live="polite"></section>
+      <footer class="composer-wrap">
+        <div class="composer-toolbar">
+          <button type="button" id="pill-thinking" class="tool-pill" title="切换思考强度">思考: 关</button>
+          <button type="button" id="pill-depth0" class="tool-pill" title="切换 Depth 0 阅后即焚预设">特写: 关</button>
+          <button type="button" id="pill-pro" class="tool-pill is-pro" title="仅下一轮临时切换高配 Pro 模型">本轮 Pro: 关</button>
+          <button type="button" id="pill-mode" class="tool-pill" title="切换伴侣或纯净办公模式">伴侣模式</button>
+          <button type="button" id="pill-mcp" class="tool-pill" title="切换本会话远程 MCP 工具">MCP: 关</button>
+          <button type="button" id="pill-continue" class="tool-pill" title="续写最后一条 AI 回复" disabled>续写</button>
+        </div>
+        <div id="mention-popover" class="mention-popover" hidden role="listbox" aria-label="选择要 @ 的群成员"></div>
+        <div id="attach-preview" class="attach-preview" hidden></div>
+        <form id="composer-form" class="composer-row">
+          <input id="file-picker" type="file" accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv" multiple hidden>
+          <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件" aria-label="添加附件"></button>
+          <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包" aria-label="角色表情包"></button>
+          <textarea id="composer-input" rows="1" placeholder="输入消息…"></textarea>
+          <button type="submit" id="btn-send" class="send-btn" aria-label="发送"></button>
+        </form>
+      </footer>
+    </main>
+  </div>
+  <div id="more-modal" class="sheet-backdrop" hidden></div>
+  <div id="settings-modal" class="sheet-backdrop" hidden></div>
+  <div id="contact-modal" class="sheet-backdrop" hidden></div>
+  <div id="threads-modal" class="sheet-backdrop" hidden></div>
+  <div id="inspector-modal" class="sheet-backdrop" hidden></div>
+  <div id="regex-modal" class="sheet-backdrop" hidden></div>
+  <div id="kb-memory-modal" class="sheet-backdrop" hidden></div>
+  <div id="stickers-modal" class="sheet-backdrop" hidden></div>
+  <div id="group-modal" class="sheet-backdrop" hidden></div>
+  <div id="pool-modal" class="sheet-backdrop" hidden></div>
+  <div id="group-tts-modal" class="sheet-backdrop" hidden></div>
+  <div id="mcp-modal" class="sheet-backdrop" hidden></div>
+  <div id="webdav-modal" class="sheet-backdrop" hidden></div>
+  <div id="summary-modal" class="sheet-backdrop" hidden></div>
+  <div id="diag-modal" class="sheet-backdrop" hidden></div>
+  <div id="gal-overlay" class="gal-overlay" hidden></div>
+  <div id="group-call-overlay" class="qgc-overlay" hidden></div>
+  <div id="toast-box" class="toast-box" hidden></div>
+  <script src="adapter/bridge.js"></script>
+  <script type="module" src="js/ui_boot.js"></script>
+</body>
+</html>

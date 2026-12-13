@@ -33,7 +33,9 @@ final class PersonaTests:XCTestCase {
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with:request.httpBody!) as? [String:Any])
         let turns = try XCTUnwrap(body["messages"] as? [[String:String]])
         let system = try XCTUnwrap(turns.first?["content"])
-        for expected in ["你的名字是恩雅","皮肤互动坐姿","已确认的屏幕触碰","snowbreak_head","没有附带镜头图片"] {XCTAssertTrue(system.contains(expected),expected)}
+        let lastUser = try XCTUnwrap(turns.last?["content"])
+        for expected in ["你的名字是恩雅","皮肤互动坐姿","已确认的屏幕触碰","snowbreak_head","不要声称看见用户或周围环境"] {XCTAssertTrue(system.contains(expected),expected)}
+        XCTAssertTrue(lastUser.contains("没有附带镜头图片"))
         XCTAssertFalse(system.contains("unknown-action"));XCTAssertFalse(system.contains("motion={"))
         let native = try PersonaPrompt.compose(settings:settings,memories:"",actions:["procedural"],hasImage:false)
         XCTAssertTrue(native.contains("motion={"));XCTAssertTrue(native.contains("leftHand"))

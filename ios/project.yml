@@ -10,6 +10,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     ENABLE_DEBUG_DYLIB: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
     STORAGE_NAMESPACE: QibanCompanion
     KEYCHAIN_SERVICE: com.local.qibancompanion.api
     COMPAT_APP_BUNDLE: com.local.qibancompanion
@@ -28,6 +29,34 @@ targets:
       - path: ../games/tycoon
         type: folder
         buildPhase: resources
+      - path: ../chat-shell
+        type: folder
+        buildPhase: resources
+    postBuildScripts:
+      - name: Stage Chat Shell Adapter Shared Files
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          SHELL_ROOT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/chat-shell"
+          DST="${SHELL_ROOT}/adapter"
+          mkdir -p "$DST"
+          chmod -R u+w "$DST" 2>/dev/null || true
+          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js roundtable-pool.js group-tts.js; do
+            rm -f "$DST/$f"
+            cp -L "${SRCROOT}/../chat-adapter/$f" "$DST/$f"
+          done
+          STAGE_DST="${SHELL_ROOT}/stage2d"
+          mkdir -p "$STAGE_DST"
+          chmod -R u+w "$STAGE_DST" 2>/dev/null || true
+          for f in player.mjs skeleton.mjs; do
+            rm -f "$STAGE_DST/$f"
+            cp -L "${SRCROOT}/../web/stage2d/$f" "$STAGE_DST/$f"
+          done
+          rm -f "${SHELL_ROOT}/RULES.md"
+          if grep -R -E -n '\.\./\.\./(chat-adapter|web/stage2d)' "$SHELL_ROOT"; then
+            echo "error: unreplaced dev shim found inside bundled chat-shell!" >&2
+            exit 1
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(COMPAT_APP_BUNDLE)
@@ -83,11 +112,6 @@ targets:
             UTTypeConformsTo: [public.data, public.archive]
             UTTypeTagSpecification:
               public.filename-extension: [qcards]
-          - UTTypeIdentifier: com.qiban.chatmodule
-            UTTypeDescription: 栖伴本地通讯模块
-            UTTypeConformsTo: [public.data, public.archive]
-            UTTypeTagSpecification:
-              public.filename-extension: [qchat]
           - UTTypeIdentifier: com.qiban.offlinevoice
             UTTypeDescription: 栖伴离线语音包
             UTTypeConformsTo: [public.data, public.archive]
