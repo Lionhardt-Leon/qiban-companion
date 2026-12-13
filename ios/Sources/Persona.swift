@@ -132,8 +132,9 @@ enum PersonaPrompt {
         return "本轮没有附带镜头图片或用户图片，不要声称看见用户或周围环境；仍可根据播放器身体实况知道自己的动作和服饰。"
     }
     static func dynamicTurnContext(context:CompanionContext,hasImage:Bool) -> String {
+        let moodLine = context.mood.hasSuffix("。") ? context.mood : (context.mood + "。")
         return """
-        当前内部心情（状态数据）：\(context.mood)。结合本轮内容自主决定是否改变心情与动作；拒绝和边界仍按角色设定。
+        当前内部心情（状态数据）：\(moodLine)结合本轮内容自主决定是否改变心情与动作；拒绝和边界仍按角色设定。
         \(visionInstruction(context:context,hasImage:hasImage))
         """
     }
