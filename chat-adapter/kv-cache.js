@@ -70,8 +70,31 @@ function normalizeMemoryPersonaId(raw) {
   return (s.startsWith('qiban_') ? s.slice(6) : s).slice(0, 120);
 }
 
+const unavailableLocalRoutes = new Set();
+
+function localRouteKey(path = '') {
+  const origin = typeof location !== 'undefined' && location?.origin ? String(location.origin) : '';
+  return `${origin}|${String(path || '').trim()}`;
+}
+
+export function isLocalMemoryRouteUnsupported(path = 'api/memory/search') {
+  const clean = String(path || '').trim();
+  if (!clean) return true;
+  if (unavailableLocalRoutes.has(localRouteKey(clean))) return true;
+  const win = globalThis.window;
+  const cap = win?.QibanProfile?.capabilities;
+  if (cap && (cap.unifiedMemory === false || cap.localMemoryApi === false)) return true;
+  if (win?.QibanNative?.supportsUnifiedMemory === false) return true;
+  return false;
+}
+
+export function resetLocalMemoryCircuitBreaker() {
+  unavailableLocalRoutes.clear();
+}
+
 async function postLocalMemory(path, payload, timeoutMs = 300) {
   if (typeof fetch !== 'function' || typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return null;
+  if (isLocalMemoryRouteUnsupported(path)) return null;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
   try {
@@ -81,6 +104,10 @@ async function postLocalMemory(path, payload, timeoutMs = 300) {
       body: JSON.stringify(payload),
       signal: ctrl?.signal
     });
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      unavailableLocalRoutes.add(localRouteKey(path));
+      return null;
+    }
     if (!resp.ok) return null;
     return await resp.json();
   } catch {

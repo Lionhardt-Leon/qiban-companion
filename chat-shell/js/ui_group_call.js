@@ -4,9 +4,9 @@ import { escapeHtml } from './markdown.js';
 import { setAvatar } from './ui_sessions.js';
 import { getGroupPoolChannelCount } from './ui_roundtable_pool.js';
 import {
-  bargeIn, endGroupCall, getGroupCallState, loadGroupTtsConfig, onGroupCallState,
+  bargeIn, captureVideoFrame, endGroupCall, getGroupCallState, loadGroupTtsConfig, onGroupCallState,
   resumeAudioGesture, saveGroupTtsConfig, sendGroupCallTurn, setActiveRecStopper,
-  setGroupCallNoticeHook, startCameraStream, startGroupCall, stopAllMediaTracks, syncAudioRoute, toggleGroupCallOption
+  setGroupCallNoticeHook, setVideoFrameProvider, startCameraStream, startGroupCall, stopAllMediaTracks, syncAudioRoute, toggleGroupCallOption
 } from './group_call_service.js';
 
 let overlayRef = null, unsubState = null, timerId = 0, recognition = null;
@@ -38,6 +38,7 @@ function syncCallView(st) {
   if (!overlayRef) return;
   if (!st.active) {
     clearInterval(timerId); timerId = 0;
+    setVideoFrameProvider(null);
     detachVideoElement(overlayRef.querySelector('.qgc-self-video'));
     overlayRef.hidden = true;
     overlayRef.innerHTML = '';
@@ -66,6 +67,12 @@ function syncCallView(st) {
   if (listenBtn) {
     listenBtn.classList.toggle('is-active', st.aiListenEachOther);
     listenBtn.textContent = st.aiListenEachOther ? '👂 AI互听:开' : '👂 AI互听:关';
+  }
+  const visionBtn = overlayRef.querySelector('[data-qgc-vision]');
+  if (visionBtn) {
+    const activeVision = Boolean(st.cameraOn && st.visionEnabled);
+    visionBtn.classList.toggle('is-active', activeVision);
+    visionBtn.textContent = !st.cameraOn ? '👁 镜头已关' : (st.visionEnabled ? '👁 实时识图:开' : '👁 识图:关');
   }
   const metrics = overlayRef.querySelector('.qgc-metrics');
   if (metrics) metrics.textContent = `${getGroupPoolChannelCount()} 路AI · TTS ${st.ttsStats.synthesizing}/${cfg.maxConcurrentSynth} · 播 ${st.ttsStats.playing}`;
@@ -142,6 +149,7 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
       </div>
       <div class="qgc-top-actions">
         <button type="button" class="tool-pill" data-qgc-route>🎧 仅耳机</button>
+        ${isVideo ? '<button type="button" class="tool-pill is-active" data-qgc-vision>👁 实时识图:开</button>' : ''}
         <button type="button" class="tool-pill is-active" data-qgc-listen>👂 AI互听:开</button>
         <button type="button" class="tool-pill" data-qgc-pb>🔊 无缝轮播</button>
         <button type="button" class="tool-pill" data-qgc-tts>音色</button>
@@ -204,6 +212,12 @@ export async function openGroupCallOverlay(overlayEl, { mode = 'voice', getStore
   };
   if (q('[data-qgc-cam]')) q('[data-qgc-cam]').onclick = () => { toggleGroupCallOption('cameraOn'); void attachCameraPreview(); };
   if (q('[data-qgc-flip]')) q('[data-qgc-flip]').onclick = () => { toggleGroupCallOption('cameraFacing'); void attachCameraPreview(); };
+  if (q('[data-qgc-vision]')) q('[data-qgc-vision]').onclick = () => {
+    if (!getGroupCallState().cameraOn) { showToast?.('摄像头已关闭，开启镜头后自动恢复识图。'); return; }
+    const next = toggleGroupCallOption('visionEnabled');
+    showToast?.(next.visionEnabled ? '已开启实时画面识图（仅当轮发包，不落盘）' : '已暂停画面识图（仅保留本地自拍预览）');
+  };
+  setVideoFrameProvider(isVideo ? () => captureVideoFrame(overlayRef?.querySelector('.qgc-self-video'), { maxLongEdge: 640, quality: 0.65 }) : null);
   overlayEl.querySelectorAll('[data-qgc-at]').forEach(btn => {
     btn.onclick = () => { const inp = q('.qgc-input'); if (!inp) return; inp.value = btn.dataset.qgcAt + inp.value.replace(/^@\S+\s*/, ''); inp.focus(); };
   });

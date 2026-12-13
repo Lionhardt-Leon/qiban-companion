@@ -40,6 +40,9 @@ export function installSafeNativeHooks(callbacks = {}) {
   if (!w) return;
   if (!w.QibanNative) w.QibanNative = { available: false };
   const api = w.QibanNative;
+  if (api.supportsUnifiedMemory === undefined && w.QibanAndroid && w.QibanProfile?.capabilities?.unifiedMemory !== true) {
+    api.supportsUnifiedMemory = false;
+  }
   const toast = msg => (api.notice ? api.notice(msg) : console.info('[Qiban]', msg));
 
   api.currentConversation = () => { const s = loadAppStore(); return (s.conversations || []).find(c => c.id === s.activeConversationId) || null; };

@@ -90,8 +90,9 @@ export async function buildGroupMessages({
     Promise.resolve(buildGroupKbBlock({ groupScope, query: triggerText, history: prior, mode: 'dynamic', kbBuilder, storage }))
   ]);
   const unifiedGroupMem = stripLifeLogsSection(rawUnified);
+  const hasVideoFrame = Boolean(isPlayerTurn && callContext?.inCall && callContext?.mode === 'video' && (event.triggerAttachments || []).some(a => a?.type === 'image'));
   const callNote = callContext?.inCall
-    ? `【实时群组${callContext.mode === 'video' ? '视频' : '语音'}通话中】你能直接听见其他成员的发言，请用自然简短口语回应，不要写旁白或长段落。`
+    ? `【实时群组${callContext.mode === 'video' ? '视频' : '语音'}通话中】你能直接听见其他成员的发言，请用自然简短口语回应，不要写旁白或长段落。${hasVideoFrame ? '本轮附带了用户此刻的实时摄像头静态画面帧，请结合画面自然回应，不编造画面外内容。' : ''}`
     : '';
   const coordNote = buildCoordinationDirective({
     speaker, waveSpeakers: event.waveSpeakers || [], waveIndex: Number(event.waveIndex) || 0, alreadyRepliedInWave: waveCompleted

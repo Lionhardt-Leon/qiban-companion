@@ -131,15 +131,23 @@ import {
 import {
   bargeIn,
   buildCameraConstraints,
+  captureVideoFrame,
   endGroupCall,
   getGroupCallState,
   registerMediaStream,
   sendGroupCallTurn,
+  setVideoFrameProvider,
   startCameraStream,
   startGroupCall,
+  toggleGroupCallOption,
   trackActivePlayback,
   truncateBargeInText
 } from '../chat-shell/js/group_call_service.js';
+import {
+  isLocalMemoryRouteUnsupported,
+  resetLocalMemoryCircuitBreaker,
+  searchUnifiedMemory
+} from '../chat-shell/adapter/kv-cache.js';
 import { GROUP_POOL_STORAGE_KEY, resetChannelHealth, saveGroupPoolConfig } from '../chat-shell/adapter/roundtable-pool.js';
 import {
   CHAT_IMAGE_JPEG_QUALITY,
@@ -2720,6 +2728,188 @@ check(() => assert.ok(postLogs.some(e => e.kind === 'storage'), 'runStorageAudit
 check(() => assert.ok(postLogs.some(e => e.kind === 'bridge'), 'runBridgeAudit records bridge telemetry'));
 check(() => assert.ok(postLogs.some(e => e.kind === 'tts'), 'runTtsBench records tts telemetry'));
 check(() => assert.ok(postLogs.some(e => e.kind === 'camera'), 'runCameraBench records camera telemetry'));
+clearDiagLogs();
+
+// 23. Phase 4.7: Group video call real frame capture + non-persistent storage + 404 circuit breaker + native contracts
+// 23A. captureVideoFrame scaling, inactive/unready guards, immediate canvas release & diag_logger telemetry
+{
+  clearDiagLogs();
+  const inactiveVid = { readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: { active: false, getVideoTracks: () => [{ readyState: 'live', enabled: true }] } };
+  const unreadyVid = { readyState: 1, videoWidth: 1280, videoHeight: 720, srcObject: { active: true, getVideoTracks: () => [{ readyState: 'live', enabled: true }] } };
+  const endedVid = { readyState: 2, videoWidth: 1280, videoHeight: 720, srcObject: { active: true, getVideoTracks: () => [{ readyState: 'ended', enabled: true }] } };
+  check(() => assert.equal(captureVideoFrame(inactiveVid), null, 'inactive stream returns null'));
+  check(() => assert.equal(captureVideoFrame(unreadyVid), null, 'readyState < 2 returns null'));
+  check(() => assert.equal(captureVideoFrame(endedVid), null, 'ended video track returns null'));
+
+  const fakeFrameB64 = 'R'.repeat(4000); // ~3000 bytes
+  let drawnW = 0, drawnH = 0, capturedMime = '', capturedQ = 0, canvasRef = null;
+  const activeVid = {
+    readyState: 4, videoWidth: 1920, videoHeight: 1080,
+    srcObject: { active: true, getVideoTracks: () => [{ readyState: 'live', enabled: true }] }
+  };
+  const frameUrl = captureVideoFrame(activeVid, {
+    maxLongEdge: 640, quality: 0.65,
+    canvasFactory: (w, h) => {
+      canvasRef = {
+        width: w, height: h,
+        getContext: () => ({ drawImage: (_v, _x, _y, dw, dh) => { drawnW = dw; drawnH = dh; } }),
+        toDataURL: (mime, q) => { capturedMime = mime; capturedQ = q; return `data:image/jpeg;base64,${fakeFrameB64}`; }
+      };
+      return canvasRef;
+    }
+  });
+  check(() => assert.equal(drawnW, 640) && assert.equal(drawnH, 360, 'scales 1920x1080 down to <= 640px long edge'));
+  check(() => assert.equal(capturedMime, 'image/jpeg') && assert.equal(capturedQ, 0.65));
+  check(() => assert.ok(typeof frameUrl === 'string' && frameUrl.startsWith('data:image/jpeg;base64,')));
+  check(() => assert.equal(canvasRef.width, 0) && assert.equal(canvasRef.height, 0, 'temporary canvas immediately released'));
+  const camLogs = getDiagLogs({ kind: 'camera' });
+  check(() => assert.ok(camLogs.some(e => e.ok && e.reqBytes === 3000 && e.detail.includes('640×360')), 'frame capture latency & bytes logged to diag_logger'));
+
+  // 23B. sendGroupCallTurn attaches ephemeral video frame ONLY to final user turn, keeps messages[0] static, never persists to storage
+  const gcStorage = makeStorage();
+  const gcChars = [
+    { id: 'gc_c1', name: '恩雅', prompt: '温柔姐姐', scenario: '', examples: '' },
+    { id: 'gc_c2', name: '芬妮', prompt: '活泼偶像', scenario: '', examples: '' }
+  ];
+  const gcConv = {
+    id: 'group:vid47', type: 'group', title: '视频茶会', memberIds: ['gc_c1', 'gc_c2'],
+    groupSettings: { maxParticipants: 4, autoBotChat: true, botChainLimit: 1, botAtMentionTriggersReply: false }
+  };
+  let gcStore = saveAppStore({
+    version: 1, characters: gcChars, conversations: [gcConv], messages: { 'group:vid47': [] }, activeConversationId: 'group:vid47'
+  }, gcStorage);
+  saveGroupPoolConfig({ coordinationMode: 'serial', maxConcurrency: 1 }, gcStorage);
+  resetRoundtableState();
+
+  const vidCallSentBodies = [];
+  const vidMockFetch = async (_url, init) => {
+    vidCallSentBodies.push(JSON.parse(init.body));
+    return {
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: JSON.stringify({ text: '我看见你桌上的杯子啦！', targetId: 'player', intent: 'answer', emotion: 'happy', wantsFollowUp: false }) } }] })
+    };
+  };
+
+  await startGroupCall({ store: gcStore, conversation: gcConv, mode: 'video', storage: gcStorage });
+  toggleGroupCallOption('aiListenEachOther', false);
+  let providerHits = 0;
+  const fakeJpegUrl = `data:image/jpeg;base64,${'A'.repeat(2400)}`;
+  setVideoFrameProvider(() => { providerHits++; return fakeJpegUrl; });
+
+  gcStore = await sendGroupCallTurn({
+    text: '@恩雅 看看我手里拿的是什么？',
+    store: gcStore,
+    onStore: s => { gcStore = s; },
+    chatSettings: { ...testChatSettings, stream: false },
+    fetchImpl: vidMockFetch,
+    searchMemory: async () => '',
+    storage: gcStorage
+  });
+
+  check(() => assert.equal(providerHits, 1, 'video call turn captures exactly 1 frame when cameraOn & visionEnabled'));
+  check(() => assert.equal(vidCallSentBodies.length, 1));
+  const turn1Msgs = vidCallSentBodies[0].messages;
+  check(() => assert.ok(!turn1Msgs[0].content.includes('data:image') && !turn1Msgs[0].content.includes('实时摄像头静态画面帧'), 'messages[0] static prefix never receives dynamic video frame'));
+  const turn1User = turn1Msgs.at(-1);
+  check(() => assert.equal(turn1User.role, 'user') && assert.ok(Array.isArray(turn1User.content), 'final user message is multimodal array'));
+  check(() => assert.ok(turn1User.content.some(p => p.type === 'image_url' && p.image_url?.url === fakeJpegUrl), 'ephemeral JPEG attached to final user message'));
+  check(() => assert.ok(turn1User.content.some(p => p.type === 'text' && p.text.includes('实时摄像头静态画面帧')), 'dynamic call note attached to final user turn'));
+
+  // Storage anti-bloat red line: ZERO base64 / data:image in fritia_next_chat_store or localStorage!
+  const persistedRaw = gcStorage.getItem(STORAGE_KEY) || '';
+  check(() => assert.ok(!persistedRaw.includes('data:image') && !persistedRaw.includes('AAAA'.repeat(20)), 'ephemeral video frame NEVER persisted into fritia_next_chat_store / localStorage'));
+  const savedUserMsg = (loadAppStore(gcStorage).messages['group:vid47'] || []).find(m => m.role === 'user');
+  check(() => assert.deepEqual(savedUserMsg?.attachments || [], [], 'persisted user message has zero image attachments'));
+  check(() => assert.ok(savedUserMsg?.text.includes('[视频画面帧]'), 'persisted text keeps lightweight [视频画面帧] marker'));
+
+  // Turn 2 with camera OFF (same speaker @恩雅): MUST NOT capture any frame and MUST keep messages[0] byte-identical!
+  toggleGroupCallOption('cameraOn', false);
+  gcStore = await sendGroupCallTurn({
+    text: '@恩雅 现在我把镜头关掉啦',
+    store: gcStore,
+    onStore: s => { gcStore = s; },
+    chatSettings: { ...testChatSettings, stream: false },
+    fetchImpl: vidMockFetch,
+    searchMemory: async () => '',
+    storage: gcStorage
+  });
+  check(() => assert.equal(providerHits, 1, 'camera closed does NOT invoke captureVideoFrame'));
+  const turn2Msgs = vidCallSentBodies[1].messages;
+  check(() => assert.equal(turn1Msgs[0].content, turn2Msgs[0].content, 'toggling group video frame ON->OFF keeps messages[0] 100% byte-identical'));
+  check(() => assert.equal(typeof turn2Msgs.at(-1).content, 'string', 'camera-off turn sends plain text without image_url'));
+
+  // Turn 3: qiban-suspend / handleSuspend stops all registered camera tracks & ends call cleanly
+  toggleGroupCallOption('cameraOn', true);
+  let suspendStoppedTracks = 0;
+  registerMediaStream({ getTracks: () => [{ stop: () => { suspendStoppedTracks++; } }, { stop: () => { suspendStoppedTracks++; } }] });
+  handleSuspend();
+  check(() => assert.equal(suspendStoppedTracks, 2, 'qiban-suspend stops all camera media tracks'));
+  check(() => assert.equal(getGroupCallState().active, false) && assert.equal(getGroupCallState().cameraOn, false));
+  endGroupCall();
+}
+
+// 23C. api/memory/search 404 circuit breaker & platform capability gating (Android zero-404 spin, iOS intact)
+{
+  const prevLoc = globalThis.location, prevFetch = globalThis.fetch, prevWin = globalThis.window;
+  try {
+    resetLocalMemoryCircuitBreaker();
+    globalThis.window = {};
+    globalThis.location = { protocol: 'https:', origin: 'https://chat.qiban.local' };
+    let mem404Calls = 0;
+    globalThis.fetch = async () => { mem404Calls++; return { ok: false, status: 404, json: async () => ({}) }; };
+    for (let i = 0; i < 5; i++) {
+      const r = await searchUnifiedMemory({ query: `测试第${i}轮`, personaId: 'qiban_enya', scope: 'private' });
+      check(() => assert.equal(r, ''));
+    }
+    check(() => assert.equal(mem404Calls, 1, 'first HTTP 404 trips circuit breaker; 4 subsequent turns make 0 loopback requests'));
+    check(() => assert.equal(isLocalMemoryRouteUnsupported('api/memory/search'), true));
+
+    // Platform capability flag (e.g., Android QibanAndroid) prevents even the first 404 request
+    resetLocalMemoryCircuitBreaker();
+    let capBlockedCalls = 0;
+    globalThis.fetch = async () => { capBlockedCalls++; return { ok: false, status: 404 }; };
+    globalThis.window = { QibanAndroid: { call: async () => ({}) }, QibanNative: { available: true } };
+    installSafeNativeHooks({});
+    check(() => assert.equal(globalThis.window.QibanNative.supportsUnifiedMemory, false, 'Android container marks unified memory route unsupported'));
+    const rAndroid = await searchUnifiedMemory({ query: '安卓免探测', personaId: 'qiban_enya' });
+    check(() => assert.equal(rAndroid, '') && assert.equal(capBlockedCalls, 0, 'Android capability gate eliminates even the initial 404 request'));
+
+    // iOS container (no QibanAndroid, 200 OK) continues normal per-turn unified memory search
+    resetLocalMemoryCircuitBreaker();
+    globalThis.window = { QibanNative: { available: true } };
+    globalThis.location = { protocol: 'http:', origin: 'http://127.0.0.1:49157' };
+    let iosCalls = 0;
+    globalThis.fetch = async () => {
+      iosCalls++;
+      return { ok: true, status: 200, json: async () => ({ items: [{ content: 'iOS本机记忆命中' }], life_logs: [] }) };
+    };
+    const rIos1 = await searchUnifiedMemory({ query: '咖啡', personaId: 'qiban_enya' });
+    const rIos2 = await searchUnifiedMemory({ query: '红茶', personaId: 'qiban_enya' });
+    check(() => assert.equal(iosCalls, 2) && assert.ok(rIos1.includes('iOS本机记忆命中') && rIos2.includes('iOS本机记忆命中')));
+  } finally {
+    resetLocalMemoryCircuitBreaker();
+    if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
+    globalThis.fetch = prevFetch;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  }
+}
+
+// 23D. Phase 4.7 native contracts: iOS VoiceCall SSE + KV-Cache + Android NetworkBroker Keep-Alive
+{
+  const voiceCallSrc = await readFile(join(ROOT, 'ios/Sources/VoiceCallManager.swift'), 'utf-8');
+  const apiClientSrc = await readFile(join(ROOT, 'ios/Sources/APIClient.swift'), 'utf-8');
+  const speechSrc = await readFile(join(ROOT, 'ios/Sources/CompanionSpeech.swift'), 'utf-8');
+  const personaSrc = await readFile(join(ROOT, 'ios/Sources/Persona.swift'), 'utf-8');
+  const networkBrokerSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/NetworkBroker.java'), 'utf-8');
+
+  check(() => assert.ok(apiClientSrc.includes('struct SSEStreamParser') && apiClientSrc.includes('static func streamReply') && apiClientSrc.includes('static func sliceCacheFriendlyHistory'), 'iOS APIClient implements SSE streaming + block-aligned history slicing'));
+  check(() => assert.ok(!apiClientSrc.includes('turns[0]["content"]='), 'iOS APIClient.addingAuxiliary no longer mutates messages[0]'));
+  check(() => assert.ok(personaSrc.includes('static func dynamicTurnContext') && !personaSrc.slice(personaSrc.indexOf('static func app(')).includes('\\(context.mood)'), 'iOS Persona.swift strips volatile mood from static system prompt'));
+  check(() => assert.ok(voiceCallSrc.includes('struct VoiceCallStreamChunker') && voiceCallSrc.includes('APIClient.streamReply') && voiceCallSrc.includes('beginStreamingSpeak') && voiceCallSrc.includes('enqueueStreamingSentence') && voiceCallSrc.includes('finishStreamingSpeak'), 'iOS VoiceCallManager wires SSE stream chunker into CompanionSpeech streaming queue'));
+  check(() => assert.ok(speechSrc.includes('func beginStreamingSpeak') && speechSrc.includes('func enqueueStreamingSentence') && speechSrc.includes('func finishStreamingSpeak'), 'iOS CompanionSpeech exposes streaming sentence queue API'));
+  check(() => assert.ok(networkBrokerSrc.includes('if(!keepAlive)c.disconnect()') && !networkBrokerSrc.includes('finally{connections.remove(ticket,c);c.disconnect();}') && !networkBrokerSrc.includes('finally{connections.remove(id,c);c.disconnect();}'), 'Android NetworkBroker preserves HTTP/2 Keep-Alive connection pool on drained streams'));
+  check(() => assert.ok(networkBrokerSrc.includes('setInstanceFollowRedirects(false)') && networkBrokerSrc.includes('isBlockedHost('), 'Android NetworkBroker retains 3xx disable & SSRF protections'));
+}
 clearDiagLogs();
 
 console.log(JSON.stringify({ chatShellChecks: checks, passed: true, noNetwork: true }));

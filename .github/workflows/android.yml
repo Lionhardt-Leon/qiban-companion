@@ -44,6 +44,7 @@ jobs:
           node tools/check-chat-stickers.mjs
           node tools/check-chat-shell-hygiene.mjs
           node tools/check-chat-shell.mjs
+          gradle -p android :app:testDebugUnitTest --console=plain
       - name: Restore private release signing identity
         env:
           QIBAN_ANDROID_KEYSTORE: ${{ secrets.QIBAN_ANDROID_KEYSTORE }}

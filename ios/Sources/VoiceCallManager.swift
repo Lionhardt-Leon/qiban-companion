@@ -120,6 +120,306 @@ enum VoiceCallMediaStore {
     }
 }
 
+/// Streaming sentence segmenter for iOS native single-person voice calls.
+/// Supports both JSON-enveloped (`{"reply":"..."}` / `"speech_ja"`) and plain-text SSE streams,
+/// applies `SpokenDialogue` narration/tag stripping, eagerly flushes the first short sentence
+/// (on `。！？!?…\n`, clause break ≥ 10 chars, or 18-char safe breakpoint), and buffers
+/// subsequent sentences at natural 32–48 char boundaries.
+struct VoiceCallStreamChunker {
+    let filter: SpeechSymbolFilter
+    let targetLanguage: String
+    let strictCall: Bool
+    let firstHardLimit: Int
+    let nextClauseLimit: Int
+    let nextHardLimit: Int
+
+    private static let replyFieldRegex = try? NSRegularExpression(pattern: #""reply"\s*:\s*""#)
+    private static let speechZhFieldRegex = try? NSRegularExpression(pattern: #""speech_zh"\s*:\s*""#)
+    private static let speechJaFieldRegex = try? NSRegularExpression(pattern: #""speech_ja"\s*:\s*""#)
+    private static let fencePrefixRegex = try? NSRegularExpression(pattern: #"^`{1,3}(?:json)?\s*\{"#, options: .caseInsensitive)
+    private static let partialFenceRegex = try? NSRegularExpression(pattern: #"^`{1,3}(?:j(?:s(?:o(?:n)?)?)?)?\s*$"#, options: .caseInsensitive)
+
+    private var rawAll = ""
+    private var jsonMode: Bool? = nil
+    private var jsonValueStartUTF16: Int? = nil
+    private var jsonValueClosed = false
+    private var jsonExtractedCount = 0
+    private var rawPending = ""
+    private(set) var emittedFirstSentence = false
+    private(set) var emittedCount = 0
+    private(set) var detectedEmotion: SpeechEmotion = .neutral
+    private(set) var visibleSoFar = ""
+
+    init(
+        filter: SpeechSymbolFilter = .defaultCall,
+        targetLanguage: String = "zh",
+        strictCall: Bool = true,
+        firstHardLimit: Int = 18,
+        nextClauseLimit: Int = 32,
+        nextHardLimit: Int = 48
+    ) {
+        self.filter = filter
+        self.targetLanguage = targetLanguage
+        self.strictCall = strictCall
+        self.firstHardLimit = max(8, firstHardLimit)
+        self.nextClauseLimit = max(16, nextClauseLimit)
+        self.nextHardLimit = max(self.nextClauseLimit, nextHardLimit)
+    }
+
+    mutating func push(_ delta: String) -> [String] {
+        guard !delta.isEmpty else { return [] }
+        rawAll.append(delta)
+        let newVisible = extractNewVisibleDelta(delta)
+        guard !newVisible.isEmpty else { return [] }
+        visibleSoFar.append(newVisible)
+        rawPending.append(newVisible)
+        return drainReadySentences(flushAll: false)
+    }
+
+    mutating func finish() -> [String] {
+        if jsonMode == nil && !rawAll.isEmpty {
+            jsonMode = false
+            if targetLanguage != "ja" {
+                visibleSoFar.append(rawAll)
+                rawPending.append(rawAll)
+            }
+        }
+        return drainReadySentences(flushAll: true)
+    }
+
+    private mutating func extractNewVisibleDelta(_ delta: String) -> String {
+        if jsonMode == nil {
+            let trimmed = rawAll.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if trimmed.hasPrefix("{") || Self.fencePrefixRegex?.firstMatch(in: trimmed, range: range) != nil {
+                jsonMode = true
+            } else if trimmed.hasPrefix("`"), trimmed.count <= 16, Self.partialFenceRegex?.firstMatch(in: trimmed, range: range) != nil {
+                return ""
+            } else {
+                jsonMode = false
+                return targetLanguage == "ja" ? "" : rawAll
+            }
+        }
+        if jsonMode == false {
+            return targetLanguage == "ja" ? "" : delta
+        }
+        guard !jsonValueClosed else { return "" }
+        if jsonValueStartUTF16 == nil {
+            let fullRange = NSRange(rawAll.startIndex..., in: rawAll)
+            let candidates: [NSRegularExpression?] = targetLanguage == "ja"
+                ? [Self.speechJaFieldRegex]
+                : [Self.replyFieldRegex, Self.speechZhFieldRegex]
+            var earliestEnd: Int? = nil
+            for regex in candidates.compactMap({ $0 }) {
+                if let m = regex.firstMatch(in: rawAll, range: fullRange) {
+                    let endLoc = m.range.location + m.range.length
+                    if earliestEnd == nil || endLoc < earliestEnd! { earliestEnd = endLoc }
+                }
+            }
+            guard let startUTF16 = earliestEnd else { return "" }
+            jsonValueStartUTF16 = startUTF16
+        }
+        guard let startUTF16 = jsonValueStartUTF16,
+              let utf16Index = rawAll.utf16.index(rawAll.utf16.startIndex, offsetBy: startUTF16, limitedBy: rawAll.utf16.endIndex),
+              let startIndex = String.Index(utf16Index, within: rawAll) else { return "" }
+        let decoded = decodeJsonString(from: startIndex)
+        guard decoded.count > jsonExtractedCount else { return "" }
+        let slice = String(decoded.dropFirst(jsonExtractedCount))
+        jsonExtractedCount = decoded.count
+        return slice
+    }
+
+    private mutating func decodeJsonString(from start: String.Index) -> String {
+        var out = ""
+        var idx = start
+        while idx < rawAll.endIndex {
+            let ch = rawAll[idx]
+            if ch == "\\" {
+                let nextIdx = rawAll.index(after: idx)
+                guard nextIdx < rawAll.endIndex else { break }
+                let esc = rawAll[nextIdx]
+                switch esc {
+                case "n": out.append("\n"); idx = rawAll.index(after: nextIdx)
+                case "r": idx = rawAll.index(after: nextIdx)
+                case "t": out.append(" "); idx = rawAll.index(after: nextIdx)
+                case "\"", "\\", "/": out.append(esc); idx = rawAll.index(after: nextIdx)
+                case "u":
+                    let hexStart = rawAll.index(after: nextIdx)
+                    guard let hexEnd = rawAll.index(hexStart, offsetBy: 4, limitedBy: rawAll.endIndex) else { return out }
+                    if let code = UInt32(String(rawAll[hexStart..<hexEnd]), radix: 16), let scalar = UnicodeScalar(code) {
+                        out.append(Character(scalar))
+                    }
+                    idx = hexEnd
+                default:
+                    out.append(esc)
+                    idx = rawAll.index(after: nextIdx)
+                }
+                continue
+            }
+            if ch == "\"" {
+                jsonValueClosed = true
+                break
+            }
+            out.append(ch)
+            idx = rawAll.index(after: idx)
+        }
+        return out
+    }
+
+    private static func matchesClose(_ item: Character, _ expected: Character) -> Bool {
+        if item == expected { return true }
+        return (expected == "）" && item == ")") || (expected == ")" && item == "）")
+    }
+
+    private mutating func cleanAndRecord(_ segment: String) -> String {
+        let parsed = SpokenDialogue.extractTags(segment)
+        if parsed.emotion != .neutral && detectedEmotion == .neutral {
+            detectedEmotion = parsed.emotion
+        }
+        return SpokenDialogue.dialogue(parsed.cleanText, filter: filter, strictCall: strictCall)
+    }
+
+    private mutating func drainReadySentences(flushAll: Bool) -> [String] {
+        var ready: [String] = []
+        if flushAll {
+            guard !rawPending.isEmpty else { return [] }
+            let cleaned = cleanAndRecord(rawPending)
+            rawPending.removeAll(keepingCapacity: false)
+            guard SpeechPreferences.hasSpeech(cleaned) else { return [] }
+            if cleaned.count <= nextHardLimit {
+                emittedFirstSentence = true
+                emittedCount += 1
+                return [cleaned]
+            }
+            var parts: [String] = []
+            var buf = ""
+            for ch in cleaned {
+                buf.append(ch)
+                let limit = (!emittedFirstSentence && parts.isEmpty) ? firstHardLimit : nextHardLimit
+                let clause = (!emittedFirstSentence && parts.isEmpty) ? 10 : nextClauseLimit
+                if "。！？!?…\n".contains(ch) || buf.count >= limit || (buf.count >= clause && "，、,；;".contains(ch)) {
+                    if SpeechPreferences.hasSpeech(buf) { parts.append(buf) }
+                    buf = ""
+                }
+            }
+            if SpeechPreferences.hasSpeech(buf) { parts.append(buf) }
+            if !parts.isEmpty {
+                emittedFirstSentence = true
+                emittedCount += parts.count
+            }
+            return parts
+        }
+
+        let holdParen = strictCall || filter.skipParentheses
+        let holdBold = strictCall || filter.skipBoldBrackets
+        let holdStar = strictCall || filter.skipAsterisks
+        while !rawPending.isEmpty {
+            var cutEnd: String.Index? = nil
+            var stack: [Character] = []
+            var openLen = 0
+            var inAsterisk = false
+            var asteriskLen = 0
+            var spokenCount = 0
+            var idx = rawPending.startIndex
+
+            while idx < rawPending.endIndex {
+                let ch = rawPending[idx]
+                let nextIdx = rawPending.index(after: idx)
+                if !stack.isEmpty {
+                    openLen += 1
+                    if ch == "[" { stack.append("]") }
+                    else if holdParen && (ch == "（" || ch == "(") { stack.append(ch == "（" ? "）" : ")") }
+                    else if holdBold && ch == "【" { stack.append("】") }
+                    else if let top = stack.last, Self.matchesClose(ch, top) {
+                        stack.removeLast()
+                        if stack.isEmpty { openLen = 0 }
+                    } else if openLen > 120 {
+                        stack.removeAll(); openLen = 0
+                    }
+                    idx = nextIdx
+                    continue
+                }
+                if inAsterisk {
+                    if ch == "*" {
+                        if asteriskLen == 0 && !filter.skipDoubleAsterisks {
+                            inAsterisk = false
+                        } else {
+                            inAsterisk = false; asteriskLen = 0
+                        }
+                    } else {
+                        asteriskLen += 1
+                        if asteriskLen > 120 { inAsterisk = false; asteriskLen = 0 }
+                    }
+                    idx = nextIdx
+                    continue
+                }
+                if ch == "[" { stack.append("]"); openLen = 0; idx = nextIdx; continue }
+                if holdParen && (ch == "（" || ch == "(") { stack.append(ch == "（" ? "）" : ")"); openLen = 0; idx = nextIdx; continue }
+                if holdBold && ch == "【" { stack.append("】"); openLen = 0; idx = nextIdx; continue }
+                if holdStar && ch == "*" { inAsterisk = true; asteriskLen = 0; idx = nextIdx; continue }
+
+                if ch.isLetter || ch.isNumber { spokenCount += 1 }
+                if spokenCount > 0 && "。！？!?…\n".contains(ch) {
+                    var end = nextIdx
+                    while end < rawPending.endIndex && "。！？!?…”」』\"'".contains(rawPending[end]) {
+                        end = rawPending.index(after: end)
+                    }
+                    cutEnd = end
+                    break
+                }
+                if !emittedFirstSentence {
+                    if spokenCount >= 10 && "，、,；;".contains(ch) {
+                        cutEnd = nextIdx
+                        break
+                    }
+                    if spokenCount >= firstHardLimit {
+                        let midAsciiWord = ch.isASCII && (ch.isLetter || ch.isNumber) && spokenCount < firstHardLimit + 6
+                        if !midAsciiWord {
+                            cutEnd = nextIdx
+                            break
+                        }
+                    }
+                } else {
+                    if spokenCount >= nextClauseLimit && "，、,；;".contains(ch) {
+                        cutEnd = nextIdx
+                        break
+                    }
+                    if spokenCount >= nextHardLimit {
+                        let midAsciiWord = ch.isASCII && (ch.isLetter || ch.isNumber) && spokenCount < nextHardLimit + 6
+                        if !midAsciiWord {
+                            cutEnd = nextIdx
+                            break
+                        }
+                    }
+                }
+                idx = nextIdx
+            }
+
+            guard let end = cutEnd else { break }
+            let segment = String(rawPending[..<end])
+            rawPending.removeSubrange(rawPending.startIndex..<end)
+            let cleaned = cleanAndRecord(segment)
+            if SpeechPreferences.hasSpeech(cleaned) {
+                ready.append(cleaned)
+                emittedFirstSentence = true
+                emittedCount += 1
+            }
+        }
+        return ready
+    }
+}
+
+@MainActor private final class VoiceCallStreamingState {
+    var chunker: VoiceCallStreamChunker
+    var startedStreamingTTS = false
+    var playbackBlockedByBluetooth = false
+    var streamedSpokenParts: [String] = []
+    init(filter: SpeechSymbolFilter, targetLanguage: String) {
+        self.chunker = VoiceCallStreamChunker(filter: filter, targetLanguage: targetLanguage)
+    }
+}
+
 @MainActor final class VoiceCallManager: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var mode: VoiceCallMode = .fullPhone
@@ -560,36 +860,137 @@ enum VoiceCallMediaStore {
                 if frame != nil { context.imageSources = ["后置实时镜头画面"] }
                 settings.runtimeContext = context
 
+                let requestSettings = settings
                 let historySlice = store.voiceCallHistory(for: self.cardID)
                 let userMessage = Message(role: "user", content: spoken)
+                let assistantMessageID = UUID()
                 let key = (try? store.mainKey()) ?? self.cachedMainKey ?? ""
-                let reply = try await APIClient.reply(
-                    settings: settings,
+                let streamState = VoiceCallStreamingState(filter: speechPrefs.effectiveFilter, targetLanguage: speechPrefs.language)
+                let callPrefs: SpeechPreferences = {
+                    var p = speechPrefs
+                    p.enabled = true
+                    return p
+                }()
+
+                let onPlaybackDone: (Bool) -> Void = { [weak self] success in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.active, self.callTicket == ticket else { return }
+                        if self.activePlayback?.messageID == assistantMessageID { self.activePlayback = nil }
+                        self.busy = false
+                        if !success, let err = self.speech?.error, !err.isEmpty {
+                            self.errorMessage = err
+                        }
+                        if !self.muted {
+                            self.phase = "正在聆听…"
+                            self.senses.resumeAfterPlayback()
+                        }
+                    }
+                }
+
+                let feedSentence: @MainActor (String) -> Void = { sentence in
+                    guard self.active, self.callTicket == ticket, !streamState.playbackBlockedByBluetooth else { return }
+                    if !streamState.startedStreamingTTS {
+                        self.refreshAudioRoute()
+                        if self.theme.bluetoothOnly && !CompanionSpeech.isBluetoothOrHeadphonesConnected() {
+                            streamState.playbackBlockedByBluetooth = true
+                            self.stopSilentKeepAlive()
+                            self.phase = "未连接蓝牙耳机，已拦截外放（可点文字查看）"
+                            return
+                        }
+                        self.senses.preparePlayback()
+                        self.stopSilentKeepAlive()
+                        self.phase = "对方正在说话…"
+                        self.activePlayback = ActivePlayback(
+                            messageID: assistantMessageID,
+                            cardID: self.cardID,
+                            originalText: sentence,
+                            startedAt: Date(),
+                            estimatedTotal: max(0.8, Double(sentence.count) / 4.8)
+                        )
+                        let began = speech.beginStreamingSpeak(
+                            messageID: assistantMessageID,
+                            preferences: callPrefs,
+                            remote: requestSettings.services?.tts,
+                            remoteKeyOverride: self.cachedTTSKey,
+                            inCall: true,
+                            speakerphone: self.theme.speakerphone,
+                            bluetoothOnly: self.theme.bluetoothOnly,
+                            emotion: streamState.chunker.detectedEmotion,
+                            completion: onPlaybackDone
+                        )
+                        if !began { return }
+                        streamState.startedStreamingTTS = true
+                    }
+                    streamState.streamedSpokenParts.append(sentence)
+                    let joinedSpoken = streamState.streamedSpokenParts.joined()
+                    if let pb = self.activePlayback, pb.messageID == assistantMessageID {
+                        self.activePlayback = ActivePlayback(
+                            messageID: pb.messageID,
+                            cardID: pb.cardID,
+                            originalText: joinedSpoken,
+                            startedAt: pb.startedAt,
+                            estimatedTotal: max(0.8, Double(joinedSpoken.count) / 4.8)
+                        )
+                    }
+                    speech.enqueueStreamingSentence(sentence)
+                }
+
+                let streamed = try await APIClient.streamReply(
+                    settings: requestSettings,
                     key: key,
                     history: historySlice + [userMessage],
                     memories: store.voiceCallMemories(for: self.cardID),
                     actions: actions,
                     image: frame,
                     session: self.activeCallSession()
-                )
+                ) { delta in
+                    guard self.active, self.callTicket == ticket else { return }
+                    let readySentences = streamState.chunker.push(delta)
+                    let liveClean = SpokenDialogue.extractTags(streamState.chunker.visibleSoFar).cleanText
+                    if !liveClean.isEmpty { self.lastReplyText = liveClean }
+                    for sentence in readySentences {
+                        feedSentence(sentence)
+                    }
+                }
                 try Task.checkCancellation()
                 guard self.active, self.callTicket == ticket else { return }
 
+                for tail in streamState.chunker.finish() {
+                    feedSentence(tail)
+                }
+
+                var finalReply = streamed.reply
+                if !streamState.startedStreamingTTS && (streamed.needsJapanese || streamed.needsBody) {
+                    finalReply = try await APIClient.supplementReply(
+                        primary: streamed.reply,
+                        settings: requestSettings,
+                        key: key,
+                        userTurn: spoken,
+                        actions: actions,
+                        needsBody: streamed.needsBody,
+                        needsJapanese: streamed.needsJapanese,
+                        session: self.activeCallSession()
+                    )
+                    try Task.checkCancellation()
+                    guard self.active, self.callTicket == ticket else { return }
+                }
+
                 let assistantMessage = Message(
+                    id: assistantMessageID,
                     role: "assistant",
-                    content: reply.text,
-                    spokenJapanese: reply.spokenJapanese,
-                    spokenChinese: reply.spokenChinese,
-                    sources: reply.sources.isEmpty ? nil : reply.sources
+                    content: finalReply.text,
+                    spokenJapanese: finalReply.spokenJapanese,
+                    spokenChinese: finalReply.spokenChinese,
+                    sources: finalReply.sources.isEmpty ? nil : finalReply.sources
                 )
                 store.appendVoiceCallTurn(cardID: self.cardID, user: userMessage, assistant: assistantMessage)
                 self.callTurnSnippets.append("\(String(spoken.prefix(60)))→\(String(assistantMessage.displayContent.prefix(80)))")
                 if self.callTurnSnippets.count > 6 { self.callTurnSnippets.removeFirst() }
                 self.lastReplyText = assistantMessage.displayContent
-                if let action = reply.action {
-                    self.onHomeAction?(DialogueActionEvent(action: action, motion: reply.motion))
-                } else if reply.emotion != .neutral {
-                    self.onHomeEmotion?(reply.emotion)
+                if let action = finalReply.action {
+                    self.onHomeAction?(DialogueActionEvent(action: action, motion: finalReply.motion))
+                } else if finalReply.emotion != .neutral {
+                    self.onHomeEmotion?(finalReply.emotion)
                 }
                 self.onChatTurn?(
                     userMessage.id,
@@ -598,11 +999,44 @@ enum VoiceCallMediaStore {
                     assistantMessage.displayContent,
                     assistantMessage.resolvedSpokenChinese,
                     assistantMessage.resolvedSpokenJapanese,
-                    reply.action
+                    finalReply.action
                 )
 
+                if streamState.startedStreamingTTS {
+                    if let pb = self.activePlayback, pb.messageID == assistantMessageID {
+                        self.activePlayback = ActivePlayback(
+                            messageID: pb.messageID,
+                            cardID: pb.cardID,
+                            originalText: assistantMessage.displayContent,
+                            startedAt: pb.startedAt,
+                            estimatedTotal: max(0.8, Double(assistantMessage.displayContent.count) / 4.8)
+                        )
+                    }
+                    // If body action decision was missing in streaming reply, resolve it asynchronously
+                    // AFTER streaming finishes without ever blocking already-playing Chinese speech!
+                    if streamed.needsBody {
+                        let suppPrimary = finalReply
+                        let suppSession = self.activeCallSession()
+                        Task { @MainActor [weak self] in
+                            guard let self = self, self.active, self.callTicket == ticket else { return }
+                            if let patched = try? await APIClient.supplementReply(
+                                primary: suppPrimary, settings: requestSettings, key: key,
+                                userTurn: spoken, actions: actions,
+                                needsBody: true, needsJapanese: false, session: suppSession
+                            ), self.active, self.callTicket == ticket {
+                                if let action = patched.action {
+                                    self.onHomeAction?(DialogueActionEvent(action: action, motion: patched.motion))
+                                }
+                            }
+                        }
+                    }
+                    speech.finishStreamingSpeak()
+                    return
+                }
+
                 self.refreshAudioRoute()
-                if self.theme.bluetoothOnly && !CompanionSpeech.isBluetoothOrHeadphonesConnected() {
+                if streamState.playbackBlockedByBluetooth || (self.theme.bluetoothOnly && !CompanionSpeech.isBluetoothOrHeadphonesConnected()) {
+                    self.stopSilentKeepAlive()
                     self.phase = "未连接蓝牙耳机，已拦截外放（可点文字查看）"
                     self.busy = false
                     if !self.muted {
@@ -614,37 +1048,25 @@ enum VoiceCallMediaStore {
                 self.senses.preparePlayback()
                 self.stopSilentKeepAlive()
                 self.phase = "对方正在说话…"
-                var callPrefs = speechPrefs
-                callPrefs.enabled = true
                 self.activePlayback = ActivePlayback(messageID: assistantMessage.id, cardID: self.cardID, originalText: assistantMessage.displayContent, startedAt: Date(), estimatedTotal: max(0.8, Double(assistantMessage.displayContent.count) / 4.8))
                 speech.speak(
                     assistantMessage,
                     preferences: callPrefs,
-                    remote: settings.services?.tts,
+                    remote: requestSettings.services?.tts,
                     inCall: true,
                     speakerphone: self.theme.speakerphone,
                     bluetoothOnly: self.theme.bluetoothOnly,
-                    emotion: reply.emotion
-                ) { [weak self] success in
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.active, self.callTicket == ticket else { return }
-                        if self.activePlayback?.messageID == assistantMessage.id { self.activePlayback = nil }
-                        self.busy = false
-                        if !success, let err = self.speech?.error, !err.isEmpty {
-                            self.errorMessage = err
-                        }
-                        if !self.muted {
-                            self.phase = "正在聆听…"
-                            self.senses.resumeAfterPlayback()
-                        }
-                    }
-                }
+                    emotion: finalReply.emotion,
+                    completion: onPlaybackDone
+                )
             } catch is CancellationError {
                 guard self.callTicket == ticket else { return }
+                speech.stop()
                 self.stopSilentKeepAlive()
                 self.busy = false
             } catch {
                 guard self.active, self.callTicket == ticket else { return }
+                speech.stop()
                 self.stopSilentKeepAlive()
                 self.busy = false
                 self.errorMessage = error.localizedDescription

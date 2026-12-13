@@ -6,10 +6,10 @@ import {
 import { getConversationMessages, loadAppStore, saveAppStore } from './storage.js';
 import { getSettings } from './settings.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
-import { acquireMobileCameraStream, buildCameraConstraints, registerMediaStream, stopRegisteredStreams } from './call_camera.js';
+import { acquireMobileCameraStream, buildCameraConstraints, buildEphemeralVideoAttachment, captureVideoFrame, registerMediaStream, stopRegisteredStreams } from './call_camera.js';
 import { recordDiagEvent } from './diag_logger.js';
 
-export { buildCameraConstraints, cleanSpokenCallLine, loadGroupTtsConfig, matchLocalVoiceForCharacter, registerMediaStream, saveGroupTtsConfig };
+export { buildCameraConstraints, captureVideoFrame, cleanSpokenCallLine, loadGroupTtsConfig, matchLocalVoiceForCharacter, registerMediaStream, saveGroupTtsConfig };
 
 export function truncateBargeInText(text, elapsedSec, totalSec) {
   const raw = String(text || '').trim();
@@ -24,11 +24,11 @@ export function truncateBargeInText(text, elapsedSec, totalSec) {
 // Direct adapter/group-tts.js driver without legacy MiMO clone dependency.
 const ttsEngine = new GroupTtsEngine({ synthesizeMimo: null, getTtsProvider: () => null });
 const listeners = new Set(), activePlayback = new Map();
-let seenCallMsgIds = new Set(), callTicket = 0, cameraTicket = 0, activeAbortCtrl = null, recStopper = null, noticeHook = null;
+let seenCallMsgIds = new Set(), callTicket = 0, cameraTicket = 0, activeAbortCtrl = null, recStopper = null, noticeHook = null, videoFrameProvider = null;
 
 const callState = {
   active: false, mode: 'voice', conversationId: '', title: '', startedAt: 0,
-  aiListenEachOther: true, aiBanterMaxRounds: 3, cameraOn: false, cameraLoading: false, cameraFacing: 'user',
+  aiListenEachOther: true, aiBanterMaxRounds: 3, cameraOn: false, cameraLoading: false, cameraFacing: 'user', visionEnabled: false,
   listening: false, audioRoute: { connected: true, routeName: '', blocked: false },
   ttsStats: { synthesizing: 0, playing: 0, totalSynthesized: 0, maxConcurrentObserved: 0 },
   members: [], tiles: {}, captions: []
@@ -38,6 +38,7 @@ const emit = () => { const snap = getGroupCallState(); for (const fn of listener
 export const onGroupCallState = fn => { if (typeof fn === 'function') listeners.add(fn); return () => listeners.delete(fn); };
 export const setGroupCallNoticeHook = fn => { noticeHook = typeof fn === 'function' ? fn : null; };
 export const setActiveRecStopper = fn => { recStopper = typeof fn === 'function' ? fn : null; };
+export const setVideoFrameProvider = fn => { videoFrameProvider = typeof fn === 'function' ? fn : null; };
 export const getGroupTtsEngine = () => ttsEngine;
 export const isGroupCallActiveFor = convId => Boolean(callState.active && callState.conversationId === convId);
 export const resumeAudioGesture = () => ttsEngine.ensureAudioContext();
@@ -91,6 +92,7 @@ export function toggleGroupCallOption(key, value) {
   if (key === 'aiListenEachOther') callState.aiListenEachOther = value ?? !callState.aiListenEachOther;
   if (key === 'cameraOn') { callState.cameraOn = value ?? !callState.cameraOn; if (!callState.cameraOn) stopAllMediaTracks(); }
   if (key === 'cameraFacing') callState.cameraFacing = value || (callState.cameraFacing === 'user' ? 'environment' : 'user');
+  if (key === 'visionEnabled') callState.visionEnabled = value ?? !callState.visionEnabled;
   if (key === 'listening') callState.listening = Boolean(value);
   emit();
   return getGroupCallState();
@@ -156,7 +158,7 @@ export async function startGroupCall({ store = loadAppStore(), conversation, mod
   const ticket = ++callTicket;
   Object.assign(callState, {
     active: true, mode: mode === 'video' ? 'video' : 'voice', conversationId: conversation.id,
-    title: conversation.title || '群聊通话', startedAt: Date.now(), cameraOn: mode === 'video', cameraLoading: mode === 'video',
+    title: conversation.title || '群聊通话', startedAt: Date.now(), cameraOn: mode === 'video', cameraLoading: mode === 'video', visionEnabled: mode === 'video',
     listening: false, members, captions: [],
     tiles: Object.fromEntries(members.map(m => [m.id, { status: '在线', subtitle: '', level: 0 }]))
   });
@@ -179,7 +181,7 @@ export async function startGroupCall({ store = loadAppStore(), conversation, mod
 
 export async function sendGroupCallTurn({
   text = '', isAiContinue = false, store = loadAppStore(), onStore = null,
-  chatSettings = null, reasoningEffort = '', depth0Config = null,
+  chatSettings = null, reasoningEffort = '', depth0Config = null, captureFrame = null,
   fetchImpl = globalThis.fetch, searchMemory = undefined, storage = globalThis.localStorage
 } = {}) {
   if (!callState.active) return store;
@@ -189,11 +191,19 @@ export async function sendGroupCallTurn({
   if (!clean && !isAiContinue) return store;
 
   resumeAudioGesture();
-  let curStore = store, triggerText = clean, triggerMessageId = '';
+  let curStore = store, triggerText = clean, triggerMessageId = '', triggerAttachments = [];
   if (!isAiContinue) {
     bargeIn({ store: curStore, onStore: s => { curStore = s; onStore?.(s); }, storage });
-    callState.captions = [...callState.captions, { speakerName: globalThis.window?.QibanProfile?.userName || '分析员', text: clean, isSelf: true, ts: Date.now() }].slice(-24);
-    const sent = await sendGroupPlayerMessage({ store: curStore, conversation: conv, text: clean, onStore: s => { curStore = s; onStore?.(s); }, storage });
+    if (callState.mode === 'video' && callState.cameraOn && callState.visionEnabled) {
+      let rawFrame = null;
+      try { const fn = typeof captureFrame === 'function' ? captureFrame : videoFrameProvider; rawFrame = fn ? await fn() : null; } catch {}
+      const ephemeralFrame = buildEphemeralVideoAttachment(rawFrame);
+      if (ephemeralFrame) triggerAttachments = [ephemeralFrame];
+    }
+    const persistedText = triggerAttachments.length ? `${clean} [视频画面帧]` : clean;
+    callState.captions = [...callState.captions, { speakerName: globalThis.window?.QibanProfile?.userName || '分析员', text: triggerAttachments.length ? `${clean} 📷` : clean, isSelf: true, ts: Date.now() }].slice(-24);
+    // Ephemeral video frame NEVER persists into fritia_next_chat_store or localStorage!
+    const sent = await sendGroupPlayerMessage({ store: curStore, conversation: conv, text: persistedText, attachments: [], onStore: s => { curStore = s; onStore?.(s); }, storage });
     curStore = sent.store; triggerMessageId = sent.message.id; seenCallMsgIds.add(sent.message.id);
   } else {
     const lastBot = [...getConversationMessages(curStore, conv.id)].reverse().find(m => m.role === 'assistant' && m.status === 'sent' && m.text);
@@ -241,9 +251,9 @@ export async function sendGroupCallTurn({
 
   const convForCall = { ...conv, groupSettings: { ...(conv.groupSettings || {}), autoBotChat: true, botAtMentionTriggersReply: callState.aiListenEachOther, botChainLimit: callState.aiListenEachOther ? Math.max(2, callState.aiBanterMaxRounds) : 1 } };
   await runRoundtableTurn({
-    store: curStore, conversation: convForCall, characters: curStore.characters, triggerText, triggerMessageId,
+    store: curStore, conversation: convForCall, characters: curStore.characters, triggerText, triggerAttachments, triggerMessageId,
     chatSettings: chatSettings || getSettings(storage), reasoningEffort, depth0Config, signal: ctrl.signal,
-    callContext: { inCall: true, mode: callState.mode, aiListenEachOther: callState.aiListenEachOther },
+    callContext: { inCall: true, mode: callState.mode, aiListenEachOther: callState.aiListenEachOther, hasVideoFrame: triggerAttachments.length > 0 },
     onStore: onProgress, fetchImpl, ...(searchMemory ? { searchMemory } : {}), storage
   });
   if (ticket === callTicket) {
@@ -262,13 +272,14 @@ export function endGroupCall() {
   activeAbortCtrl = null;
   try { recStopper?.(); } catch {}
   recStopper = null;
+  videoFrameProvider = null;
   const stoppedTracks = stopAllMediaTracks();
   if (callState.conversationId) preemptRoundtable(callState.conversationId);
   activePlayback.clear();
   ttsEngine.setOutputBlocked(false); ttsEngine.stopAll(); ttsEngine.suspendAudio(); ttsEngine.onStats = null;
   void syncAudioRoute(false);
   Object.assign(callState, {
-    active: false, conversationId: '', title: '', startedAt: 0, cameraOn: false, cameraLoading: false, listening: false,
+    active: false, conversationId: '', title: '', startedAt: 0, cameraOn: false, cameraLoading: false, visionEnabled: false, listening: false,
     members: [], tiles: {}, captions: [], ttsStats: { synthesizing: 0, playing: 0, totalSynthesized: 0, maxConcurrentObserved: 0 }
   });
   emit();
