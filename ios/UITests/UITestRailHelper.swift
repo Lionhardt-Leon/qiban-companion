@@ -7,6 +7,8 @@ enum UITestHomeNav {
         handle.tap()
         let slot = app.buttons[slotID]
         XCTAssertTrue(slot.waitForExistence(timeout: 5), "Edge quick rail slot \(slotID) must appear")
+        let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: slot)
+        _ = XCTWaiter.wait(for: [hittable], timeout: 3)
         slot.tap()
     }
 

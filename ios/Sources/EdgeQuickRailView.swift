@@ -101,6 +101,7 @@ struct EdgeQuickRailView: View {
                         safeTop: geo.safeAreaInsets.top,
                         safeBottom: geo.safeAreaInsets.bottom,
                         onReveal: { side, topY in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             isTapMenuOpen = false
                             activeSide = side
                             anchorTopY = topY
@@ -126,6 +127,7 @@ struct EdgeQuickRailView: View {
                             }
                         },
                         onTapBar: { side, tapY in
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             let clamped = Self.clampAnchorTopY(
                                 rawY: tapY,
                                 containerHeight: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom,
@@ -159,6 +161,7 @@ struct EdgeQuickRailView: View {
     private func breathingBar(isLeft: Bool, geo: GeometryProxy) -> some View {
         let hidden = isRevealed || isTapMenuOpen
         Button {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             let side: EdgeTriggerSide = isLeft ? .left : .right
             let clamped = Self.clampAnchorTopY(
                 rawY: geo.size.height * 0.42,
