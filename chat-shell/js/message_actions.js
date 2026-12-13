@@ -163,7 +163,12 @@ export function forkConversationAt(store, conversationID, messageID, opts = {}) 
   });
   return {
     ...branched,
-    conversations: branched.conversations.map(c => (c.id === newId ? { ...c, qibanThreadTitle: branchTitle, updatedAt: ts } : c)),
+    conversations: branched.conversations.map(c => {
+      if (c.id !== newId) return c;
+      const copy = { ...c, qibanThreadTitle: branchTitle, updatedAt: ts };
+      delete copy.qibanMemEpoch; delete copy.qibanRolloutUpToId;
+      return copy;
+    }),
     messages: { ...branched.messages, [newId]: sliced },
     activeConversationId: newId
   };

@@ -21,6 +21,8 @@ import {
 import { upsertUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { getSettings } from './settings.js';
+import { loadAppStore, saveAppStore } from './storage.js';
+import { isParallelThread, personaIdOf, recordMemoryTombstone } from './soul_store.js';
 
 export {
   KB_CATEGORIES,
@@ -34,6 +36,8 @@ export {
 };
 
 const LEGACY_GRAPH_MEM_KEY = 'fritia_long_term_memory';
+
+export const isLockedMemory = item => Boolean(item && (item.source === 'manual' || item.source === 'user-edit'));
 
 export function persistStructuredItems(items, kind = 'kb', storage = globalThis.localStorage) {
   const saved = saveStructuredItems(items, kind, storage);
@@ -57,12 +61,14 @@ export function listStructuredItems(kind = 'kb', { character = null, scopeFilter
   }).sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
 }
 
-export function upsertStructuredItem(kind = 'kb', raw = {}, storage = globalThis.localStorage) {
-  const norm = normalizeItem(raw, kind);
-  if (!norm) throw new Error('条目正文不能为空。');
+export function upsertStructuredItem(kind = 'kb', raw = {}, storage = globalThis.localStorage, { byUser = false } = {}) {
   const existing = loadStructuredItems(kind, storage);
-  const idx = existing.findIndex(x => x.id === norm.id);
-  const next = idx >= 0 ? existing.map((x, i) => (i === idx ? { ...norm, createdAt: x.createdAt, updatedAt: Date.now() } : x)) : [norm, ...existing];
+  const prev = raw?.id ? existing.find(x => x.id === raw.id) : null;
+  const merged = prev ? { ...prev, ...raw } : { ...raw };
+  if (byUser) merged.source = 'user-edit';
+  const norm = normalizeItem(merged, kind);
+  if (!norm) throw new Error('条目正文不能为空。');
+  const next = prev ? existing.map(x => (x.id === norm.id ? { ...norm, createdAt: x.createdAt, updatedAt: Date.now() } : x)) : [norm, ...existing];
   return persistStructuredItems(next, kind, storage);
 }
 
@@ -71,9 +77,16 @@ export function toggleStructuredItem(kind = 'kb', id = '', storage = globalThis.
   return persistStructuredItems(next, kind, storage);
 }
 
-export function deleteStructuredItem(kind = 'kb', id = '', storage = globalThis.localStorage) {
-  const next = loadStructuredItems(kind, storage).filter(x => x.id !== id);
-  return persistStructuredItems(next, kind, storage);
+export function deleteStructuredItem(kind = 'kb', id = '', storage = globalThis.localStorage, { byUser = false, character = null } = {}) {
+  const existing = loadStructuredItems(kind, storage);
+  const target = existing.find(x => x.id === id);
+  const next = existing.filter(x => x.id !== id);
+  const saved = persistStructuredItems(next, kind, storage);
+  if (kind === 'memory' && byUser && target) {
+    const pid = target.scope && target.scope !== 'global' && target.scope !== 'all' ? target.scope : (personaIdOf(character) || 'global');
+    recordMemoryTombstone(pid, target, storage);
+  }
+  return saved;
 }
 
 export async function readImportFileDocs(files = []) {
@@ -135,8 +148,9 @@ export async function importStructuredDocs({
 }
 
 export async function extractChatMemoryWithAi({
-  character, messages = [], userName = '你', settings = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+  character, messages = [], userName = '你', settings = null, conversation = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
+  if (conversation?.mode === 'assistant') throw new Error('办公模式不提炼伴侣长期记忆。');
   const valid = (messages || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.text);
   if (!character || !valid.length) throw new Error('当前对话暂无可提炼的聊天记录。');
   const prompt = buildAiExtractMemoryPrompt({ characterName: character.name || '角色', userName, messages: valid });
@@ -144,13 +158,30 @@ export async function extractChatMemoryWithAi({
     settings: settings || getSettings(storage),
     messages: prompt,
     reasoningEffort: 'disabled',
-    body: { temperature: 0.2, max_tokens: 1800, stream: false },
+    body: { temperature: 0.2, max_tokens: 1800, stream: false, __qibanDepth0: false },
     fetchImpl
   });
   const scope = character.qibanId || character.id || 'global';
   const parsed = parseAiOrganizedItems(raw, { kind: 'memory', scope, source: 'ai-chat' });
+  if (isParallelThread(conversation)) {
+    const prevNotes = Array.isArray(conversation.qibanThreadNotes) ? conversation.qibanThreadNotes : [];
+    const seen = new Set(prevNotes);
+    const addedNotes = [];
+    for (const item of parsed) {
+      const line = (item.title && !item.content.startsWith(item.title) ? `${item.title}：${item.content}` : item.content).trim().slice(0, 160);
+      if (line && !seen.has(line)) { seen.add(line); addedNotes.push(line); }
+    }
+    const threadNotes = [...prevNotes, ...addedNotes].slice(-12);
+    if (!Object.isFrozen(conversation)) conversation.qibanThreadNotes = threadNotes;
+    const store = loadAppStore(storage);
+    if (conversation.id && (store.conversations || []).some(c => c.id === conversation.id)) {
+      saveAppStore({ ...store, conversations: store.conversations.map(c => (c.id === conversation.id ? { ...c, qibanThreadNotes: threadNotes } : c)) }, storage);
+    }
+    return { items: [], added: addedNotes.length, updated: 0, isolated: true, threadNotes };
+  }
   if (!parsed.length) return { items: loadStructuredItems('memory', storage), added: 0, updated: 0 };
-  const merged = mergeOrganizedItems(loadStructuredItems('memory', storage), parsed, 'memory');
+  const stamped = conversation?.id ? parsed.map(x => ({ ...x, originConvId: conversation.id })) : parsed;
+  const merged = mergeOrganizedItems(loadStructuredItems('memory', storage), stamped, 'memory');
   persistStructuredItems(merged.items, 'memory', storage);
   return merged;
 }

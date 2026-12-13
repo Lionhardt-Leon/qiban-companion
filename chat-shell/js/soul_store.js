@@ -17,12 +17,10 @@ export const DEFAULT_SOUL_PREFS = Object.freeze({
   weeklyDiary: true
 });
 
-const MAX_STATE_KEYS = 16;
-const MAX_STATE_KEY_LEN = 12;
-const MAX_STATE_VAL_LEN = 160;
-const MAX_CUSTOM_FIELDS = 8;
-const MAX_THREAD_NOTES = 12;
-const MAX_THREAD_NOTE_LEN = 160;
+export const MAX_TOMBSTONES_PER_PERSONA = 120, MAX_ROLLOUTS_PER_PERSONA = 150, MAX_ROLLOUTS_GLOBAL = 600, MAX_VAULT_BYTES = 512 * 1024;
+
+const MAX_STATE_KEYS = 16, MAX_STATE_KEY_LEN = 12, MAX_STATE_VAL_LEN = 160, MAX_CUSTOM_FIELDS = 8, MAX_THREAD_NOTES = 12, MAX_THREAD_NOTE_LEN = 160;
+const VALID_FACETS = new Set(['taboo', 'habit', 'bond', 'concern']);
 const SECRET_KEY_RE = /(?:api[_-]?key|token|secret|password|authorization|cookie|credential)/i;
 const prefsListeners = new Set();
 
@@ -125,9 +123,17 @@ export function normalizeConversationSoulFields(conv) {
   if (typeof conv.qibanStateCardEnabled === 'boolean') next.qibanStateCardEnabled = conv.qibanStateCardEnabled;
   else delete next.qibanStateCardEnabled;
 
-  const epoch = Number(conv.qibanMemEpoch);
-  if (Number.isFinite(epoch) && epoch > 0) next.qibanMemEpoch = Math.min(1_000_000, Math.floor(epoch));
-  else delete next.qibanMemEpoch;
+  if (conv.qibanMemEpoch && typeof conv.qibanMemEpoch === 'object' && !Array.isArray(conv.qibanMemEpoch)) {
+    const rev = clampStr(conv.qibanMemEpoch.rev || '', 64);
+    const builtAt = Math.max(0, Math.floor(Number(conv.qibanMemEpoch.builtAt) || 0));
+    const text = clampStr(conv.qibanMemEpoch.text || '', 2600);
+    if (rev || builtAt || text) next.qibanMemEpoch = { rev, builtAt, text };
+    else delete next.qibanMemEpoch;
+  } else {
+    const epoch = Number(conv.qibanMemEpoch);
+    if (Number.isFinite(epoch) && epoch > 0) next.qibanMemEpoch = Math.min(1_000_000, Math.floor(epoch));
+    else delete next.qibanMemEpoch;
+  }
 
   const rolloutUpTo = clampStr(conv.qibanRolloutUpToId || '', 100);
   if (rolloutUpTo) next.qibanRolloutUpToId = rolloutUpTo;
@@ -150,24 +156,120 @@ function stripSecrets(obj, depth = 0) {
   return out;
 }
 
+export function shortHash(str = '') {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36).padStart(7, '0')}${(h2 >>> 0).toString(36).padStart(7, '0')}`.slice(0, 12);
+}
+
+const inferFacet = (item = {}) => {
+  const f = typeof item?.facet === 'string' ? item.facet.trim().toLowerCase() : '';
+  if (VALID_FACETS.has(f)) return f;
+  const c = String(item?.category || '').trim().toLowerCase();
+  return c === 'experience' || c === 'promise' || c === 'emotion' ? 'bond' : (c === 'daily' ? 'concern' : 'habit');
+};
+
+export function memoryFingerprint(item = {}) {
+  const norm = `${item?.title || ''} ${item?.content || ''}`.toLowerCase()
+    .replace(/[\s，。！？、；：“”‘’（）【】《》.,!?;:'"()\[\]{}\-_\/\\]+/g, '').slice(0, 120);
+  return norm ? `${inferFacet(item)}:${shortHash(norm)}` : '';
+}
+
+const evictTier = r => (r?.fused === true ? (r?.isolated === true ? 0 : 1) : (r?.isolated === true ? 2 : 3));
+
+function dropFromList(list, dropCount) {
+  const dropSet = new Set(
+    list.map((r, idx) => ({ idx, tier: evictTier(r), ts: Number(r?.createdAt) || 0 }))
+      .sort((a, b) => a.tier - b.tier || a.ts - b.ts || a.idx - b.idx)
+      .slice(0, dropCount).map(x => x.idx)
+  );
+  return list.filter((_, i) => !dropSet.has(i));
+}
+
+function enforceVaultLimits(vault) {
+  const personas = vault.personas || {};
+  for (const [pid, b] of Object.entries(personas)) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) { delete personas[pid]; continue; }
+    if (Array.isArray(b.tombstones)) {
+      b.tombstones = [...new Set(b.tombstones.map(x => clampStr(x, 64)).filter(Boolean))].slice(-MAX_TOMBSTONES_PER_PERSONA);
+    }
+    if (Array.isArray(b.rollouts) && b.rollouts.length > MAX_ROLLOUTS_PER_PERSONA) {
+      b.rollouts = dropFromList(b.rollouts, b.rollouts.length - MAX_ROLLOUTS_PER_PERSONA);
+    }
+  }
+  const collect = () => {
+    const all = [];
+    for (const [pid, b] of Object.entries(personas)) {
+      if (Array.isArray(b?.rollouts)) b.rollouts.forEach((r, idx) => all.push({ pid, idx, tier: evictTier(r), ts: Number(r?.createdAt) || 0 }));
+    }
+    return all.sort((a, b) => a.tier - b.tier || a.ts - b.ts || a.idx - b.idx);
+  };
+  const dropGlobal = count => {
+    const byPid = new Map();
+    for (const v of collect().slice(0, count)) {
+      if (!byPid.has(v.pid)) byPid.set(v.pid, new Set());
+      byPid.get(v.pid).add(v.idx);
+    }
+    for (const [pid, set] of byPid.entries()) personas[pid].rollouts = personas[pid].rollouts.filter((_, i) => !set.has(i));
+  };
+  const initAll = collect();
+  if (initAll.length > MAX_ROLLOUTS_GLOBAL) dropGlobal(initAll.length - MAX_ROLLOUTS_GLOBAL);
+
+  let bytes = utf8Bytes(JSON.stringify(vault));
+  while (bytes > MAX_VAULT_BYTES) {
+    const rem = collect();
+    if (rem.length) {
+      const step = bytes - MAX_VAULT_BYTES > 4096 ? Math.min(rem.length, Math.max(1, Math.ceil((bytes - MAX_VAULT_BYTES) / 1024))) : 1;
+      dropGlobal(step);
+    } else {
+      let trimmed = false;
+      for (const b of Object.values(personas)) if (Array.isArray(b?.tombstones) && b.tombstones.length) { b.tombstones.shift(); trimmed = true; break; }
+      if (!trimmed) for (const [k, v] of Object.entries(vault.diaries || {})) {
+        if (Array.isArray(v) && v.length) { v.shift(); trimmed = true; break; }
+        if (v) { delete vault.diaries[k]; trimmed = true; break; }
+      }
+      if (!trimmed) break;
+    }
+    bytes = utf8Bytes(JSON.stringify(vault));
+  }
+  return vault;
+}
+
 export function normalizeSoulVault(raw = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const isObj = x => x && typeof x === 'object' && !Array.isArray(x);
-  return {
-    v: 1,
-    updatedAt: Math.max(0, Number(src.updatedAt) || 0),
-    personas: isObj(src.personas) ? stripSecrets(src.personas) : {},
-    diaries: isObj(src.diaries) ? stripSecrets(src.diaries) : {}
-  };
+  return { v: 1, updatedAt: Math.max(0, Number(src.updatedAt) || 0), personas: isObj(src.personas) ? stripSecrets(src.personas) : {}, diaries: isObj(src.diaries) ? stripSecrets(src.diaries) : {} };
 }
 
-export const loadSoulVault = (storage = globalThis.localStorage) =>
-  normalizeSoulVault(safeParse(storage, SOUL_VAULT_KEY) || {});
+export const loadSoulVault = (storage = globalThis.localStorage) => normalizeSoulVault(safeParse(storage, SOUL_VAULT_KEY) || {});
 
 export function saveSoulVault(vault = {}, storage = globalThis.localStorage) {
-  const next = normalizeSoulVault({ ...(vault && typeof vault === 'object' ? vault : {}), updatedAt: Number(vault?.updatedAt) || Date.now() });
+  const next = enforceVaultLimits(normalizeSoulVault({ ...(vault && typeof vault === 'object' ? vault : {}), updatedAt: Number(vault?.updatedAt) || Date.now() }));
   try { storage?.setItem?.(SOUL_VAULT_KEY, JSON.stringify(next)); } catch {}
   return next;
+}
+
+export function recordMemoryTombstone(pid, item, storage = globalThis.localStorage) {
+  const key = clampStr(pid || '', 100), fp = typeof item === 'string' ? clampStr(item, 64) : memoryFingerprint(item);
+  if (!key || !fp) return '';
+  const vault = loadSoulVault(storage);
+  const bucket = vault.personas[key] && typeof vault.personas[key] === 'object' ? { ...vault.personas[key] } : {};
+  bucket.tombstones = [...(Array.isArray(bucket.tombstones) ? bucket.tombstones.filter(x => x !== fp) : []), fp].slice(-MAX_TOMBSTONES_PER_PERSONA);
+  vault.personas[key] = bucket;
+  saveSoulVault(vault, storage);
+  return fp;
+}
+
+export function hasMemoryTombstone(pid, item, storage = globalThis.localStorage) {
+  const key = clampStr(pid || '', 100), fp = typeof item === 'string' ? clampStr(item, 64) : memoryFingerprint(item);
+  if (!key || !fp) return false;
+  const list = loadSoulVault(storage).personas?.[key]?.tombstones;
+  return Array.isArray(list) && list.includes(fp);
 }
 
 export function estimateSoulFootprint(storage = globalThis.localStorage) {

@@ -79,7 +79,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
   const meta = document.createElement('div');
   meta.className = 'msg-meta';
   const speakerLabel = m.role === 'user' ? (window.QibanProfile?.userName || m.speakerName || '你') : (m.speakerName || character?.name || '助手');
-  meta.textContent = m.meta?.proOverride ? `${speakerLabel} · Pro` : speakerLabel;
+  meta.textContent = m.meta?.qibanDiary ? `${speakerLabel} · 羁绊手信` : (m.meta?.proOverride ? `${speakerLabel} · Pro` : speakerLabel);
   metaRow.appendChild(meta);
   if (m.status !== 'typing') {
     const moreBtn = document.createElement('button');

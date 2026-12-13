@@ -1,7 +1,7 @@
 /* Clean private chat engine: KV-Cache static prefix + unified/structured memory + state card + assistant isolation. */
 
 import { attachDynamicTail, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
-import { buildStructuredPromptBlock } from '../adapter/kb-memory-core.js';
+import { buildStructuredPromptBlock, loadStructuredItems } from '../adapter/kb-memory-core.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore, updateMessage } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
 import { applyCharacterStickerReply, buildCharacterStickerPrompt, dispatchFollowUpSticker, formatHistoryStickerHint } from './sticker_service.js';
@@ -11,10 +11,12 @@ import { runLlmWithMcpTools } from './mcp_loop.js';
 import { recordDiagEvent } from './diag_logger.js';
 import { buildSystemPrompt, formatUserContentForModel } from './prompt_builder.js';
 import { buildContinueContext, continuePrivateMessageReply } from './chat_continue.js';
-import { isSoulConversation, loadSoulPrefs, personaIdOf } from './soul_store.js';
+import { isSoulConversation, loadSoulPrefs, loadSoulVault, personaIdOf } from './soul_store.js';
 import {
   buildTimeContext, deriveStateCard, formatStateTail, isStateCardEnabled, splitStateBlock
 } from './state_card.js';
+import { buildMemDeltaBlock, buildThreadNotesBlock, ensureMemEpoch } from './memory_epoch.js';
+import { buildRecallLocalTools } from './memory_recall.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
 
@@ -29,12 +31,24 @@ export async function buildPrivateMessages({
   const isAssistant = conversation?.mode === 'assistant';
   const isSoul = isSoulConversation(conversation);
   const prefs = isSoul ? loadSoulPrefs(storage) : null;
-  const system = buildSystemPrompt({
-    character, conversation, kbBuilder, stickerPromptBuilder, galContextBuilder, soulPrefs: prefs, storage
-  });
   const currentId = userMessage?.id || '';
   const prior = (history || []).filter(m => m && (!currentId || m.id !== currentId) && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
-  const sliced = sliceHistoryWithSummary(prior, conversation, historyLimit);
+  let lastMessageAt = 0;
+  for (let i = prior.length - 1; i >= 0; i--) {
+    const ts = Number(prior[i]?.createdAt) || 0;
+    if (ts > 0) { lastMessageAt = ts; break; }
+  }
+  const pid = personaIdOf(character) || String(conversation?.memberIds?.[0] || '');
+  const memItems = isSoul ? loadStructuredItems('memory', storage) : [];
+  const dir = isSoul && pid ? loadSoulVault(storage)?.personas?.[pid]?.directory || null : null;
+  const epochRes = isSoul
+    ? ensureMemEpoch({ conversation, character, memItems, directory: dir, lastMessageAt, date, storage })
+    : { refreshed: false, epoch: null };
+  const convEff = epochRes.refreshed && Object.isFrozen(conversation) ? { ...conversation, qibanMemEpoch: epochRes.epoch } : conversation;
+  const system = buildSystemPrompt({
+    character, conversation: convEff, kbBuilder, stickerPromptBuilder, galContextBuilder, soulPrefs: prefs, storage
+  });
+  const sliced = sliceHistoryWithSummary(prior, convEff, historyLimit);
   const recent = [];
   for (const item of sliced.messages) {
     const hinted = !isAssistant && item.role === 'assistant' ? formatHistoryStickerHint(item) : item;
@@ -49,18 +63,23 @@ export async function buildPrivateMessages({
   if (!isAssistant) {
     const [unifiedBlock, dynamicKb] = await Promise.all([
       searchMemory ? searchMemory({ query: q, personaId: personaIdOf(character), scope: 'private' }) : '',
-      kbBuilder ? kbBuilder({ character, query: q, history: prior, mode: 'dynamic' }) : ''
+      kbBuilder ? kbBuilder({ character, query: q, history: prior, mode: 'dynamic', storage }) : ''
     ]);
     const galDynamic = galDynamicBuilder
       ? galDynamicBuilder(character, { isAssistant: false, conversationId: conversation?.id || '', storage, date })
       : '';
+    const nowMs = date instanceof Date && !Number.isNaN(date.getTime()) ? date.getTime() : Date.now();
+    const memDelta = isSoul
+      ? buildMemDeltaBlock({ epoch: epochRes.epoch, directory: dir, memItems, pid, characterId: character?.id || '', limit: 5, now: nowMs })
+      : '';
+    const threadNotes = isSoul ? buildThreadNotesBlock(convEff) : '';
     const timeCtx = isSoul && prefs?.timeAware !== false
-      ? buildTimeContext({ conversation, messages: prior, date, galHasTimeHint: GAL_TIME_HINT_RE.test(galDynamic) })
+      ? buildTimeContext({ conversation: convEff, messages: prior, date, galHasTimeHint: GAL_TIME_HINT_RE.test(galDynamic) })
       : '';
-    const stateCardTail = isSoul && isStateCardEnabled(conversation, prefs)
-      ? formatStateTail(deriveStateCard(conversation, prior))
+    const stateCardTail = isSoul && isStateCardEnabled(convEff, prefs)
+      ? formatStateTail(deriveStateCard(convEff, prior))
       : '';
-    currentContent = attachDynamicTail(currentContent, [galDynamic, unifiedBlock, dynamicKb, timeCtx, stateCardTail]);
+    currentContent = attachDynamicTail(currentContent, [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail]);
   }
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }
@@ -81,9 +100,13 @@ export async function requestCharacterReply({
     userText, userMessage, historyLimit: getAdvancedSettings(storage).historyLimit, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
+  const localTools = !isAssistant && isSoulConversation(conversation)
+    ? buildRecallLocalTools({ conversation, character, storage, searchUnified: searchMemory })
+    : null;
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
-    depth0Config, isAssistant, proApplied, conversation, mcpConfig, signal, onDelta, fetchImpl, storage
+    depth0Config, isAssistant, proApplied, conversation, mcpConfig, localTools: localTools?.length ? localTools : null,
+    signal, onDelta, fetchImpl, storage
   });
 }
 
@@ -151,9 +174,10 @@ export async function completePrivateMessageReply({
         ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
       }
     });
-    if (cardOn && stateRes.patch) {
-      const targetConv = (mergedStore.conversations || []).find(c => c.id === conversation.id);
-      if (targetConv) deriveStateCard(targetConv, getConversationMessages(mergedStore, conversation.id));
+    const targetConv = (mergedStore.conversations || []).find(c => c.id === conversation.id);
+    if (targetConv) {
+      if (cardOn && stateRes.patch) deriveStateCard(targetConv, getConversationMessages(mergedStore, conversation.id));
+      if (conversation.qibanMemEpoch) targetConv.qibanMemEpoch = conversation.qibanMemEpoch;
     }
     nextStore = saveAppStore(mergedStore, storage);
     onStore?.(nextStore, { phase: 'final' });

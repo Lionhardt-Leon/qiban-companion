@@ -9,6 +9,7 @@ import {
 } from './context_summary.js';
 import { getConversationMessages } from './storage.js';
 import { escapeHtml } from './markdown.js';
+import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollout.js';
 
 function formatTime(ts) {
   if (!ts) return '未生成';
@@ -65,16 +66,21 @@ export function openSummaryModal(container, { getStore, getActiveConv, getCharac
       keepRecent = Math.max(2, Math.min(30, Math.round(Number(q('#sum-keep').value) || DEFAULT_SUMMARY_KEEP_RECENT)));
       busy = true; abortCtrl = new AbortController(); statusLine = '正在提炼较早历史与文档要点…'; render();
       try {
+        const ch = getCharacter?.();
         const res = await compressConversationHistory({
           store: getStore?.(),
           conversationId: conv.id,
           keepRecent,
-          character: getCharacter?.(),
+          character: ch,
           signal: abortCtrl.signal
         });
+        const ep = refreshConversationEpoch(res.store, conv.id, ch, 'compressed');
         statusLine = `压缩完成：已将较早 ${res.compressedCount} 条消息浓缩为摘要锚点，保留最近 ${res.keptCount} 条原文发包。`;
-        onStore?.(res.store);
+        onStore?.(ep.store);
         showToast?.('上下文压缩摘要已更新');
+        void maybeRunMemoryRollout({ store: ep.store, conversationId: conv.id, character: ch, reason: 'compressed', upToId: res.upToId })
+          .then(r => { if (r?.store && (r.ran || r.cursorAdvanced)) onStore?.(r.store); })
+          .catch(() => {});
       } catch (err) {
         statusLine = err?.name === 'AbortError' ? '已取消本次压缩。' : `压缩失败：${err?.message || err}`;
         if (err?.name !== 'AbortError') showToast?.(statusLine);

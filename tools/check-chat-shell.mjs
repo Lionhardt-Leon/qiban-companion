@@ -67,19 +67,98 @@ import {
 } from '../chat-shell/js/chat_continue.js';
 import {
   DEFAULT_SOUL_PREFS,
+  MAX_ROLLOUTS_GLOBAL,
+  MAX_ROLLOUTS_PER_PERSONA,
+  MAX_TOMBSTONES_PER_PERSONA,
+  MAX_VAULT_BYTES,
   SOUL_PREFS_KEY,
   SOUL_SYNC_KEYS,
   SOUL_VAULT_KEY,
   estimateSoulFootprint,
+  hasMemoryTombstone,
   isParallelThread,
   isSoulConversation,
   loadSoulPrefs,
   loadSoulVault,
+  memoryFingerprint,
   normalizeConversationSoulFields,
   personaIdOf,
+  recordMemoryTombstone,
   saveSoulPrefs,
   saveSoulVault
 } from '../chat-shell/js/soul_store.js';
+import {
+  DELTA_MAX_CHARS,
+  EPOCH_IDLE_MS,
+  EPOCH_MAX_CHARS,
+  FACET_META,
+  FACET_ORDER,
+  buildEpochText,
+  buildMemDeltaBlock,
+  buildThreadNotesBlock,
+  computeMemRev,
+  ensureMemEpoch,
+  facetOf,
+  getEpochPromptText,
+  hasValidMemEpoch,
+  shouldRefreshEpoch
+} from '../chat-shell/js/memory_epoch.js';
+import {
+  DEFAULT_IDLE_GAP_MS,
+  DEFAULT_MIN_MSGS,
+  ROLLOUT_SYSTEM_PROMPT,
+  buildRolloutPrompt,
+  maybeRunMemoryRollout,
+  parseRolloutText,
+  refreshConversationEpoch,
+  selectRolloutSlice
+} from '../chat-shell/js/memory_rollout.js';
+import {
+  CONCERN_TTL_MS,
+  DIRECTORY_SECTIONS,
+  FUSION_INTERVAL_MS,
+  FUSION_MIN_ROLLOUTS,
+  FUSION_SYSTEM_PROMPT,
+  MAX_DIR_CHARS,
+  applyFusionOps,
+  buildFusionPrompt,
+  deletePersonaRollout,
+  evaluateFusionTrigger,
+  isFusionInFlight,
+  maybeRunMemoryFusion,
+  parseFusionOutput,
+  runManualFusion,
+  saveUserDirectoryEdit,
+  truncateAtSentence,
+  undoLastDirectoryFusion
+} from '../chat-shell/js/memory_fusion.js';
+import {
+  MAX_RECALL_CHARS,
+  RECALL_RULE,
+  RECALL_TOOL_DEF,
+  RECALL_TOOL_NAME,
+  buildRecallLocalTools,
+  recallMemory
+} from '../chat-shell/js/memory_recall.js';
+import {
+  DIARY_SYSTEM_PROMPT,
+  MAX_DIARIES_PER_PERSONA,
+  MAX_DIARY_CHARS,
+  countUnreadDiaries,
+  evaluateDiaryTrigger,
+  generateBondDiary,
+  isoWeekKey,
+  listBondDiaries,
+  markDiaryRead,
+  maybeRunBondDiary,
+  shareDiaryToConversation,
+  truncateDiaryAtSentence
+} from '../chat-shell/js/bond_diary.js';
+import {
+  mergeOrganizedItems,
+  normalizeItem,
+  selectActiveItems
+} from '../chat-adapter/kb-memory-core.js';
 import {
   AUTO_REBASE_THRESHOLD,
   DEFAULT_STATE_FIELDS,
@@ -127,6 +206,7 @@ import {
   deleteStructuredItem,
   extractChatMemoryWithAi,
   importStructuredDocs,
+  isLockedMemory,
   listStructuredItems,
   loadStructuredItems,
   migrateLegacyGraphMemories,
@@ -224,7 +304,9 @@ import {
   validateRemoteHttpUrl
 } from '../chat-shell/js/mcp_client.js';
 import {
+  WEBDAV_ALLOWED_KEYS,
   WEBDAV_CONFIG_KEY,
+  WEBDAV_FORBIDDEN_KEYS,
   applyWebDavSnapshot,
   assertSnapshotSafe,
   buildWebDavHeaders,
@@ -3246,6 +3328,873 @@ clearDiagLogs();
   check(() => assert.ok(indexHtml55.includes('<head>') && indexHtml55.includes('css/companion_soul.css'), 'index.html retains literal <head> and loads companion_soul.css'));
   check(() => assert.ok(!uiStateCardSrc.includes('.innerHTML') && !uiStateCardSrc.includes('localStorage.') && !/\bfetch\s*\(/.test(uiStateCardSrc), 'ui_state_card.js uses zero innerHTML/localStorage/fetch'));
   check(() => assert.ok(soulCssSrc.includes('font-size: 16px') && !soulCssSrc.includes('!important'), 'companion_soul.css enforces 16px inputs and zero !important'));
+}
+
+// 25. Phase 5.5B: Transparent emotional impression archive, tombstones, KV-Cache memory epoch freeze, append-only rollouts & sync
+{
+  // 25A. normalizeItem optional fields (why / facet / expiresAt / originConvId), byte-exact legacy compatibility, concern TTL & expiry filtering
+  const legacyRaw = {
+    id: 'mem_old_1', title: '手冲习惯', category: 'preference', content: '早上只喝耶加雪菲浅烘手冲',
+    keywords: ['咖啡', '手冲'], weight: 80, activation: 'keyword', scope: 'qb_enya',
+    promptMapping: '照顾用户的喜好、习惯与雷区', enabled: true, source: 'manual',
+    createdAt: 1700000000000, updatedAt: 1700000001000
+  };
+  const legacyNorm = normalizeItem(legacyRaw, 'memory');
+  check(() => assert.equal(JSON.stringify(legacyNorm), JSON.stringify(legacyRaw), 'legacy memory item serializes byte-for-byte identically with zero extra fields'));
+  check(() => assert.equal('why' in legacyNorm || 'facet' in legacyNorm || 'expiresAt' in legacyNorm || 'originConvId' in legacyNorm, false));
+
+  const richItem = normalizeItem({
+    id: 'mem_rich_1', title: '禁止直呼外号', category: 'preference', content: '工作场合不要叫他阿瓜',
+    why: '被同事听见会很尴尬'.repeat(30), facet: 'taboo', originConvId: 'private:c_55b',
+    weight: 92, scope: 'qb_enya', source: 'ai-chat', createdAt: 1700000000000, updatedAt: 1700000000000
+  }, 'memory');
+  check(() => assert.equal(richItem.facet, 'taboo'));
+  check(() => assert.equal(richItem.why.length, 160, 'why clamped at 160 chars'));
+  check(() => assert.equal(richItem.originConvId, 'private:c_55b'));
+  check(() => assert.equal('expiresAt' in richItem, false, 'non-concern item omits expiresAt unless explicit'));
+
+  const tBeforeConcern = Date.now();
+  const concernItem = normalizeItem({ id: 'mem_con_1', title: '下周体检', category: 'daily', content: '下周三空腹抽血体检', facet: 'concern', scope: 'qb_enya' }, 'memory');
+  check(() => assert.equal(concernItem.facet, 'concern'));
+  check(() => assert.ok(Number.isInteger(concernItem.expiresAt) && concernItem.expiresAt >= tBeforeConcern + 20 * 86400e3 && concernItem.expiresAt <= Date.now() + 22 * 86400e3, 'concern defaults to +21 days'));
+
+  const expiredConcern = normalizeItem({ id: 'mem_exp_1', title: '过期心事', category: 'daily', content: '上个月感冒发烧', facet: 'concern', expiresAt: 1000, activation: 'always', weight: 95, scope: 'qb_enya' }, 'memory');
+  const activeConcern = normalizeItem({ id: 'mem_act_1', title: '进行中心事', category: 'daily', content: '准备考研复试', facet: 'concern', expiresAt: Date.now() + 86400e3, activation: 'always', weight: 90, scope: 'qb_enya' }, 'memory');
+  const pickedActive = selectActiveItems([expiredConcern, activeConcern], { qibanId: 'qb_enya', now: Date.now() });
+  check(() => assert.equal(pickedActive.length, 1) && assert.equal(pickedActive[0].id, 'mem_act_1', 'expired concern automatically skipped by selectActiveItems'));
+
+  const mergedWithWhy = mergeOrganizedItems(
+    [normalizeItem({ id: 'm_m1', title: '喝茶', category: 'preference', content: '喜欢大吉岭红茶', scope: 'qb_enya' }, 'memory')],
+    [{ title: '喝茶', category: 'preference', content: '喜欢大吉岭红茶配司康', why: '雨天一起喝过觉得很安心', facet: 'habit', scope: 'qb_enya' }],
+    'memory'
+  );
+  check(() => assert.equal(mergedWithWhy.items[0].why, '雨天一起喝过觉得很安心') && assert.equal(mergedWithWhy.items[0].facet, 'habit', 'mergeOrganizedItems preserves why & facet'));
+
+  // facetOf legacy category fallback mapping
+  check(() => assert.equal(facetOf({ category: 'preference' }), 'habit'));
+  check(() => assert.equal(facetOf({ category: 'core' }), 'habit'));
+  check(() => assert.equal(facetOf({ category: 'intimate' }), 'habit'));
+  check(() => assert.equal(facetOf({ category: 'experience' }), 'bond'));
+  check(() => assert.equal(facetOf({ category: 'promise' }), 'bond'));
+  check(() => assert.equal(facetOf({ category: 'emotion' }), 'bond'));
+  check(() => assert.equal(facetOf({ category: 'daily' }), 'concern'));
+  check(() => assert.equal(facetOf({ facet: 'taboo', category: 'daily' }), 'taboo', 'explicit facet overrides category mapping'));
+
+  // user-edit locking & tombstone recording on manual delete (FIFO capped at 120)
+  const memSvcStorage = makeStorage();
+  upsertStructuredItem('memory', { id: 'm_lock1', title: '晚安习惯', content: '睡前听白噪音', facet: 'habit', scope: 'qb_enya', source: 'ai-chat' }, memSvcStorage);
+  check(() => assert.equal(isLockedMemory(loadStructuredItems('memory', memSvcStorage)[0]), false, 'ai-chat item is unlocked'));
+  upsertStructuredItem('memory', { id: 'm_lock1', content: '睡前听雨声白噪音', why: '失眠时听雨声能放松' }, memSvcStorage, { byUser: true });
+  const lockedItem = loadStructuredItems('memory', memSvcStorage)[0];
+  check(() => assert.equal(lockedItem.source, 'user-edit') && assert.equal(isLockedMemory(lockedItem), true, 'byUser edit sets source=user-edit & locks memory'));
+  check(() => assert.equal(isLockedMemory({ source: 'manual' }), true, 'manual source is also locked'));
+
+  deleteStructuredItem('memory', 'm_lock1', memSvcStorage, { byUser: true, character: { id: 'c_enya', qibanId: 'qb_enya' } });
+  check(() => assert.equal(loadStructuredItems('memory', memSvcStorage).length, 0));
+  check(() => assert.equal(hasMemoryTombstone('qb_enya', lockedItem, memSvcStorage), true, 'byUser delete writes tombstone fingerprint to soul_store'));
+  for (let i = 0; i < 135; i++) recordMemoryTombstone('qb_enya', { title: `旧误记${i}`, content: `内容${i}`, facet: 'habit' }, memSvcStorage);
+  const tombList = loadSoulVault(memSvcStorage).personas.qb_enya.tombstones;
+  check(() => assert.equal(tombList.length, MAX_TOMBSTONES_PER_PERSONA, 'tombstones strictly FIFO capped at 120 per persona'));
+  check(() => assert.equal(tombList.includes(memoryFingerprint({ title: '旧误记0', content: '内容0', facet: 'habit' })), false, 'oldest tombstones evicted FIFO'));
+  check(() => assert.equal(tombList.includes(memoryFingerprint({ title: '旧误记134', content: '内容134', facet: 'habit' })), true, 'newest tombstones retained'));
+
+  // 25B. KV-Cache mid-chat epoch freeze ironclad proof + attachDynamicTail order + manual/compression merge
+  const epStorage = makeStorage();
+  const epChar = { id: 'c_ep', qibanId: 'qb_ep', name: '恩雅', prompt: '温柔细腻的伙伴。' };
+  const epConv = { id: 'private:c_ep', type: 'private', title: '恩雅', memberIds: ['c_ep'], mode: 'companion', createdAt: 1000, updatedAt: 1000 };
+  saveSoulVault({ personas: { qb_ep: { directory: { text: '她习惯每晚十点和你分享一天的点滴。', rev: 'dir_1' } } } }, epStorage);
+  upsertStructuredItem('memory', {
+    id: 'm_taboo_1', title: '雷区称呼', content: '千万不要喊她大小姐', why: '会让她觉得被疏远',
+    facet: 'taboo', weight: 95, activation: 'always', scope: 'qb_ep', updatedAt: 1000
+  }, epStorage);
+  const t1Date = new Date(2026, 11, 13, 10, 0, 0);
+  const turn1Msgs = await buildPrivateMessages({
+    conversation: epConv, character: epChar, history: [], userText: '早上好呀',
+    searchMemory: async () => '', storage: epStorage, date: t1Date
+  });
+  check(() => assert.equal(hasValidMemEpoch(epConv), true, 'first companion turn initializes frozen qibanMemEpoch'));
+  check(() => assert.ok(turn1Msgs[0].content.includes('每晚十点') && turn1Msgs[0].content.includes('雷区称呼') && turn1Msgs[0].content.includes('因为会让她觉得被疏远'), 'epoch text merges directory + taboo + emotional why'));
+  check(() => assert.ok(!turn1Msgs.at(-1).content.includes('【记忆增量'), 'no delta immediately after initial epoch'));
+
+  // Mid-chat: add a NEW weight:90 (activation: 'always') memory -> messages[0] MUST remain 100% byte-identical, memory MUST go into tail 【记忆增量】!
+  const midTs = t1Date.getTime() + 60_000;
+  upsertStructuredItem('memory', {
+    id: 'm_mid_90', title: '新约定：周六看海', content: '周六早上一起去镰仓看海', why: '她一直想看冬天的海面反光',
+    facet: 'bond', weight: 90, scope: 'qb_ep', updatedAt: midTs
+  }, epStorage);
+  // Make sure stored updatedAt is after builtAt even in fast execution
+  const rawAfterMid = loadStructuredItems('memory', epStorage).map(x => (x.id === 'm_mid_90' ? { ...x, updatedAt: midTs } : x));
+  epStorage.setItem(MEM_STORAGE_KEY, JSON.stringify(rawAfterMid));
+
+  const turn2Hist = [{ id: 'ep_u1', role: 'user', text: '早上好呀', createdAt: t1Date.getTime(), status: 'sent', meta: {} }];
+  const turn2Msgs = await buildPrivateMessages({
+    conversation: epConv, character: epChar, history: turn2Hist, userText: '周末去哪玩？',
+    searchMemory: async () => '', storage: epStorage, date: new Date(midTs + 60_000)
+  });
+  check(() => assert.equal(turn2Msgs[0].content, turn1Msgs[0].content, 'KV-Cache ironclad: mid-chat weight=90 memory leaves messages[0] 100% byte-identical'));
+  check(() => assert.ok(!turn2Msgs[0].content.includes('镰仓看海'), 'new weight=90 memory does NOT leak into frozen messages[0]'));
+  check(() => assert.ok(turn2Msgs.at(-1).content.includes('【记忆增量') && turn2Msgs.at(-1).content.includes('镰仓看海'), 'new mid-chat memory enters tail 【记忆增量】'));
+
+  // Manual 「立即并入」 refreshes epoch -> moves into messages[0] and leaves tail!
+  const manualRes = ensureMemEpoch({
+    conversation: epConv, character: epChar, memItems: loadStructuredItems('memory', epStorage),
+    reason: 'manual', date: new Date(midTs + 120_000), storage: epStorage
+  });
+  check(() => assert.equal(manualRes.refreshed, true) && assert.equal(manualRes.reason, 'manual'));
+  const turn3Msgs = await buildPrivateMessages({
+    conversation: epConv, character: epChar, history: turn2Hist, userText: '出发吧',
+    searchMemory: async () => '', storage: epStorage, date: new Date(midTs + 180_000)
+  });
+  check(() => assert.ok(turn3Msgs[0].content.includes('镰仓看海'), 'after manual merge, weight=90 memory moves into messages[0]'));
+  check(() => assert.ok(!turn3Msgs.at(-1).content.includes('【记忆增量'), 'after manual merge, memory moves out of tail 【记忆增量】'));
+
+  // Compression boundary also merges new weight:90 memory into messages[0] and clears tail 【记忆增量】
+  const midTs2 = midTs + 240_000;
+  upsertStructuredItem('memory', {
+    id: 'm_mid_comp_92', title: '压缩后并入约定', content: '冬天去北海道看雪', why: '她最喜欢雪景',
+    facet: 'bond', weight: 92, scope: 'qb_ep', updatedAt: midTs2
+  }, epStorage);
+  epStorage.setItem(MEM_STORAGE_KEY, JSON.stringify(loadStructuredItems('memory', epStorage).map(x => (x.id === 'm_mid_comp_92' ? { ...x, updatedAt: midTs2 } : x))));
+  const preCompMsgs = await buildPrivateMessages({
+    conversation: epConv, character: epChar, history: turn2Hist, userText: '冬天去哪',
+    searchMemory: async () => '', storage: epStorage, date: new Date(midTs2 + 30_000)
+  });
+  check(() => assert.equal(preCompMsgs[0].content, turn3Msgs[0].content, 'pre-compression messages[0] remains frozen'));
+  check(() => assert.ok(preCompMsgs.at(-1).content.includes('【记忆增量') && preCompMsgs.at(-1).content.includes('北海道看雪')));
+  saveAppStore({ version: 1, characters: [epChar], conversations: [epConv], messages: { [epConv.id]: turn2Hist }, activeConversationId: epConv.id }, epStorage);
+  const compRefreshed = refreshConversationEpoch(loadAppStore(epStorage), epConv.id, epChar, 'compressed', epStorage);
+  const compConvAfter = compRefreshed.store.conversations.find(c => c.id === epConv.id);
+  check(() => assert.equal(compRefreshed.refreshed, true));
+  const postCompMsgs = await buildPrivateMessages({
+    conversation: compConvAfter, character: epChar, history: turn2Hist, userText: '冬天去哪',
+    searchMemory: async () => '', storage: epStorage, date: new Date(midTs2 + 60_000)
+  });
+  check(() => assert.ok(postCompMsgs[0].content.includes('北海道看雪'), 'post-compression epoch merges weight=92 memory into messages[0]'));
+  check(() => assert.ok(!postCompMsgs.at(-1).content.includes('【记忆增量'), 'post-compression removes merged memory from tail'));
+
+  // Verify fixed attachDynamicTail ordering: [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail]
+  const orderConv = {
+    id: 'private:c_ord', type: 'private', mode: 'companion', memberIds: ['c_ep'], qibanMemoryMode: 'parallel',
+    qibanThreadNotes: ['番外专属：在海岛民宿度假'],
+    qibanStateCard: { base: { 场景: '海岛露台' }, baseMsgId: 'o1', updatedAt: midTs },
+    qibanMemEpoch: { rev: 'old_rev', builtAt: t1Date.getTime(), text: '旧快照' }
+  };
+  const orderMsgs = await buildPrivateMessages({
+    conversation: orderConv, character: epChar, history: [], userText: '看夕阳',
+    galDynamicBuilder: () => '【2D舞台动态】露台夕阳',
+    searchMemory: async () => '【本机统一记忆召回】- 海风',
+    kbBuilder: ({ mode }) => (mode === 'dynamic' ? '【动态KB】海岛设定' : ''),
+    storage: epStorage, date: new Date(midTs + 60_000)
+  });
+  const tailText = orderMsgs.at(-1).content;
+  const idxGal = tailText.indexOf('【2D舞台动态】');
+  const idxUni = tailText.indexOf('【本机统一记忆召回】');
+  const idxKb = tailText.indexOf('【动态KB】');
+  const idxDelta = tailText.indexOf('【记忆增量');
+  const idxNotes = tailText.indexOf('【本线程番外笔记');
+  const idxTime = tailText.indexOf('【现实时间感知】');
+  const idxCard = tailText.indexOf('【当前状态卡');
+  check(() => assert.ok(idxGal >= 0 && idxGal < idxUni && idxUni < idxKb && idxKb < idxDelta && idxDelta < idxNotes && idxNotes < idxTime && idxTime < idxCard, 'attachDynamicTail strictly preserves [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail] order'));
+
+  // buildMemDeltaBlock enforces <= 5 items and <= 400 chars; buildEpochText enforces <= 2400 chars
+  const manyDelta = Array.from({ length: 8 }, (_, i) => normalizeItem({
+    id: `dm_${i}`, title: `新印象${i}`, content: '非常详细的长期印象描述内容'.repeat(6), why: '情绪来由很长'.repeat(4),
+    scope: 'qb_ep', updatedAt: 5000 + i * 10
+  }, 'memory'));
+  const deltaStr = buildMemDeltaBlock({ epoch: { rev: 'old', builtAt: 1000, text: '' }, memItems: manyDelta, pid: 'qb_ep', limit: 5 });
+  check(() => assert.ok(deltaStr.length > 0 && deltaStr.length <= DELTA_MAX_CHARS, 'buildMemDeltaBlock capped at <= 400 chars'));
+  const hugeEpoch = buildEpochText({
+    directory: { text: '长总目录'.repeat(400) },
+    memItems: Array.from({ length: 12 }, (_, i) => normalizeItem({ id: `et_${i}`, title: `雷区${i}`, content: '规则详情'.repeat(40), facet: 'taboo', scope: 'qb_ep', weight: 95 }, 'memory')),
+    pid: 'qb_ep'
+  });
+  check(() => assert.ok(hugeEpoch.length <= EPOCH_MAX_CHARS, 'buildEpochText capped at <= 2400 chars'));
+
+  // 25C. shouldRefreshEpoch 5 boundaries (>=6h + rev change, <6h frozen, rev unchanged, compressed, manual, new/fork)
+  const baseEpConv = { id: 'private:c_sh', type: 'private', mode: 'companion', memberIds: ['c_sh'], qibanMemEpoch: { rev: 'm_v1', builtAt: 1000, text: 'snap' } };
+  const t0 = 1_700_000_000_000;
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: { id: 'private:c_no', type: 'private', mode: 'companion' }, rev: 'm_v1' }).refresh, true, 'boundary 1: missing epoch triggers refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v1', reason: 'compressed' }).refresh, true, 'boundary 2: compressed triggers refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v2', lastMessageAt: t0, date: t0 + EPOCH_IDLE_MS }).refresh, true, 'boundary 3: >=6h idle + rev change triggers refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v2', lastMessageAt: t0, date: t0 + EPOCH_IDLE_MS - 60_000 }).refresh, false, '<6h idle does NOT trigger refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v1', lastMessageAt: t0, date: t0 + EPOCH_IDLE_MS * 2 }).refresh, false, 'rev unchanged does NOT trigger refresh even after >=6h'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v1', reason: 'manual' }).refresh, true, 'boundary 4: manual merge triggers refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: baseEpConv, rev: 'm_v1', reason: 'fork' }).refresh, true, 'boundary 5: fork triggers refresh'));
+  check(() => assert.equal(shouldRefreshEpoch({ conversation: { ...baseEpConv, mode: 'assistant' }, rev: 'm_v2', force: true }).refresh, false, 'assistant mode never builds soul epoch'));
+
+  // Fork clears inherited qibanMemEpoch & qibanRolloutUpToId
+  const forkBaseStore = {
+    version: 1, characters: [epChar],
+    conversations: [{ ...epConv, qibanMemEpoch: { rev: 'm_x', builtAt: 123, text: 'old' }, qibanRolloutUpToId: 'fm_1' }],
+    messages: { [epConv.id]: [{ id: 'fm_1', role: 'user', text: '分叉起点', createdAt: 100, status: 'sent', meta: {} }] },
+    activeConversationId: epConv.id
+  };
+  const forked = forkConversationAt(forkBaseStore, epConv.id, 'fm_1');
+  const forkedConv = forked.conversations.find(c => c.id === forked.activeConversationId);
+  check(() => assert.equal(forkedConv.qibanMemEpoch, undefined, 'forked branch clears stale qibanMemEpoch'));
+  check(() => assert.equal(forkedConv.qibanRolloutUpToId, undefined, 'forked branch clears stale qibanRolloutUpToId'));
+
+  // 25D. Parallel thread & assistant scope guards in extractChatMemoryWithAi
+  const parStorage = makeStorage();
+  const parConv = { id: 'private:c_par', type: 'private', title: '恩雅番外', memberIds: ['c_ep'], mode: 'companion', qibanMemoryMode: 'parallel', createdAt: 1, updatedAt: 1 };
+  const offGuardConv = { id: 'private:c_offg', type: 'private', title: '办公', memberIds: ['c_ep'], mode: 'assistant', createdAt: 1, updatedAt: 1 };
+  saveAppStore({ version: 1, characters: [epChar], conversations: [parConv, offGuardConv], messages: { [parConv.id]: [], [offGuardConv.id]: [] }, activeConversationId: parConv.id }, parStorage);
+  await assert.rejects(
+    () => extractChatMemoryWithAi({ character: epChar, conversation: offGuardConv, messages: [{ role: 'user', text: '写个脚本' }], chatSettings: testChatSettings, storage: parStorage }),
+    /办公模式/
+  );
+  checks++;
+  const parExtract = await extractChatMemoryWithAi({
+    character: epChar, conversation: parConv,
+    messages: [{ role: 'user', text: '在古堡里我们捡到一只黑猫' }, { role: 'assistant', text: '给它取名叫墨水吧。' }],
+    settings: { ...testChatSettings, stream: false }, storage: parStorage,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ choices: [{ message: { content: '{"items":[{"title":"古堡黑猫","category":"experience","content":"在番外古堡捡到一只叫墨水的黑猫","weight":85}]}' } }] })
+    })
+  });
+  check(() => assert.equal(parExtract.isolated, true) && assert.equal(parExtract.added, 1));
+  check(() => assert.equal(loadStructuredItems('memory', parStorage).length, 0, 'parallel extract NEVER writes to global fritia_qiban_structured_memory_v1'));
+  check(() => assert.ok(loadAppStore(parStorage).conversations.find(c => c.id === parConv.id).qibanThreadNotes[0].includes('墨水'), 'parallel extract persists into conversation.qibanThreadNotes'));
+  check(() => assert.ok(buildThreadNotesBlock(parConv).includes('墨水') && buildThreadNotesBlock({ ...parConv, qibanMemoryMode: undefined }) === '', 'buildThreadNotesBlock active only for parallel threads'));
+
+  // 25E. selectRolloutSlice (>=4h & >=12 msgs, 30m skip, compressed boundary, cross-day, inCall skip, assistant cursor-only) & parseRolloutText
+  const makeTimedMsgs = (count, startMs, stepMs = 60_000, prefix = 'rm') => Array.from({ length: count }, (_, i) => ({
+    id: `${prefix}_${i + 1}`, role: i % 2 === 0 ? 'user' : 'assistant',
+    speakerName: i % 2 === 0 ? '你' : '恩雅', text: `消息内容 ${i + 1}`, createdAt: startMs + i * stepMs, status: 'sent', meta: {}
+  }));
+  const dayStart = new Date(2026, 11, 13, 9, 0, 0).getTime();
+  const batch12 = makeTimedMsgs(12, dayStart, 60_000);
+  const gap30m = [...batch12, { id: 'rm_13', role: 'user', text: '半小时后回来', createdAt: batch12.at(-1).createdAt + 30 * 60_000, status: 'sent', meta: {} }];
+  const gap4h = [...batch12, { id: 'rm_13', role: 'user', text: '四小时后回来', createdAt: batch12.at(-1).createdAt + DEFAULT_IDLE_GAP_MS, status: 'sent', meta: {} }];
+  const gap4hSmall = [...makeTimedMsgs(8, dayStart), { id: 'rm_9', role: 'user', text: '四小时后', createdAt: dayStart + 8 * 60_000 + DEFAULT_IDLE_GAP_MS, status: 'sent', meta: {} }];
+  const rollConv = { id: 'private:c_roll', type: 'private', title: '恩雅', memberIds: ['c_ep'], mode: 'companion', createdAt: dayStart, updatedAt: dayStart };
+
+  check(() => assert.equal(selectRolloutSlice({ conversation: rollConv, messages: gap30m, reason: 'idle' }).shouldRun, false, '30-min idle does NOT trigger rollout'));
+  check(() => assert.equal(selectRolloutSlice({ conversation: rollConv, messages: gap4hSmall, reason: 'idle' }).shouldRun, false, '>=4h idle with <12 msgs does NOT trigger rollout'));
+  const slice4h = selectRolloutSlice({ conversation: rollConv, messages: gap4h, reason: 'idle' });
+  check(() => assert.equal(slice4h.shouldRun, true) && assert.equal(slice4h.slice.length, 12) && assert.equal(slice4h.fromId, 'rm_1') && assert.equal(slice4h.toId, 'rm_12'));
+  check(() => assert.equal(selectRolloutSlice({ conversation: rollConv, messages: gap4h, reason: 'idle', inCall: true }).shouldRun, false, 'inCall skips rollout'));
+
+  const sliceComp = selectRolloutSlice({ conversation: { ...rollConv, qibanSummaryUpToId: 'rm_10' }, messages: batch12, reason: 'compressed' });
+  check(() => assert.equal(sliceComp.shouldRun, true) && assert.equal(sliceComp.slice.length, 10) && assert.equal(sliceComp.toId, 'rm_10'));
+
+  const sliceAssist = selectRolloutSlice({ conversation: { ...rollConv, mode: 'assistant' }, messages: gap4h, reason: 'idle' });
+  check(() => assert.equal(sliceAssist.shouldRun, false) && assert.equal(sliceAssist.advanceCursorOnly, true) && assert.equal(sliceAssist.toId, 'rm_12', 'assistant mode only advances cursor, never generates rollout'));
+
+  // parseRolloutText: standard 6 lines, multi-line summary + full-width colons, and failure rejection
+  const parsedStd = parseRolloutText([
+    '标题: 深夜书房红茶之约',
+    '日期: 2026-12-13',
+    '标签: 红茶、书房、约定',
+    '心情: 温柔安心',
+    '摘要: 用户加班到十一点才回公寓，恩雅在书房泡好大吉岭红茶等他，两人定下周五晚七点去美术馆看展。',
+    '瞬间: “先喝口热茶暖暖手”；约好周五晚七点美术馆门口见面'
+  ].join('\n'));
+  check(() => assert.equal(parsedStd.title, '深夜书房红茶之约') && assert.equal(parsedStd.date, '2026-12-13'));
+  check(() => assert.deepEqual(parsedStd.tags, ['红茶', '书房', '约定']) && assert.equal(parsedStd.mood, '温柔安心'));
+  check(() => assert.equal(parsedStd.moments.length, 2));
+
+  const parsedMulti = parseRolloutText([
+    '**标题**：雨夜共撑一把伞',
+    '日期：2026-12-12~2026-12-13',
+    '标签：雨夜，散步，热可可，书店，摄影集，多余标签',
+    '心情：微醺依恋',
+    '摘要：傍晚突然下起大雨，两人共撑透明雨伞从书店走回公寓。',
+    '途中用户说起最近压力大，恩雅轻轻挽住手臂安慰，回屋后煮了两杯热可可。',
+    '瞬间：',
+    '- “下次下雨提前发消息，我去地铁口接你。”',
+    '- 在书店二楼挑了一本建筑摄影集'
+  ].join('\n'));
+  check(() => assert.equal(parsedMulti.title, '雨夜共撑一把伞') && assert.equal(parsedMulti.tags.length, 5, 'tags capped at 5'));
+  check(() => assert.ok(parsedMulti.summary.includes('透明雨伞') && parsedMulti.summary.includes('热可可'), 'multi-line summary concatenated cleanly'));
+  check(() => assert.equal(parsedMulti.moments.length, 2));
+  check(() => assert.equal(parseRolloutText('无法完成请求，纯乱码文本'), null, 'unformatted garbage returns null'));
+
+  // End-to-end maybeRunMemoryRollout: failure does NOT advance cursor; success appends without overwriting, locks Flash params, syncs FTS5 on main & skips FTS5 on parallel
+  const rollStorage = makeStorage();
+  const mainRollConv = { ...rollConv, id: 'private:roll_main' };
+  const parRollConv = { ...rollConv, id: 'private:roll_par', qibanMemoryMode: 'parallel' };
+  const assRollConv = { ...rollConv, id: 'private:roll_off', mode: 'assistant' };
+  saveAppStore({
+    version: 1, characters: [epChar],
+    conversations: [mainRollConv, parRollConv, assRollConv],
+    messages: { [mainRollConv.id]: gap4h, [parRollConv.id]: gap4h, [assRollConv.id]: gap4h },
+    activeConversationId: mainRollConv.id
+  }, rollStorage);
+
+  const failRoll = await maybeRunMemoryRollout({
+    conversationId: mainRollConv.id, character: epChar, reason: 'idle',
+    chatSettings: { ...testChatSettings, stream: true }, storage: rollStorage,
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: 'invalid non-rollout response' } }] }) })
+  });
+  check(() => assert.equal(failRoll.ran, false) && assert.equal(failRoll.failed, true));
+  check(() => assert.equal(loadAppStore(rollStorage).conversations.find(c => c.id === mainRollConv.id).qibanRolloutUpToId, undefined, 'failed rollout MUST NOT advance cursor'));
+
+  const rollBodies = [];
+  const ftsSynced = [];
+  const validRolloutResp = '标题: 午后红茶与展览计划\n日期: 2026-12-13\n标签: 红茶、看展\n心情: 轻快期待\n摘要: 两人聊了十二轮关于周五看展和手冲咖啡豆的安排，恩雅记下了对方喜欢的浅烘豆子。\n瞬间: “周五七点不见不散”';
+  const mockRollFetch = async (_u, init) => {
+    rollBodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: validRolloutResp } }] }) };
+  };
+  const okMainRoll = await maybeRunMemoryRollout({
+    conversationId: mainRollConv.id, character: epChar, reason: 'idle',
+    chatSettings: { ...testChatSettings, stream: true, reasoningEffort: 'high' }, storage: rollStorage,
+    fetchImpl: mockRollFetch, upsertUnifiedMemory: async items => { ftsSynced.push(...items); return true; }
+  });
+  check(() => assert.equal(okMainRoll.ran, true) && assert.equal(okMainRoll.rollout.isolated, false) && assert.equal(okMainRoll.rollout.fused, false));
+  check(() => assert.equal(rollBodies[0].stream, false) && assert.equal(rollBodies[0].temperature, 0.2) && assert.equal(rollBodies[0].max_tokens, 600));
+  check(() => assert.equal(rollBodies[0].messages[0].content, ROLLOUT_SYSTEM_PROMPT, 'rollout uses fixed shared system prefix'));
+  check(() => assert.equal('__qibanDepth0' in rollBodies[0], false) && assert.deepEqual(rollBodies[0].thinking, { type: 'disabled' }));
+  check(() => assert.equal(loadAppStore(rollStorage).conversations.find(c => c.id === mainRollConv.id).qibanRolloutUpToId, 'rm_12', 'cursor advances to slice tail on success'));
+  check(() => assert.equal(ftsSynced.length, 1, 'mainline rollout syncs to local FTS5'));
+
+  // Parallel rollout: appended (never overwrites old rollout!), marked isolated: true, NEVER calls FTS5!
+  const okParRoll = await maybeRunMemoryRollout({
+    conversationId: parRollConv.id, character: epChar, reason: 'idle',
+    chatSettings: { ...testChatSettings, stream: false }, storage: rollStorage,
+    fetchImpl: mockRollFetch, upsertUnifiedMemory: async items => { ftsSynced.push(...items); return true; }
+  });
+  check(() => assert.equal(okParRoll.ran, true) && assert.equal(okParRoll.rollout.isolated, true, 'parallel rollout marked isolated=true'));
+  check(() => assert.equal(ftsSynced.length, 1, 'parallel rollout NEVER calls FTS5 upsertUnifiedMemory'));
+  check(() => assert.equal(loadSoulVault(rollStorage).personas.qb_ep.rollouts.length, 2, 'rollouts are strictly append-only (never overwrite old rollout)'));
+
+  // Assistant mode advances cursor without calling LLM or writing rollout
+  const fetchCountBeforeAssist = rollBodies.length;
+  const offRollRes = await maybeRunMemoryRollout({
+    conversationId: assRollConv.id, character: epChar, reason: 'idle',
+    chatSettings: { ...testChatSettings, stream: false }, storage: rollStorage, fetchImpl: mockRollFetch
+  });
+  check(() => assert.equal(offRollRes.ran, false) && assert.equal(offRollRes.cursorAdvanced, true));
+  check(() => assert.equal(rollBodies.length, fetchCountBeforeAssist, 'assistant mode makes 0 LLM calls'));
+  check(() => assert.equal(loadAppStore(rollStorage).conversations.find(c => c.id === assRollConv.id).qibanRolloutUpToId, 'rm_12'));
+  check(() => assert.equal(loadSoulVault(rollStorage).personas.qb_ep.rollouts.length, 2));
+
+  // 25F. Rollout vault capacity limits & eviction order: fused+isolated -> fused+main -> unfused, <=150/persona, <=600/global, <=512KB
+  const capStorage = makeStorage();
+  const makeRoll = (id, createdAt, fused, isolated, pad = '') => ({
+    id, pid: 'p1', convId: 'c1', isolated, date: '2026-12-13', fromId: 'a', toId: 'b',
+    title: `卷宗${id}`, tags: ['测试'], mood: '平静', summary: `摘要_${id}_${pad}`, moments: [], fused, createdAt
+  });
+  const list155 = [
+    makeRoll('fi_1', 100, true, true),
+    makeRoll('fi_2', 200, true, true),
+    makeRoll('fm_1', 50, true, false),
+    makeRoll('fm_2', 150, true, false),
+    makeRoll('fm_3', 250, true, false),
+    makeRoll('fm_4', 350, true, false),
+    ...Array.from({ length: 149 }, (_, i) => makeRoll(`uf_${i}`, 10 + i, false, false))
+  ];
+  const savedCap = saveSoulVault({ personas: { p1: { rollouts: list155 } } }, capStorage);
+  const keptIds = new Set(savedCap.personas.p1.rollouts.map(r => r.id));
+  check(() => assert.equal(savedCap.personas.p1.rollouts.length, MAX_ROLLOUTS_PER_PERSONA, 'per-persona rollouts capped at 150'));
+  check(() => assert.equal(keptIds.has('fi_1') || keptIds.has('fi_2'), false, 'oldest fused+isolated rollouts evicted FIRST'));
+  check(() => assert.equal(keptIds.has('fm_1') || keptIds.has('fm_2') || keptIds.has('fm_3'), false, 'next oldest fused+main rollouts evicted SECOND'));
+  check(() => assert.equal(keptIds.has('fm_4'), true, 'newest fused+main retained once under limit'));
+  check(() => assert.equal(keptIds.has('uf_0') && keptIds.has('uf_148'), true, 'all unfused rollouts preserved over fused ones'));
+
+  // Global 600 cap & <=512 KB byte cap
+  const globalPersonas = {};
+  for (let p = 0; p < 5; p++) {
+    globalPersonas[`p_${p}`] = {
+      rollouts: Array.from({ length: 130 }, (_, i) => makeRoll(`g_${p}_${i}`, i * 10, i < 100, i < 40, '正文填充内容'.repeat(120)))
+    };
+  }
+  const savedGlobal = saveSoulVault({ personas: globalPersonas }, capStorage);
+  const totalGlobalRollouts = Object.values(savedGlobal.personas).reduce((s, b) => s + (b.rollouts?.length || 0), 0);
+  const capFootprint = estimateSoulFootprint(capStorage);
+  check(() => assert.ok(totalGlobalRollouts <= MAX_ROLLOUTS_GLOBAL, 'global rollouts strictly <= 600'));
+  check(() => assert.ok(capFootprint.vaultBytes <= MAX_VAULT_BYTES, `vault strictly <= 512 KB (got ${capFootprint.vaultBytes})`));
+
+  // 25G. WebDAV allowlist + zero secrets + .qbackup schemaVersion:3 native export compatibility + strict file hygiene
+  for (const k of SOUL_SYNC_KEYS) {
+    check(() => assert.ok(WEBDAV_ALLOWED_KEYS.includes(k), `${k} included in WEBDAV_ALLOWED_KEYS`));
+    check(() => assert.equal(WEBDAV_FORBIDDEN_KEYS.includes(k), false, `${k} NOT in WEBDAV_FORBIDDEN_KEYS`));
+  }
+  const syncStorage = makeStorage();
+  saveSoulPrefs({ stateCardMode: 'detailed', customStateFields: ['心情'] }, syncStorage);
+  saveSoulVault({ personas: { qb_ep: { rollouts: [makeRoll('s1', 1000, false, false)], tombstones: ['habit:abc'], apiKey: 'sk-should-strip', secret: 'NOPE' } } }, syncStorage);
+  const syncSnap = buildWebDavSnapshot(syncStorage);
+  const syncJson = assertSnapshotSafe(syncSnap);
+  check(() => assert.ok(SOUL_PREFS_KEY in syncSnap.data && SOUL_VAULT_KEY in syncSnap.data, 'WebDAV snapshot includes both soul sync keys'));
+  const SECRET_KEY_AUDIT_RE = /"(?:api[-_]?key|password|webdavpassword|authorization|secret|extrakeystext|fritia[-_]settings)"\s*:/i;
+  check(() => assert.equal(SECRET_KEY_AUDIT_RE.test(syncJson), false, 'WebDAV soul snapshot has 0 SECRET_FIELD_RE hits'));
+  check(() => assert.ok(!syncJson.includes('sk-should-strip') && !syncJson.includes('qiban-vault:')));
+
+  // Old backup missing soul keys initializes smoothly with 0 errors
+  const emptyBackupStorage = makeStorage();
+  check(() => assert.deepEqual(loadSoulPrefs(emptyBackupStorage), DEFAULT_SOUL_PREFS));
+  check(() => assert.deepEqual(loadSoulVault(emptyBackupStorage), { v: 1, updatedAt: 0, personas: {}, diaries: {} }));
+
+  // Verify iOS & Android .qbackup export contracts accept fritia_qiban_soul_* keys and exclude secrets
+  const iosVaultSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleVault.swift'), 'utf-8');
+  const iosLibSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleLibrary.swift'), 'utf-8');
+  const andVaultSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/SecretVault.java'), 'utf-8');
+  const andPackSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/PackLibrary.java'), 'utf-8');
+  check(() => assert.ok(iosLibSrc.includes('key.hasPrefix("fritia_")') && !iosVaultSrc.includes(SOUL_PREFS_KEY) && !iosVaultSrc.includes(SOUL_VAULT_KEY), 'iOS .qbackup auto-exports fritia_qiban_soul_* keys'));
+  check(() => assert.ok(andPackSrc.includes('key.startsWith("fritia_")') && !andVaultSrc.includes(SOUL_PREFS_KEY) && !andVaultSrc.includes(SOUL_VAULT_KEY), 'Android .qbackup auto-exports fritia_qiban_soul_* keys'));
+
+  // Verify static guardrails: memory_epoch.js imports ONLY soul_store.js; webdav_sync.js <= 280 lines; ui_memory_archive.js zero innerHTML/fetch/localStorage
+  const memEpochSrc = await readFile(join(SHELL, 'js', 'memory_epoch.js'), 'utf-8');
+  const epochImports = [...memEpochSrc.matchAll(/import\s+[^'"]+from\s+['"]([^'"]+)['"]/g)].map(m => m[1]);
+  check(() => assert.deepEqual(epochImports, ['./soul_store.js'], 'memory_epoch.js imports ONLY soul_store.js'));
+  const webdavLines = (await readFile(join(SHELL, 'js', 'webdav_sync.js'), 'utf-8')).trimEnd().split(/\r?\n/).length;
+  check(() => assert.ok(webdavLines <= 280, `webdav_sync.js stays <= 280 lines (${webdavLines})`));
+  const uiArchiveSrc = await readFile(join(SHELL, 'js', 'ui_memory_archive.js'), 'utf-8');
+  check(() => assert.ok(!uiArchiveSrc.includes('.innerHTML') && !uiArchiveSrc.includes('localStorage.') && !/\bfetch\s*\(/.test(uiArchiveSrc), 'ui_memory_archive.js uses zero innerHTML/localStorage/fetch'));
+}
+
+// 26. Phase 5.5C: Phase 2 memory fusion + high-density directory, local qiban_recall_memory tool & bond diary
+{
+  const make6Dir = (extra = '') => [
+    '【关系基线】彼此信任的亲密伴侣，日常轻松坦诚。',
+    '【称呼与雷区】私下叫阿澈，工作场合严禁叫小名。',
+    '【偏好习惯】早上喝浅烘耶加雪菲手冲，晚间爱听雨声白噪音。',
+    '【共同回忆索引】2026-10-12 海边烟花；2026-11-28 雨夜书店共伞。',
+    '【近期心事】正在准备下周三的体检与年末汇报。',
+    `【可查档主题】海边烟花、雨夜书店、咖啡豆清单。${extra}`
+  ].join('\n');
+
+  // 26A. parseFusionOutput: + / ~ / -, 无, >12 truncation, missing ===目录===, <4 headings, >900 sentence boundary truncation
+  const fullOpsRaw = [
+    '+ 雷区 | 禁止工作呼小名 | 开会时绝不叫小名 | 怕同事起哄',
+    '+ 偏好 | 浅烘咖啡 | 喜欢耶加雪菲浅烘手冲 | 早上喝了更有精神',
+    '+ 心事 | 准备体检 | 下周三要空腹体检 | 担心血常规指标',
+    '~ m2 | 改喝大吉岭红茶配司康 | 最近肠胃偏敏感',
+    '- m3 | 早已结束的旧安排',
+    '===目录===',
+    make6Dir()
+  ].join('\n');
+  const parsedOk = parseFusionOutput(fullOpsRaw);
+  check(() => assert.ok(parsedOk && parsedOk.ops.length === 5 && parsedOk.matchedSections === 6, 'parseFusionOutput parses +/~/− and 6 sections'));
+  check(() => assert.equal(parsedOk.ops[0].op, 'add') && assert.equal(parsedOk.ops[0].facet, 'taboo') && assert.equal(parsedOk.ops[0].why, '怕同事起哄'));
+  check(() => assert.equal(parsedOk.ops[3].op, 'update') && assert.equal(parsedOk.ops[3].ref, 'm2'));
+  check(() => assert.equal(parsedOk.ops[4].op, 'delete') && assert.equal(parsedOk.ops[4].ref, 'm3'));
+
+  const parsedNone = parseFusionOutput(`无\n===目录===\n${make6Dir()}`);
+  check(() => assert.ok(parsedNone && parsedNone.ops.length === 0 && parsedNone.matchedSections === 6, 'parseFusionOutput accepts 无 with 0 ops'));
+
+  const over15Ops = [...Array.from({ length: 16 }, (_, i) => `+ 偏好 | 偏好${i} | 内容${i} | 来由${i}`), '===目录===', make6Dir()].join('\n');
+  const parsedCapped = parseFusionOutput(over15Ops);
+  check(() => assert.equal(parsedCapped.ops.length, 12, 'parseFusionOutput strictly caps ops at 12'));
+
+  check(() => assert.equal(parseFusionOutput('+ 偏好 | 标题 | 内容 | 来由\n没有分隔线的正文'), null, 'missing ===目录=== returns null'));
+  const only3Headings = '无\n===目录===\n【关系基线】亲密。\n【称呼与雷区】别叫小名。\n【偏好习惯】爱喝茶。';
+  check(() => assert.equal(parseFusionOutput(only3Headings), null, '<4 directory headings returns null'));
+
+  const longSentenceDir = `无\n===目录===\n${make6Dir('这是第一段很长的补充句子。'.repeat(80))}`;
+  const parsedLongDir = parseFusionOutput(longSentenceDir);
+  check(() => assert.ok(parsedLongDir && parsedLongDir.directoryText.length <= MAX_DIR_CHARS && parsedLongDir.directoryText.endsWith('。'), 'directory >900 chars truncates cleanly on sentence boundary <=900'));
+
+  // 26B. applyFusionOps: locked protection (manual & user-edit), tombstone blocking, taboo weight=90, concern +21d expiresAt
+  const opStorage = makeStorage();
+  const baseNow = 1_797_000_000_000;
+  const tombTarget = { title: '被删误记', content: '他讨厌一切猫科动物', facet: 'habit' };
+  recordMemoryTombstone('qb_f1', tombTarget, opStorage);
+  const seededMems = [
+    normalizeItem({ id: 'mem_l1', title: '手写锁定', content: '原手写内容', facet: 'habit', scope: 'qb_f1', source: 'manual' }, 'memory'),
+    normalizeItem({ id: 'mem_l2', title: '用户修订锁定', content: '原修订内容', facet: 'bond', scope: 'qb_f1', source: 'user-edit' }, 'memory'),
+    normalizeItem({ id: 'mem_u3', title: 'AI可更新', content: '旧喝茶偏好', facet: 'habit', scope: 'qb_f1', source: 'ai-chat' }, 'memory'),
+    normalizeItem({ id: 'mem_u4', title: 'AI可删除', content: '过时旧计划', facet: 'concern', scope: 'qb_f1', source: 'ai-chat' }, 'memory')
+  ];
+  const opRes = applyFusionOps({
+    ops: [
+      { op: 'update', ref: 'm1', content: '试图篡改manual', why: '不应该成功' },
+      { op: 'delete', ref: 'm2', reason: '试图删除user-edit' },
+      { op: 'update', ref: 'm3', content: '改喝大吉岭红茶', why: '新口味' },
+      { op: 'delete', ref: 'm4', reason: '已完成' },
+      { op: 'add', facet: 'habit', title: '被删误记', content: '他讨厌一切猫科动物', why: '试图复活' },
+      { op: 'add', facet: 'taboo', title: '别提旧伤', content: '不要在聚会提去年脚伤', why: '会难过' },
+      { op: 'add', facet: 'concern', title: '年末答辩', content: '下周二项目终审答辩', why: '近期紧张' }
+    ],
+    existingItems: seededMems,
+    indexedMemories: seededMems,
+    pid: 'qb_f1',
+    storage: opStorage,
+    now: baseNow
+  });
+  check(() => assert.equal(opRes.skippedLocked, 2, 'skips both manual and user-edit locked items'));
+  check(() => assert.equal(opRes.skippedTombstone, 1, 'blocks resurrected memory matching tombstone fingerprint'));
+  check(() => assert.equal(opRes.updated, 1) && assert.equal(opRes.deleted, 1) && assert.equal(opRes.added, 2));
+  check(() => assert.equal(opRes.items.find(x => x.id === 'mem_l1').content, '原手写内容', 'manual locked item untouched'));
+  check(() => assert.equal(opRes.items.find(x => x.id === 'mem_l2').content, '原修订内容', 'user-edit locked item untouched'));
+  check(() => assert.equal(opRes.items.find(x => x.id === 'mem_u3').content, '改喝大吉岭红茶'));
+  check(() => assert.equal(opRes.items.some(x => x.id === 'mem_u4'), false));
+  const addedTaboo = opRes.items.find(x => x.title === '别提旧伤');
+  const addedConcern = opRes.items.find(x => x.title === '年末答辩');
+  check(() => assert.equal(addedTaboo.weight, 90) && assert.equal(addedTaboo.activation, 'always') && assert.equal(addedTaboo.facet, 'taboo', 'taboo auto sets weight=90 & always'));
+  check(() => assert.equal(addedConcern.facet, 'concern') && assert.equal(addedConcern.expiresAt, baseNow + CONCERN_TTL_MS, 'concern auto attaches +21 days expiresAt'));
+
+  // 26C. evaluateFusionTrigger (>=4 mainline, isolated excluded, >=7d interval, inCall skip, single-flight lock) & Atomicity + Undo
+  const fusStorage = makeStorage();
+  const makeF1Roll = (id, createdAt, isolated = false, fused = false) => ({
+    id, pid: 'qb_fus', convId: isolated ? 'private:par_x' : 'private:main_x', isolated, date: '2026-12-13',
+    fromId: 'a', toId: 'b', title: `卷宗${id}`, tags: ['日常'], mood: '轻松', summary: `关于${id}的主线互动记录`, moments: [`原话${id}`], fused, createdAt
+  });
+  const tNow = new Date(2026, 11, 13, 15, 0, 0).getTime();
+  // 3 mainline + 2 isolated = 5 total, but only 3 mainline -> MUST NOT trigger!
+  saveSoulVault({
+    personas: {
+      qb_fus: {
+        directory: { text: '旧版目录正文。', rev: 1, updatedAt: tNow - 2 * 86400e3, editedByUser: true },
+        lastFusedAt: tNow - 2 * 86400e3,
+        rollouts: [
+          makeF1Roll('r1', tNow - 1000, false), makeF1Roll('r2', tNow - 900, false), makeF1Roll('r3', tNow - 800, false),
+          makeF1Roll('iso1', tNow - 700, true), makeF1Roll('iso2', tNow - 600, true)
+        ]
+      }
+    }
+  }, fusStorage);
+  const eval3Main = evaluateFusionTrigger({ pid: 'qb_fus', storage: fusStorage, date: new Date(tNow) });
+  check(() => assert.equal(eval3Main.shouldRun, false) && assert.equal(eval3Main.pendingCount, 3, 'isolated rollouts never count toward fusion threshold'));
+  // 7 days after lastFusedAt with >=1 mainline rollout -> triggers interval-threshold
+  const eval7Days = evaluateFusionTrigger({ pid: 'qb_fus', storage: fusStorage, date: new Date(tNow + 6 * 86400e3) });
+  check(() => assert.equal(eval7Days.shouldRun, true) && assert.equal(eval7Days.reason, 'interval-threshold'));
+  // Add 4th mainline rollout -> triggers count-threshold; inCall skips
+  const v4 = loadSoulVault(fusStorage);
+  v4.personas.qb_fus.rollouts.push(makeF1Roll('r4', tNow - 500, false));
+  saveSoulVault(v4, fusStorage);
+  const eval4Main = evaluateFusionTrigger({ pid: 'qb_fus', storage: fusStorage, date: new Date(tNow) });
+  check(() => assert.equal(eval4Main.shouldRun, true) && assert.equal(eval4Main.reason, 'count-threshold') && assert.equal(eval4Main.pendingCount, 4));
+  check(() => assert.equal(evaluateFusionTrigger({ pid: 'qb_fus', storage: fusStorage, date: new Date(tNow), inCall: true }).shouldRun, false, 'inCall skips fusion'));
+
+  // Seed 1 locked memory + active conversation with frozen qibanMemEpoch
+  upsertStructuredItem('memory', { id: 'f_mem1', title: '初始锁定记忆', content: '绝不修改', facet: 'taboo', weight: 95, scope: 'qb_fus', source: 'manual' }, fusStorage);
+  const fusChar = { id: 'c_fus', qibanId: 'qb_fus', name: '恩雅', prompt: '温柔伙伴' };
+  const fusConv = { id: 'private:main_x', type: 'private', title: '恩雅', memberIds: ['c_fus'], mode: 'companion', qibanMemEpoch: { rev: 'm_frozen', builtAt: tNow - 5000, text: '冻结旧快照' } };
+  saveAppStore({ version: 1, characters: [fusChar], conversations: [fusConv], messages: { [fusConv.id]: [] }, activeConversationId: fusConv.id }, fusStorage);
+
+  // Atomicity test: malformed output (<4 sections) MUST leave memory, directory, and rollouts 100% untouched!
+  const memSnapBefore = fusStorage.getItem(MEM_STORAGE_KEY);
+  const vaultSnapBefore = fusStorage.getItem(SOUL_VAULT_KEY);
+  const badFus = await maybeRunMemoryFusion({
+    pid: 'qb_fus', character: fusChar, date: new Date(tNow), chatSettings: { ...testChatSettings, stream: false }, storage: fusStorage,
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '+ 偏好 | 不该写入 | 测试回滚 | 原因\n===目录===\n【关系基线】只有两个标题。\n【偏好习惯】不达标。' } }] }) })
+  });
+  check(() => assert.equal(badFus.ran, false) && assert.equal(badFus.failed, true) && assert.equal(badFus.reason, 'parse-failed'));
+  check(() => assert.equal(fusStorage.getItem(MEM_STORAGE_KEY), memSnapBefore, 'atomic rollback: memory store byte-identical on validation failure'));
+  check(() => assert.equal(fusStorage.getItem(SOUL_VAULT_KEY), vaultSnapBefore, 'atomic rollback: vault/directory/rollouts untouched on validation failure'));
+
+  // Single-flight lock + successful fusion + prompt inspection + flush + mid-chat epoch untouched + undo!
+  let releaseFetch = null, fusFetchCalls = 0, fusFlushCalls = 0;
+  const fusBodies = [];
+  const pFirst = maybeRunMemoryFusion({
+    pid: 'qb_fus', character: fusChar, date: new Date(tNow), chatSettings: { ...testChatSettings, stream: true, reasoningEffort: 'high' },
+    storage: fusStorage, flush: () => { fusFlushCalls++; },
+    fetchImpl: async (_u, init) => {
+      fusFetchCalls++;
+      fusBodies.push(JSON.parse(init.body));
+      await new Promise(resolve => { releaseFetch = resolve; });
+      return {
+        ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({ choices: [{ message: { content: `+ 偏好 | 喜欢雨声 | 睡前爱听雨声 | 助眠\n~ m1 | 试图改锁定 | 禁止\n===目录===\n${make6Dir()}` } }] })
+      };
+    }
+  });
+  // While first fusion is in flight, second call & evaluateFusionTrigger MUST see in-flight lock!
+  check(() => assert.equal(isFusionInFlight('qb_fus'), true));
+  check(() => assert.equal(evaluateFusionTrigger({ pid: 'qb_fus', storage: fusStorage, date: new Date(tNow) }).reason, 'in-flight'));
+  const pSecond = await maybeRunMemoryFusion({ pid: 'qb_fus', character: fusChar, date: new Date(tNow), chatSettings: testChatSettings, storage: fusStorage });
+  check(() => assert.equal(pSecond.ran, false) && assert.equal(pSecond.reason, 'in-flight', 'single-flight lock prevents concurrent fusion'));
+  releaseFetch();
+  const okFus = await pFirst;
+  check(() => assert.equal(okFus.ran, true) && assert.equal(fusFetchCalls, 1) && assert.equal(fusFlushCalls, 1));
+  check(() => assert.equal(fusBodies[0].stream, false) && assert.equal(fusBodies[0].temperature, 0.25) && assert.equal(fusBodies[0].max_tokens, 1800));
+  check(() => assert.equal(fusBodies[0].messages[0].content, FUSION_SYSTEM_PROMPT) && assert.deepEqual(fusBodies[0].thinking, { type: 'disabled' }));
+  check(() => assert.ok(fusBodies[0].messages[1].content.includes('用户手工修订版') && fusBodies[0].messages[1].content.includes('[锁]'), 'prompt preserves editedByUser note & marks [锁]'));
+  check(() => assert.equal(okFus.directory.rev, 2) && assert.equal(okFus.directory.prevText, '旧版目录正文。', 'rev increments & prevText backed up'));
+  check(() => assert.equal(okFus.ops.added, 1) && assert.equal(okFus.ops.skippedLocked, 1));
+  const afterVault = loadSoulVault(fusStorage).personas.qb_fus;
+  check(() => assert.equal(afterVault.rollouts.filter(r => !r.isolated).every(r => r.fused === true), true, 'fused mainline rollouts marked fused=true'));
+  check(() => assert.equal(afterVault.rollouts.filter(r => r.isolated).every(r => r.fused === false), true, 'isolated rollouts remain untouched'));
+  check(() => assert.deepEqual(loadAppStore(fusStorage).conversations[0].qibanMemEpoch, { rev: 'm_frozen', builtAt: tNow - 5000, text: '冻结旧快照' }, 'Phase 2 fusion NEVER mutates active conversation qibanMemEpoch mid-chat'));
+
+  // Undo restores prevText cleanly; user edit sets editedByUser: true
+  const undone = undoLastDirectoryFusion('qb_fus', fusStorage, () => {});
+  check(() => assert.equal(undone.text, '旧版目录正文。') && assert.equal(undone.rev, 3) && assert.equal(undone.prevText, undefined));
+  const userEd = saveUserDirectoryEdit('qb_fus', '用户手改总目录内容', fusStorage, () => {});
+  check(() => assert.equal(userEd.editedByUser, true) && assert.equal(userEd.rev, 4));
+  check(() => assert.equal(deletePersonaRollout('qb_fus', 'iso2', fusStorage, () => {}), true));
+
+  // 26D. recallMemory: FTS5 + local CJK bigram merge/dedup, strict mainline/parallel/assistant/group isolation, <=1200 truncation, no-hit guard
+  check(() => assert.equal(RECALL_TOOL_NAME, 'qiban_recall_memory'));
+  check(() => assert.equal(Object.isFrozen(RECALL_TOOL_DEF) && Object.isFrozen(RECALL_TOOL_DEF.function) && Object.isFrozen(RECALL_TOOL_DEF.function.parameters), true, 'RECALL_TOOL_DEF deeply frozen'));
+  const recStorage = makeStorage();
+  const recChar = { id: 'c_rec', qibanId: 'qb_rec', name: '恩雅', prompt: '温柔伙伴' };
+  const recMainConv = { id: 'private:rec_main', type: 'private', memberIds: ['c_rec'], mode: 'companion' };
+  const recParA = { id: 'private:rec_parA', type: 'private', memberIds: ['c_rec'], mode: 'companion', qibanMemoryMode: 'parallel', qibanThreadNotes: ['古堡阁楼里藏着一把银钥匙'] };
+  const recParB = { id: 'private:rec_parB', type: 'private', memberIds: ['c_rec'], mode: 'companion', qibanMemoryMode: 'parallel' };
+  const recOffConv = { id: 'private:rec_off', type: 'private', memberIds: ['c_rec'], mode: 'assistant' };
+  const recGroupConv = { id: 'group:rec_g', type: 'group', memberIds: ['c_rec'], mode: 'companion' };
+
+  saveSoulVault({
+    personas: {
+      qb_rec: {
+        rollouts: [
+          { id: 'rr_main1', pid: 'qb_rec', convId: 'private:rec_main', isolated: false, date: '2026-08-12', title: '海边烟花之夜', tags: ['烟花', '镰仓'], summary: '我们在镰仓海滩一起看了夏日烟花并许下约定。', moments: ['“明年夏天还要一起看烟花”'], createdAt: 1000 },
+          { id: 'rr_parA', pid: 'qb_rec', convId: 'private:rec_parA', isolated: true, date: '2026-09-01', title: '番外A古堡探险', tags: ['古堡', '烟花'], summary: '在平行番外A的古堡屋顶放了魔法烟花。', moments: [], createdAt: 2000 },
+          { id: 'rr_parB', pid: 'qb_rec', convId: 'private:rec_parB', isolated: true, date: '2026-09-05', title: '番外B星际列车', tags: ['列车', '烟花'], summary: '在平行番外B的星际列车车厢看星尘烟花。', moments: [], createdAt: 3000 }
+        ]
+      }
+    }
+  }, recStorage);
+  upsertStructuredItem('memory', { id: 'rm_1', title: '烟花合照', content: '镰仓海滩烟花夜拍的拍立得贴在冰箱上', facet: 'bond', scope: 'qb_rec', weight: 85, updatedAt: 1500 }, recStorage);
+  upsertStructuredItem('memory', { id: 'rm_other', title: '别的角色烟花', content: '芬妮的私人烟花记忆绝不能串读', facet: 'bond', scope: 'qb_fenny', weight: 90, updatedAt: 1600 }, recStorage);
+
+  // Mainline recall: merges FTS5 + local mainline rollout + persona memory, NEVER leaks parA/parB/other persona!
+  const mockFts = async () => '【本机统一记忆召回（主页／通话／通讯共享）】\n- [2026-08-12] 海边烟花之夜：我们在镰仓海滩一起看了夏日烟花并许下约定。\n- [2026-08-15] 烟花照片冲洗出来装进了蓝色相框。';
+  const mainRecall = await recallMemory({ query: '镰仓烟花', conversation: recMainConv, character: recChar, storage: recStorage, searchUnified: mockFts });
+  check(() => assert.ok(mainRecall.includes('[2026-08-12]') && mainRecall.includes('蓝色相框') && mainRecall.includes('拍立得'), 'mainline recall merges FTS5 + local bigram hits with date prefixes'));
+  check(() => assert.ok(!mainRecall.includes('番外A') && !mainRecall.includes('番外B') && !mainRecall.includes('芬妮'), 'mainline recall strictly excludes isolated rollouts & other personas'));
+
+  // Parallel thread A recall: sees mainline + parA isolated + parA threadNotes, NEVER parB!
+  const parARecall = await recallMemory({ query: '烟花 古堡', conversation: recParA, character: recChar, storage: recStorage, searchUnified: async () => '' });
+  check(() => assert.ok(parARecall.includes('海边烟花') && parARecall.includes('番外A古堡探险') && parARecall.includes('银钥匙'), 'parallel thread reads mainline + own convId isolated rollout & notes'));
+  check(() => assert.ok(!parARecall.includes('番外B') && !parARecall.includes('星际列车'), 'parallel thread NEVER reads another parallel thread'));
+
+  // Assistant & group blocked without calling searchUnified
+  let offFtsCalled = false;
+  const offRecall = await recallMemory({ query: '烟花', conversation: recOffConv, character: recChar, storage: recStorage, searchUnified: async () => { offFtsCalled = true; return ''; } });
+  check(() => assert.ok(offRecall.includes('办公模式') && !offFtsCalled, 'assistant mode disables recall completely'));
+  const grpRecall = await recallMemory({ query: '烟花', conversation: recGroupConv, character: recChar, storage: recStorage, searchUnified: async () => '' });
+  check(() => assert.ok(grpRecall.includes('群聊'), 'group chat disables private companion recall'));
+
+  // Hard truncation <= 1200 chars & top 4 limit & anti-hallucination no-hit prompt
+  const bigRecStorage = makeStorage();
+  saveSoulVault({
+    personas: {
+      qb_big: {
+        rollouts: Array.from({ length: 8 }, (_, i) => ({
+          id: `br_${i}`, pid: 'qb_big', convId: 'c1', isolated: false, date: `2026-0${i + 1}-01`,
+          title: `海风记忆${i}`, summary: `海风吹过灯塔的详细记录编号${i}，` + '这是一段很长的海风场景回忆细节。'.repeat(25), moments: [], createdAt: 1000 + i
+        }))
+      }
+    }
+  }, bigRecStorage);
+  const bigRecall = await recallMemory({ query: '海风灯塔', conversation: { id: 'c1', type: 'private', mode: 'companion', memberIds: ['qb_big'] }, character: { id: 'qb_big', qibanId: 'qb_big' }, storage: bigRecStorage, searchUnified: async () => '' });
+  check(() => assert.ok(bigRecall.length <= MAX_RECALL_CHARS, `recall output hard-truncated <= 1200 chars (got ${bigRecall.length})`));
+  check(() => assert.ok(!bigRecall.includes('5. ['), 'recall capped strictly at Top 4'));
+  const missRecall = await recallMemory({ query: '不存在的火星移民事件', conversation: recMainConv, character: recChar, storage: recStorage, searchUnified: async () => '' });
+  check(() => assert.ok(missRecall.includes('绝不要编造') && missRecall.includes('未在历史档案中查到'), 'no-hit returns explicit anti-hallucination prompt'));
+
+  // 26E. mcp_loop pure local tools (remote MCP OFF), recallTool=false zero-trace, byte-identical body.tools, maxSteps=2 cap
+  const loopStorage = makeStorage();
+  saveSoulVault(loadSoulVault(recStorage), loopStorage);
+  const loopStore = saveAppStore({ version: 1, characters: [recChar], conversations: [recMainConv, recOffConv], messages: { [recMainConv.id]: [], [recOffConv.id]: [] }, activeConversationId: recMainConv.id }, loopStorage);
+  // Default recallTool is false -> zero tools field, zero RECALL_RULE in messages[0]
+  check(() => assert.equal(loadSoulPrefs(loopStorage).recallTool, false, 'recallTool defaults to false'));
+  const offReqBodies = [];
+  await requestCharacterReply({
+    store: loopStore, conversation: recMainConv, character: recChar, userText: '记得去年烟花吗',
+    chatSettings: { ...testChatSettings, stream: false }, storage: loopStorage, searchMemory: async () => '',
+    fetchImpl: async (_u, init) => {
+      offReqBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '我记得呀。' } }] }) };
+    }
+  });
+  check(() => assert.equal('tools' in offReqBodies[0], false, 'recallTool=false MUST NOT send tools field in request body'));
+  check(() => assert.ok(!offReqBodies[0].messages[0].content.includes('qiban_recall_memory'), 'recallTool=false MUST NOT inject RECALL_RULE into messages[0]'));
+
+  // Enable recallTool=true with remote MCP OFF -> enters tool loop, calls local handler, stable byte-identical tools across turns!
+  saveSoulPrefs({ recallTool: true }, loopStorage);
+  const onReqBodies = [];
+  let recallStep = 0;
+  const recallReply = await requestCharacterReply({
+    store: loopStore, conversation: recMainConv, character: recChar, userText: '去年八月我们在镰仓看了什么？',
+    chatSettings: { ...testChatSettings, stream: false }, storage: loopStorage, searchMemory: async () => '',
+    fetchImpl: async (_u, init) => {
+      onReqBodies.push(JSON.parse(init.body));
+      recallStep++;
+      if (recallStep === 1) {
+        return {
+          ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ choices: [{ message: { content: null, tool_calls: [{ id: 'tc_loc1', type: 'function', function: { name: RECALL_TOOL_NAME, arguments: JSON.stringify({ query: '镰仓烟花' }) } }] } }] })
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '是 8 月 12 日那场海边烟花呀！' } }] }) };
+    }
+  });
+  check(() => assert.equal(recallReply.text, '是 8 月 12 日那场海边烟花呀！'));
+  check(() => assert.equal(recallReply.toolCalls.length, 1) && assert.equal(recallReply.toolCalls[0].toolName, RECALL_TOOL_NAME) && assert.equal(recallReply.toolCalls[0].isError, false));
+  check(() => assert.ok(onReqBodies[0].messages[0].content.includes(RECALL_RULE), 'recallTool=true injects RECALL_RULE in companion private chat'));
+  check(() => assert.equal(JSON.stringify(onReqBodies[0].tools), JSON.stringify(onReqBodies[1].tools), 'body.tools stays byte-identical across turns for KV-Cache'));
+  check(() => assert.ok(onReqBodies[1].messages.at(-1).role === 'tool' && onReqBodies[1].messages.at(-1).content.includes('海边烟花之夜'), 'local recall result fed back to LLM'));
+
+  // Assistant mode EVEN WITH recallTool=true MUST have zero RECALL_RULE and zero tools!
+  const assistOnBodies = [];
+  await requestCharacterReply({
+    store: loopStore, conversation: recOffConv, character: recChar, userText: '查一下烟花代码',
+    chatSettings: { ...testChatSettings, stream: false }, storage: loopStorage, searchMemory: async () => '',
+    fetchImpl: async (_u, init) => {
+      assistOnBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '好的。' } }] }) };
+    }
+  });
+  check(() => assert.equal('tools' in assistOnBodies[0], false, 'assistant mode sends zero tools even when recallTool=true'));
+  check(() => assert.ok(!assistOnBodies[0].messages[0].content.includes('qiban_recall_memory'), 'assistant mode omits RECALL_RULE even when recallTool=true'));
+
+  // Pure local recall loop enforces maxSteps = 2 anti-infinite-loop cap
+  let infiniteCalls = 0;
+  const maxStepRes = await runLlmWithMcpTools({
+    settings: { ...testChatSettings, stream: false }, provider: getDefaultChatProvider(testChatSettings),
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '不停查档' }],
+    conversation: recMainConv, mcpConfig: { enabled: false, servers: [] },
+    localTools: buildRecallLocalTools({ conversation: recMainConv, character: recChar, storage: loopStorage, searchUnified: async () => '' }),
+    storage: loopStorage,
+    fetchImpl: async (_u, init) => {
+      infiniteCalls++;
+      const b = JSON.parse(init.body);
+      if (b.tools) {
+        return {
+          ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ choices: [{ message: { content: null, tool_calls: [{ id: `inf_${infiniteCalls}`, type: 'function', function: { name: RECALL_TOOL_NAME, arguments: '{"query":"烟花"}' } }] } }] })
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '兜底终结回复。' } }] }) };
+    }
+  });
+  check(() => assert.equal(maxStepRes.maxStepsReached, true) && assert.equal(maxStepRes.toolCalls.length, 2, 'pure local recall caps strictly at maxSteps=2'));
+  check(() => assert.equal(infiniteCalls, 3, '2 tool steps + 1 forced final reply without tools'));
+
+  // 26F. bond_diary: cross-year isoWeekKey, same-week dedup, excludes isolated rollouts, missing life_logs degrades gracefully, <=12 FIFO, >600 sentence truncation, share to tail
+  check(() => assert.equal(isoWeekKey('2025-12-29'), '2026-W01', '2025-12-29 belongs to ISO 2026-W01'));
+  check(() => assert.equal(isoWeekKey('2026-01-01'), '2026-W01', '2026-01-01 belongs to ISO 2026-W01'));
+  check(() => assert.equal(isoWeekKey('2026-12-31'), '2026-W53', '2026-12-31 belongs to ISO 2026-W53'));
+  check(() => assert.equal(isoWeekKey('2027-01-01'), '2026-W53', '2027-01-01 belongs to ISO 2026-W53'));
+  check(() => assert.equal(isoWeekKey('2027-01-04'), '2027-W01', '2027-01-04 belongs to ISO 2027-W01'));
+  check(() => assert.equal(isoWeekKey('2021-01-01'), '2020-W53', '2021-01-01 belongs to ISO 2020-W53'));
+
+  const diaryStorage = makeStorage();
+  const diaryChar = { id: 'c_dy', qibanId: 'qb_dy', name: '恩雅', prompt: '温柔细腻的伙伴' };
+  const diaryConv = { id: 'private:c_dy', type: 'private', title: '恩雅', memberIds: ['c_dy'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+  const diaryStoreInit = saveAppStore({ version: 1, characters: [diaryChar], conversations: [diaryConv], messages: { [diaryConv.id]: [{ id: 'dm_u1', role: 'user', text: '早安', createdAt: 10, status: 'sent', meta: {} }] }, activeConversationId: diaryConv.id }, diaryStorage);
+  const wDate = new Date(2026, 11, 13, 21, 0, 0); // 2026-W50
+  saveSoulVault({
+    personas: {
+      qb_dy: {
+        directory: { text: make6Dir(), rev: 2 },
+        rollouts: [
+          { id: 'dr1', pid: 'qb_dy', isolated: false, date: '2026-12-09', title: '书房红茶', summary: '一起喝大吉岭红茶。', moments: [], createdAt: wDate.getTime() - 4 * 86400e3 },
+          { id: 'dr2', pid: 'qb_dy', isolated: false, date: '2026-12-11', title: '雨夜共伞', summary: '撑透明雨伞走回公寓。', moments: [], createdAt: wDate.getTime() - 2 * 86400e3 },
+          { id: 'dr_iso', pid: 'qb_dy', isolated: true, date: '2026-12-12', title: '绝密番外海岛', summary: '番外剧情绝不能进手信。', moments: [], createdAt: wDate.getTime() - 86400e3 }
+        ]
+      }
+    }
+  }, diaryStorage);
+  // Only 2 mainline + 1 isolated -> MUST NOT trigger
+  check(() => assert.equal(evaluateDiaryTrigger({ pid: 'qb_dy', storage: diaryStorage, date: wDate }).shouldRun, false, 'isolated rollout excluded from weekly diary trigger'));
+  const dv = loadSoulVault(diaryStorage);
+  dv.personas.qb_dy.rollouts.push({ id: 'dr3', pid: 'qb_dy', isolated: false, date: '2026-12-13', title: '周末看展', summary: '美术馆门口约好七点见。', moments: [], createdAt: wDate.getTime() });
+  saveSoulVault(dv, diaryStorage);
+  check(() => assert.equal(evaluateDiaryTrigger({ pid: 'qb_dy', storage: diaryStorage, date: wDate }).shouldRun, true, '3 mainline rollouts in same week triggers diary'));
+
+  // Missing/failing searchUnified degrades gracefully without error; excludes isolated rollout; truncates >600 at sentence boundary; never auto-inserts into chat
+  const diaryBodies = [];
+  const over600Diary = '今晚台灯很暖，想起书房里那杯大吉岭红茶和雨夜共撑透明雨伞回家的路。'.repeat(24);
+  const dyRes = await maybeRunBondDiary({
+    pid: 'qb_dy', character: diaryChar, date: wDate, chatSettings: { ...testChatSettings, stream: true }, storage: diaryStorage,
+    searchUnified: async () => { throw new Error('404 Android no life_logs'); },
+    fetchImpl: async (_u, init) => {
+      diaryBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: over600Diary } }] }) };
+    }
+  });
+  check(() => assert.equal(dyRes.ran, true) && assert.equal(dyRes.hasLifeLogs, false, 'missing/throwing life_logs degrades gracefully without error'));
+  check(() => assert.equal(diaryBodies[0].temperature, 0.7) && assert.equal(diaryBodies[0].max_tokens, 700) && assert.equal(diaryBodies[0].stream, false));
+  check(() => assert.equal(diaryBodies[0].messages[0].content, DIARY_SYSTEM_PROMPT));
+  check(() => assert.ok(!diaryBodies[0].messages[1].content.includes('绝密番外海岛') && diaryBodies[0].messages[1].content.includes('书房红茶'), 'diary prompt strictly excludes isolated rollouts'));
+  check(() => assert.ok(dyRes.diary.text.length <= MAX_DIARY_CHARS && dyRes.diary.text.endsWith('。'), 'diary >600 chars truncated on sentence boundary <=600'));
+  check(() => assert.equal(loadAppStore(diaryStorage).messages[diaryConv.id].length, 1, 'generated diary NEVER auto-inserts into chat history'));
+  check(() => assert.equal(countUnreadDiaries('qb_dy', diaryStorage), 1));
+  // Same-week dedup blocks second auto trigger
+  check(() => assert.equal(evaluateDiaryTrigger({ pid: 'qb_dy', storage: diaryStorage, date: wDate }).reason, 'already-generated', 'same ISO week deduplicated'));
+
+  // FIFO cap at 12 diaries per persona
+  for (let i = 0; i < 14; i++) {
+    await generateBondDiary({
+      pid: 'qb_dy', character: diaryChar, date: new Date(wDate.getTime() + (i + 1) * 86400e3),
+      chatSettings: { ...testChatSettings, stream: false }, storage: diaryStorage, searchUnified: async () => '',
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: `第${i + 1}封手信正文。` } }] }) })
+    });
+  }
+  const allDiaries = listBondDiaries('qb_dy', diaryStorage);
+  check(() => assert.equal(allDiaries.length, MAX_DIARIES_PER_PERSONA, 'diaries strictly FIFO capped at 12 per persona'));
+  check(() => assert.ok(allDiaries[0].text.includes('第14封') && !allDiaries.some(d => d.text.includes('第1封')), 'FIFO drops oldest diaries and keeps newest 12'));
+
+  // Mark read + shareDiaryToConversation appends meta.qibanDiary=true at tail without altering prior history
+  check(() => assert.equal(markDiaryRead('qb_dy', allDiaries[0].id, diaryStorage, () => {}), true));
+  const sharedRes = shareDiaryToConversation(diaryStoreInit, diaryConv.id, diaryChar, allDiaries[0], diaryStorage, () => {});
+  const sharedMsgs = sharedRes.store.messages[diaryConv.id];
+  check(() => assert.equal(sharedMsgs.length, 2) && assert.equal(sharedMsgs[0].id, 'dm_u1', 'sharing diary preserves prior history prefix intact'));
+  check(() => assert.equal(sharedMsgs[1].role, 'assistant') && assert.equal(sharedMsgs[1].meta.qibanDiary, true, 'shared diary appends assistant message with meta.qibanDiary=true'));
+
+  // 26G. Static architectural guardrails for Phase 5.5C
+  const mcpLoopSrc = await readFile(join(SHELL, 'js', 'mcp_loop.js'), 'utf-8');
+  const mcpImports = [...mcpLoopSrc.matchAll(/import\s+[^'"]+from\s+['"]([^'"]+)['"]/g)].map(m => m[1]);
+  check(() => assert.equal(mcpImports.some(p => /soul|memory|diary|fusion|recall/i.test(p)), false, 'mcp_loop.js has ZERO reverse imports of soul/memory modules'));
+  const uiDirSrc = await readFile(join(SHELL, 'js', 'ui_memory_directory.js'), 'utf-8');
+  check(() => assert.ok(!uiDirSrc.includes('.innerHTML') && !uiDirSrc.includes('localStorage.') && !/\bfetch\s*\(/.test(uiDirSrc), 'ui_memory_directory.js uses zero innerHTML/localStorage/fetch'));
+  const lineCountOf = async rel => {
+    const ls = (await readFile(join(SHELL, rel), 'utf-8')).split(/\r?\n/);
+    if (ls.length && ls.at(-1) === '') ls.pop();
+    return ls.length;
+  };
+  const fusLines = await lineCountOf('js/memory_fusion.js');
+  const recLines = await lineCountOf('js/memory_recall.js');
+  const dyLines = await lineCountOf('js/bond_diary.js');
+  const uiDirLines = await lineCountOf('js/ui_memory_directory.js');
+  const mcpLoopLines = await lineCountOf('js/mcp_loop.js');
+  check(() => assert.ok(fusLines <= 260, `memory_fusion.js <= 260 lines (${fusLines})`));
+  check(() => assert.ok(recLines <= 170, `memory_recall.js <= 170 lines (${recLines})`));
+  check(() => assert.ok(dyLines <= 150, `bond_diary.js <= 150 lines (${dyLines})`));
+  check(() => assert.ok(uiDirLines <= 220, `ui_memory_directory.js <= 220 lines (${uiDirLines})`));
+  check(() => assert.ok(mcpLoopLines <= 250, `mcp_loop.js <= 250 lines (${mcpLoopLines})`));
+
+  // Also verify combined remote MCP + local tool deterministic sorting by fnName & auto_summary silent maintenance (inCall skip)
+  const sortedBodies = [];
+  await runLlmWithMcpTools({
+    settings: { ...testChatSettings, stream: false }, provider: getDefaultChatProvider(testChatSettings),
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+    conversation: { ...recMainConv, mcpEnabled: true },
+    mcpConfig: {
+      enabled: true, maxSteps: 3,
+      servers: [{ id: 'srvz', name: 'Z', url: 'https://mcp.example.com/mcp', enabled: true, cachedTools: [{ name: 'zzz_tool', description: 'z' }, { name: 'aaa_tool', description: 'a' }] }]
+    },
+    localTools: buildRecallLocalTools({ conversation: recMainConv, character: recChar, storage: loopStorage, searchUnified: async () => '' }),
+    storage: loopStorage,
+    fetchImpl: async (_u, init) => {
+      sortedBodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: 'ok' } }] }) };
+    }
+  });
+  check(() => assert.deepEqual(sortedBodies[0].tools.map(t => t.function.name), ['mcp__srvz__aaa_tool', 'mcp__srvz__zzz_tool', RECALL_TOOL_NAME], 'merged remote + local tools sorted deterministically by fnName'));
+
+  // auto_summary maintenance entry triggers Phase 2 fusion when >=4 mainline rollouts exist, and skips when inCall=true
+  const maintStorage = makeStorage();
+  const maintChar = { id: 'c_mt', qibanId: 'qb_mt', name: '恩雅', prompt: '温柔' };
+  const maintConv = { id: 'private:c_mt', type: 'private', title: '恩雅', memberIds: ['c_mt'], mode: 'companion', createdAt: 1, updatedAt: 1 };
+  const maintStore = saveAppStore({ version: 1, characters: [maintChar], conversations: [maintConv], messages: { [maintConv.id]: [{ id: 'mt_1', role: 'user', text: '嗨', createdAt: tNow, status: 'sent', meta: {} }] }, activeConversationId: maintConv.id }, maintStorage);
+  saveSoulVault({ personas: { qb_mt: { rollouts: [1, 2, 3, 4].map(i => makeF1Roll(`mr_${i}`, tNow - i * 1000, false)) } } }, maintStorage);
+  let maintCalls = 0;
+  const skipInCall = await maybeRunAutoSummary({
+    store: maintStore, conversationId: maintConv.id, character: maintChar, inCall: true,
+    chatSettings: { ...testChatSettings, stream: false }, storage: maintStorage,
+    fetchImpl: async () => { maintCalls++; throw new Error('should not call during inCall'); }
+  });
+  check(() => assert.equal(skipInCall.triggered, false) && assert.equal(maintCalls, 0, 'auto_summary maintenance skips fusion/diary during inCall'));
+  const runMaint = await maybeRunAutoSummary({
+    store: maintStore, conversationId: maintConv.id, character: maintChar, inCall: false,
+    chatSettings: { ...testChatSettings, stream: false }, storage: maintStorage,
+    fetchImpl: async (_u, init) => {
+      maintCalls++;
+      const sys = JSON.parse(init.body).messages[0].content;
+      const content = sys === FUSION_SYSTEM_PROMPT ? `无\n===目录===\n${make6Dir()}` : '今晚灯光温柔，想起了书房里的大吉岭红茶与雨夜撑伞回家的路。';
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content } }] }) };
+    }
+  });
+  check(() => assert.equal(Boolean(runMaint.fusion?.ran), true, 'auto_summary maintenance silently dispatches Phase 2 fusion'));
+  check(() => assert.equal(loadSoulVault(maintStorage).personas.qb_mt.directory.rev, 1));
 }
 clearDiagLogs();
 

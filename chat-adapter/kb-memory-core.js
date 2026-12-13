@@ -29,6 +29,8 @@ export const MEM_CATEGORIES = [
 
 const KB_CAT_IDS = new Set(KB_CATEGORIES.map(c => c.id));
 const MEM_CAT_IDS = new Set(MEM_CATEGORIES.map(c => c.id));
+const VALID_FACETS = new Set(['taboo', 'habit', 'bond', 'concern']);
+const CONCERN_TTL_MS = 21 * 24 * 60 * 60 * 1000;
 
 const CAT_SYNONYMS = {
   kb: [
@@ -86,6 +88,12 @@ export function normalizeItem(raw = {}, kind = 'kb') {
   const promptMapping = String(raw.promptMapping || raw.mapping || meta.defaultMapping).trim().slice(0, 160) || meta.defaultMapping;
   const scope = String(raw.scope || 'global').trim().slice(0, 100) || 'global';
   const now = Date.now();
+  const why = typeof raw.why === 'string' ? raw.why.trim().slice(0, 160) : '';
+  const rawFacet = typeof raw.facet === 'string' ? raw.facet.trim().toLowerCase() : '';
+  const facet = VALID_FACETS.has(rawFacet) ? rawFacet : '';
+  const rawExp = Number(raw.expiresAt);
+  const expiresAt = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : (facet === 'concern' ? now + CONCERN_TTL_MS : 0);
+  const originConvId = typeof raw.originConvId === 'string' ? raw.originConvId.trim().slice(0, 100) : '';
   return {
     id: String(raw.id || `${kind}_${now}_${Math.random().toString(36).slice(2, 8)}`),
     title,
@@ -99,7 +107,11 @@ export function normalizeItem(raw = {}, kind = 'kb') {
     enabled: raw.enabled !== false,
     source: String(raw.source || 'manual').slice(0, 32),
     createdAt: Number(raw.createdAt) || now,
-    updatedAt: Number(raw.updatedAt) || now
+    updatedAt: Number(raw.updatedAt) || now,
+    ...(why ? { why } : {}),
+    ...(facet ? { facet } : {}),
+    ...(expiresAt > 0 ? { expiresAt } : {}),
+    ...(originConvId ? { originConvId } : {})
   };
 }
 
@@ -155,12 +167,12 @@ export function tokenizeCjk(text) {
   return out;
 }
 
-export function selectActiveItems(items, { characterId = '', qibanId = '', query = '', history = [], maxAlways = 6, maxTriggered = 6 } = {}) {
+export function selectActiveItems(items, { characterId = '', qibanId = '', query = '', history = [], maxAlways = 6, maxTriggered = 6, now = Date.now() } = {}) {
   const allowedScopes = new Set(['global', 'all', '']);
   if (characterId) allowedScopes.add(characterId);
   if (qibanId) allowedScopes.add(qibanId);
 
-  const eligible = (items || []).filter(item => item && item.enabled !== false && allowedScopes.has(item.scope || 'global'));
+  const eligible = (items || []).filter(item => item && item.enabled !== false && allowedScopes.has(item.scope || 'global') && !(item.expiresAt > 0 && item.expiresAt < now));
   if (!eligible.length) return [];
 
   const alwaysList = eligible
@@ -541,6 +553,10 @@ export function mergeOrganizedItems(existing, incoming, kind = 'kb') {
         keywords: [...new Set([...(prev.keywords || []), ...(norm.keywords || [])])].slice(0, 20),
         weight: Math.max(prev.weight, norm.weight),
         promptMapping: norm.promptMapping || prev.promptMapping,
+        ...(norm.why || prev.why ? { why: norm.why || prev.why } : {}),
+        ...(norm.facet || prev.facet ? { facet: norm.facet || prev.facet } : {}),
+        ...(norm.expiresAt || prev.expiresAt ? { expiresAt: norm.expiresAt || prev.expiresAt } : {}),
+        ...(norm.originConvId || prev.originConvId ? { originConvId: norm.originConvId || prev.originConvId } : {}),
         updatedAt: Date.now()
       });
       updated++;

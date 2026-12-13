@@ -1,6 +1,10 @@
 /* Kelivo-themed Smart KB & Long-Term Memory sheet (zero direct fetch/storage, Chinese-IME safe search). */
 
 import { escapeHtml } from './markdown.js';
+import { openMemoryArchiveModal } from './ui_memory_archive.js';
+import { openMemoryDirectoryModal } from './ui_memory_directory.js';
+import { countUnreadDiaries } from './bond_diary.js';
+import { personaIdOf } from './soul_store.js';
 import {
   KB_CATEGORIES,
   MEM_CATEGORIES,
@@ -67,7 +71,7 @@ function renderEditorHtml(editItem, kind, charScope, charName) {
   </form>`;
 }
 
-export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getMessages, showToast } = {}) {
+export function openKbMemoryModal(modal, { initialTab = 'kb', getStore, getActiveConv, getCharacter, getMessages, onStore, showToast } = {}) {
   if (!modal) return;
   let activeTab = initialTab === 'memory' ? 'memory' : 'kb';
   let filterCategory = 'all', filterScope = 'current', searchText = '', editingId = '', busyText = '', statusNote = '';
@@ -86,6 +90,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getM
     const charScope = ch?.qibanId || ch?.id || 'global', charName = ch?.name || '当前角色';
     const cats = activeTab === 'memory' ? MEM_CATEGORIES : KB_CATEGORIES;
     const kbCount = loadStructuredItems('kb').length, memCount = loadStructuredItems('memory').length;
+    const unreadDiaries = activeTab === 'memory' ? countUnreadDiaries(personaIdOf(ch) || charScope) : 0;
     const visible = listStructuredItems(activeTab, { character: ch, scopeFilter: filterScope, category: filterCategory, query: searchText });
     const editItem = editingId && editingId !== '__new__' ? loadStructuredItems(activeTab).find(x => x.id === editingId) : null;
 
@@ -103,7 +108,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getM
           <input id="kb-file-ai" type="file" multiple accept=".txt,.md,.markdown,.json,.zip" hidden>
           <button type="button" class="btn btn-primary" data-kb-pick-fast ${busyText ? 'disabled' : ''}>⚡ 极速导入</button>
           <button type="button" class="btn" data-kb-pick-ai ${busyText ? 'disabled' : ''}>✨ AI 整理导入</button>
-          ${activeTab === 'memory' ? `<button type="button" class="btn" data-kb-extract ${busyText ? 'disabled' : ''}>从对话提炼</button><button type="button" class="btn" data-kb-migrate ${busyText ? 'disabled' : ''}>迁移旧版记忆</button>` : ''}
+          ${activeTab === 'memory' ? `<button type="button" class="btn btn-primary" data-kb-archive ${busyText ? 'disabled' : ''}>🫧 情绪印象档案</button><button type="button" class="btn" data-kb-dir ${busyText ? 'disabled' : ''}>📖 总目录与手信${unreadDiaries ? ` (${unreadDiaries})` : ''}</button><button type="button" class="btn" data-kb-extract ${busyText ? 'disabled' : ''}>从对话提炼</button><button type="button" class="btn" data-kb-migrate ${busyText ? 'disabled' : ''}>迁移旧版记忆</button>` : ''}
           <button type="button" class="btn" data-kb-new ${busyText ? 'disabled' : ''}>＋ 新建</button>
         </div>
         ${busyText ? `<div class="status-banner">${escapeHtml(busyText)}</div>` : ''}
@@ -140,7 +145,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getM
             keywords: modal.querySelector('#kbf-kw').value,
             promptMapping: modal.querySelector('#kbf-map').value.trim(),
             content: modal.querySelector('#kbf-content').value.trim()
-          });
+          }, undefined, { byUser: true });
           editingId = ''; statusNote = '条目已保存并同步索引。'; render();
         } catch (err) { showToast?.(err?.message || '保存失败'); }
       };
@@ -175,11 +180,27 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getM
     if (e.target.closest?.('[data-kb-pick-ai]')) { modal.querySelector('#kb-file-ai')?.click(); return; }
     if (e.target.closest?.('[data-kb-new]')) { editingId = '__new__'; render(); return; }
     if (e.target.closest?.('[data-kb-cancel-edit]')) { editingId = ''; render(); return; }
+    if (e.target.closest?.('[data-kb-archive]') && !busyText) {
+      openMemoryArchiveModal(modal, {
+        getStore, getActiveConv, getCharacter, onStore, showToast,
+        onBack: () => openKbMemoryModal(modal, { initialTab: 'memory', getStore, getActiveConv, getCharacter, getMessages, onStore, showToast })
+      });
+      return;
+    }
+    if (e.target.closest?.('[data-kb-dir]') && !busyText) {
+      openMemoryDirectoryModal(modal, {
+        getStore, getActiveConv, getCharacter, onStore, showToast,
+        onBack: () => openKbMemoryModal(modal, { initialTab: 'memory', getStore, getActiveConv, getCharacter, getMessages, onStore, showToast })
+      });
+      return;
+    }
     if (e.target.closest?.('[data-kb-extract]') && !busyText) {
       busyText = 'AI 正在从近期对话提炼长期记忆…'; statusNote = ''; render();
       try {
-        const res = await extractChatMemoryWithAi({ character: getCharacter?.(), messages: getMessages?.() || [], userName: window.QibanProfile?.userName || '你' });
-        statusNote = res.added || res.updated ? `提炼完成：新增 ${res.added} 条、更新 ${res.updated} 条。` : '近期对话未发现新的长期记忆。';
+        const res = await extractChatMemoryWithAi({ character: getCharacter?.(), conversation: getActiveConv?.(), messages: getMessages?.() || [], userName: window.QibanProfile?.userName || '你' });
+        statusNote = res.isolated
+          ? (res.added ? `平行番外提炼完成：已写入 ${res.added} 条本线程专属笔记（未写回全局记忆库）。` : '平行番外近期对话未发现新笔记。')
+          : (res.added || res.updated ? `提炼完成：新增 ${res.added} 条、更新 ${res.updated} 条。` : '近期对话未发现新的长期记忆。');
       } catch (err) { statusNote = `提炼失败：${err?.message || err}`; }
       finally { busyText = ''; render(); }
       return;
@@ -196,7 +217,7 @@ export function openKbMemoryModal(modal, { initialTab = 'kb', getCharacter, getM
     const ed = e.target.closest?.('[data-kb-edit]');
     if (ed) { editingId = ed.dataset.kbEdit; render(); return; }
     const del = e.target.closest?.('[data-kb-del]');
-    if (del && confirm('确定删除这条记录？')) { deleteStructuredItem(activeTab, del.dataset.kbDel); render(); }
+    if (del && confirm('确定删除这条记录？')) { deleteStructuredItem(activeTab, del.dataset.kbDel, undefined, { byUser: true, character: getCharacter?.() }); render(); }
   };
 
   modal.hidden = false;

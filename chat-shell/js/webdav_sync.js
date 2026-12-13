@@ -6,6 +6,7 @@ import { ADVANCED_SETTINGS_KEY, THEME_KEY } from './settings.js';
 import { KB_STORAGE_KEY, MEM_STORAGE_KEY } from './kb_memory_service.js';
 import { REGEX_STORAGE_KEY } from './regex_engine.js';
 import { STICKER_STORAGE_KEY } from './sticker_service.js';
+import { SOUL_SYNC_KEYS } from './soul_store.js';
 
 export const WEBDAV_CONFIG_KEY = 'fritia_archive_sync';
 export const WEBDAV_SNAPSHOT_FORMAT = 'qiban-webdav-sync';
@@ -21,7 +22,8 @@ export const WEBDAV_ALLOWED_KEYS = Object.freeze([
   'fritia_qiban_depth0_v1',
   STICKER_STORAGE_KEY,
   'fritia_qiban_group_tts_v1',
-  ADVANCED_SETTINGS_KEY
+  ADVANCED_SETTINGS_KEY,
+  ...SOUL_SYNC_KEYS
 ]);
 
 export const WEBDAV_FORBIDDEN_KEYS = Object.freeze([

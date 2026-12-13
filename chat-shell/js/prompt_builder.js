@@ -6,6 +6,8 @@ import { buildCharacterStickerPrompt } from './sticker_service.js';
 import { getGalSystemContext } from './gal_service.js';
 import { isSoulConversation, loadSoulPrefs } from './soul_store.js';
 import { buildStateProtocol, isStateCardEnabled } from './state_card.js';
+import { getEpochPromptText } from './memory_epoch.js';
+import { RECALL_RULE } from './memory_recall.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -67,14 +69,20 @@ export function buildSystemPrompt({
     ? ''
     : (galContextBuilder ? galContextBuilder(character, { isAssistant: false, conversationId: conversation?.id || '' }) : '');
   const stickerCtx = stickerPromptBuilder ? stickerPromptBuilder(character, { isAssistant: false }) : '';
-  const prefs = isSoulConversation(conversation) ? (soulPrefs || loadSoulPrefs(storage)) : null;
+  const isSoul = isSoulConversation(conversation);
+  const prefs = isSoul ? (soulPrefs || loadSoulPrefs(storage)) : null;
+  const epochText = isSoul ? getEpochPromptText(conversation) : '';
+  const kbStatic = kbBuilder
+    ? kbBuilder({ character, mode: 'static', ...(isSoul ? { memItems: [] } : {}), storage })
+    : '';
   const stateProto = prefs && isStateCardEnabled(conversation, prefs) && stateProtocolBuilder
     ? stateProtocolBuilder({ ...prefs, stateCard: true })
     : '';
+  const recallRule = isSoul && prefs?.recallTool === true ? RECALL_RULE : '';
   return [
     native?.nativeMemory?.(character, 'private') || '',
     base, galCtx, scenario, examples,
-    kbBuilder ? kbBuilder({ character, mode: 'static' }) : '',
-    stickerCtx, stateProto, ASSISTANT_TAG_RULE
+    kbStatic, epochText,
+    stickerCtx, stateProto, recallRule, ASSISTANT_TAG_RULE
   ].map(s => String(s || '').trim()).filter(Boolean).join('\n\n');
 }

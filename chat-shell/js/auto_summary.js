@@ -10,8 +10,21 @@ import {
 } from './settings.js';
 import { compressConversationHistory, getValidHistoryMessages } from './context_summary.js';
 import { recordDiagEvent } from './diag_logger.js';
+import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollout.js';
+import { maybeRunMemoryFusion } from './memory_fusion.js';
+import { maybeRunBondDiary } from './bond_diary.js';
+import { isSoulConversation, personaIdOf } from './soul_store.js';
 
 const inFlightByConv = new Set();
+
+async function runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage }) {
+  if (inCall || !isSoulConversation(conv)) return null;
+  const pid = personaIdOf(character) || String(conv.memberIds?.[0] || '');
+  if (!pid) return null;
+  const fusion = await maybeRunMemoryFusion({ pid, character, inCall, chatSettings, fetchImpl, storage }).catch(() => null);
+  const diary = await maybeRunBondDiary({ pid, character, inCall, chatSettings, fetchImpl, storage }).catch(() => null);
+  return { fusion, diary };
+}
 
 export function estimateTextTokens(text = '') {
   const s = String(text || '');
@@ -100,7 +113,22 @@ export async function maybeRunAutoSummary({
     inCall,
     storage
   });
-  if (!evalRes.shouldTrigger) return { triggered: false, reason: evalRes.reason, evaluation: evalRes };
+  if (!evalRes.shouldTrigger) {
+    let rollRes = null, maint = null;
+    if (!inCall && conv?.type === 'private') {
+      rollRes = await maybeRunMemoryRollout({
+        store: curStore, conversationId: conv.id, character, reason: 'idle', inCall, chatSettings, fetchImpl, storage
+      }).catch(() => null);
+      if (rollRes?.ran || rollRes?.cursorAdvanced) flushNativeSettings();
+      maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+    }
+    return {
+      triggered: false, reason: evalRes.reason, evaluation: evalRes,
+      ...(rollRes?.ran ? { rollout: rollRes.rollout, store: rollRes.store } : {}),
+      ...(maint?.fusion?.ran ? { fusion: maint.fusion } : {}),
+      ...(maint?.diary?.ran ? { diary: maint.diary.diary } : {})
+    };
+  }
   if (inFlightByConv.has(conv.id)) return { triggered: false, reason: 'in-flight', evaluation: evalRes };
 
   inFlightByConv.add(conv.id);
@@ -115,10 +143,24 @@ export async function maybeRunAutoSummary({
       fetchImpl,
       storage
     });
+    let finalStore = res.store;
+    const rollRes = await maybeRunMemoryRollout({
+      store: finalStore, conversationId: conv.id, character, reason: 'compressed', upToId: res.upToId,
+      inCall, chatSettings, fetchImpl, storage
+    }).catch(() => null);
+    if (rollRes?.store && (rollRes.ran || rollRes.cursorAdvanced)) finalStore = rollRes.store;
+    if (!rollRes?.ran) finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
     flushNativeSettings();
-    onCompressed?.(res);
+    const maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+    const out = {
+      ...res, store: finalStore,
+      ...(rollRes?.rollout ? { rollout: rollRes.rollout } : {}),
+      ...(maint?.fusion?.ran ? { fusion: maint.fusion } : {}),
+      ...(maint?.diary?.ran ? { diary: maint.diary.diary } : {})
+    };
+    onCompressed?.(out);
     recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason})` });
-    return { triggered: true, reason: evalRes.reason, evaluation: evalRes, ...res };
+    return { triggered: true, reason: evalRes.reason, evaluation: evalRes, ...out };
   } catch (err) {
     recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
     // Silent failure: never disturb the user or mutate any original history bubbles.

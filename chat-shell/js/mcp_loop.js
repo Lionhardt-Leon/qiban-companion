@@ -98,11 +98,30 @@ export async function resolveActiveMcpToolset({ conversation, mcpConfig = null, 
   return { enabled: tools.length > 0, cfg, tools, toolMap };
 }
 
+function mergeLocalTools(remote, localTools = null, isAssistant = false) {
+  if (isAssistant || !Array.isArray(localTools) || !localTools.length) {
+    return { ...remote, hasRemote: remote.enabled, hasLocal: false };
+  }
+  const tools = [...(remote.tools || [])];
+  const toolMap = Object.assign(Object.create(null), remote.toolMap || {});
+  let addedLocal = false;
+  for (const lt of localTools) {
+    const fnName = String(lt?.definition?.function?.name || lt?.name || '').trim();
+    if (!fnName || !lt?.definition || typeof lt.handler !== 'function' || toolMap[fnName]) continue;
+    tools.push(lt.definition);
+    toolMap[fnName] = { isLocal: true, handler: lt.handler, toolName: lt.toolName || fnName, serverName: lt.serverName || '本地工具' };
+    addedLocal = true;
+  }
+  tools.sort((a, b) => cmpAscii(String(a.function?.name || ''), String(b.function?.name || '')));
+  return { enabled: tools.length > 0, cfg: remote.cfg, tools, toolMap, hasRemote: remote.enabled, hasLocal: addedLocal };
+}
+
 export async function runLlmWithMcpTools({
   settings, provider, messages, reasoningEffort = '', depth0Config = null, isAssistant = false, proApplied = false,
-  conversation = null, mcpConfig = null, signal = null, onDelta = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+  conversation = null, mcpConfig = null, localTools = null, signal = null, onDelta = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
-  const toolset = await resolveActiveMcpToolset({ conversation, mcpConfig, fetchImpl, signal, storage });
+  const remoteToolset = await resolveActiveMcpToolset({ conversation, mcpConfig, fetchImpl, signal, storage });
+  const toolset = mergeLocalTools(remoteToolset, localTools, isAssistant);
   const baseBody = {
     temperature: settings.temperature,
     frequency_penalty: settings.frequencyPenalty,
@@ -125,7 +144,7 @@ export async function runLlmWithMcpTools({
     return { text, reasoning, reasoningProvider, model, proApplied, toolCalls: [], maxStepsReached: false };
   }
 
-  const maxSteps = Math.max(1, Math.min(10, Number(toolset.cfg?.maxSteps) || DEFAULT_MCP_MAX_STEPS));
+  const maxSteps = (!toolset.hasRemote && toolset.hasLocal) ? 2 : Math.max(1, Math.min(10, Number(toolset.cfg?.maxSteps) || DEFAULT_MCP_MAX_STEPS));
   const loopMessages = [...messages];
   const toolTrace = [];
   let finalText = '', finalReasoning = '', reasoningProvider = '', model = '', maxStepsReached = false;
@@ -176,9 +195,15 @@ export async function runLlmWithMcpTools({
         isError = true;
       } else {
         try {
-          const out = await mcpCallTool(entry.server, entry.toolName, args, { fetchImpl, signal });
-          resultText = out.text;
-          isError = out.isError;
+          if (entry.isLocal) {
+            const out = await entry.handler(args, { signal });
+            resultText = typeof out === 'string' ? out : String(out?.text ?? '');
+            isError = Boolean(out && typeof out === 'object' && out.isError);
+          } else {
+            const out = await mcpCallTool(entry.server, entry.toolName, args, { fetchImpl, signal });
+            resultText = out.text;
+            isError = out.isError;
+          }
         } catch (err) {
           if (err?.name === 'AbortError' || signal?.aborted) throw err;
           resultText = `工具调用失败：${err?.message || err}`;
