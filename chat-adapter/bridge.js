@@ -182,6 +182,7 @@
     },
     async openCallTheme(){return call('openCallTheme');},
     async setThemeMode(mode, extra = {}){if(!available)return {mode,...extra};try{return await call('setThemeMode',{mode,...extra});}catch{return {mode,...extra};}},
+    async playTaptic(cue = 'tick', extra = {}){if(!available)return {ok:false};return call('playTaptic',{cue,...extra}).catch(()=>({ok:false}));},
     reconcileLayout(){
       try{
         const vvh=Math.round(window.visualViewport?.height||window.innerHeight);

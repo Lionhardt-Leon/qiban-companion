@@ -272,7 +272,7 @@ export function selectActiveItems(items, { characterId = '', qibanId = '', query
   if (characterId) allowedScopes.add(characterId);
   if (qibanId) allowedScopes.add(qibanId);
 
-  const eligible = (items || []).filter(item => item && item.enabled !== false && allowedScopes.has(item.scope || 'global') && !(item.expiresAt > 0 && item.expiresAt < now));
+  const eligible = (items || []).filter(item => item && item.enabled !== false && !String(item.scope || '').startsWith('rpg:') && allowedScopes.has(item.scope || 'global') && !(item.expiresAt > 0 && item.expiresAt < now));
   if (!eligible.length) return [];
 
   const alwaysList = eligible

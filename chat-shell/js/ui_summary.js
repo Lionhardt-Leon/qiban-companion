@@ -10,6 +10,8 @@ import {
 import { getConversationMessages } from './storage.js';
 import { escapeHtml } from './markdown.js';
 import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollout.js';
+import { resolveRpgContext } from './rpg_store.js';
+import { onRpgConversationCompressed } from './rpg_prompt.js';
 
 function formatTime(ts) {
   if (!ts) return '未生成';
@@ -19,7 +21,9 @@ function formatTime(ts) {
 
 export function openSummaryModal(container, { getStore, getActiveConv, getCharacter, onStore, showToast } = {}) {
   if (!container) return;
-  let keepRecent = DEFAULT_SUMMARY_KEEP_RECENT;
+  const initConv = getActiveConv?.();
+  const rpgKeep = initConv?.mode === 'rpg' ? resolveRpgContext(initConv).campaign?.summaryConfig?.keepRecent : null;
+  let keepRecent = Number(rpgKeep) || DEFAULT_SUMMARY_KEEP_RECENT;
   let busy = false;
   let abortCtrl = null;
   let statusLine = '';
@@ -74,13 +78,20 @@ export function openSummaryModal(container, { getStore, getActiveConv, getCharac
           character: ch,
           signal: abortCtrl.signal
         });
-        const ep = refreshConversationEpoch(res.store, conv.id, ch, 'compressed');
-        statusLine = `压缩完成：已将较早 ${res.compressedCount} 条消息浓缩为摘要锚点，保留最近 ${res.keptCount} 条原文发包。`;
-        onStore?.(ep.store);
-        showToast?.('上下文压缩摘要已更新');
-        void maybeRunMemoryRollout({ store: ep.store, conversationId: conv.id, character: ch, reason: 'compressed', upToId: res.upToId })
-          .then(r => { if (r?.store && (r.ran || r.cursorAdvanced)) onStore?.(r.store); })
-          .catch(() => {});
+        if (conv.mode === 'rpg') {
+          onRpgConversationCompressed({ conversationId: conv.id, summary: res.summary });
+          statusLine = `剧本压缩完成：已归档较早 ${res.compressedCount} 条剧情并刷新世界编年史与冻结纪元，保留最近 ${res.keptCount} 条原文发包。`;
+          onStore?.(res.store);
+          showToast?.('剧本摘要与编年史已更新');
+        } else {
+          const ep = refreshConversationEpoch(res.store, conv.id, ch, 'compressed');
+          statusLine = `压缩完成：已将较早 ${res.compressedCount} 条消息浓缩为摘要锚点，保留最近 ${res.keptCount} 条原文发包。`;
+          onStore?.(ep.store);
+          showToast?.('上下文压缩摘要已更新');
+          void maybeRunMemoryRollout({ store: ep.store, conversationId: conv.id, character: ch, reason: 'compressed', upToId: res.upToId })
+            .then(r => { if (r?.store && (r.ran || r.cursorAdvanced)) onStore?.(r.store); })
+            .catch(() => {});
+        }
       } catch (err) {
         statusLine = err?.name === 'AbortError' ? '已取消本次压缩。' : `压缩失败：${err?.message || err}`;
         if (err?.name !== 'AbortError') showToast?.(statusLine);

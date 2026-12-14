@@ -85,6 +85,7 @@ export function listStructuredItems(kind = 'kb', { character = null, scopeFilter
   const all = loadStructuredItems(kind, storage);
   const q = String(query || '').trim().toLowerCase();
   return all.filter(item => {
+    if (String(item.scope || '').startsWith('rpg:')) return false;
     if (category && category !== 'all' && item.category !== category) return false;
     if (scopeFilter === 'current' && character) {
       if (item.scope !== 'global' && item.scope !== character.id && item.scope !== character.qibanId) return false;
@@ -209,6 +210,7 @@ export async function extractChatMemoryWithAi({
   character, messages = [], userName = '你', settings = null, conversation = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   if (conversation?.mode === 'assistant') throw new Error('办公模式不提炼伴侣长期记忆。');
+  if (conversation?.mode === 'rpg') throw new Error('RPG 剧本模式不提炼伴侣长期记忆。');
   const valid = (messages || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.text);
   if (!character || !valid.length) throw new Error('当前对话暂无可提炼的聊天记录。');
   const prompt = buildAiExtractMemoryPrompt({ characterName: character.name || '角色', userName, messages: valid });

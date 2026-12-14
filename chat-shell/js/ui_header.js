@@ -11,8 +11,9 @@ const setHidden = (id, hide) => { const el = $(id); if (el) el.hidden = hide; };
 export function computeHeaderActionVisibility({ conv = null, nativeCallSupported = canStartNativeCall() } = {}) {
   const isPriv = conv?.type === 'private';
   const isGroup = conv?.type === 'group';
+  const isRpg = conv?.mode === 'rpg';
   return {
-    showCall: Boolean(isPriv && nativeCallSupported),
+    showCall: Boolean(isPriv && !isRpg && nativeCallSupported),
     showGroupVoice: Boolean(isGroup),
     showTtsMute: true,
     showMore: true
@@ -36,19 +37,19 @@ export function syncHeaderTtsMute(enabled) {
 }
 
 export function renderHeaderBar({ conv = null, character = null, groupCount = 0, providerModel = '' } = {}) {
-  const isPriv = conv?.type === 'private', isGroup = conv?.type === 'group', isAssist = conv?.mode === 'assistant';
-  const title = character?.name || conv?.title || '栖伴通讯';
+  const isPriv = conv?.type === 'private', isGroup = conv?.type === 'group', isAssist = conv?.mode === 'assistant', isRpg = conv?.mode === 'rpg';
+  const title = isRpg ? (conv?.title || '剧本冒险') : (character?.name || conv?.title || '栖伴通讯');
   const titleEl = $('header-title'); if (titleEl) titleEl.textContent = title;
-  const badgeEl = $('header-mode-badge'); if (badgeEl) badgeEl.textContent = isGroup ? '圆桌' : (isAssist ? '办公' : '伴侣');
-  const subEl = $('header-subtitle'); if (subEl) subEl.textContent = isGroup ? `${groupCount} 位成员` : providerModel;
-  setAvatar($('header-avatar'), character?.avatar || conv?.avatar, title);
+  const badgeEl = $('header-mode-badge'); if (badgeEl) badgeEl.textContent = isGroup ? '圆桌' : (isAssist ? '办公' : (isRpg ? '剧本' : '伴侣'));
+  const subEl = $('header-subtitle'); if (subEl) subEl.textContent = isGroup ? `${groupCount} 位成员` : (isRpg && conv?.qibanThreadTitle ? `${conv.qibanThreadTitle}${providerModel ? ' · ' + providerModel : ''}` : providerModel);
+  setAvatar($('header-avatar'), (isRpg ? conv?.avatar : (character?.avatar || conv?.avatar)), title);
 
   const vis = computeHeaderActionVisibility({ conv });
   setHidden('btn-call', !vis.showCall);
   setHidden('btn-group-voice', !vis.showGroupVoice);
   setHidden('btn-tts-mute', !vis.showTtsMute);
   setHidden('btn-more', !vis.showMore);
-  setHidden('btn-stickers', !isPriv || isAssist);
+  setHidden('btn-stickers', !isPriv || isAssist || isRpg);
   syncHeaderTtsMute();
 }
 

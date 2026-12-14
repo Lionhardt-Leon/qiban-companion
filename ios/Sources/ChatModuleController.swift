@@ -371,6 +371,20 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let userText = body["userText"] as? String ?? ""
             DailyInteractionTracker.shared.recordChatTurn(cardID: cardID, characterName: charName, isCommunications: true, userText: userText)
             return ["recorded": true]
+        case "playTaptic":
+            let rawCue = (body["cue"] as? String ?? "tick").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let slotIndex = (body["slotIndex"] as? Int) ?? (body["slotIndex"] as? NSNumber)?.intValue ?? 2
+            let cue: TapticCue
+            switch rawCue {
+            case "reveal": cue = .reveal
+            case "homeanchor", "home_anchor": cue = .homeAnchor
+            case "confirm": cue = .confirm
+            case "cancel": cue = .cancel
+            case "boundary": cue = .boundary
+            default: cue = .tick(slotIndex: max(1, min(6, slotIndex)))
+            }
+            TapticAudioEngine.shared.play(cue)
+            return ["ok": true]
         case "openURL":
             guard let raw=body["url"] as? String,let url=URL(string:raw),["https","http"].contains(url.scheme ?? "") else{throw CompanionError.message("外部链接无效。")}
             await UIApplication.shared.open(url);return ["opened":true]
@@ -940,6 +954,16 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     memoryIndex.delete(id: clean)
                     deleted += 1
                 }
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "deleted": deleted])) ?? Data(#"{"ok":true}"#.utf8))
+            case "api/memory/delete_scope":
+                guard let obj, let rawScope = obj["scope"] as? String else {
+                    return ("400 Bad Request", Data(#"{"error":"missing scope"}"#.utf8))
+                }
+                let scope = rawScope.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard scope.hasPrefix("rpg:"), scope.count > 4, scope.count <= 120 else {
+                    return ("400 Bad Request", Data(#"{"error":"only rpg:* scope may be deleted"}"#.utf8))
+                }
+                let deleted = memoryIndex.deleteScope(scope)
                 return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "deleted": deleted])) ?? Data(#"{"ok":true}"#.utf8))
             case "api/memory/search":
                 guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }

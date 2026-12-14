@@ -167,4 +167,64 @@ final class UnifiedMemoryIndexTests: XCTestCase {
         XCTAssertEqual(repResp.0, "200 OK")
         XCTAssertFalse(index.search(query: "樱桃派", personaID: "enya", scope: "private", now: now).isEmpty)
     }
+
+    func testRpgNamespaceHardIsolationDeleteScopeAndRebuild() throws {
+        let (dir, dbURL) = try makeTempDB(); defer { try? FileManager.default.removeItem(at: dir) }
+        let index = UnifiedMemoryIndex(url: dbURL)
+        let now: Int64 = 1_800_000_000
+
+        XCTAssertEqual(UnifiedMemoryIndex.normalizeScope("rpg:camp_alpha"), "rpg:camp_alpha")
+        XCTAssertEqual(UnifiedMemoryIndex.normalizeScope("rpg:"), "private")
+
+        index.upsert(id: "glob1", personaID: "global", scope: "global", source: "chat", content: "星辰秘钥：全局伴侣记忆", importance: 1.5, createdAt: now)
+        index.upsert(id: "priv1", personaID: "enya", scope: "private", source: "memory", content: "星辰秘钥：恩雅私密约定", importance: 1.5, createdAt: now)
+        index.upsert(id: "grp1", personaID: "", scope: "group:r1", source: "chat", content: "星辰秘钥：群聊记录", importance: 1.5, createdAt: now)
+        index.upsert(id: "kb1", personaID: "ignored", scope: "rpg:camp_a", source: "chat", content: "星辰秘钥：剧本A星塔核心", importance: 1.5, createdAt: now)
+        index.upsert(id: "kb2", personaID: "", scope: "rpg:camp_b", source: "rpg", content: "星辰秘钥：剧本B深渊密道", importance: 1.5, createdAt: now)
+
+        // RPG search strictly returns ONLY matching rpg:<campaignId> (never global/private/group/other rpg)
+        let campAHits = index.search(query: "星辰秘钥", personaID: "enya", scope: "rpg:camp_a", limit: 5, now: now)
+        XCTAssertEqual(campAHits.map(\.id), ["rpg:camp_a:kb1"])
+        XCTAssertEqual(campAHits.first?.source, "rpg")
+
+        // Companion private & group searches NEVER see rpg:* rows
+        let privHits = index.search(query: "星辰秘钥", personaID: "enya", scope: "private", limit: 5, now: now)
+        XCTAssertFalse(privHits.contains { $0.scope.hasPrefix("rpg:") })
+        let grpHits = index.search(query: "星辰秘钥", personaID: "enya", scope: "group:r1", limit: 5, now: now)
+        XCTAssertFalse(grpHits.contains { $0.scope.hasPrefix("rpg:") })
+
+        // replaceChatStructured NEVER deletes rpg:* rows (source == "rpg")
+        index.replaceChatStructured(items: [])
+        XCTAssertEqual(index.search(query: "星辰秘钥", personaID: "", scope: "rpg:camp_a", limit: 5, now: now).count, 1)
+
+        // Loopback api/memory/delete_scope deletes ONLY rpg:* scopes and rejects non-rpg scopes
+        let handler = ChatModuleController.makeLoopbackAPIHandler(memoryIndex: index)
+        let badResp = try XCTUnwrap(handler("api/memory/delete_scope", try JSONSerialization.data(withJSONObject: ["scope": "private"])))
+        XCTAssertEqual(badResp.0, "400 Bad Request")
+        let okResp = try XCTUnwrap(handler("api/memory/delete_scope", try JSONSerialization.data(withJSONObject: ["scope": "rpg:camp_a"])))
+        XCTAssertEqual(okResp.0, "200 OK")
+        XCTAssertTrue(index.search(query: "星辰秘钥", personaID: "", scope: "rpg:camp_a", limit: 5, now: now).isEmpty)
+        XCTAssertEqual(index.search(query: "星辰秘钥", personaID: "", scope: "rpg:camp_b", limit: 5, now: now).count, 1)
+
+        // Rebuild restores fritia_qiban_rpg_store_v1 campaigns & slots cleanly
+        let rpgJSON = """
+        {
+          "v": 1,
+          "campaigns": {
+            "camp_rebuilt": {
+              "id": "camp_rebuilt",
+              "kbEntries": [{"id":"k1","title":"古剑诀","content":"青冥古剑诀可斩心魔","weight":90,"enabled":true,"updatedAt":1790000000000}],
+              "worldMemory": {"chronicle":"初入青云山门"}
+            }
+          },
+          "slots": {
+            "s1": {"id":"s1","campaignId":"camp_rebuilt","worldMemory":{"npcs":"剑阁长老苏清风"}}
+          }
+        }
+        """
+        index.rebuild(archive: LocalArchive(), chatState: ["fritia_qiban_rpg_store_v1": rpgJSON])
+        XCTAssertFalse(index.search(query: "青冥古剑诀", personaID: "", scope: "rpg:camp_rebuilt", now: now).isEmpty)
+        XCTAssertFalse(index.search(query: "剑阁长老苏清风", personaID: "", scope: "rpg:camp_rebuilt", now: now).isEmpty)
+        XCTAssertTrue(index.search(query: "青冥古剑诀", personaID: "enya", scope: "private", now: now).isEmpty)
+    }
 }

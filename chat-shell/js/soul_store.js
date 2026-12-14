@@ -45,7 +45,7 @@ const utf8Bytes = str => {
 };
 
 export const personaIdOf = character => String(character?.qibanId || character?.id || '').trim();
-export const isSoulConversation = conv => Boolean(conv && conv.type === 'private' && conv.mode !== 'assistant');
+export const isSoulConversation = conv => Boolean(conv && conv.type === 'private' && conv.mode === 'companion');
 export const isParallelThread = conv => isSoulConversation(conv) && conv?.qibanMemoryMode === 'parallel';
 
 export function sanitizeFieldName(raw) {

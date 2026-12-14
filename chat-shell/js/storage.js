@@ -106,7 +106,7 @@ export function normalizeConversationRecord(raw = {}) {
     title: clamp(raw.title || (type === 'group' ? '圆桌群聊' : '新对话'), 100),
     avatar: clamp(raw.avatar || '', 3_000_000),
     memberIds,
-    mode: raw.mode === 'assistant' ? 'assistant' : 'companion',
+    mode: ['assistant', 'rpg'].includes(raw.mode) ? raw.mode : 'companion',
     createdAt: Number(raw.createdAt) || ts,
     updatedAt: Number(raw.updatedAt) || ts,
     unread: Math.max(0, Math.floor(Number(raw.unread) || 0)),
@@ -128,6 +128,11 @@ export function normalizeConversationRecord(raw = {}) {
   }
   if (typeof raw.mcpEnabled === 'boolean') next.mcpEnabled = raw.mcpEnabled;
   else delete next.mcpEnabled;
+  const rpgCamp = clamp(raw.qibanRpgCampaignId || '', 100);
+  if (rpgCamp) next.qibanRpgCampaignId = rpgCamp; else delete next.qibanRpgCampaignId;
+  const rpgSrc = clamp(raw.qibanRpgSourceCharId || '', 100);
+  if (rpgSrc) next.qibanRpgSourceCharId = rpgSrc; else delete next.qibanRpgSourceCharId;
+  if (typeof raw.qibanRpgMuteTts === 'boolean') next.qibanRpgMuteTts = raw.qibanRpgMuteTts; else delete next.qibanRpgMuteTts;
   return normalizeConversationSoulFields(next);
 }
 
@@ -171,7 +176,7 @@ export function updateMessage(store, cid, mid, patch) {
 
 export function ensurePrivateConversation(store, character) {
   if (!character?.id) return null;
-  const found = globalThis.window?.QibanNative?.preferredConversation?.(store, character.id) || (store.conversations || []).find(c => c.type === 'private' && c.memberIds?.[0] === character.id);
+  const found = globalThis.window?.QibanNative?.preferredConversation?.(store, character.id) || (store.conversations || []).find(c => c.type === 'private' && c.mode !== 'rpg' && c.memberIds?.[0] === character.id);
   if (found) return found;
   const ts = now(), conv = normalizeConversationRecord({ id: `private:${character.id}`, type: 'private', title: character.name, avatar: character.avatar || '', memberIds: [character.id], mode: 'companion', createdAt: ts, updatedAt: ts });
   store.conversations = [conv, ...(store.conversations || [])];

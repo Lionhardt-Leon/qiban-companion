@@ -14,6 +14,8 @@ import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollou
 import { maybeRunMemoryFusion } from './memory_fusion.js';
 import { maybeRunBondDiary } from './bond_diary.js';
 import { isSoulConversation, personaIdOf } from './soul_store.js';
+import { resolveRpgContext } from './rpg_store.js';
+import { onRpgConversationCompressed } from './rpg_prompt.js';
 
 const inFlightByConv = new Set();
 
@@ -63,10 +65,11 @@ export function evaluateAutoSummaryTrigger({
   storage = globalThis.localStorage
 } = {}) {
   const adv = advancedSettings || getAdvancedSettings(storage);
-  const enabled = adv.autoSummaryEnabled !== false;
-  const msgThreshold = Math.max(24, Math.min(200, Math.round(Number(adv.autoSummaryMsgThreshold) || DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)));
-  const tokenThreshold = Math.max(4_000, Math.min(120_000, Math.round(Number(adv.autoSummaryTokenThreshold) || DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)));
-  const keepRecent = Math.max(6, Math.min(60, Math.round(Number(adv.autoSummaryKeepRecent) || DEFAULT_AUTO_SUMMARY_KEEP_RECENT)));
+  const rpgCfg = conversation?.mode === 'rpg' ? resolveRpgContext(conversation, storage).campaign?.summaryConfig : null;
+  const enabled = rpgCfg ? rpgCfg.enabled !== false : adv.autoSummaryEnabled !== false;
+  const msgThreshold = Math.max(16, Math.min(200, Math.round(Number(rpgCfg?.msgThreshold ?? adv.autoSummaryMsgThreshold) || DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)));
+  const tokenThreshold = Math.max(4_000, Math.min(120_000, Math.round(Number(rpgCfg?.tokenThreshold ?? adv.autoSummaryTokenThreshold) || DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)));
+  const keepRecent = Math.max(4, Math.min(60, Math.round(Number(rpgCfg?.keepRecent ?? adv.autoSummaryKeepRecent) || DEFAULT_AUTO_SUMMARY_KEEP_RECENT)));
 
   const base = { shouldTrigger: false, reason: 'below-threshold', uncompressedCount: 0, estimatedTokens: 0, keepRecent, msgThreshold, tokenThreshold };
   if (inCall) return { ...base, reason: 'in-call' };
@@ -115,7 +118,7 @@ export async function maybeRunAutoSummary({
   });
   if (!evalRes.shouldTrigger) {
     let rollRes = null, maint = null;
-    if (!inCall && conv?.type === 'private') {
+    if (!inCall && conv?.type === 'private' && conv.mode !== 'rpg') {
       rollRes = await maybeRunMemoryRollout({
         store: curStore, conversationId: conv.id, character, reason: 'idle', inCall, chatSettings, fetchImpl, storage
       }).catch(() => null);
@@ -144,14 +147,20 @@ export async function maybeRunAutoSummary({
       storage
     });
     let finalStore = res.store;
-    const rollRes = await maybeRunMemoryRollout({
-      store: finalStore, conversationId: conv.id, character, reason: 'compressed', upToId: res.upToId,
-      inCall, chatSettings, fetchImpl, storage
-    }).catch(() => null);
-    if (rollRes?.store && (rollRes.ran || rollRes.cursorAdvanced)) finalStore = rollRes.store;
-    if (!rollRes?.ran) finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
-    flushNativeSettings();
-    const maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+    let rollRes = null, maint = null;
+    if (conv.mode === 'rpg') {
+      onRpgConversationCompressed({ conversationId: conv.id, summary: res.summary, storage });
+      flushNativeSettings();
+    } else {
+      rollRes = await maybeRunMemoryRollout({
+        store: finalStore, conversationId: conv.id, character, reason: 'compressed', upToId: res.upToId,
+        inCall, chatSettings, fetchImpl, storage
+      }).catch(() => null);
+      if (rollRes?.store && (rollRes.ran || rollRes.cursorAdvanced)) finalStore = rollRes.store;
+      if (!rollRes?.ran) finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
+      flushNativeSettings();
+      maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+    }
     const out = {
       ...res, store: finalStore,
       ...(rollRes?.rollout ? { rollout: rollRes.rollout } : {}),

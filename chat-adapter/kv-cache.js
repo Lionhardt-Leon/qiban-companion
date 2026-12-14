@@ -287,7 +287,8 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
   }, 300);
   const items = Array.isArray(data?.items) ? data.items : [];
   const logs = Array.isArray(data?.life_logs) ? data.life_logs : [];
-  const memHeader = '【本机统一记忆召回（主页／通话／通讯共享）】';
+  const isRpgScope = String(scope || '').startsWith('rpg:');
+  const memHeader = isRpgScope ? '【本机剧本记忆召回（独立世界索引）】' : '【本机统一记忆召回（主页／通话／通讯共享）】';
   const logHeader = '【近期生活打卡（近7天）】';
   const blocks = [];
   let used = 0;
@@ -478,5 +479,39 @@ export async function deleteUnifiedMemoryItems(ids = []) {
   const clean = [...new Set((Array.isArray(ids) ? ids : [ids]).map(x => String(x || '').trim()).filter(Boolean))].slice(0, 200);
   if (!clean.length) return false;
   const res = await postLocalMemory('api/memory/delete', { ids: clean }, 300);
+  return Boolean(res?.ok);
+}
+
+export async function upsertRpgUnifiedMemoryItems(campaignId = '', items = []) {
+  const cid = String(campaignId || '').trim().slice(0, 80);
+  if (!cid || !Array.isArray(items) || !items.length) return false;
+  const scope = `rpg:${cid}`;
+  const mapped = [];
+  for (const item of items.slice(0, 64)) {
+    if (!item || item.enabled === false) continue;
+    const rawId = String(item.id || '').trim().slice(0, 64);
+    const content = String(item.content || '').trim();
+    if (!rawId || !content) continue;
+    const title = String(item.title || '').trim();
+    const text = title && !content.startsWith(title) ? `${title}：${content}` : content;
+    mapped.push({
+      id: `${scope}:${rawId}`,
+      persona_id: '',
+      scope,
+      source: 'rpg',
+      content: text.slice(0, 4000),
+      importance: Math.max(0.2, Math.min(2.0, (Number(item.weight) || 75) / 50)),
+      created_at: Math.floor((Number(item.createdAt) || Date.now()) / 1000)
+    });
+  }
+  if (!mapped.length) return false;
+  const res = await postLocalMemory('api/memory/upsert', { items: mapped }, 300);
+  return Boolean(res?.ok);
+}
+
+export async function deleteUnifiedMemoryScope(scope = '') {
+  const clean = String(scope || '').trim();
+  if (!clean.startsWith('rpg:') || clean.length <= 4 || clean.length > 120) return false;
+  const res = await postLocalMemory('api/memory/delete_scope', { scope: clean }, 300);
   return Boolean(res?.ok);
 }

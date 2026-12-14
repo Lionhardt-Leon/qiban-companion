@@ -16,7 +16,7 @@ export function buildContactsDirectory(store = null, searchQuery = '') {
 
   const privateByChar = new Map();
   for (const conv of rawConvs) {
-    if (!conv || conv.type !== 'private') continue;
+    if (!conv || conv.type !== 'private' || conv.mode === 'rpg') continue;
     const cid = conv.memberIds?.[0];
     if (!cid) continue;
     if (!privateByChar.has(cid)) privateByChar.set(cid, []);
@@ -134,7 +134,7 @@ export function openOrCreateCharacterConversation(store, characterId, { forceNew
   const char = (src.characters || []).find(c => c.id === characterId);
   if (!char) return { store: src, conversationId: '', created: false };
   const existing = (src.conversations || [])
-    .filter(c => c.type === 'private' && c.memberIds?.[0] === char.id)
+    .filter(c => c.type === 'private' && c.mode !== 'rpg' && c.memberIds?.[0] === char.id)
     .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
 
   if (!forceNew && existing.length) {

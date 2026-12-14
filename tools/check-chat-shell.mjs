@@ -4788,7 +4788,7 @@ clearDiagLogs();
   check(() => assert.deepEqual(privGroups.map(g => g.title), ['舞台与通话', '伴侣灵魂', '会话工具'], 'private More drawer organizes into exact 3 groups'));
   check(() => assert.deepEqual(privGroups[0].items.map(i => i.label), ['面对面 2D/3D', '语音通话', '通话防外放设置', '导入立绘'], 'Group 1 contains Stage & Call items'));
   check(() => assert.deepEqual(privGroups[1].items.map(i => i.label), ['状态卡', '情绪印象档案', '总目录与羁绊手信', '知识库', '角色人设'], 'Group 2 contains Companion Soul items'));
-  check(() => assert.deepEqual(privGroups[2].items.map(i => i.label), ['开启新对话', '多会话/分支', '手动压缩摘要', '正则规则', '表情包管理', 'MCP 工具', '发包与透视'], 'Group 3 contains Session Tools items'));
+  check(() => assert.deepEqual(privGroups[2].items.map(i => i.label), ['开启新对话', '多会话/分支', '开启平行 RPG 剧本', '手动压缩摘要', '正则规则', '表情包管理', 'MCP 工具', '发包与透视'], 'Group 3 contains Session Tools items'));
   check(() => assert.equal(privGroups[1].items.find(i => i.key === 'memoryDirectory')?.dot, true, 'unread diaries show dot indicator'));
   check(() => assert.equal(privGroups[2].items.find(i => i.key === 'summary')?.dot, true, 'active summary shows dot indicator'));
   check(() => assert.equal(privGroups[2].items.find(i => i.key === 'mcp')?.dot, true, 'active MCP shows dot indicator'));

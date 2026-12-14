@@ -34,6 +34,7 @@ import { openMcpModal } from './ui_mcp.js';
 import { openWebDavModal } from './ui_webdav.js';
 import { openSummaryModal } from './ui_summary.js';
 import { openDiagnosticsModal } from './ui_diagnostics.js';
+import { createRpgUiBridge } from './ui_rpg_drawer.js';
 
 const state = { store: null, sidebarTab: 'chats', searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -67,11 +68,11 @@ const toggleDrawer = open => {
 };
 
 function syncSidebarTabs() {
-  const isContacts = state.sidebarTab === 'contacts';
-  $('tab-chats')?.classList.toggle('is-active', !isContacts);
-  $('tab-contacts')?.classList.toggle('is-active', isContacts);
-  $('tab-chats')?.setAttribute('aria-selected', String(!isContacts));
-  $('tab-contacts')?.setAttribute('aria-selected', String(isContacts));
+  for (const [id, tab] of [['tab-chats', 'chats'], ['tab-contacts', 'contacts'], ['tab-rpg', 'rpg']]) {
+    const on = state.sidebarTab === tab;
+    $(id)?.classList.toggle('is-active', on);
+    $(id)?.setAttribute('aria-selected', String(on));
+  }
 }
 
 function renderHeaderAndToolbar() {
@@ -106,6 +107,7 @@ function renderSidebar() {
     });
     return;
   }
+  if (state.sidebarTab === 'rpg') { rpgUi.renderDrawer($('conv-list'), { searchQuery: state.searchQuery, onSelectConv: selectConv }); return; }
   renderConversationList($('conv-list'), { store: state.store, searchQuery: state.searchQuery, convChar, onSelect: selectConv });
 }
 
@@ -113,7 +115,7 @@ const renderAll = () => {
   renderSidebar(); renderHeaderAndToolbar();
   const conv = activeConv();
   renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia });
-  renderAttachments(); refreshGalStage();
+  rpgUi.renderHud(); renderAttachments(); refreshGalStage();
 };
 
 const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('message-list'));
@@ -203,13 +205,14 @@ const openContactSheet = (existing = null) => openContactModal($('contact-modal'
     state.store = saveAppStore(next); toggleDrawer(false); renderAll();
   }
 });
+const rpgUi = createRpgUiBridge({ getStore: () => state.store, setStore: s => { state.store = s; }, activeConv, convChar, getModal: () => $('rpg-modal'), getHudBar: () => $('rpg-hud-bar'), isBusy: () => state.busy, sendText: t => dispatchUserMessage(t, []), toggleDrawer, renderAll, showToast });
 const openMoreDrawer = () => createMoreDrawerOpener({
   moreModal: $('more-modal'), kbModal: $('kb-memory-modal'), getStore: () => state.store, getActiveConv: activeConv,
   getCharacter: () => convChar(activeConv()), onStore: s => { state.store = s; renderAll(); }, showToast,
   openKb: openKbSheet, openGal, openThreads: openThreadsSheet, onNewThread: startNewThread, openSummary: openSummarySheet,
   openRegex: openRegexSheet, openStickers: openStickersSheet, openMcp: openMcpSheet, openInspector: openInspectorSheet,
   openWebDav: openWebDavSheet, openSettings: openSet, openGroupCall, openGroupPool: openPoolSheet,
-  openGroupTts: openGroupTtsSheet, openGroupSheet, openContactSheet
+  openGroupTts: openGroupTtsSheet, openGroupSheet, openContactSheet, ...rpgUi.moreActions
 })();
 
 function bindEvents() {
@@ -218,6 +221,7 @@ function bindEvents() {
   $('drawer-backdrop').onclick = () => toggleDrawer(false);
   $('tab-chats').onclick = () => { state.sidebarTab = 'chats'; renderSidebar(); };
   $('tab-contacts').onclick = () => { state.sidebarTab = 'contacts'; renderSidebar(); };
+  $('tab-rpg').onclick = () => { state.sidebarTab = 'rpg'; renderSidebar(); };
   $('btn-new-group').onclick = () => openGroupSheet(null); $('btn-new-contact').onclick = () => openContactSheet(null);
   $('btn-stickers').onclick = openStickersSheet;
   $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };

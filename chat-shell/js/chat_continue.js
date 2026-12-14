@@ -11,6 +11,8 @@ import { buildSystemPrompt, formatUserContentForModel } from './prompt_builder.j
 import { isSoulConversation, loadSoulPrefs, loadSoulVault, personaIdOf } from './soul_store.js';
 import { isStateCardEnabled, splitStateBlock } from './state_card.js';
 import { ensureMemEpoch } from './memory_epoch.js';
+import { splitRpgBlocks } from './rpg_state.js';
+import { resolveRpgContext } from './rpg_store.js';
 
 export async function buildContinueContext({
   conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
@@ -52,7 +54,7 @@ export async function continuePrivateMessageReply({
   const list = getConversationMessages(store, conversation.id);
   const target = messageId ? list.find(m => m.id === messageId) : list.at(-1);
   if (!target || target.role !== 'assistant' || target.status === 'typing') throw new Error('仅支持续写最后一条 AI 回复。');
-  const isAssistant = conversation?.mode === 'assistant';
+  const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
   const baseSettings = chatSettings || getSettings(storage);
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
   const baseText = String(target.text || '');
@@ -67,7 +69,7 @@ export async function continuePrivateMessageReply({
       depth0Config, signal, fetchImpl,
       body: {
         temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
-        stream: settings.stream !== false, __qibanDepth0: !isAssistant, __qibanProOverride: proApplied
+        stream: settings.stream !== false, __qibanDepth0: isCompanion, __qibanProOverride: proApplied
       },
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -83,17 +85,20 @@ export async function continuePrivateMessageReply({
       },
       onCompletion: msg => { extraReasoning = String(msg?.reasoning_content || ''); }
     });
-    const afterAct = isAssistant ? String(rawExtra || '') : stripAssistantTags(String(rawExtra || ''));
+    const afterAct = isCompanion ? stripAssistantTags(String(rawExtra || '')) : String(rawExtra || '');
     const prefs = isSoulConversation(conversation) ? loadSoulPrefs(storage) : null;
     const stateRes = prefs && isStateCardEnabled(conversation, prefs)
       ? splitStateBlock(afterAct, prefs)
       : { text: afterAct, patch: null };
-    if (!isAssistant && rawExtra) {
+    const rpgRes = isRpg
+      ? splitRpgBlocks(stateRes.text, resolveRpgContext(conversation, storage).campaign?.fields || [])
+      : { text: stateRes.text, patch: null };
+    if (isCompanion && rawExtra) {
       void dispatchAssistantActions({ text: rawExtra, personaId: personaIdOf(character), characterName: character?.name || '' });
     }
     const loaded = loadAppStore(storage);
     const baseStore = getConversationMessages(loaded, conversation.id).some(m => m.id === target.id) ? loaded : store;
-    let merged = updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, stateRes.text, extraReasoning, stateRes.patch));
+    let merged = updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, rpgRes.text, extraReasoning, stateRes.patch, rpgRes.patch, rpgRes.choices));
     if (conversation.qibanMemEpoch) {
       merged = {
         ...merged,

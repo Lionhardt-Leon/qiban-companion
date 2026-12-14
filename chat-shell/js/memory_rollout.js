@@ -62,6 +62,7 @@ export function selectRolloutSlice({
   const unrolled = prevIdx >= 0 ? valid.slice(prevIdx + 1) : valid;
   if (!unrolled.length) return skip('no-new-messages');
 
+  if (conversation.mode === 'rpg') return skip('rpg-mode');
   const isAssistant = conversation.mode === 'assistant';
   if (reason === 'compressed') {
     const anchor = String(upToId || conversation.qibanSummaryUpToId || '').trim();

@@ -207,7 +207,7 @@ export async function openGalStage(mountEl, context) {
   host = context;
   const s = host.getState();
   if (!s.conversation || s.conversation.type !== 'private' || !s.character) { host.showToast?.('请先选择一个私聊角色'); return; }
-  if (s.conversation.mode === 'assistant') { host.showToast?.('当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
+  if (s.conversation.mode !== 'companion') { host.showToast?.(s.conversation.mode === 'rpg' ? '当前为 RPG 剧本模式，已隔离伴侣面对面舞台' : '当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
   await window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
   current = s;
   if (window.QibanNative?.available) {
