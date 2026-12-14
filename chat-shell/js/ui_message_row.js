@@ -5,6 +5,7 @@ import { getMessageSwipes } from './message_actions.js';
 import { renderSafeDisplayHtml } from './regex_engine.js';
 import { formatAttachmentChipLabel } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
+import { TTS_TONE_OPTIONS } from '../adapter/tts-director.js';
 
 export function msgSignature(m, isLastAssistant) {
   return JSON.stringify([
@@ -45,6 +46,27 @@ export function buildActionBarEl(msg, isLastAssistant, isGroup = false) {
     btn.dataset.mid = msg.id;
     btn.textContent = label;
     bar.appendChild(btn);
+    if (k === 'speak') {
+      const det = document.createElement('details');
+      det.className = 'msg-tone-picker';
+      det.addEventListener('click', e => { if (!e.target.closest?.('[data-act]')) e.stopPropagation(); });
+      const sum = document.createElement('summary');
+      sum.className = 'msg-action-btn msg-tone-summary';
+      sum.textContent = '语气重念 ▾';
+      const menu = document.createElement('div');
+      menu.className = 'msg-tone-menu';
+      for (const opt of TTS_TONE_OPTIONS) {
+        const tb = document.createElement('button');
+        tb.type = 'button';
+        tb.className = 'msg-tone-btn';
+        tb.dataset.act = `speak:${opt.id}`;
+        tb.dataset.mid = msg.id;
+        tb.textContent = opt.label;
+        menu.appendChild(tb);
+      }
+      det.append(sum, menu);
+      bar.appendChild(det);
+    }
   }
   return bar;
 }

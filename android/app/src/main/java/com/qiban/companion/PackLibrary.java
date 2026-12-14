@@ -27,9 +27,9 @@ final class PackLibrary {
             default -> "本地伙伴";
         };
     }
-    final File root,art,voice,voicePacks,models;
+    final File root,art,voice,voicePacks,emotionRefs,models;
     private File state,game;
-    PackLibrary(File root){this.root=root;art=new File(root,"art");voice=new File(root,"voice");voicePacks=new File(root,"voice-packs");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();voicePacks.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
+    PackLibrary(File root){this.root=root;art=new File(root,"art");voice=new File(root,"voice");voicePacks=new File(root,"voice-packs");emotionRefs=new File(root,"voice-emotion-refs");models=new File(root,"models");state=new File(root,"chat-state");game=new File(root,"game-state.json");root.mkdirs();state.mkdirs();models.mkdirs();art.mkdirs();voicePacks.mkdirs();emotionRefs.mkdirs();for(String dep:List.of("Augusta.snowbreak","Qingxiao.snowbreak")){File f=new File(models,dep);if(f.isFile())f.delete();}}
     List<File> allVoicePackDirs() {
         List<File> out=new ArrayList<>();Set<String> seenIds=new HashSet<>();
         File[] folders=voicePacks.listFiles();

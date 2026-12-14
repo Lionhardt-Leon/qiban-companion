@@ -449,7 +449,44 @@
   function editor(id,title,value,hint=''){return `<div class="section editor-panel"><h3>${escape(title)}</h3><p class="hint">${escape(hint)}</p><textarea id="${id}" rows="5">${escape(value||'')}</textarea><span class="count" data-count="${id}">${String(value||'').length} 字</span></div>`;}
   function collectPersona(){if(!personaDraft||!$('#persona-form'))return;const card=personaDraft.cards.find(c=>c.id===personaID);for(const e of document.querySelectorAll('[data-card-field]'))card[e.dataset.cardField]=e.value;for(const e of document.querySelectorAll('[data-library-field]'))personaDraft[e.dataset.libraryField]=e.value;if($('#p-first'))card.firstMessages=$('#p-first').value.split(/\n---\n/).filter(v=>v.trim());}
   function personaEditor(){const c=personaDraft.cards.find(c=>c.id===personaID)||personaDraft.cards[0];personaID=c.id;const edit=(key,title,hint,global=false)=>editor((global?'l-':'p-')+key,title,global?personaDraft[key]:c[key],hint).replace('<textarea ',`<textarea data-${global?'library':'card'}-field="${key}" `);let fields='';if(personaTab==='AI 人设')fields=`<div class="section"><h3>角色身份</h3><p class="muted">名字用于 {{char}}，卡片标题方便管理。</p>${field('p-title','卡片标题',c.title)}${field('p-name','AI 的名字 / 自称',c.name)}</div>${edit('description','人物描述','身份、背景、与你的关系')}${edit('personality','性格与说话方式','她怎样倾听、说话与表达情绪')}${edit('scenario','场景','你们目前所处的情境与关系阶段')}${edit('examples','示例对话','支持 {{char}} 与 {{user}}；示例不会当作真实聊天经历。')}<details><summary>开场白与备注</summary>${editor('p-first','开场白',c.firstMessages.join('\n---\n'),'多条之间单独一行写 ---；每条最多8000字、最多20条，只在空对话中手动使用。')}${edit('notes','创作者备注','仅本地管理，不发给 AI。')}</details>`;else if(personaTab==='用户人设')fields=`<div class="section"><h3>全局用户身份</h3><p class="muted">没有专属覆盖时，对所有角色生效。</p>${field('l-userName','希望 AI 怎样称呼你',personaDraft.userName)}</div>${edit('userDescription','关于我','你的身份、偏好、边界与相处方式',true)}<details><summary>当前角色专属的「我」</summary>${field('p-userName','专属称呼，留空继承全局',c.userName)}${edit('userDescription','专属用户人设','留空继承全局；填写后替代全局用户描述。')}</details>`;else if(personaTab==='系统规则')fields=`${edit('systemPrompt','全局系统提示词','所有角色共用的语言、回复长度及相处规则。正文单字段最多100万字，当前人设拼接最多200万字。',true)}${edit('systemRules','当前角色补充规则','仅针对当前角色的特殊要求')}${edit('replyRules','回复补充规则','角色卡的 post_history_instructions 在此作为系统补充规则使用。')}${button('preview-prompt','预览实际发送的提示词','bordered')}`;else fields=`${edit('bodyStyle','陪伴动作风格','描述动作频率、表达方式和边界。App 会保留必要的身体控制协议。',true)}<div class="section"><h3>当前可用的身体映射</h3><p class="muted">由已加载模型决定，不能通过填写人设凭空增加骨骼能力。</p>${(readyData?.bodyActions||[]).map(id=>`<div>${escape(labels[id]||id)}<div class="muted">${escape(id)}</div></div>`).join('')||'<p class="muted">尚未加载可用动作，请返回主页加载伙伴。</p>'}</div>`;panel('人设与陪伴',`<form id="persona-form"><div class="section"><div class="row">${icon('person.text.rectangle')}<div><h3>${escape(c.title)}</h3><span class="muted">当前载体 · ${escape(modelName())}</span></div><button type="button" data-do="persona-transfer" aria-label="人设导入导出">${icon('square.and.arrow.up.on.square')}</button></div>${options('persona-card','角色卡',personaDraft.cards.map(c=>[c.id,c.title]),personaID)}<div class="row">${button('persona-new','＋ 新建')}${button('persona-copy','复制')}</div><p class="muted">为不同伙伴保存不同角色卡。切换人设时分别保留聊天、记忆和日记；编辑草稿不会立即改变正在使用的人设。</p></div><div class="segmented">${['AI 人设','用户人设','系统规则','身体能力'].map(t=>`<button type="button" data-persona-tab="${t}" class="${t===personaTab?'selected':''}">${t}</button>`).join('')}</div>${fields}<div id="persona-notice" class="package-notice"></div><div class="sticky-save"><button class="primary">${icon('checkmark.circle.fill')} 保存并应用到当前伙伴</button></div></form>`,'persona');for(const key of ['title','name','userName'])if($('#p-'+key))$('#p-'+key).dataset.cardField=key;if($('#l-userName'))$('#l-userName').dataset.libraryField='userName';$('#persona-card').onchange=e=>{collectPersona();personaID=e.target.value;personaEditor();};$('#persona-form').onsubmit=e=>run(async()=>{e.preventDefault();collectPersona();const settings=structuredClone(archive.settings);settings.personas=structuredClone(personaDraft);await call('saveSettings',{settings});state=await call('selectPersona',{id:personaID});archive=state.archive;render();$('#persona-notice').textContent='已保存并应用到'+modelName();});}
-  function speech(){const p=archive.settings.speech,remote=archive.settings.services?.tts,voices=state.voices||[];panel('离线语音',`<form id="speech-form">${remote?.enabled?heading('当前发声来源')+`<div class="section">独立 TTS：${escape(remote.apiProtocol)} · ${escape(remote.voice)}</div>`:''}${heading('离线语音包')}<div class="section">${escape(state.voicePackageName||'尚未导入训练语音包')}${button('import','导入中／日离线语音包')}<p class="muted">选择本机 .qvoice 文件。导入后中、日配音都在手机本机合成，无需连接电脑。系统音色与训练音色分开标明。</p></div>${heading('全局配音')}<div class="section">${check('speech-on','启用 TTS 语音',p.enabled!==false)}<p id="tts-explanation" class="muted">${p.enabled!==false?'控制陪伴与通讯模式的所有 TTS 配音。':'TTS 已关闭，保留文字对话；可随时重新开启。'}</p>${options('speech-voice',remote?.enabled?'本机备用音色／语言':'音色',voices.map(v=>[v.id,v.title]),p.voiceID)}${check('auto-play','自动朗读 AI 回复',p.autoPlay)}<p class="muted">${p.language==='ja'?'角色说日语，聊天显示中文译文；日文原话可在聊天记录中查看。':'角色说中文。文字对话和语音通话使用同一套配音。'}</p>${slider('speech-speed','语速',p.speed,.7,1.3)}${slider('speech-volume','音量',p.volume,0,1)}<button class="full" id="save-speech">保存语音设置</button><div id="speech-settings-notice" class="package-notice"></div></div>${heading('安卓硬件加速')}<div class="section">${options('compute','本机合成后端',[['automatic','自动 · NNAPI 可用时加速'],['cpu','CPU · 兼容模式']],['automatic','cpu'].includes(p.computeMode)?p.computeMode:'automatic')}<p class="muted">分阶段加载模型，优先降低内存峰值；支持时使用 NNAPI，遇到不兼容运算回退 CPU。先优化骁龙，兼容天玑。首次出声可能较慢。</p><p class="muted">${escape(state.device)}</p></div>${heading('试听')}<div class="section group">${button('test-speech','试听当前音色')}${button('stop-speech','停止朗读')}</div>${heading('独立配音接口')}<div class="section group">${nav('services','配置独立 TTS 与其他接口','network')}</div><p class="hint">音色设置为全局设置。更换模型或人设不会自动改用另一种声音。原作互动原声片段由角色的“原声”开关单独控制；双语角色包原声跟随所选语言。</p></form>`,'speech');$('#speech-on').onchange=e=>run(async()=>{await call('setTTSEnabled',{enabled:e.target.checked});archive.settings.speech.enabled=e.target.checked;$('#tts-explanation').textContent=e.target.checked?'控制陪伴与通讯模式的所有 TTS 配音。':'TTS 已关闭，保留文字对话；可随时重新开启。';$('#auto-play').disabled=!e.target.checked;});$('#speech-form').onsubmit=e=>run(async()=>{e.preventDefault();const settings=structuredClone(archive.settings),id=$('#speech-voice').value;settings.speech={...settings.speech,enabled:$('#speech-on').checked,autoPlay:$('#auto-play').checked,voiceID:id,language:voices.find(v=>v.id===id)?.language||(id.endsWith('.ja')?'ja':'zh'),computeMode:$('#compute').value,speed:Number($('#speech-speed').value),volume:Number($('#speech-volume').value)};await call('saveSettings',{settings});await refresh();stage({type:'voiceLanguage',language:settings.speech.language});$('#speech-settings-notice').textContent='已保存，全局使用所选配音。';});}
+  let emoRefVoiceID='',emoRefSlots=[];
+  function renderEmotionSlots(){
+    const host=$('#emo-ref-list');if(!host)return;
+    if(!emoRefVoiceID){host.innerHTML='<p class="muted">请先导入高保真 .qvoice 离线语音包后再配置情绪参考槽位。</p>';return;}
+    if(!emoRefSlots.length){host.innerHTML='<p class="muted">正在读取槽位状态…</p>';return;}
+    host.innerHTML=emoRefSlots.map(s=>{
+      const hasUser=Boolean(s.hasUserOverride||s.hasPromptSemantic||s.referenceText);
+      const meta=s.durationSeconds!=null
+        ?`参考时长 ${Number(s.durationSeconds).toFixed(1)}s · 32kHz 单声道 PCM · ${s.hasPromptSemantic?'已含语义特征':'零错位声学参考'}`
+        :(s.fallbackTitle?`当前未单独配置，合成时自动近亲降级至「${escape(s.fallbackTitle)}」`:'尚未配置自定义参考，将沿用默认音色 + 7A-1 韵律调制');
+      return `<div class="emo-slot-card"><div class="row"><div><b>${escape(s.title)}</b> <span class="emo-code">${escape(s.emotion)}</span></div><span class="emo-badge emo-${escape(s.badge)}">${escape(s.badgeLabel)}</span></div><p class="muted" style="margin:6px 0">${meta}</p>${s.referenceText?`<p class="muted" style="margin:0 0 6px">参考文本：${escape(s.referenceText)}</p>`:''}<div class="emo-actions"><button type="button" class="bordered" data-emo-import-wav="${escape(s.emotion)}">导入 WAV</button><button type="button" class="bordered" data-emo-preview="${escape(s.emotion)}">用该情绪试听</button><button type="button" class="bordered" data-emo-import-bin="${escape(s.emotion)}">语义 .bin</button><button type="button" class="bordered" data-emo-edit-text="${escape(s.emotion)}">参考文本</button>${hasUser?`<button type="button" class="bordered danger" data-emo-delete="${escape(s.emotion)}">清除恢复默认</button>`:''}</div></div>`;
+    }).join('');
+  }
+  async function loadEmotionSlots(voiceID){
+    emoRefVoiceID=voiceID||'';
+    if(!emoRefVoiceID){emoRefSlots=[];renderEmotionSlots();return;}
+    const res=await call('listEmotionRefs',{voiceID:emoRefVoiceID});
+    emoRefSlots=Array.isArray(res.slots)?res.slots:[];
+    renderEmotionSlots();
+  }
+  function speechDraftPrefs(){
+    const voices=state.voices||[],voiceID=$('#speech-voice')?.value||archive.settings.speech.voiceID;
+    return {...archive.settings.speech,enabled:$('#speech-on')?$('#speech-on').checked:(archive.settings.speech.enabled!==false),autoPlay:$('#auto-play')?$('#auto-play').checked:Boolean(archive.settings.speech.autoPlay),voiceID,language:voices.find(v=>v.id===voiceID)?.language||(voiceID.endsWith('.ja')?'ja':'zh'),speed:Number($('#speech-speed')?.value??archive.settings.speech.speed??1),volume:Number($('#speech-volume')?.value??archive.settings.speech.volume??1),actingIntensity:$('#speech-acting')?.value||archive.settings.speech.actingIntensity||'delicate',computeMode:$('#compute')?.value||archive.settings.speech.computeMode||'automatic'};
+  }
+  function speech(){
+    const p=archive.settings.speech,remote=archive.settings.services?.tts,voices=state.voices||[],hqVoices=voices.filter(v=>!String(v.id||'').startsWith('system.'));
+    const acting=['subtle','delicate','expressive'].includes(p.actingIntensity)?p.actingIntensity:'delicate';
+    const defEmoVoice=hqVoices.find(v=>v.id===p.voiceID)?.id||hqVoices[0]?.id||'';
+    const actingHtml=`<div class="tuning-block" style="padding:0;border:0"><span style="font-size:15px">演技强度</span><input type="hidden" id="speech-acting" value="${acting}"><div class="segmented" style="margin:8px 0 4px">${[['subtle','克制'],['delicate','细腻'],['expressive','戏剧']].map(([k,lbl])=>`<button type="button" data-acting-intensity="${k}" class="${k===acting?'selected':''}">${lbl}</button>`).join('')}</div><p class="muted" style="margin:0">控制情绪驱动的语速、停顿与语义采样张力：克制偏稳重，细腻适合日常陪伴，戏剧更有起伏。</p></div>`;
+    const emoPanelHtml=hqVoices.length
+      ?`<details class="section emo-slots-panel" id="emo-slots-panel"><summary>角色情绪参考槽位（7 槽 · 更新语音包不覆盖）</summary><div class="stack">${options('emo-ref-voice','目标高保真音色',hqVoices.map(v=>[v.id,v.title+'（'+(v.language==='ja'?'日语':'中文')+'）']),defEmoVoice)}<p class="muted" style="margin:0">独立保存于外部目录。仅导入 WAV 自动启用零错位「声学参考」（分支 B）；额外配齐 prompt_semantic.bin 与参考文本升级「完整情绪参考」（分支 A）。</p><div id="emo-ref-notice" class="package-notice"></div><div id="emo-ref-list" class="stack"></div></div></details>`
+      :`<details class="section emo-slots-panel" id="emo-slots-panel"><summary>角色情绪参考槽位（7 槽）</summary><p class="muted" style="margin:8px 0 0">尚未导入高保真 .qvoice 离线语音包。请先导入语音包后再配置角色情绪参考槽位。</p></details>`;
+    panel('离线语音',`<form id="speech-form">${remote?.enabled?heading('当前发声来源')+`<div class="section">独立 TTS：${escape(remote.apiProtocol)} · ${escape(remote.voice)}</div>`:''}${heading('离线语音包')}<div class="section">${escape(state.voicePackageName||'尚未导入训练语音包')}${button('import','导入中／日离线语音包')}<p class="muted">选择本机 .qvoice 文件。导入后中、日配音都在手机本机合成，无需连接电脑。系统音色与训练音色分开标明。</p></div>${emoPanelHtml}${heading('全局配音')}<div class="section">${check('speech-on','启用 TTS 语音',p.enabled!==false)}<p id="tts-explanation" class="muted">${p.enabled!==false?'控制陪伴与通讯模式的所有 TTS 配音。':'TTS 已关闭，保留文字对话；可随时重新开启。'}</p>${options('speech-voice',remote?.enabled?'本机备用音色／语言':'音色',voices.map(v=>[v.id,v.title]),p.voiceID)}${check('auto-play','自动朗读 AI 回复',p.autoPlay)}<p class="muted">${p.language==='ja'?'角色说日语，聊天显示中文译文；日文原话可在聊天记录中查看。':'角色说中文。文字对话和语音通话使用同一套配音。'}</p>${slider('speech-speed','语速',p.speed,.7,1.3)}${actingHtml}${slider('speech-volume','音量',p.volume,0,1)}<button class="full" id="save-speech">保存语音设置</button><div id="speech-settings-notice" class="package-notice"></div></div>${heading('安卓硬件加速')}<div class="section">${options('compute','本机合成后端',[['automatic','自动 · NNAPI 可用时加速'],['cpu','CPU · 兼容模式']],['automatic','cpu'].includes(p.computeMode)?p.computeMode:'automatic')}<p class="muted">分阶段加载模型，优先降低内存峰值；支持时使用 NNAPI，遇到不兼容运算回退 CPU。先优化骁龙，兼容天玑。首次出声可能较慢。</p><p class="muted">${escape(state.device)}</p></div>${heading('试听')}<div class="section group">${button('test-speech','试听当前音色')}${button('stop-speech','停止朗读')}</div>${heading('独立配音接口')}<div class="section group">${nav('services','配置独立 TTS 与其他接口','network')}</div><p class="hint">音色设置为全局设置。更换模型或人设不会自动改用另一种声音。原作互动原声片段由角色的“原声”开关单独控制；双语角色包原声跟随所选语言。</p></form>`,'speech');
+    if(defEmoVoice)run(()=>loadEmotionSlots(defEmoVoice));
+    if($('#emo-ref-voice'))$('#emo-ref-voice').onchange=e=>run(()=>loadEmotionSlots(e.target.value));
+    $('#speech-on').onchange=e=>run(async()=>{await call('setTTSEnabled',{enabled:e.target.checked});archive.settings.speech.enabled=e.target.checked;$('#tts-explanation').textContent=e.target.checked?'控制陪伴与通讯模式的所有 TTS 配音。':'TTS 已关闭，保留文字对话；可随时重新开启。';$('#auto-play').disabled=!e.target.checked;});
+    $('#speech-form').onsubmit=e=>run(async()=>{e.preventDefault();const settings=structuredClone(archive.settings);settings.speech=speechDraftPrefs();await call('saveSettings',{settings});await refresh();stage({type:'voiceLanguage',language:settings.speech.language});$('#speech-settings-notice').textContent='已保存，全局使用所选配音。';});
+  }
   function history(){const active=archive.activeSessionIDs[archive.personaSessionKey],sessions=archive.conversationSessions.filter(s=>s.personaKey===archive.personaSessionKey).sort((a,b)=>b.updatedAt-a.updatedAt);panel('历史对话',`<div class="section group"><button data-do="new-conversation" class="nav-row">${icon('plus.bubble')}<span>开启新对话</span></button>${sessions.map(s=>{const contents=s.id===active?archive:archive.sessionHistories[s.id]||{},list=contents.messages||[];return `<div class="session-entry"><button data-session="${escape(s.id)}" class="card-choice"><span class="card-text"><b>${escape(s.title)}</b><span class="preview">${escape(display(list.at(-1))||'还没有消息')}</span><span>${escape(new Date((s.updatedAt+978307200)*1000).toLocaleDateString())}</span></span>${s.id===active?icon('checkmark.circle.fill','current-check'):''}</button><button class="rename" data-rename="${escape(s.id)}" aria-label="重命名对话">•••</button></div>`;}).join('')}</div>`,'history');}
   function messages(){const scroll=$('#panel').scrollTop,input=$('#history-input')?.value||'';panel('陪伴',`<div class="conversation-banner">${icon('sparkles')}<div><b>陪伴 · 开发预览</b>角色与动画迁移中，当前支持文字对话。</div></div><div class="inline">${button('new-conversation','开启新对话')}${button('history','历史对话')}</div>${!archive.messages.length?'<p class="muted" style="padding:32px 0">在设置中连接你的 API，再聊聊今天的事。</p>':''}${archive.messages.map(m=>`<article class="message ${m.role}" data-message="${escape(m.id)}"><div class="message-meta">${m.role==='user'?'你':'伴侣'}</div><div class="bubble" tabindex="0">${escape(display(m))}${m.spokenJapanese?`<p class="muted">${escape(m.spokenJapanese)}</p>`:''}</div>${(m.sources||[]).map(source=>`<a href="${escape(source.url)}" target="_blank">${escape(source.title)}</a>`).join('')}<div class="message-actions"><button data-regenerate="${escape(m.id)}" aria-label="重新生成">↻</button><button data-edit-message="${escape(m.id)}" aria-label="编辑或删除">•••</button>${m.role==='assistant'?`<button data-speak="${escape(m.id)}">${icon('speaker.wave.2')} 朗读</button>`:''}</div></article>`).join('')}${busy?button('cancel','停止回复'):archive.messages.at(-1)?.role==='user'?button('retry','重新请求回复'):''}<form id="history-composer" class="messages-composer"><textarea id="history-input" placeholder="想说点什么…" rows="1">${escape(input)}</textarea><button aria-label="发送" ${busy?'disabled':''}>${icon('arrow.up.circle.fill')}</button></form>`,'messages');$('#panel').scrollTop=scroll;let hold;for(const bubble of document.querySelectorAll('.bubble')){bubble.onpointerdown=()=>hold=setTimeout(()=>editMessage(bubble.closest('[data-message]').dataset.message),550);for(const key of ['onpointerup','onpointercancel','onpointermove'])bubble[key]=()=>clearTimeout(hold);bubble.oncontextmenu=e=>{e.preventDefault();editMessage(bubble.closest('[data-message]').dataset.message);};}$('#history-composer').onsubmit=e=>run(async()=>{e.preventDefault();await sendHome($('#history-input').value,false);});}
   function editMessage(id){const m=archive.messages.find(m=>m.id===id);if(!m)return;editingMessage=id;panel('编辑消息',`<div class="section">${field('message-text','消息正文',display(m),true)}${button('save-message','保存修改','primary')}${button('delete-message','删除该消息','danger')}${button('messages','取消')}</div><p class="muted">保存后可继续对话，或点击消息下的 ↻ 使用修改后的内容重新生成。</p>`,'edit-message');}
@@ -663,7 +700,7 @@
         return notice('触摸互动设置已保存。');
       case 'stop-speech':
         return call('stopSpeech');
-      case 'test-speech':{const voiceID=$('#speech-voice')?.value||archive.settings.speech.voiceID,preferences={...archive.settings.speech,voiceID,language:state.voices.find(v=>v.id===voiceID)?.language||(voiceID.endsWith('.ja')?'ja':'zh'),speed:Number($('#speech-speed')?.value||1),volume:Number($('#speech-volume')?.value??1),computeMode:$('#compute')?.value||'automatic'};return call('previewVoice',{id:'preview',text:'下午好，我在这里陪着你。',spokenChinese:'下午好，我在这里陪着你。',spokenJapanese:'こんにちは。今日は何を話しましょうか。',preferences});}
+      case 'test-speech':{const preferences=speechDraftPrefs();return call('previewVoice',{id:'preview',text:'下午好，我在这里陪着你。',spokenChinese:'下午好，我在这里陪着你。',spokenJapanese:'こんにちは。今日は何を話しましょうか。',preferences});}
       case 'toggle-scene':
         window.__qibanScene = !window.__qibanScene;
         stage({
@@ -804,6 +841,59 @@
   document.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;
+    if(b.dataset.actingIntensity){
+      const val=b.dataset.actingIntensity;
+      if($('#speech-acting'))$('#speech-acting').value=val;
+      document.querySelectorAll('[data-acting-intensity]').forEach(el=>el.classList.toggle('selected',el.dataset.actingIntensity===val));
+      return;
+    }
+    if(b.dataset.emoImportWav){
+      const emotion=b.dataset.emoImportWav,voiceID=$('#emo-ref-voice')?.value||emoRefVoiceID;
+      run(async()=>{
+        const r=await call('importEmotionRef',{voiceID,emotion,kind:'wav'});
+        if(r.cancelled)return;
+        if(Array.isArray(r.slots)){emoRefSlots=r.slots;renderEmotionSlots();}
+        const msg=r.warning||`已导入「${r.slot?.title||emotion}」参考音频（${Number(r.durationSeconds||0).toFixed(1)}s，32kHz 单声道 WAV）。`;
+        if($('#emo-ref-notice'))$('#emo-ref-notice').textContent=msg;else notice(msg);
+      });
+      return;
+    }
+    if(b.dataset.emoImportBin){
+      const emotion=b.dataset.emoImportBin,voiceID=$('#emo-ref-voice')?.value||emoRefVoiceID;
+      run(async()=>{
+        const r=await call('importEmotionRef',{voiceID,emotion,kind:'semantic'});
+        if(r.cancelled)return;
+        if(Array.isArray(r.slots)){emoRefSlots=r.slots;renderEmotionSlots();}
+        const msg=`已导入「${r.slot?.title||emotion}」语义特征 .bin。`;
+        if($('#emo-ref-notice'))$('#emo-ref-notice').textContent=msg;else notice(msg);
+      });
+      return;
+    }
+    if(b.dataset.emoEditText){
+      const emotion=b.dataset.emoEditText,voiceID=$('#emo-ref-voice')?.value||emoRefVoiceID;
+      const slot=emoRefSlots.find(s=>s.emotion===emotion);
+      $('#confirmation-content').innerHTML=`<h3>编辑参考文本 · ${escape(slot?.title||emotion)}</h3><p>仅在同时导入 prompt_semantic.bin 时启用完整情绪参考（分支 A）；留空保持零错位单 WAV 声学参考（分支 B）。</p><div style="padding:0 16px 14px"><textarea id="emo-text-input" rows="3" placeholder="输入与参考音频一致的原话">${escape(slot?.referenceText||'')}</textarea></div><button id="confirm-go">保存参考文本</button><button id="confirm-cancel">取消</button>`;
+      $('#confirmation').showModal();
+      $('#confirm-cancel').onclick=()=>$('#confirmation').close();
+      $('#confirm-go').onclick=()=>{const text=$('#emo-text-input').value;$('#confirmation').close();run(async()=>{const r=await call('importEmotionRef',{voiceID,emotion,kind:'text',text});if(Array.isArray(r.slots)){emoRefSlots=r.slots;renderEmotionSlots();}const msg=`已更新「${r.slot?.title||emotion}」参考文本。`;if($('#emo-ref-notice'))$('#emo-ref-notice').textContent=msg;else notice(msg);});};
+      return;
+    }
+    if(b.dataset.emoDelete){
+      const emotion=b.dataset.emoDelete,voiceID=$('#emo-ref-voice')?.value||emoRefVoiceID;
+      const slot=emoRefSlots.find(s=>s.emotion===emotion);
+      confirm('清除情绪参考槽位',`确认清除「${slot?.title||emotion}」的自定义参考并恢复默认吗？`,'清除恢复默认',async()=>{
+        const r=await call('deleteEmotionRef',{voiceID,emotion});
+        if(Array.isArray(r.slots)){emoRefSlots=r.slots;renderEmotionSlots();}
+        const msg=`已清除「${slot?.title||emotion}」槽位并恢复默认。`;
+        if($('#emo-ref-notice'))$('#emo-ref-notice').textContent=msg;else notice(msg);
+      },true);
+      return;
+    }
+    if(b.dataset.emoPreview){
+      const emotion=b.dataset.emoPreview,voiceID=$('#emo-ref-voice')?.value||emoRefVoiceID;
+      run(async()=>{await call('previewEmotionRef',{voiceID,emotion,preferences:speechDraftPrefs()});});
+      return;
+    }
     if(b.dataset.personaTab){collectPersona();personaTab=b.dataset.personaTab;return personaEditor();}
     if(b.dataset.accent){
       run(async()=>{

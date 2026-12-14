@@ -1,6 +1,7 @@
 /* Message action controller for copy, edit, speak, fork, continue & swipe regenerate (zero fetch/localStorage). */
 
 import { dispatchAssistantActions, stripAssistantTags } from '../adapter/kv-cache.js';
+import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { getConversationMessages, loadAppStore, saveAppStore } from './storage.js';
 import { setProOnceArmed } from './settings.js';
 import { requestCharacterReply } from './chat_engine.js';
@@ -34,15 +35,19 @@ export function createMessageActionHandler({
       try { state.store = saveAppStore(editMessageWithSwipe(state.store, conv.id, mid, edited)); renderAll(); } catch (e) { showToast(e.message); }
       return;
     }
-    if (action === 'speak') {
+    if (action === 'speak' || action.startsWith('speak:')) {
       const cleaned = applySpeechRegex(msg.text || '', { isAssistant: conv.mode === 'assistant' });
       if (!cleaned) return showToast('清洗后无可朗读正文');
+      const toneRaw = action.startsWith('speak:') ? action.slice(6) : '';
+      const emotionOverride = toneRaw && toneRaw !== 'auto' ? toneRaw : '';
+      const speakerId = msg.speakerId || convChar(conv)?.id || '';
+      const speakerName = msg.speakerName || convChar(conv)?.name || '';
+      const voiceID = window.QibanNative?.resolveVoiceForMessage?.({ id: msg.id, speakerId, speakerName }) || '';
+      const payload = buildSpeakPayload(msg, { cleanedText: cleaned, emotionOverride, voiceID, speakerId, speakerName, automatic: false });
+      if (!payload) return showToast('清洗后无可朗读台词');
       if (typeof window.QibanNative?.speak === 'function') {
         try {
-          const res = await window.QibanNative.speak({
-            id: msg.id, text: cleaned, spokenJapanese: msg.meta?.qibanSpokenJapanese || '', spokenChinese: cleaned,
-            speakerId: msg.speakerId || convChar(conv)?.id || '', speakerName: msg.speakerName || convChar(conv)?.name || '', automatic: false
-          });
+          const res = await window.QibanNative.speak(payload);
           if (res?.skipped) showToast('语音朗读未开启，请在 App 设置中启用');
         } catch (e) { showToast(e?.message || '朗读失败'); }
       } else showToast('朗读需在栖伴移动端容器中使用');

@@ -445,7 +445,7 @@ for (const file of jsFiles) {
 // Verify ios/project.yml AND android/app/build.gradle stage all shared adapter & stage2d files without dev shims
 const projectYml = await readFile(join(ROOT, 'ios/project.yml'), 'utf-8');
 const androidGradle = await readFile(join(ROOT, 'android/app/build.gradle'), 'utf-8');
-const requiredBundledShared = ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'roundtable-pool.js', 'group-tts.js', 'player.mjs', 'skeleton.mjs'];
+const requiredBundledShared = ['bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js', 'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js', 'roundtable-pool.js', 'group-tts.js', 'tts-director.js', 'player.mjs', 'skeleton.mjs'];
 for (const reqFile of requiredBundledShared) {
   check(() => assert.ok(projectYml.includes(reqFile), `ios/project.yml must bundle ${reqFile}`));
   check(() => assert.ok(androidGradle.includes(reqFile), `android/app/build.gradle must bundle ${reqFile}`));

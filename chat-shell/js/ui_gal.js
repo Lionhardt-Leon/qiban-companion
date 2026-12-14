@@ -4,6 +4,7 @@ import { PortraitPlayer } from '../stage2d/player.mjs';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages } from './storage.js';
 import { applySpeechRegex } from './regex_engine.js';
+import { buildSpeakPayload } from '../adapter/tts-director.js';
 import {
   ZONES,
   bindCharacterModel,
@@ -90,7 +91,8 @@ async function speakMsg(msg, automatic) {
   if (!root || !msg || msg.status === 'typing' || !api?.ttsEnabled?.()) return;
   const cleaned = applySpeechRegex(msg.text || '', { isAssistant: current?.conversation?.mode === 'assistant' });
   if (!cleaned) return;
-  await api.speak({ id: msg.id, text: cleaned, spokenChinese: msg.meta?.qibanSpokenChinese ?? cleaned, spokenJapanese: msg.meta?.qibanSpokenJapanese || '', automatic });
+  const payload = buildSpeakPayload(msg, { cleanedText: cleaned, automatic, voiceID: api.resolveVoiceForMessage?.(msg) || '' });
+  if (payload) await api.speak(payload);
 }
 
 async function mountModel() {

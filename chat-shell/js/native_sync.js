@@ -4,6 +4,7 @@ import { reconcileMessages, decorateIdentities } from '../adapter/identity.js';
 import { repairContactBindings, recoveredContactID } from '../adapter/contact-repair.js';
 import { pullProactiveMessages } from '../adapter/kv-cache.js';
 import { createThread } from '../adapter/session-ops.js';
+import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
 import { getSettings, readRawSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
@@ -155,7 +156,8 @@ function handleStoreUpdated(storeOrEvent) {
     const conv = (store.conversations || []).find(c => (store.messages?.[c.id] || []).some(item => item.id === m.id));
     const spoken = applySpeechRegex(m.text, { isAssistant: conv?.mode === 'assistant' });
     if (!spoken) continue;
-    speechQueue = speechQueue.then(() => api.speak({ id: m.id, text: spoken, spokenJapanese: m.meta?.qibanSpokenJapanese || '', spokenChinese: m.meta?.qibanSpokenChinese ?? spoken, automatic: true })).catch(() => {});
+    const payload = buildSpeakPayload(m, { cleanedText: spoken, automatic: true, voiceID: api.resolveVoiceForMessage?.(m) || '' });
+    if (payload) speechQueue = speechQueue.then(() => api.speak(payload)).catch(() => {});
   }
   dirty = true;
   clearTimeout(syncTimer);

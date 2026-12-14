@@ -170,15 +170,23 @@ final class OfflineVoiceEngine {
     private let sessionLock=NSLock()
     private var cachedSessions:[String:AcceleratedVoiceSession]=[:]
     private var stageMetrics:[String]=[]
-    struct RefFeature { let phones:[Int64]; let bert:[Float]; let prompt:ORTValue; let spectrogram:ORTValue }
+    struct RefFeature {
+        let phones:[Int64]
+        let bert:[Float]
+        let prompt:ORTValue
+        let spectrogram:ORTValue
+        let mode:EmotionRefMode
+        let sourceTag:String
+    }
     private let tokenizer:VoiceWordPiece?
     private let condition:VoiceConditioning
     private let defaultRef:RefFeature
+    private let emotionRefStore:VoiceEmotionRefStore
     private var refFeatureCache:[String:RefFeature]=[:]
     private let vocabularySize=732
-    init(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode = .automatic,residentCache:Bool = true,skipChineseBert:Bool = false) throws {
+    init(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode = .automatic,residentCache:Bool = true,skipChineseBert:Bool = false,emotionRefStore:VoiceEmotionRefStore = VoiceEmotionRefStore()) throws {
         guard Self.frontendSafetyRevision >= 3 else {throw CompanionError.message("本机文字前端版本过旧，请更新 App。语音包可以保留。")}
-        self.voice=voice;self.computeMode=computeMode;self.residentCache=residentCache;self.skipChineseBert=skipChineseBert
+        self.voice=voice;self.computeMode=computeMode;self.residentCache=residentCache;self.skipChineseBert=skipChineseBert;self.emotionRefStore=emotionRefStore
         self.packRoot=root
         let path=root.appendingPathComponent(voice.directory);modelRoot=path
         guard (try path.appendingPathComponent("conditioning.json").resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=128*1024 else{throw CompanionError.message("语音参考索引过大。")};let data=try Data(contentsOf:path.appendingPathComponent("conditioning.json"));guard data.count<=128*1024 else {throw CompanionError.message("语音参考索引过大。")}
@@ -186,8 +194,8 @@ final class OfflineVoiceEngine {
         let baseBert=try Self.floats(Self.feature(path.appendingPathComponent("reference_bert.bin"),bytes:1024*condition.referencePhones.count*4))
         let basePrompt=try Self.tensor(Self.feature(path.appendingPathComponent("prompt_semantic.bin"),bytes:condition.promptShape[1]*8),.int64,condition.promptShape)
         let baseSpec=try Self.tensor(Self.feature(path.appendingPathComponent("refer_spec.bin"),bytes:1025*condition.spectrogramShape[2]*4),.float,condition.spectrogramShape)
-        defaultRef=RefFeature(phones:condition.referencePhones,bert:baseBert,prompt:basePrompt,spectrogram:baseSpec)
-        refFeatureCache[SpeechEmotion.neutral.rawValue]=defaultRef
+        defaultRef=RefFeature(phones:condition.referencePhones,bert:baseBert,prompt:basePrompt,spectrogram:baseSpec,mode:.full,sourceTag:"default")
+        refFeatureCache[Self.refCacheKey(voiceID:voice.id,emotion:.neutral)]=defaultRef
         let resPath=root.appendingPathComponent("resources").path,cfgPath=path.appendingPathComponent("config.json").path
         resourcesPath=resPath;configPath=cfgPath
         let g2pOK: Bool = {
@@ -331,23 +339,87 @@ final class OfflineVoiceEngine {
         guard let initial=seed else{throw CompanionError.message("语义缓存未就绪。")};defer{seed=nil}
         return try DecoderState(k:tensor(initial.k,.float,initial.kShape),v:tensor(initial.v,.float,initial.vShape),x:tensor(initial.x,[1]),y:tensor(initial.y,[1]))
     }
+    static func refCacheKey(voiceID:String,emotion:SpeechEmotion)->String {
+        "\(voiceID):\(emotion.rawValue)"
+    }
+    func invalidateEmotionRefCache(emotion:SpeechEmotion? = nil) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let emotion = emotion {
+            for target in SpeechEmotion.nonNeutralCases where target == emotion || target.fallbackChain.contains(emotion) {
+                refFeatureCache.removeValue(forKey: Self.refCacheKey(voiceID: voice.id, emotion: target))
+            }
+        } else {
+            for target in SpeechEmotion.nonNeutralCases {
+                refFeatureCache.removeValue(forKey: Self.refCacheKey(voiceID: voice.id, emotion: target))
+            }
+        }
+    }
     static func resolveEmotionRefURLs(modelRoot:URL,emotion:SpeechEmotion)->(wav:URL,txt:URL)? {
         guard emotion != .neutral else{return nil}
         let dir=modelRoot.appendingPathComponent("refs",isDirectory:true)
         let wav=dir.appendingPathComponent(emotion.rawValue+".wav"),txt=dir.appendingPathComponent(emotion.rawValue+".txt")
         return FileManager.default.fileExists(atPath:wav.path) && FileManager.default.fileExists(atPath:txt.path) ? (wav,txt) : nil
     }
-    private func refFeature(for emotion:SpeechEmotion,cancellation:SpeechCancellation)->RefFeature {
-        sessionLock.lock();if let hit=refFeatureCache[emotion.rawValue]{sessionLock.unlock();return hit};sessionLock.unlock()
-        guard let urls=Self.resolveEmotionRefURLs(modelRoot:modelRoot,emotion:emotion),
-              let rawTxt=try? String(contentsOf:urls.txt,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines),!rawTxt.isEmpty,
-              let parsed=try? phones(rawTxt,cancellation:cancellation),let spec=try? Self.wavSpectrogram(urls.wav) else {
-            sessionLock.lock();refFeatureCache[emotion.rawValue]=defaultRef;sessionLock.unlock();return defaultRef
+    /// Branch A vs Branch B anti-misalignment decision:
+    /// - Branch A (.full): ref.wav + ref.txt + valid prompt_semantic.bin (8..4000 bytes, %8==0) all present.
+    /// - Branch B (.acoustic): ref.wav present, but prompt_semantic.bin or ref.txt missing/invalid ->
+    ///   NEVER mix new phones/bert with defaultRef.prompt; keep gpt_encoder aligned on defaultRef.
+    static func selectRefBranch(hasWav:Bool,hasNonEmptyText:Bool,promptSemanticByteCount:Int?)->EmotionRefMode? {
+        guard hasWav else { return nil }
+        if hasNonEmptyText, let bytes = promptSemanticByteCount, bytes >= VoiceEmotionRefStore.minPromptBytes, bytes <= VoiceEmotionRefStore.maxPromptBytes, bytes % 8 == 0 {
+            return .full
         }
-        let optPrompt=urls.wav.deletingPathExtension().appendingPathExtension("prompt_semantic.bin")
-        let pTensor=(try? Data(contentsOf:optPrompt)).flatMap{d in (d.count>=8 && d.count%8==0 && d.count<=4000) ? (try? Self.tensor(d,.int64,[1,d.count/8])) : nil} ?? defaultRef.prompt
-        let built=RefFeature(phones:parsed.ids,bert:parsed.features,prompt:pTensor,spectrogram:spec)
-        sessionLock.lock();refFeatureCache[emotion.rawValue]=built;sessionLock.unlock();return built
+        return .acoustic
+    }
+    private func refFeature(for emotion:SpeechEmotion,cancellation:SpeechCancellation)->RefFeature {
+        let key = Self.refCacheKey(voiceID: voice.id, emotion: emotion)
+        sessionLock.lock()
+        if let hit = refFeatureCache[key] {
+            sessionLock.unlock()
+            return hit
+        }
+        sessionLock.unlock()
+        let built = buildRefFeature(for: emotion, cancellation: cancellation)
+        sessionLock.lock()
+        refFeatureCache[key] = built
+        sessionLock.unlock()
+        return built
+    }
+    private func buildRefFeature(for emotion:SpeechEmotion,cancellation:SpeechCancellation)->RefFeature {
+        guard emotion != .neutral,
+              let resolved = emotionRefStore.resolve(voiceID: voice.id, modelRoot: modelRoot, emotion: emotion),
+              let spec = try? Self.wavSpectrogram(resolved.wavURL) else {
+            return defaultRef
+        }
+        // Branch A (Full Mode): requires valid ref.wav + ref.txt + prompt_semantic.bin all aligned together.
+        if resolved.mode == .full,
+           let txtURL = resolved.txtURL,
+           let promptURL = resolved.promptURL,
+           let rawTxt = VoiceEmotionRefStore.readOptionalText(txtURL),
+           let promptData = try? Data(contentsOf: promptURL),
+           VoiceEmotionRefStore.isValidPromptSemanticData(promptData),
+           let pTensor = try? Self.tensor(promptData, .int64, [1, promptData.count / 8]),
+           let parsed = try? phones(rawTxt, cancellation: cancellation) {
+            return RefFeature(
+                phones: parsed.ids,
+                bert: parsed.features,
+                prompt: pTensor,
+                spectrogram: spec,
+                mode: .full,
+                sourceTag: "full:\(resolved.source.rawValue)/\(resolved.resolvedEmotion.rawValue)"
+            )
+        }
+        // Branch B (Acoustic-Only Safe Mode): keep gpt_encoder strictly aligned on defaultRef.(phones, bert, prompt)
+        // and feed only the emotion refer_spec into sovits.onnx so phonemes and prompt semantics NEVER misalign.
+        return RefFeature(
+            phones: defaultRef.phones,
+            bert: defaultRef.bert,
+            prompt: defaultRef.prompt,
+            spectrogram: spec,
+            mode: .acoustic,
+            sourceTag: "acoustic:\(resolved.source.rawValue)/\(resolved.resolvedEmotion.rawValue)"
+        )
     }
     static func wavSpectrogram(_ url:URL) throws -> ORTValue {
         let file=try AVAudioFile(forReading:url)
@@ -363,7 +435,7 @@ final class OfflineVoiceEngine {
         let count=Int(outBuf.frameLength);guard count>=640,let ptr=outBuf.floatChannelData?[0] else {throw CompanionError.message("参考音频过短。")}
         let nFFT=2048,hop=640,half=1024,pad=704;var padded=[Float](repeating:0,count:count+pad*2);for i in 0..<count {padded[pad+i]=ptr[i]}
         let frames=min(1500,max(1,(padded.count-nFFT)/hop+1))
-        var win=[Float](repeating:0,count:nFFT);vDSP_hann_window(&win,vDSP_Length(nFFT),Int32(vDSP_HANN_NORM))
+        var win=[Float](repeating:0,count:nFFT);vDSP_hann_window(&win,vDSP_Length(nFFT),Int32(vDSP_HANN_DENORM))
         guard let setup=vDSP_create_fftsetup(vDSP_Length(11),FFTRadix(kFFTRadix2)) else {throw CompanionError.message("FFT 初始化失败。")}
         defer {vDSP_destroy_fftsetup(setup)}
         var real=[Float](repeating:0,count:half),imag=[Float](repeating:0,count:half),frame=[Float](repeating:0,count:nFFT),spec=[Float](repeating:0,count:1025*frames)
@@ -378,8 +450,9 @@ final class OfflineVoiceEngine {
         }
         return try tensor(spec,[1,1025,frames])
     }
-    func synthesize(_ text:String,speed:Float,emotion:SpeechEmotion = .neutral,cancellation:SpeechCancellation) throws -> [Float] {
+    func synthesize(_ text:String,speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,cancellation:SpeechCancellation) throws -> [Float] {
         let started=ProcessInfo.processInfo.systemUptime;stageMetrics=[]
+        let prosody=SpeechProsodyProfile.profile(for:emotion,intensity:actingIntensity)
         try cancellation.check();let ref=refFeature(for:emotion,cancellation:cancellation)
         let target=try phones(text,cancellation:cancellation);try cancellation.check()
         let referenceCount=ref.phones.count,n=target.ids.count,allCount=referenceCount+n
@@ -389,7 +462,7 @@ final class OfflineVoiceEngine {
             let out=try run(encoder,["phoneme_ids":Self.tensor(ref.phones+target.ids,[1,allCount]),"prompts":ref.prompt,"bert_feature":Self.tensor(feature,[1,1024,allCount])],["topk_values","topk_indices","k_cache","v_cache","x_len","y_len"])
             guard let k=out["k_cache"],let v=out["v_cache"],let x=out["x_len"],let y=out["y_len"] else{throw CompanionError.message("语义生成器输出不完整。")}
             let ownedK=try Self.ownedFloat(k),ownedV=try Self.ownedFloat(v)
-            return try Seed(k:ownedK.0,kShape:ownedK.1,v:ownedV.0,vShape:ownedV.1,x:Self.integers(x),y:Self.integers(y),first:sample(out,history:[],allowEnd:false))
+            return try Seed(k:ownedK.0,kShape:ownedK.1,v:ownedV.0,vShape:ownedV.1,x:Self.integers(x),y:Self.integers(y),first:sample(out,history:[],allowEnd:false,prosody:prosody))
         }
         guard let xCount=seed?.x.first,let yCount=seed?.y.first,seed?.x.count==1,seed?.y.count==1,(0...768).contains(xCount),(0...768).contains(yCount) else{throw CompanionError.message("语义长度输出无效。")}
         let maxSteps=min(375,condition.cacheLimit-Int(xCount+yCount)-2)
@@ -404,34 +477,58 @@ final class OfflineVoiceEngine {
                 try autoreleasepool {
                     let next=try run(step,["samples":Self.tensor([current],[1,1]),"k_cache":state.k,"v_cache":state.v,"idx":Self.tensor([Int64(index)],[1]),"x_len":state.x,"y_len":state.y],["topk_values","topk_indices","k_cache_new","v_cache_new"])
                     guard let k=next["k_cache_new"],let v=next["v_cache_new"] else{throw CompanionError.message("语义缓存输出不完整。")}
-                    state.k=k;state.v=v;current=try sample(next,history:tokens,allowEnd:tokens.count>=5)
+                    state.k=k;state.v=v;current=try sample(next,history:tokens,allowEnd:tokens.count>=5,prosody:prosody)
                 }
             }
             if current==1024{ended=true}
             guard ended,tokens.count>=5 else{throw CompanionError.message("这一句的语音生成未正常结束，请缩短后重试。")};return tokens
         }
-        let clampedSpeed = max(0.7, min(1.3, speed.isFinite ? speed : 1.0))
-        let samples:[Float]=try stage("sovits",cancellation:cancellation) {vocoder in
+        let baseSpeed = speed.isFinite ? speed : 1.0
+        let clampedSpeed = max(0.7, min(1.3, baseSpeed * prosody.speedMultiplier))
+        var samples:[Float]=try stage("sovits",cancellation:cancellation) {vocoder in
             let pcm=try run(vocoder,["pred_semantic":Self.tensor(tokens,[1,1,tokens.count]),"text_seq":Self.tensor(target.ids,[1,n]),"refer_spec":ref.spectrogram,"speed":Self.tensor([clampedSpeed],[1])],["audio"])
             guard let value=pcm["audio"] else{throw CompanionError.message("声码器没有输出声音。")}
             let audio=try Self.floats(value.tensorData() as Data)
             guard !audio.isEmpty,audio.count<=32000*20,audio.allSatisfy(\.isFinite),audio.contains(where:{abs($0)>0.0001}) else{throw CompanionError.message("生成的音频无效。")};return audio
         }
+        if abs(prosody.gainDb) > 0.01 {
+            let gain = Float(pow(10.0, Double(prosody.gainDb) / 20.0))
+            for i in 0..<samples.count { samples[i] = max(-1.0, min(1.0, samples[i] * gain)) }
+        }
         try cancellation.check();let elapsed=ProcessInfo.processInfo.systemUptime-started,duration=Double(samples.count)/32000
         let modeDesc=(residentCache ? "方案A 常驻多线程加速" : "分阶段省内存模式") + (voice.language=="zh" && skipChineseBert ? " · 已跳过BERT" : "")
-        diagnostics="\(modeDesc)\n本段合成 "+String(format:"%.2fs / 音频 %.2fs · RTF %.2f",elapsed,duration,elapsed/max(duration,0.001))+"\n"+stageMetrics.joined(separator:"\n")
+        diagnostics="\(modeDesc)\n本段合成 "+String(format:"%.2fs / 音频 %.2fs · RTF %.2f",elapsed,duration,elapsed/max(duration,0.001))+" · \(emotion.rawValue) [\(ref.sourceTag)] "+String(format:"%.2fx",clampedSpeed)+"\n"+stageMetrics.joined(separator:"\n")
         return samples
     }
-    private func sample(_ output:[String:ORTValue],history:[Int64],allowEnd:Bool) throws -> Int64 {
+    private func sample(_ output:[String:ORTValue],history:[Int64],allowEnd:Bool,prosody:SpeechProsodyProfile) throws -> Int64 {
         guard let rawValues=output["topk_values"],let rawIDs=output["topk_indices"] else {throw CompanionError.message("语义采样输出缺失。")}
         let values=try Self.floats(rawValues.tensorData() as Data),ids=try Self.integers(rawIDs)
         guard values.count==ids.count,!ids.isEmpty,ids.count<=1025 else {throw CompanionError.message("语义采样维度错误。")}
-        let previous=Set(history);let choices=zip(ids,values).filter{(0...1024).contains($0.0) && (allowEnd || $0.0 != 1024) && $0.1.isFinite}.map {id,value -> (Int64,Float) in
-            let adjusted=previous.contains(id) ? (value<0 ? value*1.35:value/1.35):value;return(id,adjusted/0.8)
-        }.sorted{$0.1>$1.1}.prefix(15)
+        let rep = max(Float(1.0), prosody.repetitionPenalty)
+        let temp = max(Float(0.05), prosody.temperature)
+        let topK = max(1, prosody.topK)
+        let topP = Double(max(Float(0.1), min(Float(1.0), prosody.topP)))
+        let previous=Set(history)
+        let choices=Array(zip(ids,values).filter{(0...1024).contains($0.0) && (allowEnd || $0.0 != 1024) && $0.1.isFinite}.map {id,value -> (Int64,Float) in
+            let adjusted=previous.contains(id) ? (value<0 ? value*rep : value/rep) : value
+            return (id, adjusted / temp)
+        }.sorted{$0.1>$1.1}.prefix(topK))
         guard let maximum=choices.first?.1 else {throw CompanionError.message("语义采样没有有效候选。")}
-        let weights=choices.map{Double(exp($0.1-maximum))};let total=weights.reduce(0,+);var draw=Double.random(in:0..<max(total,Double.leastNonzeroMagnitude))
-        for (choice,weight) in zip(choices,weights) {draw-=weight;if draw<=0{return choice.0}}
-        return choices.last!.0
+        let rawWeights=choices.map{Double(exp($0.1-maximum))}
+        let totalRaw=max(rawWeights.reduce(0,+), Double.leastNonzeroMagnitude)
+        var keptCount = choices.count
+        if topP < 1.0 {
+            var cumulative = 0.0
+            for idx in 0..<rawWeights.count {
+                cumulative += rawWeights[idx] / totalRaw
+                if cumulative >= topP { keptCount = idx + 1; break }
+            }
+        }
+        let keptChoices = choices[0..<keptCount]
+        let keptWeights = rawWeights[0..<keptCount]
+        let keptTotal = max(keptWeights.reduce(0,+), Double.leastNonzeroMagnitude)
+        var draw = Double.random(in: 0..<keptTotal)
+        for (choice, weight) in zip(keptChoices, keptWeights) { draw -= weight; if draw <= 0 { return choice.0 } }
+        return keptChoices.last!.0
     }
 }

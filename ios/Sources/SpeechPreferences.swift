@@ -20,8 +20,10 @@ struct SpeechPreferences:Codable,Equatable {
     var qwen3VoiceID:String? = nil
     var residentCache:Bool? = nil
     var skipChineseBert:Bool? = nil
+    var actingIntensity:String? = nil
     var symbolFilter:SpeechSymbolFilter? = nil
     var effectiveFilter:SpeechSymbolFilter {symbolFilter ?? SpeechSymbolFilter()}
+    var effectiveActingIntensity:SpeechActingIntensity {SpeechActingIntensity.parse(actingIntensity) ?? .delicate}
     var acceleration:VoiceComputeMode {VoiceComputeMode(rawValue:computeMode ?? "automatic") ?? .automatic}
     var effectiveEngineMode:VoiceEngineMode {
         guard let raw=engineMode,!raw.lowercased().hasPrefix("qwen3") else {return .highQuality}
@@ -32,6 +34,7 @@ struct SpeechPreferences:Codable,Equatable {
     func validate() throws {
         guard computeMode == nil || VoiceComputeMode(rawValue:computeMode!) != nil else{throw CompanionError.message("语音加速设置无效。")}
         guard engineMode == nil || VoiceEngineMode(rawValue:engineMode!) != nil || engineMode!.lowercased().hasPrefix("qwen3") else{throw CompanionError.message("语音引擎模式无效。")}
+        guard actingIntensity == nil || SpeechActingIntensity.parse(actingIntensity) != nil else{throw CompanionError.message("语音演技强度设置无效。")}
         guard ["zh","ja"].contains(language),!voiceID.isEmpty,voiceID.count <= 120,(fastVoiceID?.count ?? 0) <= 120,(qwen3VoiceID?.count ?? 0) <= 120,speed.isFinite,(0.7...1.3).contains(speed),volume.isFinite,(0...1).contains(volume) else {throw CompanionError.message("语音设置无效。")}
         try symbolFilter?.validate()
     }
@@ -67,6 +70,7 @@ struct SpeechPreferences:Codable,Equatable {
             }
         }
         if hasSpeech(part) {result.append(part)}
-        return result
+        let wrapped = result.map { SpeechSegment(text: $0, lang: "zh", emotion: .neutral, pauseMs: 120) }
+        return SpokenDialogue.mergeShortInterjections(wrapped).map(\.text)
     }
 }

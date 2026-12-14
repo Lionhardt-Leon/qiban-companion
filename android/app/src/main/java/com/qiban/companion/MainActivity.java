@@ -33,6 +33,9 @@ public final class MainActivity extends Activity {
     ArchiveStore store;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
     private LocalOrigin homeOrigin;
     private File exportFile;private CompletableFuture<JSONObject> exportResult;private String stagedModel="";private volatile String modelNonce="";
+    private record PendingEmotionPick(String voiceID,String emotion,String kind,CompletableFuture<JSONObject> future){}
+    private volatile PendingEmotionPick pendingEmotionPick;
+    private static final int IMPORT_EMOTION_REF=103;
     private final Object modelSelectionLock = new Object();private volatile JSONObject bodyState=new JSONObject();private volatile JSONArray availableActions=new JSONArray();
     volatile long modelRevision=0;private String modelLabel="本地伙伴";
     private PermissionRequest pendingMediaPermission;
@@ -462,6 +465,10 @@ public final class MainActivity extends Activity {
                 }
                 return homeBootstrap();}
             case "previewVoice":{JSONObject a=store.snapshot(),draft=b.getJSONObject("preferences");a.getJSONObject("settings").put("speech",draft);ArchiveStore.validate(a);return speech.preview(b,draft);}
+            case "listEmotionRefs":{String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));if(vid.isEmpty()||vid.startsWith("system."))return json("voiceID",vid,"slots",new JSONArray());return json("voiceID",vid,"slots",speech.emotionRefStore.allStatusesJson(vid,speech.modelRootForVoice(vid)));}
+            case "importEmotionRef":return handleImportEmotionRef(b);
+            case "deleteEmotionRef":{String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));String emo=VoiceEmotionRefStore.requireNonNeutralEmotion(b.optString("emotion",""));JSONObject res=speech.emotionRefStore.deleteSlot(vid,speech.modelRootForVoice(vid),emo);speech.invalidateEmotionRefs(vid,emo);return res;}
+            case "previewEmotionRef":{if(b.has("preferences")){JSONObject a=store.snapshot();a.getJSONObject("settings").put("speech",b.getJSONObject("preferences"));ArchiveStore.validate(a);}return speech.previewEmotionRef(b);}
             case "retry":return conversation.retry(availableActions,bodyState,sensors);
             case "navigate":show(b.optString("page"));return new JSONObject();
             case "saveSettings":{if(conversation.busy())throw new IOException("请先停止或等待回复。");
@@ -579,7 +586,63 @@ public final class MainActivity extends Activity {
     private void refreshTTS(){runOnUiThread(()->safe(()->ttsButton.setText(store.settings().getJSONObject("speech").optBoolean("enabled",true)?"🔊 TTS":"🔇 TTS")));}
     private void pickImport(){if(conversation.busy()){notice("请先停止或等待回复，再导入资料。");return;}startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),101);}
     private JSONObject export(File file,String name,String mime)throws Exception {synchronized(this){if(exportResult!=null)throw new IOException("请先完成当前文件保存。");exportFile=file;exportResult=new CompletableFuture<>();}CompletableFuture<JSONObject> future=exportResult;runOnUiThread(()->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,name.replaceAll("[/\\\\]","_")),102));try{return future.get(10,TimeUnit.MINUTES);}finally{synchronized(this){exportResult=null;exportFile=null;}file.delete();}}
-    @Override protected void onActivityResult(int request,int result,Intent intent){super.onActivityResult(request,result,intent);if(request==EXPORT_OVERSIZED||request==IMPORT_RECOVERED){if(oversizedArchive!=null&&result==RESULT_OK&&intent!=null&&intent.getData()!=null)recoverOversized(request,intent.getData());return;}if(pickers.containsKey(request)){ValueCallback<Uri[]> callback=pickers.remove(request);ArrayList<Uri> list=new ArrayList<>();if(result==RESULT_OK&&intent!=null){if(intent.getClipData()!=null)for(int i=0;i<intent.getClipData().getItemCount();i++)list.add(intent.getClipData().getItemAt(i).getUri());else if(intent.getData()!=null)list.add(intent.getData());}callback.onReceiveValue(list.isEmpty()?null:list.toArray(new Uri[0]));return;}
+    private JSONObject handleImportEmotionRef(JSONObject b)throws Exception {
+        String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));
+        if(vid.isEmpty()||vid.startsWith("system."))throw new IOException("请先选择已导入的高保真离线音色。");
+        String emo=VoiceEmotionRefStore.requireNonNeutralEmotion(b.optString("emotion",""));
+        String kind=b.optString("kind","wav");
+        if("text".equals(kind)){
+            JSONObject res=speech.emotionRefStore.saveReferenceText(b.optString("text",""),vid,speech.modelRootForVoice(vid),emo);
+            speech.invalidateEmotionRefs(vid,emo);
+            return res;
+        }
+        CompletableFuture<JSONObject> future=new CompletableFuture<>();
+        synchronized(this){
+            if(pendingEmotionPick!=null)throw new IOException("请先完成当前情绪参考文件的选择。");
+            pendingEmotionPick=new PendingEmotionPick(vid,emo,kind,future);
+        }
+        runOnUiThread(()->{
+            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("semantic".equals(kind)?"*/*":"audio/*");
+            if(!"semantic".equals(kind))intent.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"audio/wav","audio/x-wav","audio/*","application/octet-stream"});
+            try{startActivityForResult(intent,IMPORT_EMOTION_REF);}catch(ActivityNotFoundException e){
+                synchronized(this){if(pendingEmotionPick!=null&&pendingEmotionPick.future==future)pendingEmotionPick=null;}
+                future.completeExceptionally(new IOException("系统未安装文件选择器。"));
+            }
+        });
+        try{return future.get(10,TimeUnit.MINUTES);}finally{synchronized(this){if(pendingEmotionPick!=null&&pendingEmotionPick.future==future)pendingEmotionPick=null;}}
+    }
+    private void importEmotionRefUri(PendingEmotionPick pick,Uri uri){
+        File temp=null;
+        try{
+            File modelRoot=speech.modelRootForVoice(pick.voiceID);
+            if("semantic".equals(pick.kind)){
+                byte[] bytes;
+                try(InputStream in=getContentResolver().openInputStream(uri)){
+                    if(in==null)throw new IOException("无法读取所选语义文件。");
+                    bytes=FilesSupport.read(in,VoiceEmotionRefStore.MAX_PROMPT_BYTES+1);
+                }
+                JSONObject res=speech.emotionRefStore.importPromptSemantic(bytes,pick.voiceID,modelRoot,pick.emotion);
+                speech.invalidateEmotionRefs(pick.voiceID,pick.emotion);
+                pick.future.complete(res);
+                return;
+            }
+            temp=File.createTempFile("qiban-emo-ref-",".tmp",getCacheDir());
+            long total=0;
+            try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(temp)){
+                if(in==null)throw new IOException("无法读取所选音频文件。");
+                byte[] buf=new byte[65536];int n;
+                while((n=in.read(buf))!=-1){
+                    total+=n;
+                    if(total>VoiceEmotionRefStore.MAX_AUDIO_FILE_BYTES)throw new IOException("参考音频超过 64MB 上限。");
+                    out.write(buf,0,n);
+                }
+            }
+            JSONObject res=speech.emotionRefStore.importAudio(temp,pick.voiceID,modelRoot,pick.emotion);
+            speech.invalidateEmotionRefs(pick.voiceID,pick.emotion);
+            pick.future.complete(res);
+        }catch(Exception e){pick.future.completeExceptionally(e);}finally{if(temp!=null)temp.delete();}
+    }
+    @Override protected void onActivityResult(int request,int result,Intent intent){super.onActivityResult(request,result,intent);if(request==EXPORT_OVERSIZED||request==IMPORT_RECOVERED){if(oversizedArchive!=null&&result==RESULT_OK&&intent!=null&&intent.getData()!=null)recoverOversized(request,intent.getData());return;}if(request==IMPORT_EMOTION_REF){PendingEmotionPick pick;synchronized(this){pick=pendingEmotionPick;pendingEmotionPick=null;}if(pick==null)return;if(result!=RESULT_OK||intent==null||intent.getData()==null){pick.future.complete(json("cancelled",true));return;}Uri uri=intent.getData();io.execute(()->importEmotionRefUri(pick,uri));return;}if(pickers.containsKey(request)){ValueCallback<Uri[]> callback=pickers.remove(request);ArrayList<Uri> list=new ArrayList<>();if(result==RESULT_OK&&intent!=null){if(intent.getClipData()!=null)for(int i=0;i<intent.getClipData().getItemCount();i++)list.add(intent.getClipData().getItemAt(i).getUri());else if(intent.getData()!=null)list.add(intent.getData());}callback.onReceiveValue(list.isEmpty()?null:list.toArray(new Uri[0]));return;}
         if(request==102){CompletableFuture<JSONObject> future=exportResult;File file=exportFile;if(future==null)return;if(result!=RESULT_OK||intent==null||intent.getData()==null){future.complete(json("saved",false,"cancelled",true));return;}Uri destination=intent.getData();streams.execute(()->{try(InputStream in=new FileInputStream(file);OutputStream out=getContentResolver().openOutputStream(destination,"wt")){if(out==null)throw new IOException("无法写入所选位置。");byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);future.complete(json("saved",true));}catch(Exception e){future.completeExceptionally(e);}});return;}
         if(request==101&&result==RESULT_OK&&intent!=null&&intent.getData()!=null){Uri uri=intent.getData();io.execute(()->importUri(uri));}
     }
@@ -598,6 +661,6 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){super.onStop();suspended=true;resumedInForeground=false;for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();if(speech!=null)speech.stop();if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();for(var e:views.entrySet()){script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.flush().catch(()=>{})");e.getValue().onPause();}}
     @Override protected void onStart(){super.onStart();suspended=false;WebView w=views.get(surface);if(w==null&&store!=null){resumedInForeground=true;show(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("game"))script("game","window.QibanCards?.resume()");if(store!=null)applyHardwareBudget();}}
     @Override protected void onResume(){super.onResume();suspended=false;WebView w=views.get(surface);if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
-    @Override protected void onDestroy(){destroyed=true;if(pendingMediaPermission!=null)pendingMediaPermission.deny();interactionQueue.shutdownNow();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);if(taptic!=null)taptic.close();if(conversation!=null)conversation.close();if(ar!=null)ar.close();if(sensors!=null)sensors.close();if(homeOrigin!=null)homeOrigin.clearCache();if(network!=null)network.cancelAll();if(speech!=null)speech.close();if(discovery!=null)discovery.close();if(rooms!=null)rooms.close();stopService(new Intent(this,RoomHostService.class));for(WebView w:views.values())w.destroy();for(Write w:writes.values())try{w.out.close();w.file.delete();}catch(IOException ignored){}io.shutdownNow();streams.shutdownNow();persistPool.shutdownNow();ttsPool.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;if(pendingMediaPermission!=null)pendingMediaPermission.deny();synchronized(this){if(pendingEmotionPick!=null){pendingEmotionPick.future.cancel(true);pendingEmotionPick=null;}}interactionQueue.shutdownNow();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);if(taptic!=null)taptic.close();if(conversation!=null)conversation.close();if(ar!=null)ar.close();if(sensors!=null)sensors.close();if(homeOrigin!=null)homeOrigin.clearCache();if(network!=null)network.cancelAll();if(speech!=null)speech.close();if(discovery!=null)discovery.close();if(rooms!=null)rooms.close();stopService(new Intent(this,RoomHostService.class));for(WebView w:views.values())w.destroy();for(Write w:writes.values())try{w.out.close();w.file.delete();}catch(IOException ignored){}io.shutdownNow();streams.shutdownNow();persistPool.shutdownNow();ttsPool.shutdownNow();super.onDestroy();}
     private static final class Write {final File file;final FileOutputStream out;final String name;final long size;long bytes;Write(File f,FileOutputStream o,String n,long s){file=f;out=o;name=n;size=s;}}
 }

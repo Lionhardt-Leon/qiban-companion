@@ -3,7 +3,7 @@ def root = rootProject.projectDir.parentFile
 def chatShellAdapterFiles = [
     'bridge.js', 'kv-cache.js', 'identity.js', 'message-ops.js', 'contact-repair.js',
     'session-ops.js', 'kb-memory-core.js', 'stickers-core.js', 'gal-state.js',
-    'roundtable-pool.js', 'group-tts.js'
+    'roundtable-pool.js', 'group-tts.js', 'tts-director.js'
 ]
 def chatShellStage2dFiles = ['player.mjs', 'skeleton.mjs']
 def chatShellAssetsDir = layout.buildDirectory.dir('generated/chat-shell-assets')

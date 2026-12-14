@@ -34,6 +34,14 @@ struct SpeechSettingsView: View {
                     }
                 }
                 packagesSection
+                Section("情绪演绎与多参考槽位") {
+                    NavigationLink("角色情绪参考槽位") {
+                        EmotionRefSettingsView(draft: draft)
+                    }
+                    .accessibilityIdentifier("emotionRefSlotsLink")
+                    Text("为单个高保真音色独立配置 7 种情绪参考音频（.wav）及可选语义特征，更新语音包不会被清空。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 dualEngineSection
                 globalSpeechSection
                 symbolFilterSection
@@ -51,8 +59,6 @@ struct SpeechSettingsView: View {
             }
             .navigationTitle("离线语音")
             .navigationBarTitleDisplayMode(.inline)
-            .preferredColorScheme(.dark)
-            .tint(Color(red: 0.71, green: 0.69, blue: 1))
         }
         .onAppear {
             if !loaded {
@@ -226,6 +232,18 @@ struct SpeechSettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Slider(value: $draft.speed, in: 0.7...1.3) { Text("语速") }
             Text("语速 \(draft.speed, specifier: "%.2f")×").font(.caption)
+            Picker("演技强度", selection: Binding(
+                get: { draft.effectiveActingIntensity },
+                set: { draft.actingIntensity = $0.rawValue }
+            )) {
+                ForEach(SpeechActingIntensity.allCases) { level in
+                    Text(level.title).tag(level)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("speechActingIntensity")
+            Text("控制情绪驱动的语速、停顿与语义采样张力：克制偏稳重，细腻适合日常陪伴，戏剧更有起伏。")
+                .font(.caption).foregroundStyle(.secondary)
             Slider(value: $draft.volume, in: 0...1) { Text("音量") }
             VStack(alignment: .leading, spacing: 8) {
                 Button("保存语音设置") { save() }

@@ -41,7 +41,7 @@ targets:
           DST="${SHELL_ROOT}/adapter"
           mkdir -p "$DST"
           chmod -R u+w "$DST" 2>/dev/null || true
-          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js roundtable-pool.js group-tts.js; do
+          for f in bridge.js kv-cache.js identity.js message-ops.js contact-repair.js session-ops.js kb-memory-core.js stickers-core.js gal-state.js roundtable-pool.js group-tts.js tts-director.js; do
             rm -f "$DST/$f"
             cp -L "${SRCROOT}/../chat-adapter/$f" "$DST/$f"
           done
