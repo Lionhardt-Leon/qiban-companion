@@ -65,41 +65,33 @@ export function installSafeNativeHooks(callbacks = {}) {
   api.openGroupCall = mode => (hooks.onOpenGroupCall ? hooks.onOpenGroupCall(mode) : toast('群组通话未就绪。'));
   api.openGroupTtsSettings = () => (hooks.onOpenGroupTts ? hooks.onOpenGroupTts() : toast('群聊多音色设置未就绪。'));
   api.groupCallOwnsSpeech = id => isGroupCallActiveFor(id);
+  if (typeof api.returnToHome !== 'function') api.returnToHome = async () => (api.available ? api.call('returnToHome') : (toast('仅移动端本地容器支持返回主页。'), { ok: false }));
+  if (typeof api.toggleGlobalTtsMute !== 'function') {
+    let webTtsEnabled = true;
+    api.toggleGlobalTtsMute = async muted => {
+      if (api.available) return api.call('toggleGlobalTtsMute', typeof muted === 'boolean' ? { muted } : {});
+      webTtsEnabled = typeof muted === 'boolean' ? !muted : !webTtsEnabled;
+      return { enabled: webTtsEnabled, muted: !webTtsEnabled };
+    };
+  }
+  if (typeof api.openCallTheme !== 'function') api.openCallTheme = async () => (api.available ? api.call('openCallTheme') : { opened: false, supported: false });
   api.startCall = async (opts = {}) => {
     if (!canStartNativeCall()) throw new Error('当前平台暂不支持单人语音通话。');
-    const store = loadAppStore();
-    const conv = opts.conversation || store.conversations.find(c => c.id === store.activeConversationId);
-    const ch = opts.character || store.characters.find(c => c.id === conv?.memberIds?.[0]);
+    const store = loadAppStore(), conv = opts.conversation || store.conversations.find(c => c.id === store.activeConversationId), ch = opts.character || store.characters.find(c => c.id === conv?.memberIds?.[0]);
     if (!conv || conv.type !== 'private' || !ch) throw new Error('请先打开一个角色的私聊，再发起通话。');
-    await api.stopAllSpeech?.().catch?.(() => {});
-    await api.flush?.().catch?.(() => {});
-    return api.call('startCall', {
-      mode: opts.mode || 'full',
-      cardID: ch.qibanId || '',
-      characterName: ch.name || '',
-      conversationID: conv.id,
-      inGal: Boolean(opts.inGal),
-      animations: Array.isArray(opts.animations) ? opts.animations : []
-    });
+    await api.stopAllSpeech?.().catch?.(() => {}); await api.flush?.().catch?.(() => {});
+    return api.call('startCall', { mode: opts.mode || 'full', cardID: ch.qibanId || '', characterName: ch.name || '', conversationID: conv.id, inGal: Boolean(opts.inGal), animations: Array.isArray(opts.animations) ? opts.animations : [] });
   };
   api.conversationSessions = async action => {
-    const store = loadAppStore();
-    const active = store.conversations.find(c => c.id === store.activeConversationId);
+    const store = loadAppStore(), active = store.conversations.find(c => c.id === store.activeConversationId);
     if (action === 'new') {
       if (!active) return toast('请先选择一个联系人。');
-      const saved = saveAppStore(createThread(store, active));
-      hooks.onStoreChanged?.(saved);
-      return saved;
+      const saved = saveAppStore(createThread(store, active)); hooks.onStoreChanged?.(saved); return saved;
     }
     if (hooks.onOpenThreads) { hooks.onOpenThreads(); return store; }
-    toast('请在左上角抽屉切换历史对话。');
-    return store;
+    toast('请在左上角抽屉切换历史对话。'); return store;
   };
-  api.flush = async () => {
-    clearTimeout(syncTimer);
-    if (api.available) { await synchronize(); if (dirty) await synchronize(); }
-    await api.flushStorage?.();
-  };
+  api.flush = async () => { clearTimeout(syncTimer); if (api.available) { await synchronize(); if (dirty) await synchronize(); } await api.flushStorage?.(); };
 }
 
 export function configureManagedProviders(profile = {}, storage = globalThis.localStorage) {

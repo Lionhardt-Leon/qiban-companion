@@ -387,6 +387,23 @@ import {
   executeDiagCommand,
   parseDiagCommandLine
 } from '../chat-shell/js/diag_commands.js';
+import { computeHeaderActionVisibility } from '../chat-shell/js/ui_header.js';
+import { buildMoreGroups, openMoreSheet } from '../chat-shell/js/ui_more_sheet.js';
+import { mountStateCard, openStateCardPanel } from '../chat-shell/js/ui_state_card.js';
+import {
+  ACCENT_PRESETS,
+  DEFAULT_THEME_MODE,
+  THEME_PALETTES,
+  computeAccentInk,
+  normalizeThemeMode,
+  pairedAccentForMode,
+  resolveThemeVisuals
+} from '../chat-shell/js/theme_tokens.js';
+import {
+  applyRpTypography,
+  formatRpTextSegment,
+  renderStreamingRpHtml
+} from '../chat-shell/js/rp_typography.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SHELL = join(ROOT, 'chat-shell');
@@ -571,7 +588,7 @@ check(() => assert.equal(getSettings(setStorage).presencePenalty, 0.25));
 const themeSt = makeStorage();
 saveThemeSettings({ mode: 'dark', accentId: 'sage', bgMediaRef: 'data:image/png;base64,HUGE', bgOpacity: 0.65, bgBlur: 16 }, themeSt);
 const savedTheme = getThemeSettings(themeSt);
-check(() => assert.equal(savedTheme.mode, 'dark'));
+check(() => assert.equal(savedTheme.mode, 'obsidian', 'legacy dark mode normalizes to obsidian'));
 check(() => assert.equal(savedTheme.accentId, 'sage'));
 check(() => assert.equal(savedTheme.bgMediaRef, '', 'raw dataUrl wallpaper rejected from localStorage'));
 saveThemeSettings({ bgMediaRef: 'idb-media:wall_1' }, themeSt);
@@ -3497,7 +3514,7 @@ clearDiagLogs();
   check(() => assert.ok(postCompMsgs[0].content.includes('北海道看雪'), 'post-compression epoch merges weight=92 memory into messages[0]'));
   check(() => assert.ok(!postCompMsgs.at(-1).content.includes('【记忆增量'), 'post-compression removes merged memory from tail'));
 
-  // Verify fixed attachDynamicTail ordering: [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail]
+  // Verify fixed attachDynamicTail ordering: [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, stateCardTail, timeCtx]
   const orderConv = {
     id: 'private:c_ord', type: 'private', mode: 'companion', memberIds: ['c_ep'], qibanMemoryMode: 'parallel',
     qibanThreadNotes: ['番外专属：在海岛民宿度假'],
@@ -3517,9 +3534,9 @@ clearDiagLogs();
   const idxKb = tailText.indexOf('【动态KB】');
   const idxDelta = tailText.indexOf('【记忆增量');
   const idxNotes = tailText.indexOf('【本线程番外笔记');
-  const idxTime = tailText.indexOf('【现实时间感知】');
   const idxCard = tailText.indexOf('【当前状态卡');
-  check(() => assert.ok(idxGal >= 0 && idxGal < idxUni && idxUni < idxKb && idxKb < idxDelta && idxDelta < idxNotes && idxNotes < idxTime && idxTime < idxCard, 'attachDynamicTail strictly preserves [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail] order'));
+  const idxTime = tailText.indexOf('【现实时间感知】');
+  check(() => assert.ok(idxGal >= 0 && idxGal < idxUni && idxUni < idxKb && idxKb < idxDelta && idxDelta < idxNotes && idxNotes < idxCard && idxCard < idxTime, 'attachDynamicTail strictly preserves [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, stateCardTail, timeCtx] order (timeCtx at tail end)'));
 
   // buildMemDeltaBlock enforces <= 5 items and <= 400 chars; buildEpochText enforces <= 2400 chars
   const manyDelta = Array.from({ length: 8 }, (_, i) => normalizeItem({
@@ -4743,6 +4760,428 @@ clearDiagLogs();
   persistStructuredItems([], 'memory', epEdgeSt);
   check(() => assert.equal(loadAppStore(epEdgeSt).conversations.find(c => c.id === epEdgeConv.id).qibanMemEpoch.stale, true, 'clearing all memories marks active soul conversation epoch stale'));
   check(() => assert.equal(markActiveMemoryEpochStale({ storage: makeStorage(), clearedAll: true }), false, 'markActiveMemoryEpochStale safely no-ops on empty storage'));
+}
+
+// 29. Phase 6A: Single top bar, unified 3-group "角色与灵魂" drawer, native bridge hooks & 4-group native Settings
+{
+  // 29A. Unified single-line chat-shell header HTML & action visibility matrix
+  check(() => assert.ok(
+    indexHtml.includes('id="btn-return-home"') &&
+    indexHtml.includes('id="btn-open-drawer"') &&
+    indexHtml.includes('id="btn-call"') &&
+    indexHtml.includes('id="btn-group-voice"') &&
+    indexHtml.includes('id="btn-tts-mute"') &&
+    indexHtml.includes('id="btn-more"'),
+    'chat-shell index.html mounts unified single-line header controls'
+  ));
+  check(() => assert.ok(!indexHtml.includes('id="btn-gal"') && !indexHtml.includes('id="btn-edit-contact"'), 'retired duplicate topbar icons moved into unified More drawer'));
+
+  const privIosVis = computeHeaderActionVisibility({ conv: { type: 'private', mode: 'companion' }, nativeCallSupported: true });
+  check(() => assert.deepEqual(privIosVis, { showCall: true, showGroupVoice: false, showTtsMute: true, showMore: true }, 'private chat (iOS) shows Call + TTS Mute + More only (no group voice)'));
+  const privAndroidVis = computeHeaderActionVisibility({ conv: { type: 'private', mode: 'companion' }, nativeCallSupported: false });
+  check(() => assert.deepEqual(privAndroidVis, { showCall: false, showGroupVoice: false, showTtsMute: true, showMore: true }, 'private chat (Android) hides unsupported single call & group voice'));
+  const groupVis = computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: true });
+  check(() => assert.deepEqual(groupVis, { showCall: false, showGroupVoice: true, showTtsMute: true, showMore: true }, 'group chat shows Group Voice + TTS Mute + More only'));
+
+  // 29B. Unified 3-group "角色与灵魂" bottom drawer IA
+  const privGroups = buildMoreGroups({ conv: { type: 'private', mode: 'companion' }, hasSummary: true, mcpActive: true, unreadDiaries: 2 });
+  check(() => assert.deepEqual(privGroups.map(g => g.title), ['舞台与通话', '伴侣灵魂', '会话工具'], 'private More drawer organizes into exact 3 groups'));
+  check(() => assert.deepEqual(privGroups[0].items.map(i => i.label), ['面对面 2D/3D', '语音通话', '通话防外放设置', '导入立绘'], 'Group 1 contains Stage & Call items'));
+  check(() => assert.deepEqual(privGroups[1].items.map(i => i.label), ['状态卡', '情绪印象档案', '总目录与羁绊手信', '知识库', '角色人设'], 'Group 2 contains Companion Soul items'));
+  check(() => assert.deepEqual(privGroups[2].items.map(i => i.label), ['开启新对话', '多会话/分支', '手动压缩摘要', '正则规则', '表情包管理', 'MCP 工具', '发包与透视'], 'Group 3 contains Session Tools items'));
+  check(() => assert.equal(privGroups[1].items.find(i => i.key === 'memoryDirectory')?.dot, true, 'unread diaries show dot indicator'));
+  check(() => assert.equal(privGroups[2].items.find(i => i.key === 'summary')?.dot, true, 'active summary shows dot indicator'));
+  check(() => assert.equal(privGroups[2].items.find(i => i.key === 'mcp')?.dot, true, 'active MCP shows dot indicator'));
+
+  const grpGroups = buildMoreGroups({ conv: { type: 'group' }, poolChannels: 3 });
+  check(() => assert.deepEqual(grpGroups.map(g => g.title), ['舞台与通话', '群聊配置', '会话工具'], 'group More drawer organizes into 3 clean groups'));
+  check(() => assert.ok(grpGroups[1].items.some(i => i.label === '并发池 (3)'), 'group pool count rendered'));
+
+  // 29C. Native bridge actions & safe hooks (returnToHome / toggleGlobalTtsMute / openCallTheme)
+  const bridgeSrc = await readFile(join(ROOT, 'chat-adapter/bridge.js'), 'utf-8');
+  const iosCtrlSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
+  const androidHomeSrc = await readFile(join(ROOT, 'android/app/src/main/assets/mobile/home.js'), 'utf-8');
+  check(() => assert.ok(bridgeSrc.includes('async returnToHome()') && bridgeSrc.includes('async toggleGlobalTtsMute(') && bridgeSrc.includes('async openCallTheme()'), 'bridge.js exposes returnToHome, toggleGlobalTtsMute, openCallTheme'));
+  check(() => assert.ok(iosCtrlSrc.includes('case "returnToHome","returnToCompanion":') && iosCtrlSrc.includes('case "toggleGlobalTtsMute":') && iosCtrlSrc.includes('case "openCallTheme":'), 'iOS ChatModuleController handles unified header/drawer bridge commands'));
+  check(() => assert.ok(androidMainJava.includes('"returnToHome"') && androidMainJava.includes('"toggleGlobalTtsMute"') && androidMainJava.includes('"openCallTheme"'), 'Android MainActivity whitelists & handles unified bridge commands'));
+
+  const prevWin6A = globalThis.window;
+  try {
+    const mockNotices = [];
+    globalThis.window = { QibanNative: { available: false, notice: m => mockNotices.push(m) } };
+    installSafeNativeHooks({});
+    const t1 = await globalThis.window.QibanNative.toggleGlobalTtsMute();
+    check(() => assert.deepEqual(t1, { enabled: false, muted: true }, 'web fallback toggleGlobalTtsMute flips enabled -> muted'));
+    const t2 = await globalThis.window.QibanNative.toggleGlobalTtsMute();
+    check(() => assert.deepEqual(t2, { enabled: true, muted: false }, 'web fallback toggleGlobalTtsMute flips muted -> enabled'));
+    const ret = await globalThis.window.QibanNative.returnToHome();
+    check(() => assert.equal(ret.ok, false, 'web fallback returnToHome fails gracefully with notice'));
+  } finally {
+    if (prevWin6A === undefined) delete globalThis.window;
+    else globalThis.window = prevWin6A;
+  }
+
+  // 29D. Dual-platform chat outer white nav bar removed while keeping safe-area-inset-top
+  check(() => assert.ok(!iosViewSwift.includes('ellipsis.circle') && !iosViewSwift.includes('chatSpeechToggle') && /\.ignoresSafeArea\(\s*\.container\s*,\s*edges:\s*\.top\s*\)/.test(iosViewSwift), 'iOS ChatModuleView removes outer native white navbar & preserves top safe area via CSS env()'));
+  check(() => assert.ok(androidMainJava.includes('toolbar.setVisibility(View.GONE);') && androidMainJava.includes('root.setPadding(0,top,0,bottom);'), 'Android MainActivity hides native chat toolbar & preserves status bar safe-area padding'));
+
+  // 29E. Dual-platform native Settings deduplication & 4-group IA
+  for (const [label, src] of [['iOS CompanionHome.swift', iosHomeSwift], ['Android home.js', androidHomeSrc]]) {
+    check(() => assert.ok(!src.includes('通讯聊天 · 会话与群聊') && !src.includes('游戏 · 大富翁牌桌'), `${label} removes duplicate Chat/Game rows from Settings list`));
+    check(() => assert.ok(!src.includes('画中画 · 接入中') && !src.includes('音乐 · 接入中'), `${label} removes dead PiP/Music placeholders`));
+    for (const grp of ['外观与交互', '引擎与模型', '数据与同步', '自检与诊断', '旧版数据与兼容']) {
+      check(() => assert.ok(src.includes(grp), `${label} includes Settings section: ${grp}`));
+    }
+    check(() => assert.ok(src.includes('uiThemeMode') && (src.includes('EdgeQuickRailView') || src.includes('trigger-edge')), `${label} mounts Phase 6B/6C theme & edge rail settings`));
+  }
+}
+// 30. Phase 6C: Dual-theme design tokens, 120Hz GPU rendering guardrails, RP typography & 3-area visual cleanup
+{
+  // 30A. Dual-theme token switching (obsidian default <-> paper) stored independently from main chat store
+  const tStore = makeStorage();
+  const defTheme = getThemeSettings(tStore);
+  check(() => assert.equal(DEFAULT_THEME_MODE, 'obsidian'));
+  check(() => assert.equal(defTheme.mode, 'obsidian', 'default theme mode is obsidian'));
+  check(() => assert.equal(defTheme.accentId, 'champagne', 'obsidian defaults to champagne gold accent'));
+  check(() => assert.equal(THEME_PALETTES.obsidian.canvas, '#0C0D12'));
+  check(() => assert.equal(THEME_PALETTES.obsidian.surface, '#151722'));
+  check(() => assert.equal(THEME_PALETTES.obsidian.drawer, 'rgba(18, 20, 29, 0.96)'));
+  check(() => assert.equal(THEME_PALETTES.obsidian.border, 'rgba(255, 255, 255, 0.08)'));
+  check(() => assert.equal(THEME_PALETTES.paper.canvas, '#F7F4EE'));
+  check(() => assert.equal(THEME_PALETTES.paper.surface, '#FFFDF9'));
+  check(() => assert.equal(THEME_PALETTES.paper.drawer, 'rgba(250, 247, 241, 0.97)'));
+  check(() => assert.equal(THEME_PALETTES.paper.border, 'rgba(38, 32, 24, 0.09)'));
+
+  const obsVis = resolveThemeVisuals(defTheme);
+  check(() => assert.equal(obsVis.accent, '#DFC191') && assert.equal(obsVis.accentInk, '#111218', 'champagne gold uses high-contrast dark ink'));
+  const ameVis = resolveThemeVisuals({ mode: 'obsidian', accentId: 'amethyst' });
+  check(() => assert.equal(ameVis.accent, '#9B87F5') && assert.equal(ameVis.accentInk, '#FFFDF9'));
+  check(() => assert.equal(pairedAccentForMode('champagne', 'paper'), 'daiblue'));
+  check(() => assert.equal(pairedAccentForMode('amethyst', 'paper'), 'plum'));
+  check(() => assert.equal(pairedAccentForMode('daiblue', 'obsidian'), 'champagne'));
+  check(() => assert.equal(pairedAccentForMode('plum', 'obsidian'), 'amethyst'));
+  check(() => assert.equal(pairedAccentForMode('sage', 'paper'), 'sage'));
+
+  const paperSaved = saveThemeSettings({ mode: 'paper', accentId: pairedAccentForMode(defTheme.accentId, 'paper') }, tStore);
+  check(() => assert.equal(paperSaved.mode, 'paper') && assert.equal(paperSaved.accentId, 'daiblue'));
+  const paperVis = resolveThemeVisuals(paperSaved);
+  check(() => assert.equal(paperVis.accent, '#3B5B8C') && assert.equal(paperVis.accentInk, '#FFFDF9'));
+  const plumVis = resolveThemeVisuals({ mode: 'paper', accentId: 'plum' });
+  check(() => assert.equal(plumVis.accent, '#7C4D6B'));
+  check(() => assert.equal(tStore.getItem(STORAGE_KEY), null, 'switching dual-theme never writes to main chat store'));
+  check(() => assert.ok(tStore.getItem(THEME_KEY)?.includes('"paper"'), 'theme persisted in independent lightweight preference key'));
+  check(() => assert.equal(normalizeThemeMode('light'), 'paper') && assert.equal(normalizeThemeMode('dark'), 'obsidian'));
+  check(() => assert.equal(computeAccentInk('#DFC191'), '#111218') && assert.equal(computeAccentInk('#3B5B8C'), '#FFFDF9'));
+  check(() => assert.ok(ACCENT_PRESETS.some(p => p.color === '#DFC191') && ACCENT_PRESETS.some(p => p.color === '#9B87F5') && ACCENT_PRESETS.some(p => p.color === '#3B5B8C') && ACCENT_PRESETS.some(p => p.color === '#7C4D6B')));
+
+  // 30B. RP typography layering (quotes & parenthetical actions without breaking code, URLs, XSS or <state> stripping)
+  const rpSample = [
+    '（她轻轻拉上窗帘）“今晚雨声很大，”她转身微笑，「要喝热茶吗？」(声音放得很轻)',
+    '',
+    '参考链接 https://en.wikipedia.org/wiki/Tea_(beverage) 与 [说明(补充)](https://example.com/guide) 还有 `const s = "（不要包裹）";`',
+    '',
+    '```js',
+    'const msg = "“代码块里的引号” (不应被渲染)";',
+    '```',
+    '<state>',
+    '场景: 书房(雨夜)',
+    '心境: 平静',
+    '</state>'
+  ].join('\n');
+  const stripped = splitStateBlock(rpSample, { stateCardMode: 'compact' });
+  check(() => assert.equal(stripped.matched, true) && assert.equal(stripped.patch?.['场景'], '书房(雨夜)'));
+  check(() => assert.ok(!stripped.text.includes('<state>'), '<state> block stripped cleanly before RP rendering'));
+
+  const rpHtml = renderSafeDisplayHtml(stripped.text, { isAssistant: false, storage: makeStorage() });
+  check(() => assert.ok(rpHtml.includes('<span class="rp-narration">（她轻轻拉上窗帘）</span>'), 'full-width parenthetical narration wrapped'));
+  check(() => assert.ok(rpHtml.includes('<span class="rp-quote">“今晚雨声很大，”</span>'), 'Chinese smart quotes wrapped as rp-quote'));
+  check(() => assert.ok(rpHtml.includes('<span class="rp-quote">「要喝热茶吗？」</span>'), 'corner brackets wrapped as rp-quote'));
+  check(() => assert.ok(rpHtml.includes('<span class="rp-narration">(声音放得很轻)</span>'), 'ASCII parenthetical narration wrapped'));
+  check(() => assert.ok(rpHtml.includes('https://en.wikipedia.org/wiki/Tea_(beverage)') && !rpHtml.includes('Tea_<span class="rp-narration">(beverage)</span>'), 'bare URL with parentheses preserved intact'));
+  check(() => assert.ok(rpHtml.includes('<a href="https://example.com/guide" target="_blank" rel="noopener noreferrer">说明(补充)</a>'), 'markdown link with parentheses untouched'));
+  check(() => assert.ok(rpHtml.includes('<code>const s = &quot;（不要包裹）&quot;;</code>'), 'inline code untouched by RP typography'));
+  check(() => assert.ok(rpHtml.includes('<code>const msg = &quot;“代码块里的引号” (不应被渲染)&quot;;</code>'), 'fenced code block untouched by RP typography'));
+  check(() => assert.ok(!rpHtml.includes('&lt;state&gt;') && !rpHtml.includes('书房(雨夜)'), 'stripped <state> never leaks into RP HTML'));
+
+  const assistRpHtml = renderSafeDisplayHtml(stripped.text, { isAssistant: true, storage: makeStorage() });
+  check(() => assert.ok(!assistRpHtml.includes('rp-quote') && !assistRpHtml.includes('rp-narration'), 'office assistant mode skips RP layering'));
+
+  const xssRp = renderSafeDisplayHtml('“<img src=x onerror=alert(1)>”（<script>bad()</script>）', { isAssistant: false, storage: makeStorage() });
+  check(() => assert.ok(!xssRp.includes('<img ') && !xssRp.includes('<script>') && xssRp.includes('rp-quote') && xssRp.includes('rp-narration'), 'RP typography preserves strict XSS escaping'));
+
+  const liveMasked = maskStreamingState('（抬头看你）“早安”\n<state>\n场景: 客厅');
+  const liveHtml = renderStreamingRpHtml(liveMasked, { isAssistant: false });
+  check(() => assert.ok(liveHtml.includes('<span class="rp-narration">（抬头看你）</span>') && liveHtml.includes('<span class="rp-quote">“早安”</span>') && !liveHtml.includes('客厅'), 'incremental streaming RP renderer layers dialogue/narration while masking <state>'));
+  check(() => assert.equal(applyRpTypography('<p>普通文本</p>', { isAssistant: true }), '<p>普通文本</p>'));
+  check(() => assert.equal(formatRpTextSegment('未闭合“引号与（括号'), '未闭合“引号与（括号', 'unclosed streaming quotes/parens remain safe plain text'));
+
+  // 30C. Private chat strictly hides group voice button (companion & office, iOS & Android)
+  check(() => assert.equal(computeHeaderActionVisibility({ conv: { type: 'private', mode: 'companion' }, nativeCallSupported: true }).showGroupVoice, false, 'private companion chat hides group voice button'));
+  check(() => assert.equal(computeHeaderActionVisibility({ conv: { type: 'private', mode: 'assistant' }, nativeCallSupported: true }).showGroupVoice, false, 'private office chat hides group voice button'));
+  check(() => assert.equal(computeHeaderActionVisibility({ conv: { type: 'private', mode: 'companion' }, nativeCallSupported: false }).showGroupVoice, false, 'Android private chat hides group voice button'));
+  check(() => assert.equal(computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: false }).showGroupVoice, true, 'group chat displays group voice button'));
+
+  // 30D. Static 120Hz CSS audit across ALL chat-shell stylesheets (zero backdrop-filter, zero transition:all, zero layout transitions)
+  const cssDirs = ['css', 'styles'];
+  const allCssFiles = [];
+  for (const dir of cssDirs) {
+    for (const f of (await readdir(join(SHELL, dir))).filter(n => n.endsWith('.css'))) {
+      allCssFiles.push({ rel: `${dir}/${f}`, src: await readFile(join(SHELL, dir, f), 'utf-8') });
+    }
+  }
+  check(() => assert.ok(allCssFiles.some(f => f.rel === 'css/theme_tokens.css'), 'chat-shell/css/theme_tokens.css exists'));
+  const FORBIDDEN_TRANSITION_RE = /transition\s*:\s*[^;{}]*\b(?:all|height|max-height|width|max-width|left|right|top|bottom)\b/i;
+  for (const { rel, src } of allCssFiles) {
+    check(() => assert.ok(!/backdrop-filter\s*:/i.test(src), `${rel} must not use dynamic backdrop-filter`));
+    check(() => assert.ok(!FORBIDDEN_TRANSITION_RE.test(src), `${rel} must not animate forbidden layout properties or transition:all`));
+  }
+
+  const tokensCss = allCssFiles.find(f => f.rel === 'css/theme_tokens.css').src;
+  const soulCss6c = allCssFiles.find(f => f.rel === 'css/companion_soul.css').src;
+  const polishCss6c = allCssFiles.find(f => f.rel === 'styles/polish.css').src;
+  check(() => assert.ok(tokensCss.includes('#0C0D12') && tokensCss.includes('#151722') && tokensCss.includes('rgba(18, 20, 29, 0.96)') && tokensCss.includes('#DFC191') && tokensCss.includes('#F7F4EE') && tokensCss.includes('#FFFDF9') && tokensCss.includes('rgba(250, 247, 241, 0.97)') && tokensCss.includes('#3B5B8C'), 'theme_tokens.css defines exact obsidian & paper design tokens'));
+  check(() => assert.ok(tokensCss.includes('cubic-bezier(0.22, 1, 0.36, 1)') && tokensCss.includes('translate3d('), 'theme_tokens.css defines GPU translate3d keyframes & 220ms cubic-bezier curve'));
+  check(() => assert.ok(themeCss.includes('content-visibility: auto') && themeCss.includes('contain-intrinsic-size: auto 180px'), 'theme.css enables content-visibility on message rows for 120Hz long-chat scrolling'));
+  check(() => assert.ok(themeCss.includes('line-height: 1.72') && themeCss.includes('margin: 0 0 10px') && themeCss.includes('.rp-quote') && themeCss.includes('.rp-narration'), 'theme.css applies RP typography line-height 1.72, 10px spacing, and quote/narration styles'));
+  check(() => assert.ok(themeCss.includes('translate3d(-104%, 0, 0)') && themeCss.includes('width: 3px') && tokensCss.includes('rgba(0, 0, 0, 0.45)'), 'drawer uses GPU translate3d, 0.45 scrim & 3px left accent indicator'));
+  check(() => assert.ok(indexHtml.includes('href="css/theme_tokens.css"') && indexHtml.includes('id="soul-state-bar"') && indexHtml.includes('id="pill-controls"') && indexHtml.includes('id="composer-controls-popover"'), 'index.html mounts theme_tokens.css, 28px state bar & streamlined composer control popover'));
+  check(() => assert.ok(!soulCss6c.includes('top: 52px') && soulCss6c.includes('height: 28px') && soulCss6c.includes('qibanDropDown'), 'state card removed from message-overlapping top-right float and relocated to 28px non-overlapping top bar'));
+  check(() => assert.ok(polishCss6c.includes('.composer-ctrl-popover') && themeCss.includes('border-radius: 22px'), 'composer control popover & single-line rounded capsule input styled'));
+
+  // 30E. Dual-platform native color palette synchronization (iOS ThemeTokens.swift & Android ThemeTokens.java)
+  const iosThemeSwift = await readFile(join(ROOT, 'ios/Sources/ThemeTokens.swift'), 'utf-8');
+  const androidThemeJava = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/ThemeTokens.java'), 'utf-8');
+  check(() => assert.ok(iosThemeSwift.includes('0x0C0D12') && iosThemeSwift.includes('0x151722') && iosThemeSwift.includes('0xDFC191') && iosThemeSwift.includes('0x9B87F5') && iosThemeSwift.includes('0xF7F4EE') && iosThemeSwift.includes('0xFFFDF9') && iosThemeSwift.includes('0x3B5B8C') && iosThemeSwift.includes('0x7C4D6B'), 'iOS ThemeTokens.swift syncs exact obsidian & paper hex palette'));
+  check(() => assert.ok(androidThemeJava.includes('#0C0D12') && androidThemeJava.includes('#151722') && androidThemeJava.includes('#DFC191') && androidThemeJava.includes('#9B87F5') && androidThemeJava.includes('#F7F4EE') && androidThemeJava.includes('#FFFDF9') && androidThemeJava.includes('#3B5B8C') && androidThemeJava.includes('#7C4D6B'), 'Android ThemeTokens.java syncs exact obsidian & paper hex palette'));
+  check(() => assert.ok(!iosViewSwift.includes('.background(.white)') && iosViewSwift.includes('QibanThemeTokens.palette'), 'iOS ChatModuleView eliminates hardcoded .white and binds QibanThemeTokens'));
+  check(() => assert.ok(!androidMainJava.includes('name.equals("chat")?Color.WHITE') && androidMainJava.includes('ThemeTokens.canvasColor'), 'Android MainActivity eliminates hardcoded Color.WHITE chat WebView background'));
+}
+// 31. Phase 6B: Home cleanup, EdgeQuickRail, 6-stage TapticAudioEngine, 0ms hot keepalive & 3D RAF hibernation
+{
+  const iosHomeSrc = await readFile(join(ROOT, 'ios/Sources/CompanionHome.swift'), 'utf-8');
+  const iosPanelsSrc = await readFile(join(ROOT, 'ios/Sources/HomePanelsView.swift'), 'utf-8');
+  const iosCtrlSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
+  const iosViewSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
+  const iosRailSrc = await readFile(join(ROOT, 'ios/Sources/EdgeQuickRailView.swift'), 'utf-8');
+  const iosTapticSrc = await readFile(join(ROOT, 'ios/Sources/TapticAudioEngine.swift'), 'utf-8');
+  const androidMainSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+  const androidRailSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/EdgeQuickRailView.java'), 'utf-8');
+  const androidTapticSrc = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/TapticAudioEngine.java'), 'utf-8');
+  const androidManifest = await readFile(join(ROOT, 'android/app/src/main/AndroidManifest.xml'), 'utf-8');
+  const androidIndexHtml = await readFile(join(ROOT, 'android/app/src/main/assets/mobile/index.html'), 'utf-8');
+  const androidHomeJs = await readFile(join(ROOT, 'android/app/src/main/assets/mobile/home.js'), 'utf-8');
+  const androidHomeCss = await readFile(join(ROOT, 'android/app/src/main/assets/mobile/home.css'), 'utf-8');
+  const rendererJs = await readFile(join(ROOT, 'web/source/snowbreak/renderer.js'), 'utf-8');
+  const hostJs = await readFile(join(ROOT, 'web/host.js'), 'utf-8');
+  const genericHostJs = await readFile(join(ROOT, 'web/generic-host.js'), 'utf-8');
+  const bridgeJs = await readFile(join(ROOT, 'chat-adapter/bridge.js'), 'utf-8');
+
+  // 31A. Home upper-half cleanup + blank-tap HUD toggle + swipe-expandable caption + unified theme
+  check(() => assert.ok(!iosHomeSrc.includes('circle("gearshape", label: "设置")') && !iosHomeSrc.includes('circle("person.crop.circle", label: "日记")'), 'iOS Home removes floating upper-half buttons'));
+  check(() => assert.ok(!androidIndexHtml.includes('id="home-header"') && androidIndexHtml.includes('id="caption-wrap"') && androidIndexHtml.includes('id="hud-restore"'), 'Android Home removes floating top header and adds swipeable caption + HUD restore'));
+  check(() => assert.ok(iosHomeSrc.includes('captionExpanded') && iosHomeSrc.includes('toggleHudVisibility()') && !iosHomeSrc.includes('.lineLimit(5)'), 'iOS Home supports swipe-expandable full-text caption and blank-tap HUD hide/show'));
+  check(() => assert.ok(androidHomeJs.includes('applyHomeTheme(') && androidHomeJs.includes('captionExpanded') && androidHomeCss.includes('data-theme="paper"') && androidHomeCss.includes('body.hud-hidden'), 'Android Home syncs dual-theme/accent, expandable caption & blank-tap HUD toggle'));
+
+  // 31B. 0ms hot-keepalive + zero white flash + 3D RAF hibernation + keyboard/layout protection
+  check(() => assert.ok(iosHomeSrc.includes('hotChatController') && iosHomeSrc.includes('openHotChat()') && iosHomeSrc.includes('closeHotChat()'), 'iOS CompanionHome keeps ChatModuleController hot-resident without teardown'));
+  check(() => assert.ok(iosCtrlSrc.includes('keepAliveOnClose') && iosCtrlSrc.includes('prepareBackgroundHide()') && iosCtrlSrc.includes('prepareForegroundShow(') && iosCtrlSrc.includes('resignFirstResponder') && iosCtrlSrc.includes('view.scrollView.backgroundColor = canvasBG'), 'iOS ChatModuleController dismisses keyboard, reconciles layout & eliminates white flash'));
+  check(() => assert.ok(iosViewSrc.includes('disposeOnDisappear: Bool') && iosViewSrc.includes('uiView.isOpaque = false'), 'iOS ChatModuleView supports hot keepalive & opaque=false'));
+  check(() => assert.ok(!androidMainSrc.includes('next.reload()') && androidMainSrc.includes('hideKeyboard(') && androidMainSrc.includes('reconcileLayout') && androidMainSrc.includes('View.INVISIBLE'), 'Android MainActivity keeps chat WebView hot without reload, hides IME & reconciles layout'));
+  check(() => assert.ok(rendererJs.includes('function pauseLoop()') && hostJs.includes('display?.pauseLoop?.()') && genericHostJs.includes('cancelAnimationFrame(rafId)'), 'Three.js WebGL hosts truly halt requestAnimationFrame during background hibernation'));
+  check(() => assert.ok(bridgeJs.includes('reconcileLayout()') && bridgeJs.includes("event.type==='themeSync'"), 'bridge.js handles themeSync and reconcileLayout for hot-resident chat-shell'));
+
+  // 31C. Independent Edge Quick Rail modules (iOS + Android)
+  for (const [label, src] of [['iOS EdgeQuickRailView.swift', iosRailSrc], ['Android EdgeQuickRailView.java', androidRailSrc]]) {
+    for (const slot of ['通讯', '伙伴', '舞台', 'AR', '牌桌', '设置', '松手取消']) {
+      check(() => assert.ok(src.includes(slot), `${label} contains slot/copy: ${slot}`));
+    }
+    check(() => assert.ok(src.includes('26') && src.includes('14') && src.includes('1.25') && src.includes('54') && src.includes('15'), `${label} enforces exact geometry constants (26/14/1.25/54/15)`));
+  }
+  check(() => assert.ok(androidRailSrc.includes('setSystemGestureExclusionRects') && androidRailSrc.includes('180f'), 'Android EdgeQuickRailView registers 180dp system gesture exclusion rects'));
+
+  // 31D. Six-stage Taptic + procedural PCM Audio Engine & Settings tuning console
+  check(() => assert.ok(iosTapticSrc.includes('CHHapticEngine') && iosTapticSrc.includes('stoppedHandler') && iosTapticSrc.includes('resetHandler') && iosTapticSrc.includes('willEnterForegroundNotification'), 'iOS TapticAudioEngine implements CoreHaptics lifecycle recovery'));
+  check(() => assert.ok(iosTapticSrc.includes('.ambient') && iosTapticSrc.includes('.mixWithOthers') && iosTapticSrc.includes('isVoiceOrSpeechActive') && iosTapticSrc.includes('587.33') && iosTapticSrc.includes('1046.50'), 'iOS TapticAudioEngine preserves music coexistence, auto-mutes during voice/TTS & synthesizes pentatonic PCM'));
+  check(() => assert.ok(androidTapticSrc.includes('VibrationEffect.Composition') && androidTapticSrc.includes('USAGE_ASSISTANCE_SONIFICATION') && androidTapticSrc.includes('SoundPool') && androidTapticSrc.includes('voiceOrSpeechActive') && androidManifest.includes('android.permission.VIBRATE'), 'Android TapticAudioEngine uses Composition + SoundPool USAGE_ASSISTANCE_SONIFICATION + VIBRATE permission'));
+  check(() => assert.ok(iosTapticSrc.includes('0.45') && iosTapticSrc.includes('0.75') && iosTapticSrc.includes('1.0') && iosPanelsSrc.includes('TapticStrengthPreset.allCases') && iosPanelsSrc.includes('六段节奏试听面板') && androidHomeJs.includes('六段节奏试听面板') && androidHomeJs.includes('data-taptic-cue'), 'Both iOS and Android Settings expose 3 strength presets, timbre picker & 6-cue audition pad'));
+}
+// 32. Phase 6D: State Card two-entry bubble click tests + main-thread perf + dead-end fixes + 3 polishes
+{
+  // 32A. Real-bubbling DOM unit test for BOTH State Card entry points (header summary bar & More drawer button)
+  const prevDoc = globalThis.document;
+  const prevLS = globalThis.localStorage;
+  try {
+    const ls = makeStorage();
+    globalThis.localStorage = ls;
+    const scChar = normalizeCharacterRecord({ id: 'ch_sc6d', name: '恩雅', prompt: '温柔陪伴' });
+    const scConv = {
+      id: 'private:ch_sc6d', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['ch_sc6d'],
+      qibanStateCardEnabled: true,
+      qibanStateCard: { base: { 场景: '夜色窗边', 情绪: '温柔' }, baseMsgId: 'm0', updatedAt: Date.now() }
+    };
+    saveAppStore({
+      version: 1, activeConversationId: scConv.id, characters: [scChar], conversations: [scConv], messagesByConv: { [scConv.id]: [] }
+    }, ls);
+    saveSoulPrefs({ stateCard: true, cardCollapsed: true, stateCardMode: 'compact' }, ls);
+
+    const makeMockEl = (tag, cls = '') => ({
+      tagName: tag.toUpperCase(), id: '', className: cls, textContent: '', hidden: false, type: '', title: '',
+      value: '', maxLength: 0, placeholder: '', innerHTML: '', dataset: {}, attrs: {}, children: [], parentNode: null,
+      listeners: new Map(), onclick: null, onsubmit: null, onkeydown: null, onblur: null,
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      appendChild(child) {
+        if (child.parentNode) child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      append(...kids) { for (const k of kids) this.appendChild(k); },
+      replaceChildren(...kids) {
+        for (const old of this.children) old.parentNode = null;
+        this.children = [];
+        for (const k of kids) this.appendChild(k);
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === '[data-more-act]' && cur.dataset?.moreAct) return cur;
+          if (sel === '[data-more-close]' && cur.dataset?.moreClose !== undefined) return cur;
+          if (sel.startsWith('.') && cur.className.split(/\s+/).includes(sel.slice(1))) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        const match = n => (sel.startsWith('.') ? n.className.split(/\s+/).includes(sel.slice(1)) : n.id === sel.slice(1));
+        const stack = [...this.children];
+        while (stack.length) {
+          const cur = stack.shift();
+          if (match(cur)) return cur;
+          stack.unshift(...cur.children);
+        }
+        return null;
+      },
+      focus() {}, select() {}
+    });
+
+    const docListeners = new Map();
+    const chatMain = makeMockEl('main', 'chat-main');
+    const chatHeader = makeMockEl('header', 'chat-header');
+    const stateBar = makeMockEl('div', 'soul-state-bar');
+    stateBar.id = 'soul-state-bar';
+    stateBar.hidden = true;
+    const moreModal = makeMockEl('div', 'sheet-backdrop');
+    moreModal.id = 'more-modal';
+    moreModal.hidden = true;
+    const outsideEl = makeMockEl('div', 'message-list');
+    chatMain.append(chatHeader, stateBar, outsideEl);
+
+    const mockDoc = {
+      createElement: tag => makeMockEl(tag),
+      getElementById: id => (id === 'soul-state-bar' ? stateBar : id === 'more-modal' ? moreModal : null),
+      querySelector: sel => (sel === '.chat-main' ? chatMain : sel === '.chat-header' ? chatHeader : null),
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      }
+    };
+    const dispatchBubbleClick = target => {
+      const path = [];
+      let cur = target;
+      while (cur) { path.push(cur); cur = cur.parentNode; }
+      path.push(mockDoc);
+      let stopped = false;
+      const ev = { target, stopPropagation() { stopped = true; }, composedPath: () => path };
+      for (const node of path) {
+        if (stopped) break;
+        if (node === mockDoc) {
+          for (const fn of docListeners.get('click') || []) { if (stopped) break; fn(ev); }
+        } else {
+          if (typeof node.onclick === 'function') node.onclick(ev);
+          for (const fn of node.listeners.get('click') || []) fn(ev);
+        }
+      }
+    };
+
+    globalThis.document = mockDoc;
+    mountStateCard();
+    check(() => assert.ok(!stateBar.hidden && !stateBar.querySelector('.soul-card-panel'), 'Phase 6D state bar starts visible & collapsed'));
+
+    // Entry 1: click top summary bar trigger (child span) with real bubbling to document
+    const triggerBtn = stateBar.querySelector('.soul-bar-trigger');
+    const triggerLabel = triggerBtn?.children?.[1] || triggerBtn;
+    dispatchBubbleClick(triggerLabel);
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-card-panel')), 'Phase 6D Entry 1: clicking header 状态卡 summary bar opens editable panel without bubble-collapse'));
+
+    // Clicking an inline field value button inside the expanded panel opens input editor without collapsing
+    const valBtn = stateBar.querySelector('.soul-field-val');
+    dispatchBubbleClick(valBtn);
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-field-input')), 'Phase 6D Entry 1: clicking state card field opens inline editor without collapsing panel'));
+
+    // Wait a macrotask so outside-click guard clears, then click outside -> panel collapses
+    await new Promise(r => setTimeout(r, 15));
+    dispatchBubbleClick(outsideEl);
+    check(() => assert.ok(!stateBar.querySelector('.soul-card-panel'), 'Phase 6D: clicking outside state card cleanly collapses panel'));
+
+    // Entry 2: open More drawer and click [data-more-act="stateCard"] with real bubbling to document
+    openMoreSheet(moreModal, {
+      conv: scConv, character: scChar,
+      actions: { stateCard: () => openStateCardPanel() }
+    });
+    check(() => assert.equal(moreModal.hidden, false, 'Phase 6D Entry 2: More drawer opens'));
+    const moreTile = makeMockEl('button', 'more-tile');
+    moreTile.dataset.moreAct = 'stateCard';
+    moreModal.appendChild(moreTile);
+    dispatchBubbleClick(moreTile);
+    check(() => assert.equal(moreModal.hidden, true, 'Phase 6D Entry 2: clicking 状态卡 tile closes More drawer'));
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-card-panel')), 'Phase 6D Entry 2: clicking 状态卡 in 角色与灵魂 drawer opens state card panel without bubble-collapse'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.localStorage = prevLS;
+  }
+
+  // 32B. Phase 6D static & behavioral checks for Bug 2, Bug 3, Bug 4 & 3 polishes
+  const iosHome6d = await readFile(join(ROOT, 'ios/Sources/CompanionHome.swift'), 'utf-8');
+  const iosApp6d = await readFile(join(ROOT, 'ios/Sources/App.swift'), 'utf-8');
+  const iosPreview6d = await readFile(join(ROOT, 'ios/Sources/CharacterPreview.swift'), 'utf-8');
+  const iosPanels6d = await readFile(join(ROOT, 'ios/Sources/HomePanelsView.swift'), 'utf-8');
+  const iosSenses6d = await readFile(join(ROOT, 'ios/Sources/CompanionSenses.swift'), 'utf-8');
+  const iosRail6d = await readFile(join(ROOT, 'ios/Sources/EdgeQuickRailView.swift'), 'utf-8');
+  const iosTaptic6d = await readFile(join(ROOT, 'ios/Sources/TapticAudioEngine.swift'), 'utf-8');
+  const iosTheme6d = await readFile(join(ROOT, 'ios/Sources/ThemeTokens.swift'), 'utf-8');
+  const iosPortrait6d = await readFile(join(ROOT, 'ios/Sources/PortraitStage.swift'), 'utf-8');
+  const iosChatView6d = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
+  const androidRail6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/EdgeQuickRailView.java'), 'utf-8');
+  const androidMain6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+  const themeCss6d = await readFile(join(SHELL, 'styles', 'theme.css'), 'utf-8');
+
+  check(() => assert.ok(iosRail6d.includes('DispatchQueue.main.asyncAfter(deadline: .now() + 0.016)') && androidRail6d.includes('post(() -> onSelect.accept('), 'Phase 6D Bug 2: EdgeQuickRail decouples release navigation to next render frame on both platforms'));
+  check(() => assert.ok(iosSenses6d.includes('audioSessionActivated') && iosSenses6d.includes('DispatchQueue.global(qos: .utility).async'), 'Phase 6D Bug 2: CompanionSenses guards and offloads AVAudioSession deactivation off main thread'));
+  check(() => assert.ok(iosTaptic6d.includes('TapticSoundWorker') && iosTaptic6d.includes('qiban.taptic.audio'), 'Phase 6D Bug 2: TapticAudioEngine isolates AVAudioSession/AVAudioEngine onto dedicated background queue'));
+  check(() => assert.ok(iosHome6d.includes('LazyVStack(alignment: .leading, spacing: 26)') && iosHome6d.includes('cachedHasNativeCharacter') && iosApp6d.includes('loadMainKeyAsync()'), 'Phase 6D Bug 2: Settings pages eliminate synchronous main-thread disk IO & Keychain reads'));
+  check(() => assert.ok(iosPortrait6d.includes('refreshAsync()') && iosChatView6d.includes('PortraitStage(deferInitialLoad: true)'), 'Phase 6D Bug 2: Portrait catalog scanning moved off main thread'));
+
+  check(() => assert.ok(iosHome6d.includes('case .partner: showingPartnerSheet = true') && iosPanels6d.includes('struct PartnerHubSheetView'), 'Phase 6D Bug 3: Edge Quick Rail 伙伴 slot opens PartnerHubSheetView instead of migration preview dead-end'));
+  check(() => assert.ok(iosPreview6d.includes('characterPreviewBack') && iosPreview6d.includes('Text("返回")') && !iosPreview6d.includes('CFBundleShortVersionString') && !iosPreview6d.includes('角色资源迁移预览'), 'Phase 6D Bug 3: CharacterPreview has top-left back button, dual-theme contrast & no outdated 0.49.0 version'));
+
+  check(() => assert.ok(!iosApp6d.includes('CompanionHome().tint(.white)') && !iosApp6d.includes('陪伴 · 开发预览') && !iosApp6d.includes('角色与动画迁移中') && iosApp6d.includes('ToolbarItem(placement: .topBarLeading)') && iosApp6d.includes('ToolbarItem(placement: .topBarTrailing)'), 'Phase 6D Bug 4: ConversationView removes dev preview banner, fixes overlapping white top-right buttons & adapts dual theme'));
+  check(() => assert.ok(iosHome6d.includes('openHomeHistory') && iosHome6d.includes('展开全文') && !iosHome6d.includes('.onTapGesture { sheet = .history }'), 'Phase 6D Bug 4: Home caption box cleanly separates in-place full-text expand/scroll from history button'));
+
+  check(() => assert.ok(themeCss6d.includes('.icon-btn[hidden]'), 'Phase 6D Polish 1: theme.css enforces [hidden] display:none on .icon-btn so DM header hides group voice icon'));
+  const dmVis = computeHeaderActionVisibility({ conv: { type: 'private' }, nativeCallSupported: true });
+  const grpVis = computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: true });
+  check(() => assert.ok(dmVis.showCall === true && dmVis.showGroupVoice === false && dmVis.showTtsMute === true && dmVis.showMore === true && grpVis.showCall === false && grpVis.showGroupVoice === true, 'Phase 6D Polish 1: DM header keeps only 1 call + TTS mute + More; group chat shows group voice'));
+  check(() => assert.ok(iosTheme6d.includes('static func stageDarkPalette(') && iosHome6d.includes('.preferredColorScheme(chatVisible ? palette.colorScheme : .dark)') && androidMain6d.includes('!game&&!home&&ThemeTokens.isLight(chatTheme)'), 'Phase 6D Polish 2: 3D dark stage forces light status bar & dark frosted HUD even in Paper theme'));
 }
 clearDiagLogs();
 

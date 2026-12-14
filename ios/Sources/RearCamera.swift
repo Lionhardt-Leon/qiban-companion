@@ -39,6 +39,7 @@ import CoreImage
         return frame
     }
     func stop() {
+        guard enabled || starting || capture != nil || session != nil || !status.isEmpty else { return }
         generation += 1; enabled = false; starting = false; status = ""
         capture?.stop(); capture = nil; session = nil
     }

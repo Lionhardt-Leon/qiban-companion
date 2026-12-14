@@ -143,6 +143,13 @@ enum APIKeyStore {
         if let injectedKey {return try injectedKey()}
         return try APIKeyStore.read(forSavedEndpoint:archive.settings.endpoint)
     }
+    func loadMainKeyAsync() async throws -> String {
+        if let injectedKey { return try injectedKey() }
+        let endpoint = archive.settings.endpoint
+        return try await Task.detached(priority: .userInitiated) {
+            try APIKeyStore.read(forSavedEndpoint: endpoint)
+        }.value
+    }
 
     init(directory: URL? = nil, readKey: (() throws -> String)? = nil,
          replyProvider: @escaping ReplyProvider = { settings, key, history, memories, actions in

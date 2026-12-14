@@ -118,6 +118,8 @@
     if(event.type==='level'){document.dispatchEvent(new CustomEvent('qiban-speech-level',{detail:event}));return;}
     if(event.type==='audioRoute'){document.dispatchEvent(new CustomEvent('qiban-audio-route',{detail:event}));return;}
     if(event.type==='callTurn'){document.dispatchEvent(new CustomEvent('qiban-call-turn',{detail:event}));return;}
+    if(event.type==='themeSync'){document.dispatchEvent(new CustomEvent('qiban-theme-sync',{detail:event}));return;}
+    if(event.type==='reconcileLayout'){window.QibanNative?.reconcileLayout?.();return;}
     if (event.type==='speech') {
       document.dispatchEvent(new CustomEvent('qiban-speech-state',{detail:event}));
       speechState=event;
@@ -161,6 +163,33 @@
     speechTicket(){return speechTicket;},
     ttsSignal(){return speechAbort.signal;},
     async setTTSEnabled(enabled){const result=await call('setTTSEnabled',{enabled});await receive({type:'ttsState',enabled:result.enabled});return result;},
+    async toggleGlobalTtsMute(muted){
+      if(!available)return {enabled:false,muted:true};
+      const payload=typeof muted==='boolean'?{muted}:{};
+      let result;
+      try{result=await call('toggleGlobalTtsMute',payload);}
+      catch{const next=typeof muted==='boolean'?!muted:!this.ttsEnabled();result=await call('setTTSEnabled',{enabled:next});}
+      const enabled=result?.enabled!==undefined?Boolean(result.enabled):!result?.muted;
+      await receive({type:'ttsState',enabled});
+      return {enabled,muted:!enabled};
+    },
+    async returnToHome(){
+      if(!available)return {ok:false};
+      await window.QibanNative.stopAllSpeech?.().catch?.(()=>{});
+      await window.QibanNative.flush?.().catch?.(()=>{});
+      try{return await call('returnToHome');}
+      catch{return call('returnToCompanion');}
+    },
+    async openCallTheme(){return call('openCallTheme');},
+    async setThemeMode(mode, extra = {}){if(!available)return {mode,...extra};try{return await call('setThemeMode',{mode,...extra});}catch{return {mode,...extra};}},
+    reconcileLayout(){
+      try{
+        const vvh=Math.round(window.visualViewport?.height||window.innerHeight);
+        if(vvh>0)document.documentElement.style.setProperty('--vvh',`${vvh}px`);
+        document.dispatchEvent(new CustomEvent('qiban-reconcile-layout',{detail:{height:vvh}}));
+        window.dispatchEvent(new Event('resize'));
+      }catch{}
+    },
     async stopAllSpeech(){stopWebSpeech();await call('stopSpeech');},
     async spokenText(text){return (await call('speechText',{text})).text;},
     appSpeechEnabled(){return this.ttsEnabled() && localStorage.getItem('fritia_qiban_use_app_tts')!=='false';},

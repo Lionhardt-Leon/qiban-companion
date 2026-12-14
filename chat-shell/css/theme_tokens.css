@@ -1,0 +1,147 @@
+/* Phase 6C Dual-Theme Design Tokens: obsidian (default dark velvet) & paper (warm editorial). */
+
+:root,
+:root[data-theme="obsidian"],
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-canvas: #0C0D12;
+  --surface-card: #151722;
+  --surface-elevated: #1C1F2E;
+  --surface-input: #11131C;
+  --surface-drawer: rgba(18, 20, 29, 0.96);
+  --surface-sheet: #151722;
+  --surface-popover: #191C2A;
+  --scrim-backdrop: rgba(0, 0, 0, 0.45);
+
+  --bg-app: var(--surface-canvas);
+  --bg-surface: var(--surface-card);
+  --bg-elevated: var(--surface-elevated);
+  --bg-subtle: rgba(255, 255, 255, 0.06);
+
+  --text-primary: #F3F1EC;
+  --text-secondary: #9CA3B5;
+  --rp-quote-color: #FAF8F4;
+  --rp-narration-color: rgba(243, 241, 236, 0.68);
+
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --accent: #DFC191;
+  --accent-ink: #111218;
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+
+  --code-bg: #0A0B10;
+  --code-fg: #E6E8F0;
+  --danger: #EF6B6B;
+  --success: #4ADE80;
+  --warning: #FBBF24;
+  --parallel-bg: rgba(223, 193, 145, 0.14);
+  --parallel-fg: #E7C998;
+  --speech-bg: rgba(74, 222, 128, 0.14);
+  --speech-fg: #6EE7B7;
+
+  --toast-bg: rgba(21, 23, 34, 0.96);
+  --toast-fg: #F3F1EC;
+  --shadow-soft: 0 2px 10px rgba(0, 0, 0, 0.28);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.46);
+
+  --bg-scrim-rgb: 12, 13, 18;
+  --bg-surface-rgb: 21, 23, 34;
+  --bg-scrim-alpha: 0.8;
+  --bg-blur: 12px;
+  --vvh: 100dvh;
+
+  --motion-fast: 200ms;
+  --motion-std: 220ms;
+  --motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="paper"],
+:root[data-theme="light"] {
+  color-scheme: light;
+  --surface-canvas: #F7F4EE;
+  --surface-card: #FFFDF9;
+  --surface-elevated: #EFEAE0;
+  --surface-input: #FFFDF9;
+  --surface-drawer: rgba(250, 247, 241, 0.97);
+  --surface-sheet: #FFFDF9;
+  --surface-popover: #FFFDF9;
+  --scrim-backdrop: rgba(18, 15, 11, 0.45);
+
+  --bg-app: var(--surface-canvas);
+  --bg-surface: var(--surface-card);
+  --bg-elevated: var(--surface-elevated);
+  --bg-subtle: rgba(38, 32, 24, 0.05);
+
+  --text-primary: #221D17;
+  --text-secondary: #6F6558;
+  --rp-quote-color: #16120D;
+  --rp-narration-color: rgba(34, 29, 23, 0.66);
+
+  --border-hairline: rgba(38, 32, 24, 0.09);
+  --border-strong: rgba(38, 32, 24, 0.16);
+
+  --accent: #3B5B8C;
+  --accent-ink: #FFFDF9;
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+
+  --code-bg: #1D1B18;
+  --code-fg: #F3EFE7;
+  --danger: #C63D3D;
+  --success: #15803D;
+  --warning: #B45309;
+  --parallel-bg: rgba(183, 121, 66, 0.15);
+  --parallel-fg: #9A5F2E;
+  --speech-bg: rgba(59, 122, 97, 0.14);
+  --speech-fg: #2F6E56;
+
+  --toast-bg: rgba(34, 29, 23, 0.94);
+  --toast-fg: #FFFDF9;
+  --shadow-soft: 0 2px 8px rgba(38, 32, 24, 0.06);
+  --shadow-float: 0 12px 28px rgba(38, 32, 24, 0.14);
+
+  --bg-scrim-rgb: 247, 244, 238;
+  --bg-surface-rgb: 255, 253, 249;
+}
+
+/* Guarantee zero unstyled white form blocks inside secondary modals in obsidian mode. */
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+textarea,
+select {
+  background-color: var(--surface-input);
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+}
+
+select option,
+select optgroup {
+  background-color: var(--surface-sheet);
+  color: var(--text-primary);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-secondary);
+  opacity: 0.78;
+}
+
+/* Pure GPU compositor keyframes (transform translate3d & opacity only; zero layout animation). */
+@keyframes qibanFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes qibanSheetSlideUp {
+  from { opacity: 0; transform: translate3d(0, 22px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes qibanDropDown {
+  from { opacity: 0; transform: translate3d(0, -8px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes qibanPopUp {
+  from { opacity: 0; transform: translate3d(0, 8px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}

@@ -42,7 +42,9 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private var autoRestartInCall = false
     private var forceOnDeviceFallback = false
     private var latestPartialText = ""
+    private var audioSessionActivated = false
     private var configChangeObserver: NSObjectProtocol?
+    var isActive: Bool { listening || environment || conversation || engine != nil || remoteTask != nil || audioSessionActivated }
     override init(){
         super.init()
         configChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
@@ -128,6 +130,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
             // Half-duplex turn-based listening uses wideband .default mode without telecom voice-processing
             // bandpass distortion so Mandarin tones and character names stay crisp for speech recognition.
             try audio.setCategory(.playAndRecord,mode:.default,options:opts);try audio.setActive(true)
+            audioSessionActivated = true
             try? audio.overrideOutputAudioPort((speakerphone && !bluetoothOnly) ? .speaker : .none)
             let engine=AVAudioEngine();self.engine=engine;let input=engine.inputNode;let format=input.outputFormat(forBus:0)
             guard format.sampleRate>0,format.channelCount>0 else{throw CompanionError.message("麦克风暂不可用")}
@@ -258,7 +261,18 @@ struct SenseTextEvent { let id=UUID();let text:String }
             }
         }
     }
-    private func stopAudio(deactivateSession:Bool=false){generation+=1;remoteTask?.cancel();remoteTask=nil;remoteCapture=nil;silence?.cancel();silence=nil;engine?.stop();if tapInstalled{engine?.inputNode.removeTap(onBus:0);tapInstalled=false};engine=nil;request?.endAudio();speechTask?.cancel();speechTask=nil;request=nil;analyzer?.removeAllRequests();analyzer=nil;listening=false;environment=false;if deactivateSession || !keepSessionActive {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)}}
+    private func stopAudio(deactivateSession:Bool=false){
+        generation+=1;remoteTask?.cancel();remoteTask=nil;remoteCapture=nil;silence?.cancel();silence=nil
+        engine?.stop();if tapInstalled{engine?.inputNode.removeTap(onBus:0);tapInstalled=false};engine=nil
+        request?.endAudio();speechTask?.cancel();speechTask=nil;request=nil;analyzer?.removeAllRequests();analyzer=nil
+        listening=false;environment=false
+        if audioSessionActivated && (deactivateSession || !keepSessionActive) {
+            audioSessionActivated = false
+            DispatchQueue.global(qos: .utility).async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+    }
     func prepareReply(){if conversation{stopAudio(deactivateSession:false);status="等待回复…"}}
     func preparePlayback(){
         resumeAmbientAfterPlayback = resumeAmbientAfterPlayback || environment
@@ -270,7 +284,10 @@ struct SenseTextEvent { let id=UUID();let text:String }
         if conversation || ambient {Task{guard ticket==generation else{return};await startAudio(ambient:ambient)}}
     }
     func replyFailed(){if conversation{stop();status="AI回复失败，请检查接口后重试"}}
-    func stop(){resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);resetASRSession();status=""}
+    func stop(){
+        guard isActive || !status.isEmpty || !liveTranscript.isEmpty || asrSession != nil else { return }
+        resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);resetASRSession();status=""
+    }
     func suspend(){stop()}
     nonisolated func request(_ request:SNRequest,didProduce result:SNResult){
         guard let result=result as? SNClassificationResult,let best=result.classifications.first,best.confidence>=0.85 else{return}

@@ -10,6 +10,8 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
 import android.view.*;
+import android.view.animation.PathInterpolator;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.*;
 import android.widget.*;
 import androidx.webkit.*;
@@ -21,11 +23,13 @@ import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
     private final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),persistPool=Executors.newSingleThreadExecutor(),ttsPool=Executors.newFixedThreadPool(2);
-    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","setTTSEnabled","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","beginFile","fileChunk","finishFile","cancelFile");
+    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","openCallTheme","setThemeMode","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile");
     private static final Set<String> GAME_COMMANDS=Set.of("bootstrap","ready","pageError","persist","catalog","importArt","import","returnToCompanion","hostRoom","phoneInfo","stopPhoneHost","hostRequest","discoverRooms","stopDiscovery","nearbyRequest","request","stopSpeech","copyText","clipboard","openURL");
     private final Map<String,WebView> views=new ConcurrentHashMap<>();private final Map<String,CompletableFuture<Void>> acknowledgements=new ConcurrentHashMap<>();
     private final Map<String,Write> writes=new ConcurrentHashMap<>();private final Map<Integer,ValueCallback<Uri[]>> pickers=new HashMap<>();
     private FrameLayout root,content;private PortNavigationBar toolbar;private TextView ttsButton,toolbarTitle;private volatile String surface="home";private int nextPicker=1000;
+    private TapticAudioEngine taptic;private EdgeQuickRailView edgeRail;
+    private static final PathInterpolator MOTION_EASE=new PathInterpolator(0.22f,1f,0.36f,1f);
     ArchiveStore store;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
     private LocalOrigin homeOrigin;
     private File exportFile;private CompletableFuture<JSONObject> exportResult;private String stagedModel="";private volatile String modelNonce="";
@@ -41,7 +45,12 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_OVERSIZED = 704, IMPORT_RECOVERED = 705;
     @Override public void onCreate(Bundle state){super.onCreate(state);getWindow().setDecorFitsSystemWindows(false);if(Build.VERSION.SDK_INT>=33)getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::handleBack);getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);getWindow().setStatusBarColor(Color.rgb(35,29,45));getWindow().setNavigationBarColor(Color.rgb(25,21,33));
         try{File privateRoot=new File(getFilesDir(),"QibanCompanion");File active=MobileBackup.active(privateRoot);store=new ArchiveStore(privateRoot,active);packs=new PackLibrary(new File(privateRoot,"libraries"));if(!active.equals(privateRoot))packs.useState(active);vault=new SecretVault(this);network=new NetworkBroker(store,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,store,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
-            root=new FrameLayout(this);root.setBackgroundColor(Color.rgb(35,29,45));root.setOnApplyWindowInsetsListener((v,insets)->{int top=insets.getSystemWindowInsetTop(),bottom=insets.getStableInsetBottom();if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());top=bars.top;bottom=bars.bottom;}root.setPadding(0,top,0,bottom);return insets;});LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);toolbar=new PortNavigationBar(this,()->show("home"),()->safe(()->toggleTTS()),this::showMenu,this::pickImport);toolbarTitle=toolbar.title;ttsButton=toolbar.tts;column.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(50)));content=new FrameLayout(this);column.addView(content,new LinearLayout.LayoutParams(-1,0,1));root.addView(column);setContentView(root);applyUserOrientation();applyKeepAwake();show("home");refreshTTS();
+            taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
+            String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
+            getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
+            root=new FrameLayout(this);root.setBackgroundColor(initCanvas);root.setOnApplyWindowInsetsListener((v,insets)->{int top=insets.getSystemWindowInsetTop(),bottom=insets.getStableInsetBottom();if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());top=bars.top;bottom=bars.bottom;}root.setPadding(0,top,0,bottom);return insets;});LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);toolbar=new PortNavigationBar(this,()->show("home"),()->safe(()->toggleTTS()),this::showMenu,this::pickImport);toolbarTitle=toolbar.title;ttsButton=toolbar.tts;column.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(50)));content=new FrameLayout(this);content.setBackgroundColor(initCanvas);column.addView(content,new LinearLayout.LayoutParams(-1,0,1));root.addView(column);
+            edgeRail=new EdgeQuickRailView(this,taptic,this::handleEdgeRailSlot);edgeRail.setTriggerEdge(taptic.getTriggerEdge());edgeRail.updateTheme(initTheme,activeAccentColor(initTheme));root.addView(edgeRail,new FrameLayout.LayoutParams(-1,-1));
+            setContentView(root);applyUserOrientation();applyKeepAwake();show("home");refreshTTS();
             interactionQueue.scheduleWithFixedDelay(this::drainTouches,350,350,TimeUnit.MILLISECONDS);
         }catch(Exception e){TextView failure=new TextView(this);failure.setPadding(dp(24),dp(48),dp(24),dp(24));failure.setText("本地资料未能打开，原文件已保留。\n"+e.getMessage());setContentView(failure);offerArchiveRecovery(failure);}
     }
@@ -111,10 +120,34 @@ public final class MainActivity extends Activity {
     }
     void setHomeWebViewTransparent(boolean transparent) {
         runOnUiThread(() -> {
+            int canvas = ThemeTokens.canvasColor(activeChatThemeMode());
             WebView w = views.get("home");
-            if (w != null) w.setBackgroundColor(transparent ? Color.TRANSPARENT : Color.rgb(35, 29, 45));
-            if (root != null) root.setBackgroundColor(transparent ? Color.BLACK : Color.rgb(35, 29, 45));
+            if (w != null) w.setBackgroundColor(transparent ? Color.TRANSPARENT : canvas);
+            if (root != null) root.setBackgroundColor(transparent ? Color.BLACK : canvas);
+            if (content != null) content.setBackgroundColor(transparent ? Color.TRANSPARENT : canvas);
         });
+    }
+    private void handleEdgeRailSlot(String slot) {
+        if (slot == null) return;
+        switch (slot) {
+            case "chat" -> show("chat");
+            case "partner" -> homeEvent(json("type", "openPane", "pane", "appearance"));
+            case "stage" -> homeEvent(json("type", "openPane", "pane", "actions"));
+            case "ar" -> homeEvent(json("type", "toggleAR"));
+            case "table" -> show("game");
+            case "settings" -> homeEvent(json("type", "openPane", "pane", "settings"));
+            default -> {}
+        }
+    }
+    private void hideKeyboard(View target) {
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            View focus = target != null ? target : getCurrentFocus();
+            if (imm != null && focus != null && focus.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            }
+            if (focus != null) focus.clearFocus();
+        } catch (Exception ignored) {}
     }
     private void applyUserOrientation() {
         runOnUiThread(() -> {
@@ -140,9 +173,45 @@ public final class MainActivity extends Activity {
     }
     void clearTouches(){synchronized(pendingTouches){pendingTouches.clear();}}
     private void drainTouches(){try{if(destroyed||suspended||!surface.equals("home")||stageEditing||stageInteracting||conversation.busy()||speech.isBusy())return;ArrayList<String> text=new ArrayList<>();synchronized(pendingTouches){while(!pendingTouches.isEmpty()){JSONObject t=pendingTouches.removeFirst();if(System.currentTimeMillis()-t.optLong("at")<30000)text.add(t.optString("text"));}}if(text.isEmpty())return;conversation.send(json("text",String.join("\n",text),"observation",true),availableActions,bodyState,sensors);}catch(Exception e){notice(e.getMessage());}}
+    private String activeChatThemeMode() {
+        return ThemeTokens.normalize(getPreferences(0).getString("uiThemeMode", ThemeTokens.OBSIDIAN), this);
+    }
+    private String activeAccentId(String themeMode) {
+        return getPreferences(0).getString("uiAccentId", ThemeTokens.defaultAccentId(themeMode));
+    }
+    private String activeCustomAccentHex() {
+        return getPreferences(0).getString("uiCustomAccentHex", "");
+    }
+    private int activeAccentColor(String themeMode) {
+        return ThemeTokens.accentColor(themeMode, activeAccentId(themeMode), activeCustomAccentHex());
+    }
+    private void syncThemeEverywhere(boolean notifyHome, boolean notifyChat) {
+        String mode = activeChatThemeMode();
+        String accentId = activeAccentId(mode);
+        String customHex = activeCustomAccentHex();
+        int canvas = ThemeTokens.canvasColor(mode);
+        int accent = ThemeTokens.accentColor(mode, accentId, customHex);
+        String accentHex = ThemeTokens.accentHex(mode, accentId, customHex);
+        runOnUiThread(() -> {
+            if (root != null && (ar == null || !ar.isActive())) root.setBackgroundColor(canvas);
+            if (content != null && (ar == null || !ar.isActive())) content.setBackgroundColor(canvas);
+            WebView chatView = views.get("chat");
+            if (chatView != null) chatView.setBackgroundColor(canvas);
+            WebView homeView = views.get("home");
+            if (homeView != null && (ar == null || !ar.isActive())) homeView.setBackgroundColor(canvas);
+            if (edgeRail != null) edgeRail.updateTheme(mode, accent);
+            setSurfaceChrome(surface);
+        });
+        if (notifyHome) {
+            homeEvent(json("type", "themeSync", "mode", mode, "accentId", accentId, "customAccent", customHex, "accentColor", accentHex));
+        }
+        if (notifyChat && views.containsKey("chat")) {
+            script("chat", "window.QibanNative?.receive(" + json("type", "themeSync", "mode", mode, "accentId", accentId, "customAccent", customHex) + ")");
+        }
+    }
     private WebView create(String name)throws Exception {
         if(!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER))throw new IOException("请先更新 Android System WebView / Chrome，再打开栖伴。");
-        WebView view=new WebView(name.equals("chat")?this:new android.view.ContextThemeWrapper(this,R.style.QibanHomeTheme));view.setBackgroundColor(name.equals("chat")?Color.WHITE:Color.rgb(35,29,45));WebSettings settings=view.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMediaPlaybackRequiresUserGesture(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);settings.setSupportMultipleWindows(false);settings.setBuiltInZoomControls(false);settings.setTextZoom(100);
+        WebView view=new WebView(name.equals("chat")?this:new android.view.ContextThemeWrapper(this,R.style.QibanHomeTheme));view.setBackgroundColor(ThemeTokens.canvasColor(activeChatThemeMode()));WebSettings settings=view.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMediaPlaybackRequiresUserGesture(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);settings.setSupportMultipleWindows(false);settings.setBuiltInZoomControls(false);settings.setTextZoom(100);
         String origin="https://"+name+".qiban.local";LocalOrigin files=new LocalOrigin(this,packs);if(name.equals("home"))homeOrigin=files;
         WebViewCompat.addWebMessageListener(view,"qibanAndroid",Set.of(origin),(web,message,sourceOrigin,isMainFrame,reply)->{
             if(!isMainFrame||!origin.equals(sourceOrigin.toString()))return;
@@ -199,20 +268,49 @@ public final class MainActivity extends Activity {
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(rendererFailure!=null){content.removeView(rendererFailure);rendererFailure=null;}
-        speech.stop();network.cancelAll();String previous=surface;surface=name;
-        if(previous.equals("home")){clearTouches();script("home","window.QibanHome?.suspend()");}
-        if(previous.equals("game"))script("game","window.QibanCards?.suspend()");
-        if(previous.equals("chat"))script("chat","window.QibanAndroid?.suspend();window.QibanNative?.stopAllSpeech()");
-        for(WebView v:views.values())v.setVisibility(View.GONE);
-        WebView next=views.get(name);
-        if(next==null){next=create(name);views.put(name,next);content.addView(next,new FrameLayout.LayoutParams(-1,-1));}
-        else if(name.equals("chat")&&!previous.equals("chat"))next.reload();
-        next.setVisibility(View.VISIBLE);next.onResume();toolbar.setVisibility(name.equals("chat")?View.VISIBLE:View.GONE);toolbar.surface(name);setSurfaceChrome(name);
+        speech.stop();network.cancelAll();String previous=surface;WebView prevView=views.get(previous);surface=name;
+        hideKeyboard(prevView);
+        if(previous.equals("home")&&!name.equals("home")){clearTouches();script("home","window.QibanHome?.suspend()");}
+        if(previous.equals("game")&&!name.equals("game"))script("game","window.QibanCards?.suspend()");
+        if(previous.equals("chat")&&!name.equals("chat"))script("chat","window.QibanNative?.flush?.().catch(()=>{});window.QibanAndroid?.suspend();window.QibanNative?.stopAllSpeech()");
+        WebView next=views.get(name);boolean createdNow=false;
+        if(next==null){next=create(name);views.put(name,next);content.addView(next,new FrameLayout.LayoutParams(-1,-1));createdNow=true;}
+        int canvas=ThemeTokens.canvasColor(activeChatThemeMode());
+        if(name.equals("chat"))next.setBackgroundColor(canvas);
+        next.animate().cancel();
+        if(prevView!=null&&prevView!=next){prevView.animate().cancel();}
+        boolean hotTransition=!createdNow&&prevView!=null&&prevView!=next&&((previous.equals("home")&&name.equals("chat"))||(previous.equals("chat")&&name.equals("home")));
+        for(Map.Entry<String,WebView> e:views.entrySet()){
+            WebView v=e.getValue();
+            if(v==next)continue;
+            if(hotTransition&&v==prevView)continue;
+            v.setVisibility(e.getKey().equals("chat")?View.INVISIBLE:View.GONE);
+        }
+        next.setVisibility(View.VISIBLE);next.bringToFront();next.onResume();
+        if(hotTransition){
+            float shift=dp(name.equals("chat")?36:-24);
+            next.setAlpha(0f);next.setTranslationX(shift);
+            next.animate().alpha(1f).translationX(0f).setDuration(220L).setInterpolator(MOTION_EASE).start();
+            final WebView hiding=prevView;final boolean keepInvisible=previous.equals("chat");
+            hiding.animate().alpha(0f).setDuration(180L).setInterpolator(MOTION_EASE).withEndAction(()->{
+                hiding.setAlpha(1f);hiding.setTranslationX(0f);
+                if(!surface.equals(previous))hiding.setVisibility(keepInvisible?View.INVISIBLE:View.GONE);
+            }).start();
+        } else {
+            next.setAlpha(1f);next.setTranslationX(0f);
+        }
+        toolbar.setVisibility(View.GONE);toolbar.surface(name);setSurfaceChrome(name);
+        if(edgeRail!=null)edgeRail.setRailEnabled(name.equals("home"));
         applyUserOrientation();applyKeepAwake();
+        if(root!=null)root.requestApplyInsets();
         if(name.equals("home")){script(name,"window.QibanHome?.resume()");sensors.resume();if(ar!=null)ar.resume();}else {sensors.pause();if(ar!=null)ar.pause();}
+        if(name.equals("chat")&&!createdNow){
+            String tm=activeChatThemeMode();
+            script("chat","window.QibanNative?.receive("+json("type","themeSync","mode",tm,"accentId",activeAccentId(tm),"customAccent",activeCustomAccentHex())+");window.QibanNative?.reconcileLayout?.();");
+        }
         if(name.equals("game"))script(name,"window.QibanCards?.resume()");
     }));}
-    private void setSurfaceChrome(String page){WindowInsetsController controller=getWindow().getInsetsController();if(controller==null)return;boolean chat=page.equals("chat"),game=page.equals("game");applyKeepAwake();getWindow().setStatusBarColor(chat?Color.rgb(250,250,253):Color.rgb(35,29,45));getWindow().setNavigationBarColor(chat?Color.rgb(250,250,253):Color.rgb(15,10,25));int appearance=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;controller.setSystemBarsAppearance(chat?appearance:0,appearance);if(game){controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);controller.hide(WindowInsets.Type.systemBars());}else controller.show(WindowInsets.Type.systemBars());}
+    private void setSurfaceChrome(String page){WindowInsetsController controller=getWindow().getInsetsController();if(controller==null)return;boolean game=page.equals("game"),home=page.equals("home");applyKeepAwake();String chatTheme=activeChatThemeMode();int barColor=(home||game)?ThemeTokens.OBSIDIAN_CANVAS:ThemeTokens.canvasColor(chatTheme);boolean lightBars=!game&&!home&&ThemeTokens.isLight(chatTheme);getWindow().setStatusBarColor(barColor);getWindow().setNavigationBarColor(barColor);int appearance=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;controller.setSystemBarsAppearance(lightBars?appearance:0,appearance);if(game){controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);controller.hide(WindowInsets.Type.systemBars());}else controller.show(WindowInsets.Type.systemBars());}
     void script(String name,String code){script(name,code,null);}
     void script(String name,String code,Runnable done){runOnUiThread(()->{WebView w=views.get(name);if(w!=null&&!destroyed)w.evaluateJavascript(code,done==null?null:v->done.run());else if(done!=null)done.run();});}
     void homeEvent(JSONObject event){if(event.optString("type").equals("busy")&&!event.optBoolean("value")&&sensors!=null)runOnUiThread(()->sensors.replyFinished());script("home","window.QibanHome?.receive("+event+")");}
@@ -227,7 +325,7 @@ public final class MainActivity extends Activity {
         if(command.equals("importPortraits")){runOnUiThread(this::pickImport);return new JSONObject().put("opened",true);}
         if(command.equals("bootstrap")){
             if(from.equals("game")){JSONObject c=packs.catalog();String gameState=packs.game();JSONArray personas=new JSONArray();JSONObject lib=store.settings().getJSONObject("personas");Set<String> names=new LinkedHashSet<>();names.add(lib.optString("userName"));for(int i=0;i<lib.getJSONArray("cards").length();i++)names.add(lib.getJSONArray("cards").getJSONObject(i).optString("userName"));for(String n:names)if(!n.isEmpty())personas.put(new JSONObject().put("name",n));return c.put("state",gameState==null?JSONObject.NULL:gameState).put("personas",personas).put("phoneHosting",true).put("hostInfo",rooms.info());}
-            if(from.equals("chat")){synchronized(store){return store.profile().put("storage",packs.storage(vault::setting)).put("appearance","light");}}
+            if(from.equals("chat")){synchronized(store){String tm=activeChatThemeMode();return store.profile().put("storage",packs.storage(vault::setting)).put("appearance",ThemeTokens.isLight(tm)?"light":"dark").put("themeMode",tm);}}
             return homeBootstrap();
         }
         if(command.equals("ready"))return new JSONObject().put("ready",true);
@@ -246,14 +344,18 @@ public final class MainActivity extends Activity {
         if(command.equals("audioRoute"))return configureAudioRoute(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));
         if(command.equals("stopSpeech")){speech.stop();return new JSONObject().put("stopped",true);}
-        if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return new JSONObject().put("enabled",b.optBoolean("enabled"));}
+        if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return json("enabled",b.optBoolean("enabled"),"muted",!b.optBoolean("enabled"));}
+        if(command.equals("toggleGlobalTtsMute")){boolean cur=store.settings().getJSONObject("speech").optBoolean("enabled",true);boolean next=b.has("muted")?!b.optBoolean("muted"):(b.has("enabled")?b.optBoolean("enabled"):!cur);setTTS(next);return json("enabled",next,"muted",!next);}
+        if(command.equals("getGlobalTtsState")){boolean en=store.settings().getJSONObject("speech").optBoolean("enabled",true);return json("enabled",en,"muted",!en);}
+        if(command.equals("openCallTheme")){return json("opened",false,"supported",false);}
+        if(command.equals("setThemeMode")){String mode=ThemeTokens.normalize(b.optString("mode",ThemeTokens.OBSIDIAN),this);android.content.SharedPreferences.Editor ed=getPreferences(0).edit().putString("uiThemeMode",mode);if(b.has("accentId")){String acc=b.optString("accentId","");if(!acc.isEmpty()){ed.putString("uiAccentId",acc);if("custom".equals(acc)&&b.has("accentColor"))ed.putString("uiCustomAccentHex",b.optString("accentColor",""));}}ed.apply();syncThemeEverywhere(true,false);return json("mode",mode);}
         if(command.equals("open")){show("home");homeEvent(new JSONObject().put("type","settings").put("pane",b.optString("pane","persona")));return new JSONObject().put("opened",true);}
         if(command.equals("clipboard")){CompletableFuture<String> value=new CompletableFuture<>();runOnUiThread(()->{ClipboardManager clipboard=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);ClipData data=clipboard.getPrimaryClip();value.complete(data==null||data.getItemCount()==0?"":data.getItemAt(0).coerceToText(this).toString());});return new JSONObject().put("text",value.get(5,TimeUnit.SECONDS));}
         if(command.equals("copyText")){String text=b.getString("text");if(text.length()>4096)throw new IOException("复制内容过长。");runOnUiThread(()->((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("栖伴",text)));return new JSONObject().put("copied",true);}
         if(command.equals("openURL")){Uri uri=Uri.parse(b.getString("url"));String scheme=uri.getScheme();if(!("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))||uri.getHost()==null)throw new IOException("外部链接无效。");runOnUiThread(()->{try{startActivity(new Intent(Intent.ACTION_VIEW,uri));}catch(ActivityNotFoundException ignored){notice("未找到可打开此链接的应用。");}});return new JSONObject().put("opened",true);}
         if(command.equals("catalog"))return packs.catalog();
         if(command.equals("importArt")||command.equals("import")){runOnUiThread(this::pickImport);return new JSONObject().put("opened",true);}
-        if(command.equals("returnToCompanion")){show("home");return new JSONObject().put("ok",true);}
+        if(command.equals("returnToCompanion")||command.equals("returnToHome")){show("home");return new JSONObject().put("ok",true);}
         if(command.equals("hostRoom")){if(suspended)throw new IOException("请保持 App 前台开房。");String source;try(InputStream in=getAssets().open("game/room-runtime.js")){source=new String(FilesSupportBytes.read(in,2*1024*1024),StandardCharsets.UTF_8);}JSONObject result=rooms.start(source,b.getJSONObject("input"));runOnUiThread(()->{discovery.advertise(result.optJSONObject("hostInfo"));getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);startForegroundService(new Intent(this,RoomHostService.class));});return result;}
         if(command.equals("phoneInfo"))return rooms.info();
         if(command.equals("stopPhoneHost")){rooms.stop();runOnUiThread(()->{discovery.stopAdvertisement();stopService(new Intent(this,RoomHostService.class));applyKeepAwake();});return new JSONObject().put("stopped",true);}
@@ -306,17 +408,28 @@ public final class MainActivity extends Activity {
         JSONObject result=new JSONObject();android.content.SharedPreferences prefs=getPreferences(0);
         for(String key:List.of("snowbreakVoice","showSceneBackground","bodyBreathing","bodyPhysics","touchHaptics","deferredInteraction"))result.put(key,prefs.getBoolean(key,true));
         result.put("deskPetKeepAwake",prefs.getBoolean("deskPetKeepAwake",false));
+        result.put("edgeSwipeNavigation",prefs.getBoolean("edgeSwipeNavigation",false));
         for(String key:List.of("bodyStrength","lightAzimuth","lightElevation","lightKey","lightFill","lightWarmth","lightSoftness","lightRim")){float fallback=switch(key){case "bodyStrength"->.65f;case "lightAzimuth"->34f;case "lightElevation"->38f;case "lightKey"->1f;case "lightFill"->.7f;case "lightWarmth","lightRim"->.12f;default->.18f;};result.put(key,prefs.getFloat(key,fallback));}
+        String mode = activeChatThemeMode();
+        String accentId = activeAccentId(mode);
+        String customHex = activeCustomAccentHex();
         return result.put("selfAppearanceImagePolicy",prefs.getString("selfAppearanceImagePolicy","questions"))
             .put("sceneBackgroundName",prefs.getString("sceneBackgroundName","Morning_BG"))
             .put("appOrientationMode",prefs.getString("appOrientationMode","auto"))
-            .put("proportionMode",prefs.getString("proportionMode","normal"));
+            .put("proportionMode",prefs.getString("proportionMode","normal"))
+            .put("uiThemeMode",prefs.getString("uiThemeMode",ThemeTokens.OBSIDIAN))
+            .put("uiAccentId",accentId)
+            .put("uiCustomAccentHex",customHex)
+            .put("accentColor",ThemeTokens.accentHex(mode,accentId,customHex))
+            .put("taptic",taptic!=null?taptic.toJson():new JSONObject());
     }
     private void savePreferences(JSONObject values)throws Exception {
-        android.content.SharedPreferences.Editor edit=getPreferences(0).edit();Iterator<String> keys=values.keys();boolean oriChanged=false,awakeChanged=false;while(keys.hasNext()){String key=keys.next();switch(key){case "snowbreakVoice":case "showSceneBackground":case "bodyBreathing":case "bodyPhysics":case "touchHaptics":case "deferredInteraction":edit.putBoolean(key,values.getBoolean(key));break;case "deskPetKeepAwake":edit.putBoolean(key,values.getBoolean(key));awakeChanged=true;break;case "bodyStrength":case "lightAzimuth":case "lightElevation":case "lightKey":case "lightFill":case "lightWarmth":case "lightSoftness":case "lightRim":double value=values.getDouble(key);if(!Double.isFinite(value)||Math.abs(value)>180)throw new IOException("身体或光照数值无效。");edit.putFloat(key,(float)value);break;case "selfAppearanceImagePolicy":if(!List.of("off","questions","always").contains(values.getString(key)))throw new IOException("自身画面策略无效。");edit.putString(key,values.getString(key));break;case "sceneBackgroundName":if(values.getString(key).length()>120)throw new IOException("背景名称过长。");edit.putString(key,values.getString(key));break;case "appOrientationMode":if(!List.of("auto","portrait","landscape").contains(values.getString(key)))throw new IOException("屏幕方向无效。");edit.putString(key,values.getString(key));oriChanged=true;break;case "proportionMode":if(!List.of("normal","chibi").contains(values.getString(key)))throw new IOException("角色比例无效。");edit.putString(key,values.getString(key));break;default:throw new IOException("未知设置。");}}
+        android.content.SharedPreferences.Editor edit=getPreferences(0).edit();JSONObject tapticPatch=new JSONObject();Iterator<String> keys=values.keys();boolean oriChanged=false,awakeChanged=false,themeChanged=false,tapticChanged=false;while(keys.hasNext()){String key=keys.next();switch(key){case "snowbreakVoice":case "showSceneBackground":case "bodyBreathing":case "bodyPhysics":case "touchHaptics":case "deferredInteraction":case "edgeSwipeNavigation":edit.putBoolean(key,values.getBoolean(key));break;case "deskPetKeepAwake":edit.putBoolean(key,values.getBoolean(key));awakeChanged=true;break;case "bodyStrength":case "lightAzimuth":case "lightElevation":case "lightKey":case "lightFill":case "lightWarmth":case "lightSoftness":case "lightRim":double value=values.getDouble(key);if(!Double.isFinite(value)||Math.abs(value)>180)throw new IOException("身体或光照数值无效。");edit.putFloat(key,(float)value);break;case "selfAppearanceImagePolicy":if(!List.of("off","questions","always").contains(values.getString(key)))throw new IOException("自身画面策略无效。");edit.putString(key,values.getString(key));break;case "sceneBackgroundName":if(values.getString(key).length()>120)throw new IOException("背景名称过长。");edit.putString(key,values.getString(key));break;case "appOrientationMode":if(!List.of("auto","portrait","landscape").contains(values.getString(key)))throw new IOException("屏幕方向无效。");edit.putString(key,values.getString(key));oriChanged=true;break;case "proportionMode":if(!List.of("normal","chibi").contains(values.getString(key)))throw new IOException("角色比例无效。");edit.putString(key,values.getString(key));break;case "uiThemeMode":if(!List.of("obsidian","paper","system","light","dark").contains(values.getString(key)))throw new IOException("外观主题无效。");String nextRawTheme=values.getString(key);edit.putString(key,nextRawTheme);if(!values.has("uiAccentId")){String normNext=ThemeTokens.normalize(nextRawTheme,this);edit.putString("uiAccentId",ThemeTokens.pairedAccentId(activeAccentId(normNext),normNext));}themeChanged=true;break;case "uiAccentId":if(!List.of("champagne","amethyst","daiblue","plum","sage","slate","custom").contains(values.getString(key)))throw new IOException("主题强调色无效。");edit.putString(key,values.getString(key));themeChanged=true;break;case "uiCustomAccentHex":String hex=values.getString(key);if(!hex.isEmpty()&&!hex.matches("^#[0-9a-fA-F]{6}$"))throw new IOException("自定义颜色格式无效。");edit.putString(key,hex);themeChanged=true;break;case "hapticEnabled":case "soundEnabled":tapticPatch.put(key,values.getBoolean(key));tapticChanged=true;break;case "hapticStrength":case "soundVolume":tapticPatch.put(key,values.getDouble(key));tapticChanged=true;break;case "soundTimbre":case "triggerEdge":tapticPatch.put(key,values.getString(key));tapticChanged=true;break;default:throw new IOException("未知设置。");}}
         if(!edit.commit())throw new IOException("本机设置未能保存。");
+        if(tapticChanged&&taptic!=null){taptic.updateFromJson(tapticPatch);String edge=taptic.getTriggerEdge();runOnUiThread(()->{if(edgeRail!=null)edgeRail.setTriggerEdge(edge);});}
         if(oriChanged)applyUserOrientation();
         if(awakeChanged)applyKeepAwake();
+        if(themeChanged)syncThemeEverywhere(true,true);
     }
     private JSONObject homeBootstrap()throws Exception {
         JSONArray models=new JSONArray();for(String id:PackLibrary.SUPPORTED_CHARACTERS)if(packs.model(id).isFile())models.put(json("id",id,"file",id+".snowbreak","name",PackLibrary.displayName(id)));if(new File(packs.models,"generic.json").isFile())models.put(json("id","generic","file","generic.json","name","本地伙伴"));
@@ -328,7 +441,8 @@ public final class MainActivity extends Activity {
     private JSONObject homeCommand(String command,JSONObject b)throws Exception {
         switch(command){
             case "manualAction":modelRevision++;return new JSONObject();
-            case "homePage":runOnUiThread(()->{if(b.optBoolean("open"))sensors.pause();else if(!suspended&&surface.equals("home"))sensors.resume();});return new JSONObject();
+            case "homePage":runOnUiThread(()->{boolean open=b.optBoolean("open");if(open)sensors.pause();else if(!suspended&&surface.equals("home"))sensors.resume();if(edgeRail!=null)edgeRail.setRailEnabled(!open&&surface.equals("home"));});return new JSONObject();
+            case "tapticTest":{if(taptic!=null)taptic.playByName(b.optString("cue","reveal"));return json("ok",true);}
             case "preference":savePreferences(json(b.getString("key"),b.get("value")));return new JSONObject();
             case "preferences":savePreferences(b.getJSONObject("values"));return new JSONObject();
             case "voiceCall":runOnUiThread(()->sensors.voiceCall(b.optBoolean("enabled")));return new JSONObject();
@@ -484,6 +598,6 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){super.onStop();suspended=true;resumedInForeground=false;for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();if(speech!=null)speech.stop();if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();for(var e:views.entrySet()){script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.flush().catch(()=>{})");e.getValue().onPause();}}
     @Override protected void onStart(){super.onStart();suspended=false;WebView w=views.get(surface);if(w==null&&store!=null){resumedInForeground=true;show(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("game"))script("game","window.QibanCards?.resume()");if(store!=null)applyHardwareBudget();}}
     @Override protected void onResume(){super.onResume();suspended=false;WebView w=views.get(surface);if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
-    @Override protected void onDestroy(){destroyed=true;if(pendingMediaPermission!=null)pendingMediaPermission.deny();interactionQueue.shutdownNow();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);if(conversation!=null)conversation.close();if(ar!=null)ar.close();if(sensors!=null)sensors.close();if(homeOrigin!=null)homeOrigin.clearCache();if(network!=null)network.cancelAll();if(speech!=null)speech.close();if(discovery!=null)discovery.close();if(rooms!=null)rooms.close();stopService(new Intent(this,RoomHostService.class));for(WebView w:views.values())w.destroy();for(Write w:writes.values())try{w.out.close();w.file.delete();}catch(IOException ignored){}io.shutdownNow();streams.shutdownNow();persistPool.shutdownNow();ttsPool.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;if(pendingMediaPermission!=null)pendingMediaPermission.deny();interactionQueue.shutdownNow();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);if(taptic!=null)taptic.close();if(conversation!=null)conversation.close();if(ar!=null)ar.close();if(sensors!=null)sensors.close();if(homeOrigin!=null)homeOrigin.clearCache();if(network!=null)network.cancelAll();if(speech!=null)speech.close();if(discovery!=null)discovery.close();if(rooms!=null)rooms.close();stopService(new Intent(this,RoomHostService.class));for(WebView w:views.values())w.destroy();for(Write w:writes.values())try{w.out.close();w.file.delete();}catch(IOException ignored){}io.shutdownNow();streams.shutdownNow();persistPool.shutdownNow();ttsPool.shutdownNow();super.onDestroy();}
     private static final class Write {final File file;final FileOutputStream out;final String name;final long size;long bytes;Write(File f,FileOutputStream o,String n,long s){file=f;out=o;name=n;size=s;}}
 }

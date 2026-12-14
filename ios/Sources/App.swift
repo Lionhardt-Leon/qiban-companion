@@ -98,77 +98,130 @@ import UniformTypeIdentifiers
 
 struct RootView: View {
     var body: some View {
-        CompanionHome().tint(.white)
+        CompanionHome()
     }
 }
 
 struct ConversationView: View {
+    var onClose: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: LocalStore
-    @EnvironmentObject private var speech:CompanionSpeech
+    @EnvironmentObject private var speech: CompanionSpeech
+    @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
+    @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
+    @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
     @State private var draft = ""
-    @State private var useSearch=false
+    @State private var useSearch = false
+
+    private var palette: QibanThemePalette {
+        QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
+    }
+    private var companionName: String {
+        let n = store.currentCard?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return n.isEmpty ? "主页对话" : n
+    }
+    private func closeView() {
+        if let onClose { onClose() } else { dismiss() }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Image(systemName: "sparkles").font(.title).foregroundStyle(.indigo)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("陪伴 · 开发预览").font(.headline)
-                        Text("角色与动画迁移中，当前支持文字对话。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }.padding().background(Color.indigo.opacity(0.07))
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 16) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
                             if store.archive.messages.isEmpty {
                                 Text("在设置中连接你的 API，再聊聊今天的事。")
-                                    .foregroundStyle(.secondary).padding(.vertical, 32)
+                                    .foregroundStyle(palette.secondaryText).padding(.vertical, 32)
                             }
                             ForEach(store.archive.messages) { message in
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(message.role == "user" ? "你" : "伴侣").font(.caption).foregroundStyle(.secondary)
-                                    Text(message.displayContent).textSelection(.enabled)
-                                    if let japanese=message.resolvedSpokenJapanese {
-                                        Text(japanese).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                let isUser = message.role == "user"
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(isUser ? "你" : companionName)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(isUser ? palette.accent : palette.secondaryText)
+                                    Text(message.displayContent)
+                                        .foregroundStyle(palette.primaryText)
+                                        .textSelection(.enabled)
+                                    if let japanese = message.resolvedSpokenJapanese {
+                                        Text(japanese).font(.caption).foregroundStyle(palette.secondaryText).textSelection(.enabled)
                                     }
-                                    CitationLinks(sources:message.sources ?? [])
-                                    if message.role=="assistant" {
-                                        Button {speech.speak(message,preferences:store.archive.settings.speech ?? SpeechPreferences(),remote:store.archive.settings.services?.tts)} label:{Label("朗读",systemImage:"speaker.wave.2")}.font(.caption)
+                                    CitationLinks(sources: message.sources ?? [])
+                                    if message.role == "assistant" {
+                                        Button {
+                                            speech.speak(message, preferences: store.archive.settings.speech ?? SpeechPreferences(), remote: store.archive.settings.services?.tts)
+                                        } label: {
+                                            Label("朗读", systemImage: "speaker.wave.2")
+                                        }
+                                        .font(.caption)
+                                        .foregroundStyle(palette.accent)
                                     }
                                 }
-                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(message.role == "user" ? Color.indigo.opacity(0.09) : Color.secondary.opacity(0.07))
-                                .clipShape(RoundedRectangle(cornerRadius: 14)).id(message.id)
+                                .padding(13)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(isUser ? palette.accent.opacity(palette.isLight ? 0.12 : 0.18) : palette.surface)
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.borderHairline))
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .id(message.id)
                             }
-                            if store.busy { ProgressView("正在回复…") }
+                            if store.busy { ProgressView("正在回复…").tint(palette.accent) }
                         }.padding()
                     }
+                    .background(palette.canvas)
                     .onChange(of: store.archive.messages.count) { _ in
                         if let last = store.archive.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
                 if store.busy {
-                    Button("停止回复") { store.cancel() }.padding(8)
+                    Button("停止回复") { store.cancel() }.foregroundStyle(palette.accent).padding(8)
                 } else if store.archive.messages.last?.role == "user" {
-                    Button("重新请求回复") { store.retry() }.padding(8)
+                    Button("重新请求回复") { store.retry() }.foregroundStyle(palette.accent).padding(8)
                 }
-                if store.archive.settings.services?.search.enabled==true {SearchToggle(enabled:$useSearch).padding(.horizontal)}
-                HStack(alignment: .bottom) {
+                if store.archive.settings.services?.search.enabled == true { SearchToggle(enabled: $useSearch).padding(.horizontal) }
+                HStack(alignment: .bottom, spacing: 10) {
                     TextField("想说点什么…", text: $draft, axis: .vertical)
-                        .lineLimit(1...5).textFieldStyle(.roundedBorder)
+                        .lineLimit(1...5)
+                        .foregroundStyle(palette.primaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.borderHairline))
                     Button {
                         let before = store.archive.messages.count
-                        store.send(draft,search:useSearch && store.archive.settings.services?.search.enabled==true)
+                        store.send(draft, search: useSearch && store.archive.settings.services?.search.enabled == true)
                         if store.archive.messages.count > before { draft = "" }
-                    } label: { Image(systemName: "arrow.up.circle.fill").font(.title) }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title)
+                            .foregroundStyle(palette.accent)
+                    }
                     .accessibilityLabel("发送")
                     .disabled(store.busy || !store.storageReady || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }.padding()
-            }.navigationTitle("陪伴").navigationBarTitleDisplayMode(.inline)
-                .toolbar {RestartConversationButton()}
+                }
+                .padding()
+                .background(palette.canvas)
+            }
+            .background(palette.canvas)
+            .navigationTitle(companionName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { closeView() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                            Text("完成")
+                        }
+                    }
+                    .foregroundStyle(palette.accent)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    RestartConversationButton()
+                        .foregroundStyle(palette.accent)
+                }
+            }
         }
+        .preferredColorScheme(palette.colorScheme)
+        .tint(palette.accent)
     }
 }
 
@@ -323,16 +376,23 @@ struct SettingsView: View {
     @State private var backup = BackupDocument(data: Data())
     @State private var pendingImport: Data?
     @State private var saved = false
-    @State private var presets: [APIPreset] = []
+    @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
+    @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
+    @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
+    @State private var presets: [APIPreset] = APIPresetStore.cachedSnapshot()
     @State private var presetName = ""
     @State private var selectedPresetID: UUID? = nil
     @State private var presetNotice = ""
     @AppStorage(AppleHardwareBudget.modeDefaultsKey) private var performanceModeRaw = PerformanceMode.balanced.rawValue
-    @State private var memoryFootprintMB = AppleHardwareBudget.memoryFootprintMB
+    @State private var memoryFootprintMB: Double = 0
     @State private var memoryReleaseNotice = ""
     @ObservedObject private var assistant = CompanionAssistantKit.shared
-    @State private var depth0Presets = Depth0Store.loadPresets()
+    @State private var depth0Presets: [Depth0Preset] = Depth0Store.defaultPresets
     @AppStorage(Depth0Store.frequencyPenaltyKey) private var frequencyPenalty: Double = 0.0
+
+    private var palette: QibanThemePalette {
+        QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
+    }
 
     private var selectedPerformanceMode: PerformanceMode {
         PerformanceMode(rawValue: performanceModeRaw) ?? .balanced
@@ -421,19 +481,22 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
-            .preferredColorScheme(.dark)
-            .tint(Color(red: 0.71, green: 0.69, blue: 1))
-            .toolbar { if let close = onClose { ToolbarItem(placement: .confirmationAction) { Button("完成", action: close) } } }
-            .onAppear {
+            .preferredColorScheme(palette.colorScheme)
+            .tint(palette.accent)
+            .toolbar { if let close = onClose { ToolbarItem(placement: .confirmationAction) { Button("完成", action: close).foregroundStyle(palette.accent) } } }
+            .task {
                 settings = store.archive.settings
-                presets = APIPresetStore.load()
-                depth0Presets = Depth0Store.loadPresets()
-                memoryFootprintMB = AppleHardwareBudget.memoryFootprintMB
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    (APIPresetStore.load(), Depth0Store.loadPresets(), AppleHardwareBudget.memoryFootprintMB)
+                }.value
+                presets = loaded.0
+                depth0Presets = loaded.1
+                memoryFootprintMB = loaded.2
                 if let match = presets.first(where: { $0.endpoint == settings.endpoint && $0.model == settings.model }) {
                     selectedPresetID = match.id
                     presetName = match.name
                 }
-                do { key = try store.mainKey(); keyReady = true }
+                do { key = try await store.loadMainKeyAsync(); keyReady = true }
                 catch { keyReady = false; store.error = error.localizedDescription }
             }
             .onChange(of: settings.endpoint) { _ in saved = false }

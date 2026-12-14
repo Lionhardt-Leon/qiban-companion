@@ -31,6 +31,7 @@ final class Sensors implements AutoCloseable {
     private SpeechRecognizer recognizer;private boolean listening=false,pendingVoice=false,resumeMicrophone=false,stagePlaying=false,closed=false;private volatile boolean wantedVoice=false;private final AtomicBoolean recording=new AtomicBoolean();private volatile AudioRecord recorder;private final ExecutorService audioWorker=Executors.newSingleThreadExecutor();
     Sensors(MainActivity a){app=a;cameraThread.start();cameraHandler=new Handler(cameraThread.getLooper());ambient=new AmbientSound(a,(label,confidence)->{if(confidence<0){app.notice(label);return;}sound=label+" · "+Math.round(confidence*100)+"%";soundAt=System.currentTimeMillis();app.homeEvent(MainActivity.json("type","sound","label",sound));});}
     String soundSummary(){return System.currentTimeMillis()-soundAt<30000?sound:"最近没有环境声音观察";}
+    boolean isVoiceCallActive(){return wantedVoice||listening||recording.get();}
     void toggleHearing(){wantedHearing=!wantedHearing;if(wantedHearing&&app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){pendingHearing=true;app.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},302);return;}if(wantedHearing)resumeHearing();else ambient.stop();app.homeEvent(MainActivity.json("type","hearing","enabled",wantedHearing));}
     void speechChanged(){main.post(this::playbackChanged);}
     void stagePlayback(boolean playing){

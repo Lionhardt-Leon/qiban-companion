@@ -162,6 +162,7 @@ private final class ARFrameGate: @unchecked Sendable {
     }
 
     func pauseSession() {
+        guard sessionRunning || active else { return }
         sessionRunning = false
         arView?.session.pause()
     }

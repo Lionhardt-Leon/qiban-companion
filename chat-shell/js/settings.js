@@ -1,5 +1,8 @@
 /* Settings & theme persistence (compatible with native ChatModuleVault / SecretVault). */
 
+import { ACCENT_PRESETS, THEME_PALETTES, normalizeThemeMode } from './theme_tokens.js';
+
+export { ACCENT_PRESETS, THEME_PALETTES, normalizeThemeMode };
 export const SETTINGS_KEY = 'fritia_settings';
 export const ADVANCED_SETTINGS_KEY = 'fritia_advanced_settings';
 export const THEME_KEY = 'fritia_qiban_theme_v1';
@@ -13,14 +16,6 @@ export function onSettingsUpdated(fn) {
   if (typeof fn === 'function') settingsListeners.add(fn);
   return () => settingsListeners.delete(fn);
 }
-
-export const ACCENT_PRESETS = [
-  { id: 'slate', name: '雾蓝灰', color: '#5b6b8c' },
-  { id: 'indigo', name: '栖夜靛', color: '#5b6cf0' },
-  { id: 'sage', name: '苔雾绿', color: '#4d8b72' },
-  { id: 'amber', name: '暖陶棕', color: '#b77942' },
-  { id: 'rose', name: '浅绯玫瑰', color: '#b85d75' }
-];
 
 export const DEFAULT_AUTO_SUMMARY_ENABLED = true;
 export const DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD = 60;
@@ -183,18 +178,22 @@ export function consumeProOnce(baseSettings = getSettings(), { proOnce = null, p
 }
 
 export function getThemeSettings(storage = globalThis.localStorage) {
-  const raw = readObj(storage, THEME_KEY), valid = [...ACCENT_PRESETS.map(p => p.id), 'custom'];
+  const raw = readObj(storage, THEME_KEY);
+  const mode = normalizeThemeMode(raw.mode);
+  const defaultAccentId = THEME_PALETTES[mode].defaultAccentId;
+  const valid = [...ACCENT_PRESETS.map(p => p.id), 'custom'];
   return {
-    mode: raw.mode === 'dark' ? 'dark' : 'light',
-    accentId: valid.includes(raw.accentId) ? raw.accentId : 'indigo',
-    customAccent: /^#[0-9a-f]{6}$/i.test(raw.customAccent || '') ? raw.customAccent : '#5b6cf0',
+    mode,
+    accentId: valid.includes(raw.accentId) ? raw.accentId : defaultAccentId,
+    customAccent: /^#[0-9a-f]{6}$/i.test(raw.customAccent || '') ? raw.customAccent : '#DFC191',
     bgMediaRef: typeof raw.bgMediaRef === 'string' && raw.bgMediaRef.startsWith('idb-media:') ? raw.bgMediaRef : '',
-    bgOpacity: clampNum(raw.bgOpacity, 0.2, 0.96, 0.78),
+    bgOpacity: clampNum(raw.bgOpacity, 0.2, 0.96, 0.8),
     bgBlur: Math.round(clampNum(raw.bgBlur, 0, 28, 12))
   };
 }
 export function saveThemeSettings(next = {}, storage = globalThis.localStorage) {
-  const clean = getThemeSettings({ getItem: () => JSON.stringify({ ...getThemeSettings(storage), ...next }) });
+  const prev = getThemeSettings(storage);
+  const clean = getThemeSettings({ getItem: () => JSON.stringify({ ...prev, ...next }) });
   storage?.setItem?.(THEME_KEY, JSON.stringify(clean));
   return clean;
 }

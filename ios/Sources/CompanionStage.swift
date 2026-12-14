@@ -264,6 +264,7 @@ import simd
         return CharacterTouch(region:hit.id,label:hit.label,kind:kind)
     }
     func stop() {
+        guard loading || playback != nil || pendingDecode != nil || activeAction != nil || touchStatus != nil || !hands.isEmpty || !releasingHands.isEmpty || eyesClosed || bodyYaw != 0 || targetBodyYaw != 0 else { return }
         loadGeneration = UUID()
         pendingDecode?.cancel()
         loading = false

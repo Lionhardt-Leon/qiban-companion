@@ -30,9 +30,9 @@ final class ServiceRoutingUITests:XCTestCase {
     func testIndependentServiceSaveReopensAndSurvivesMainSettingsSave() {
         continueAfterFailure=false
         let app=XCUIApplication();runningApp=app;app.launchArguments=["--ui-character-import-fixture","--ui-dialogue-fixture"];app.launch()
-        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout:15));app.buttons["设置"].tap()
+        UITestHomeNav.openSettings(app)
         let api=app.buttons["模型与自定义 API"]
-        for _ in 0..<5 {if api.isHittable{break};app.swipeUp()};api.tap()
+        UITestHomeNav.scrollToButton(app, api, maxSwipes: 8);api.tap()
         let services=app.buttons["independentServices"]
         XCTAssertTrue(services.waitForExistence(timeout:10));reveal(services,in:app);services.tap()
         XCTAssertTrue(app.buttons["service-vision"].waitForExistence(timeout:10));app.buttons["service-vision"].tap()
