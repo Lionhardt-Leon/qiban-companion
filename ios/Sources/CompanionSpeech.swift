@@ -464,7 +464,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         previewPrefs.engineMode = VoiceEngineMode.highQuality.rawValue
         let text = emotion.previewText(language: voice.language)
         let sample = voice.language == "ja"
-            ? Message(role: "assistant", content: text, spokenChinese: text, spokenJapanese: text)
+            ? Message(role: "assistant", content: text, spokenJapanese: text, spokenChinese: text)
             : Message(role: "assistant", content: text, spokenChinese: text)
         let pause = SpeechProsodyProfile.profile(for: emotion, intensity: previewPrefs.effectiveActingIntensity).pauseMs
         let segs = [SpeechSegment(text: text, lang: voice.language, emotion: emotion, pauseMs: pause)]
