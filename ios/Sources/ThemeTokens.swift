@@ -160,6 +160,25 @@ enum QibanThemeTokens {
         )
     }
 
+    /// Harmonious dark frosted HUD palette for the 3D dark home stage regardless of obsidian/paper theme.
+    static func stageDarkPalette(accentId: String? = nil, customHex: String? = nil) -> QibanThemePalette {
+        let chosenAccentId = accentId ?? UserDefaults.standard.string(forKey: accentDefaultsKey)
+        let paired = pairedAccentId(chosenAccentId, for: "obsidian")
+        let chosenCustom = customHex ?? UserDefaults.standard.string(forKey: customAccentDefaultsKey)
+        let acc = resolvedAccentHex(mode: "obsidian", accentId: paired, customHex: chosenCustom)
+        return QibanThemePalette(
+            mode: .obsidian,
+            canvasHex: obsidian.canvasHex,
+            surfaceHex: obsidian.surfaceHex,
+            elevatedHex: obsidian.elevatedHex,
+            accentHex: acc,
+            altAccentHex: obsidian.altAccentHex,
+            primaryTextHex: obsidian.primaryTextHex,
+            secondaryTextHex: obsidian.secondaryTextHex,
+            colorScheme: .dark
+        )
+    }
+
     static func uiCanvasColor(for raw: String?) -> UIColor {
         palette(for: raw).uiCanvas
     }

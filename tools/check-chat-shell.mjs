@@ -388,7 +388,8 @@ import {
   parseDiagCommandLine
 } from '../chat-shell/js/diag_commands.js';
 import { computeHeaderActionVisibility } from '../chat-shell/js/ui_header.js';
-import { buildMoreGroups } from '../chat-shell/js/ui_more_sheet.js';
+import { buildMoreGroups, openMoreSheet } from '../chat-shell/js/ui_more_sheet.js';
+import { mountStateCard, openStateCardPanel } from '../chat-shell/js/ui_state_card.js';
 import {
   ACCENT_PRESETS,
   DEFAULT_THEME_MODE,
@@ -3513,7 +3514,7 @@ clearDiagLogs();
   check(() => assert.ok(postCompMsgs[0].content.includes('北海道看雪'), 'post-compression epoch merges weight=92 memory into messages[0]'));
   check(() => assert.ok(!postCompMsgs.at(-1).content.includes('【记忆增量'), 'post-compression removes merged memory from tail'));
 
-  // Verify fixed attachDynamicTail ordering: [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail]
+  // Verify fixed attachDynamicTail ordering: [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, stateCardTail, timeCtx]
   const orderConv = {
     id: 'private:c_ord', type: 'private', mode: 'companion', memberIds: ['c_ep'], qibanMemoryMode: 'parallel',
     qibanThreadNotes: ['番外专属：在海岛民宿度假'],
@@ -3533,9 +3534,9 @@ clearDiagLogs();
   const idxKb = tailText.indexOf('【动态KB】');
   const idxDelta = tailText.indexOf('【记忆增量');
   const idxNotes = tailText.indexOf('【本线程番外笔记');
-  const idxTime = tailText.indexOf('【现实时间感知】');
   const idxCard = tailText.indexOf('【当前状态卡');
-  check(() => assert.ok(idxGal >= 0 && idxGal < idxUni && idxUni < idxKb && idxKb < idxDelta && idxDelta < idxNotes && idxNotes < idxTime && idxTime < idxCard, 'attachDynamicTail strictly preserves [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, timeCtx, stateCardTail] order'));
+  const idxTime = tailText.indexOf('【现实时间感知】');
+  check(() => assert.ok(idxGal >= 0 && idxGal < idxUni && idxUni < idxKb && idxKb < idxDelta && idxDelta < idxNotes && idxNotes < idxCard && idxCard < idxTime, 'attachDynamicTail strictly preserves [galDynamic, unifiedBlock, dynamicKb, memDelta, threadNotes, stateCardTail, timeCtx] order (timeCtx at tail end)'));
 
   // buildMemDeltaBlock enforces <= 5 items and <= 400 chars; buildEpochText enforces <= 2400 chars
   const manyDelta = Array.from({ length: 8 }, (_, i) => normalizeItem({
@@ -5003,6 +5004,184 @@ clearDiagLogs();
   check(() => assert.ok(iosTapticSrc.includes('.ambient') && iosTapticSrc.includes('.mixWithOthers') && iosTapticSrc.includes('isVoiceOrSpeechActive') && iosTapticSrc.includes('587.33') && iosTapticSrc.includes('1046.50'), 'iOS TapticAudioEngine preserves music coexistence, auto-mutes during voice/TTS & synthesizes pentatonic PCM'));
   check(() => assert.ok(androidTapticSrc.includes('VibrationEffect.Composition') && androidTapticSrc.includes('USAGE_ASSISTANCE_SONIFICATION') && androidTapticSrc.includes('SoundPool') && androidTapticSrc.includes('voiceOrSpeechActive') && androidManifest.includes('android.permission.VIBRATE'), 'Android TapticAudioEngine uses Composition + SoundPool USAGE_ASSISTANCE_SONIFICATION + VIBRATE permission'));
   check(() => assert.ok(iosTapticSrc.includes('0.45') && iosTapticSrc.includes('0.75') && iosTapticSrc.includes('1.0') && iosPanelsSrc.includes('TapticStrengthPreset.allCases') && iosPanelsSrc.includes('六段节奏试听面板') && androidHomeJs.includes('六段节奏试听面板') && androidHomeJs.includes('data-taptic-cue'), 'Both iOS and Android Settings expose 3 strength presets, timbre picker & 6-cue audition pad'));
+}
+// 32. Phase 6D: State Card two-entry bubble click tests + main-thread perf + dead-end fixes + 3 polishes
+{
+  // 32A. Real-bubbling DOM unit test for BOTH State Card entry points (header summary bar & More drawer button)
+  const prevDoc = globalThis.document;
+  const prevLS = globalThis.localStorage;
+  try {
+    const ls = makeStorage();
+    globalThis.localStorage = ls;
+    const scChar = normalizeCharacterRecord({ id: 'ch_sc6d', name: '恩雅', prompt: '温柔陪伴' });
+    const scConv = {
+      id: 'private:ch_sc6d', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['ch_sc6d'],
+      qibanStateCardEnabled: true,
+      qibanStateCard: { base: { 场景: '夜色窗边', 情绪: '温柔' }, baseMsgId: 'm0', updatedAt: Date.now() }
+    };
+    saveAppStore({
+      version: 1, activeConversationId: scConv.id, characters: [scChar], conversations: [scConv], messagesByConv: { [scConv.id]: [] }
+    }, ls);
+    saveSoulPrefs({ stateCard: true, cardCollapsed: true, stateCardMode: 'compact' }, ls);
+
+    const makeMockEl = (tag, cls = '') => ({
+      tagName: tag.toUpperCase(), id: '', className: cls, textContent: '', hidden: false, type: '', title: '',
+      value: '', maxLength: 0, placeholder: '', innerHTML: '', dataset: {}, attrs: {}, children: [], parentNode: null,
+      listeners: new Map(), onclick: null, onsubmit: null, onkeydown: null, onblur: null,
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      appendChild(child) {
+        if (child.parentNode) child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      append(...kids) { for (const k of kids) this.appendChild(k); },
+      replaceChildren(...kids) {
+        for (const old of this.children) old.parentNode = null;
+        this.children = [];
+        for (const k of kids) this.appendChild(k);
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === '[data-more-act]' && cur.dataset?.moreAct) return cur;
+          if (sel === '[data-more-close]' && cur.dataset?.moreClose !== undefined) return cur;
+          if (sel.startsWith('.') && cur.className.split(/\s+/).includes(sel.slice(1))) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        const match = n => (sel.startsWith('.') ? n.className.split(/\s+/).includes(sel.slice(1)) : n.id === sel.slice(1));
+        const stack = [...this.children];
+        while (stack.length) {
+          const cur = stack.shift();
+          if (match(cur)) return cur;
+          stack.unshift(...cur.children);
+        }
+        return null;
+      },
+      focus() {}, select() {}
+    });
+
+    const docListeners = new Map();
+    const chatMain = makeMockEl('main', 'chat-main');
+    const chatHeader = makeMockEl('header', 'chat-header');
+    const stateBar = makeMockEl('div', 'soul-state-bar');
+    stateBar.id = 'soul-state-bar';
+    stateBar.hidden = true;
+    const moreModal = makeMockEl('div', 'sheet-backdrop');
+    moreModal.id = 'more-modal';
+    moreModal.hidden = true;
+    const outsideEl = makeMockEl('div', 'message-list');
+    chatMain.append(chatHeader, stateBar, outsideEl);
+
+    const mockDoc = {
+      createElement: tag => makeMockEl(tag),
+      getElementById: id => (id === 'soul-state-bar' ? stateBar : id === 'more-modal' ? moreModal : null),
+      querySelector: sel => (sel === '.chat-main' ? chatMain : sel === '.chat-header' ? chatHeader : null),
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      }
+    };
+    const dispatchBubbleClick = target => {
+      const path = [];
+      let cur = target;
+      while (cur) { path.push(cur); cur = cur.parentNode; }
+      path.push(mockDoc);
+      let stopped = false;
+      const ev = { target, stopPropagation() { stopped = true; }, composedPath: () => path };
+      for (const node of path) {
+        if (stopped) break;
+        if (node === mockDoc) {
+          for (const fn of docListeners.get('click') || []) { if (stopped) break; fn(ev); }
+        } else {
+          if (typeof node.onclick === 'function') node.onclick(ev);
+          for (const fn of node.listeners.get('click') || []) fn(ev);
+        }
+      }
+    };
+
+    globalThis.document = mockDoc;
+    mountStateCard();
+    check(() => assert.ok(!stateBar.hidden && !stateBar.querySelector('.soul-card-panel'), 'Phase 6D state bar starts visible & collapsed'));
+
+    // Entry 1: click top summary bar trigger (child span) with real bubbling to document
+    const triggerBtn = stateBar.querySelector('.soul-bar-trigger');
+    const triggerLabel = triggerBtn?.children?.[1] || triggerBtn;
+    dispatchBubbleClick(triggerLabel);
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-card-panel')), 'Phase 6D Entry 1: clicking header 状态卡 summary bar opens editable panel without bubble-collapse'));
+
+    // Clicking an inline field value button inside the expanded panel opens input editor without collapsing
+    const valBtn = stateBar.querySelector('.soul-field-val');
+    dispatchBubbleClick(valBtn);
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-field-input')), 'Phase 6D Entry 1: clicking state card field opens inline editor without collapsing panel'));
+
+    // Wait a macrotask so outside-click guard clears, then click outside -> panel collapses
+    await new Promise(r => setTimeout(r, 15));
+    dispatchBubbleClick(outsideEl);
+    check(() => assert.ok(!stateBar.querySelector('.soul-card-panel'), 'Phase 6D: clicking outside state card cleanly collapses panel'));
+
+    // Entry 2: open More drawer and click [data-more-act="stateCard"] with real bubbling to document
+    openMoreSheet(moreModal, {
+      conv: scConv, character: scChar,
+      actions: { stateCard: () => openStateCardPanel() }
+    });
+    check(() => assert.equal(moreModal.hidden, false, 'Phase 6D Entry 2: More drawer opens'));
+    const moreTile = makeMockEl('button', 'more-tile');
+    moreTile.dataset.moreAct = 'stateCard';
+    moreModal.appendChild(moreTile);
+    dispatchBubbleClick(moreTile);
+    check(() => assert.equal(moreModal.hidden, true, 'Phase 6D Entry 2: clicking 状态卡 tile closes More drawer'));
+    check(() => assert.ok(Boolean(stateBar.querySelector('.soul-card-panel')), 'Phase 6D Entry 2: clicking 状态卡 in 角色与灵魂 drawer opens state card panel without bubble-collapse'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.localStorage = prevLS;
+  }
+
+  // 32B. Phase 6D static & behavioral checks for Bug 2, Bug 3, Bug 4 & 3 polishes
+  const iosHome6d = await readFile(join(ROOT, 'ios/Sources/CompanionHome.swift'), 'utf-8');
+  const iosApp6d = await readFile(join(ROOT, 'ios/Sources/App.swift'), 'utf-8');
+  const iosPreview6d = await readFile(join(ROOT, 'ios/Sources/CharacterPreview.swift'), 'utf-8');
+  const iosPanels6d = await readFile(join(ROOT, 'ios/Sources/HomePanelsView.swift'), 'utf-8');
+  const iosSenses6d = await readFile(join(ROOT, 'ios/Sources/CompanionSenses.swift'), 'utf-8');
+  const iosRail6d = await readFile(join(ROOT, 'ios/Sources/EdgeQuickRailView.swift'), 'utf-8');
+  const iosTaptic6d = await readFile(join(ROOT, 'ios/Sources/TapticAudioEngine.swift'), 'utf-8');
+  const iosTheme6d = await readFile(join(ROOT, 'ios/Sources/ThemeTokens.swift'), 'utf-8');
+  const iosPortrait6d = await readFile(join(ROOT, 'ios/Sources/PortraitStage.swift'), 'utf-8');
+  const iosChatView6d = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
+  const androidRail6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/EdgeQuickRailView.java'), 'utf-8');
+  const androidMain6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+  const themeCss6d = await readFile(join(SHELL, 'styles', 'theme.css'), 'utf-8');
+
+  check(() => assert.ok(iosRail6d.includes('DispatchQueue.main.asyncAfter(deadline: .now() + 0.016)') && androidRail6d.includes('post(() -> onSelect.accept('), 'Phase 6D Bug 2: EdgeQuickRail decouples release navigation to next render frame on both platforms'));
+  check(() => assert.ok(iosSenses6d.includes('audioSessionActivated') && iosSenses6d.includes('DispatchQueue.global(qos: .utility).async'), 'Phase 6D Bug 2: CompanionSenses guards and offloads AVAudioSession deactivation off main thread'));
+  check(() => assert.ok(iosTaptic6d.includes('TapticSoundWorker') && iosTaptic6d.includes('qiban.taptic.audio'), 'Phase 6D Bug 2: TapticAudioEngine isolates AVAudioSession/AVAudioEngine onto dedicated background queue'));
+  check(() => assert.ok(iosHome6d.includes('LazyVStack(alignment: .leading, spacing: 26)') && iosHome6d.includes('cachedHasNativeCharacter') && iosApp6d.includes('loadMainKeyAsync()'), 'Phase 6D Bug 2: Settings pages eliminate synchronous main-thread disk IO & Keychain reads'));
+  check(() => assert.ok(iosPortrait6d.includes('refreshAsync()') && iosChatView6d.includes('PortraitStage(deferInitialLoad: true)'), 'Phase 6D Bug 2: Portrait catalog scanning moved off main thread'));
+
+  check(() => assert.ok(iosHome6d.includes('case .partner: showingPartnerSheet = true') && iosPanels6d.includes('struct PartnerHubSheetView'), 'Phase 6D Bug 3: Edge Quick Rail 伙伴 slot opens PartnerHubSheetView instead of migration preview dead-end'));
+  check(() => assert.ok(iosPreview6d.includes('characterPreviewBack') && iosPreview6d.includes('Text("返回")') && !iosPreview6d.includes('CFBundleShortVersionString') && !iosPreview6d.includes('角色资源迁移预览'), 'Phase 6D Bug 3: CharacterPreview has top-left back button, dual-theme contrast & no outdated 0.49.0 version'));
+
+  check(() => assert.ok(!iosApp6d.includes('CompanionHome().tint(.white)') && !iosApp6d.includes('陪伴 · 开发预览') && !iosApp6d.includes('角色与动画迁移中') && iosApp6d.includes('ToolbarItem(placement: .topBarLeading)') && iosApp6d.includes('ToolbarItem(placement: .topBarTrailing)'), 'Phase 6D Bug 4: ConversationView removes dev preview banner, fixes overlapping white top-right buttons & adapts dual theme'));
+  check(() => assert.ok(iosHome6d.includes('openHomeHistory') && iosHome6d.includes('展开全文') && !iosHome6d.includes('.onTapGesture { sheet = .history }'), 'Phase 6D Bug 4: Home caption box cleanly separates in-place full-text expand/scroll from history button'));
+
+  check(() => assert.ok(themeCss6d.includes('.icon-btn[hidden]'), 'Phase 6D Polish 1: theme.css enforces [hidden] display:none on .icon-btn so DM header hides group voice icon'));
+  const dmVis = computeHeaderActionVisibility({ conv: { type: 'private' }, nativeCallSupported: true });
+  const grpVis = computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: true });
+  check(() => assert.ok(dmVis.showCall === true && dmVis.showGroupVoice === false && dmVis.showTtsMute === true && dmVis.showMore === true && grpVis.showCall === false && grpVis.showGroupVoice === true, 'Phase 6D Polish 1: DM header keeps only 1 call + TTS mute + More; group chat shows group voice'));
+  check(() => assert.ok(iosTheme6d.includes('static func stageDarkPalette(') && iosHome6d.includes('.preferredColorScheme(chatVisible ? palette.colorScheme : .dark)') && androidMain6d.includes('!game&&!home&&ThemeTokens.isLight(chatTheme)'), 'Phase 6D Polish 2: 3D dark stage forces light status bar & dark frosted HUD even in Paper theme'));
 }
 clearDiagLogs();
 

@@ -88,8 +88,8 @@ export async function buildPrivateMessages({
       { text: dedupedDynamicKb, priority: 35 },
       { text: memDelta, priority: 70 },
       { text: threadNotes, priority: 65 },
-      { text: timeCtx, priority: 80 },
-      { text: stateCardTail, priority: 100, preserve: true }
+      { text: stateCardTail, priority: 100, preserve: true },
+      { text: timeCtx, priority: 80 }
     ]);
   }
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];

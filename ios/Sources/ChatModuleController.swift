@@ -255,7 +255,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     private func execute(_ command:String,body:[String:Any]) async throws -> Any {
         switch command {
-        case "presentationCatalog":return try PortraitLibrary().catalog()
+        case "presentationCatalog":
+            return try await Task.detached(priority: .userInitiated) { try PortraitLibrary().catalog() }.value
         case "importPortraits":stopSpeech();pane = .portrait;return ["opened":true]
         case "ready":status="";return ["ready":true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]

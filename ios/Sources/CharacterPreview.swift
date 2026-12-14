@@ -171,8 +171,12 @@ struct CharacterPackage: Decodable {
 }
 
 struct CharacterPreview: View {
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: LocalStore
+    @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
+    @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
+    @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
     @State private var importing = false
     @State private var browsingLocal = false
     @State private var scene: SCNScene?
@@ -187,6 +191,13 @@ struct CharacterPreview: View {
     @State private var frame = 0
     @State private var loading = false
     @State private var importStatus = ""
+
+    private var palette: QibanThemePalette {
+        QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
+    }
+    private func closePreview() {
+        if let onClose { onClose() } else { dismiss() }
+    }
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
@@ -203,7 +214,7 @@ struct CharacterPreview: View {
                     Text(meshName).font(.caption)
                     Button("在主页面使用此伙伴") {
                         UserDefaults.standard.set("native",forKey:"characterEngine")
-                        dismiss()
+                        closePreview()
                     }.buttonStyle(.borderedProminent).accessibilityIdentifier("useNativeCharacter")
                     if let skeleton = skeleton {
                         HStack {
@@ -214,10 +225,10 @@ struct CharacterPreview: View {
                     }
                 } else {
                     Spacer()
-                    Image(systemName: "person.crop.rectangle").font(.system(size: 64)).foregroundStyle(.secondary)
-                    Text("角色资源迁移预览").font(.headline)
-                    Text("导入角色包或单个网格 JSON。支持拖动旋转、双指缩放。")
-                        .multilineTextAlignment(.center).foregroundStyle(.secondary).padding()
+                    Image(systemName: "person.crop.rectangle").font(.system(size: 64)).foregroundStyle(palette.secondaryText)
+                    Text("本地 3D 角色预览").font(.headline).foregroundStyle(palette.primaryText)
+                    Text("导入本地角色包（.character.json）或单个网格 JSON，支持拖动旋转与双指缩放。")
+                        .multilineTextAlignment(.center).foregroundStyle(palette.secondaryText).padding()
                     Spacer()
                 }
                 if package?.parts.contains(where: { !($0.morphs ?? []).isEmpty }) == true {
@@ -229,8 +240,8 @@ struct CharacterPreview: View {
                         Button("重置表情") { autoBlink = false; blink = 0; mouth = 0; smile = 0 }
                     }.padding(.horizontal).disabled(loading)
                 }
-                Text("迁移预览：新版角色包支持原生骨骼蒙皮、插值待机与双眼视线跟随；原版完整着色与物理仍在迁移中。")
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal)
+                Text("支持原生骨骼蒙皮、插值待机与双眼视线跟随；3D 尘白角色包与官方 2D 立绘请在「伙伴」面板中切换或导入。")
+                    .font(.caption).foregroundStyle(palette.secondaryText).padding(.horizontal)
                 HStack {
                     Button(loading ? "正在导入…" : "选择角色文件") {
                         importStatus = "已打开系统文件选择器，等待返回文件。"
@@ -238,9 +249,29 @@ struct CharacterPreview: View {
                     }.buttonStyle(.borderedProminent)
                     Button("App 文件夹") { browsingLocal = true }.buttonStyle(.bordered)
                 }.disabled(loading)
-                Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?") · 文件选择失败可使用 App 文件夹")
-                    .font(.caption2).foregroundStyle(.secondary).padding(.bottom, 8)
-            }.navigationTitle("角色预览")
+                Text("文件选择失败可使用 App 文件夹")
+                    .font(.caption2).foregroundStyle(palette.secondaryText).padding(.bottom, 8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvas)
+            .navigationTitle("角色预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { closePreview() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                            Text("返回")
+                        }
+                    }
+                    .foregroundStyle(palette.accent)
+                    .accessibilityIdentifier("characterPreviewBack")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { closePreview() }
+                        .foregroundStyle(palette.accent)
+                }
+            }
                 .sheet(isPresented: $importing) {
                     CharacterDocumentPicker { result in
                         importing = false
@@ -255,15 +286,21 @@ struct CharacterPreview: View {
                     }
                 }
                 .sheet(isPresented: $browsingLocal) { LocalCharacterFileList { url in loadCharacter(url) } }
-                .onAppear {
-                    do {
-                        _ = try LocalCharacterFiles.directory()
-                        let library = CharacterLibrary()
-                        if scene == nil, !loading, library.hasCurrent {
-                            loadCharacter(library.currentURL, remember: false)
+                .task {
+                    let result: (URL?, String?) = await Task.detached(priority: .userInitiated) {
+                        do {
+                            _ = try LocalCharacterFiles.directory()
+                            let library = CharacterLibrary()
+                            return (library.hasCurrent ? library.currentURL : nil, nil)
+                        } catch {
+                            return (nil, "创建本机角色目录失败：\(error.localizedDescription)")
                         }
+                    }.value
+                    if let err = result.1 {
+                        importStatus = err
+                    } else if scene == nil, !loading, let url = result.0 {
+                        loadCharacter(url, remember: false)
                     }
-                    catch { importStatus = "创建本机角色目录失败：\(error.localizedDescription)" }
                 }
                 .onChange(of: blink) { _ in updateExpression() }
                 .onChange(of: mouth) { _ in updateExpression() }
@@ -297,6 +334,8 @@ struct CharacterPreview: View {
                     } catch { blink = 0 }
                 }
         }
+        .preferredColorScheme(palette.colorScheme)
+        .tint(palette.accent)
     }
 
     private func loadCharacter(_ url: URL, remember: Bool = true) {

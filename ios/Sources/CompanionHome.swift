@@ -32,10 +32,16 @@ struct CompanionHome: View {
     @State private var hudHidden = false
     @State private var captionExpanded = false
     @State private var showingStageSheet = false
+    @State private var showingPartnerSheet = false
+    @State private var cachedHasNativeCharacter = false
+    @State private var cachedMemoryMB: Double = 0
     @State private var hotChatController: ChatModuleController?
     @State private var chatVisible = false
     private var activePalette: QibanThemePalette {
         QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
+    }
+    private var stageHudPalette: QibanThemePalette {
+        QibanThemeTokens.stageDarkPalette(accentId: uiAccentId, customHex: uiCustomAccentHex)
     }
     private var isHomeActive: Bool { scenePhase == .active && sheet == nil && !chatVisible }
     @State private var lastNormalCharacterID: String?
@@ -101,9 +107,14 @@ struct CompanionHome: View {
     private func performMotion(_ event:DialogueActionEvent){if isPortrait{portrait.play(event.action)}else if isSnowbreak{snowbreak.play(event.action,withVoice:false,automatic:true)}else{stage.performDialogueAction(event.action,motion:event.motion)}}
     private func greetIfReady(){guard isSnowbreak,isHomeActive,!greetedModels.contains(modelKey),let action=CompanionBehavior.greeting(actions:availableActions,mode:snowbreak.companionMode) else{return};greetedModels.insert(modelKey);if isSnowbreak{snowbreak.play(action,withVoice:snowbreakVoice,automatic:true)}else{stage.performDialogueAction(action)}}
     private func pauseHomeRenderers() {
-        clearTouches();camera.stop();ar.pauseSession();senses.suspend()
-        if !callManager.active { speech.stop() }
-        stage.stop();snowbreak.pause();portrait.pause()
+        clearTouches()
+        if camera.enabled || camera.starting { camera.stop() }
+        if ar.active { ar.pauseSession() }
+        if senses.isActive { senses.suspend() }
+        if !callManager.active && speech.busy { speech.stop() }
+        if isPortrait { portrait.pause() }
+        else if isSnowbreak { snowbreak.pause() }
+        else { stage.stop() }
     }
     private func openHotChat() {
         let appearanceText = "载体：" + modelLabel + "；" + companionContext("即时通讯").bodyStatus
@@ -132,7 +143,7 @@ struct CompanionHome: View {
     private func handleRailSlot(_ slot: EdgeQuickRailSlot) {
         switch slot {
         case .chat: openHotChat()
-        case .partner: sheet = .character
+        case .partner: showingPartnerSheet = true
         case .stage: showingStageSheet = true
         case .ar:
             if isSnowbreak { toggleAR() }
@@ -156,7 +167,7 @@ struct CompanionHome: View {
             if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
             stage.stop()
             snowbreak.pause()
-            portrait.refresh()
+            portrait.refreshAsync()
             if let selected = portrait.selected, !store.activatePortrait(id: selected.id, name: selected.name) {
                 portrait.pause()
                 return
@@ -188,8 +199,9 @@ struct CompanionHome: View {
     @ViewBuilder
     private var stageAndHudView: some View {
         let palette = activePalette
+        let hudPalette = stageHudPalette
         ZStack {
-            palette.canvas.ignoresSafeArea()
+            (chatVisible ? palette.canvas : hudPalette.canvas).ignoresSafeArea()
 
             // Home 3D / 2D Stage Layer (upper half 100% pure character — zero floating top circles)
             ZStack {
@@ -235,11 +247,11 @@ struct CompanionHome: View {
                         if stage.loading {
                             ProgressView("正在唤醒伙伴…")
                         } else {
-                            Image(systemName: "person.crop.circle").font(.system(size: 64)).foregroundStyle(palette.accent)
+                            Image(systemName: "person.crop.circle").font(.system(size: 64)).foregroundStyle(hudPalette.accent)
                             Text(stage.error ?? "把你的伙伴带到这里").multilineTextAlignment(.center)
-                            Button("导入伙伴") { sheet = .character }.buttonStyle(.borderedProminent)
+                            Button("导入伙伴") { showingPartnerSheet = true }.buttonStyle(.borderedProminent)
                         }
-                    }.foregroundStyle(palette.primaryText).padding(32)
+                    }.foregroundStyle(hudPalette.primaryText).padding(32)
                 }
 
                 if cleanDeskMode {
@@ -250,9 +262,9 @@ struct CompanionHome: View {
                                 cleanDeskMode = false
                             } label: {
                                 Image(systemName: "eye.slash").font(.system(size: 16))
-                                    .foregroundStyle(palette.primaryText.opacity(0.85))
+                                    .foregroundStyle(hudPalette.primaryText.opacity(0.85))
                                     .frame(width: 38, height: 38)
-                                    .background(palette.hudGlass, in: Circle())
+                                    .background(hudPalette.hudGlass, in: Circle())
                             }.accessibilityLabel("显示界面").padding(.trailing, 16).padding(.top, 10)
                         }
                         Spacer()
@@ -272,8 +284,8 @@ struct CompanionHome: View {
                                     }
                                     .accessibilityLabel("后置主摄实时预览").accessibilityIdentifier("rearCameraPreview")
                                 Button("看看镜头") { send("看看镜头里的内容，告诉我你看到了什么。") }
-                                    .font(.caption).padding(7).background(palette.hudGlass, in: Capsule())
-                                    .foregroundStyle(palette.primaryText)
+                                    .font(.caption).padding(7).background(hudPalette.hudGlass, in: Capsule())
+                                    .foregroundStyle(hudPalette.primaryText)
                                     .disabled(store.busy || preparingSend).accessibilityIdentifier("analyzeCameraFrame")
                             }.padding(.trailing, 16).padding(.top, 10)
                         }
@@ -296,15 +308,15 @@ struct CompanionHome: View {
 
             // Independent Edge Quick Rail Overlay (<=26pt edge hot zone, 100% zero 3D conflict)
             EdgeQuickRailView(
-                palette: palette,
-                enabled: sheet == nil && !chatVisible && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)),
+                palette: hudPalette,
+                enabled: sheet == nil && !showingPartnerSheet && !showingStageSheet && !chatVisible && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)),
                 onSelect: handleRailSlot
             )
             .zIndex(30)
         }
         .animation(.spring(response: 0.22, dampingFraction: 0.88), value: chatVisible)
-        .preferredColorScheme(palette.colorScheme)
-        .tint(palette.accent)
+        .preferredColorScheme(chatVisible ? palette.colorScheme : .dark)
+        .tint(chatVisible ? palette.accent : hudPalette.accent)
     }
 
     private func withSheets<V: View>(_ content: V) -> some View {
@@ -328,6 +340,40 @@ struct CompanionHome: View {
                     guard (try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=20_000_000 else {throw CompanionError.message("图片超过20MB。")}
                     attachedImage = try ChatImage.prepare(Data(contentsOf:url))
                 }catch{store.error = error.localizedDescription}
+            }
+        }
+        .sheet(isPresented: $showingPartnerSheet) {
+            PartnerHubSheetView(
+                palette: activePalette,
+                currentName: store.currentCard?.name ?? modelLabel,
+                activeEngine: engine,
+                snowbreakCharacterID: snowbreak.characterID,
+                snowbreakSavedCharacters: snowbreak.savedCharacters,
+                portraitModels: portrait.models,
+                portraitSelectedID: portrait.selectedID,
+                hasNativeCharacter: cachedHasNativeCharacter,
+                nativeCharacterName: stage.name,
+                onClose: { showingPartnerSheet = false },
+                onSelectSnowbreak: { id in
+                    engine = "snowbreak"
+                    snowbreak.selectCharacter(id)
+                },
+                onSelectPortrait: { model in
+                    guard store.activatePortrait(id: model.id, name: model.name) else { return }
+                    portrait.select(model.id)
+                    engine = "portrait"
+                },
+                onSelectNative: { engine = "native" },
+                onImportSnowbreak: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { sheet = .snowbreak } },
+                onImportPortrait: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { sheet = .portraits } },
+                onOpenNativePreview: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { sheet = .character } },
+                onOpenPersona: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { sheet = .persona } }
+            )
+            .presentationDetents([.medium, .large])
+            .task {
+                snowbreak.refreshLibrarySnapshotAsync()
+                portrait.refreshAsync()
+                cachedHasNativeCharacter = await Task.detached(priority: .utility) { CharacterLibrary().hasCurrent }.value
             }
         }
         .sheet(isPresented: $showingStageSheet) {
@@ -401,7 +447,7 @@ struct CompanionHome: View {
                     toggleHudVisibility()
                 } label: {
                     Capsule()
-                        .fill(activePalette.accent.opacity(0.42))
+                        .fill(stageHudPalette.accent.opacity(0.45))
                         .frame(width: 44, height: 4)
                         .padding(.vertical, 12)
                         .padding(.horizontal, 28)
@@ -416,27 +462,31 @@ struct CompanionHome: View {
             depth0Slot = Depth0Store.activeSlot(); depth0Label = Depth0Store.activeLabel()
             resumeStage()
         }) { destination in
-            switch destination {
-            case .settings:
-                homeSettings
-            case .character: withClose { CharacterPreview() }
-            case .api: SettingsView(onClose:{sheet = nil})
-            case .history: withClose { ConversationView() }
-            case .sessions: ConversationSessionsView()
-            case .diary: withClose { DiaryView() }
-            case .memory: withClose { MemoryView() }
-            case .embodiment: withClose { EmbodimentSettingsView() }
-            case .portraits:withClose {PortraitImportView(stage:portrait,onSelect:{ model in
-                guard store.activatePortrait(id:model.id,name:model.name) else { return false }
-                engine="portrait"
-                return true
-            })}
-            case .snowbreak: withClose { SnowbreakImportView(stage:snowbreak) }
-            case .persona: PersonaView(modelKey:modelKey,modelName:modelLabel,actions:availableActions,onClose:{sheet = nil})
-            case .speech: withClose {SpeechSettingsView()}
-            case .messenger: EmptyView().onAppear { openHotChat() }
-            case .games: CardGameView(store:store,onClose:{sheet=nil})
+            Group {
+                switch destination {
+                case .settings:
+                    homeSettings
+                case .character: CharacterPreview(onClose: { sheet = nil })
+                case .api: SettingsView(onClose: { sheet = nil })
+                case .history: ConversationView(onClose: { sheet = nil })
+                case .sessions: ConversationSessionsView()
+                case .diary: withClose { DiaryView() }
+                case .memory: withClose { MemoryView() }
+                case .embodiment: withClose { EmbodimentSettingsView() }
+                case .portraits: withClose { PortraitImportView(stage: portrait, onSelect: { model in
+                    guard store.activatePortrait(id: model.id, name: model.name) else { return false }
+                    engine = "portrait"
+                    return true
+                }) }
+                case .snowbreak: withClose { SnowbreakImportView(stage: snowbreak) }
+                case .persona: PersonaView(modelKey: modelKey, modelName: modelLabel, actions: availableActions, onClose: { sheet = nil })
+                case .speech: withClose { SpeechSettingsView() }
+                case .messenger: EmptyView().onAppear { openHotChat() }
+                case .games: CardGameView(store: store, onClose: { sheet = nil })
+                }
             }
+            .preferredColorScheme(activePalette.colorScheme)
+            .tint(activePalette.accent)
         }
         .onChange(of: sheet) { _, newValue in if newValue != nil { pauseHomeRenderers() } }
     }
@@ -856,7 +906,7 @@ struct CompanionHome: View {
     }
 
     private var composer: some View {
-        let palette = activePalette
+        let palette = stageHudPalette
         return VStack(spacing: 10) {
             if store.archive.settings.services?.search.enabled == true {
                 SearchToggle(enabled: $useSearch).foregroundStyle(palette.primaryText).padding(.horizontal)
@@ -905,52 +955,74 @@ struct CompanionHome: View {
                     .accessibilityIdentifier("activeCharacterAction")
             }
             if let reply = store.archive.messages.last, reply.role == "assistant" {
-                VStack(spacing: 6) {
-                    Capsule()
-                        .fill(palette.accent.opacity(captionExpanded ? 0.85 : 0.45))
-                        .frame(width: 32, height: 3)
-                        .padding(.top, 6)
-                    if captionExpanded {
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Text(reply.displayContent)
-                                .font(.system(size: 16))
-                                .foregroundStyle(palette.primaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, 12)
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                captionExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: captionExpanded ? "chevron.down" : "chevron.up")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(captionExpanded ? "收起全文" : "展开全文")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                         }
-                        .frame(maxHeight: 280)
-                    } else {
-                        ScrollView(.vertical, showsIndicators: false) {
-                            Text(reply.displayContent)
-                                .font(.system(size: 16))
-                                .foregroundStyle(palette.primaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, 12)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(captionExpanded ? "收起台词全文" : "展开台词全文")
+
+                        Spacer()
+
+                        Button {
+                            sheet = .history
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("历史对话")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(palette.accent.opacity(0.14), in: Capsule())
                         }
-                        .frame(maxHeight: 112)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("openHomeHistory")
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+
+                    ScrollView(.vertical, showsIndicators: captionExpanded) {
+                        Button {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                captionExpanded.toggle()
+                            }
+                        } label: {
+                            Text(reply.displayContent)
+                                .font(.system(size: 15.5))
+                                .lineSpacing(3)
+                                .foregroundStyle(palette.primaryText)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 12)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(reply.displayContent)
+                        .accessibilityHint("轻点展开或收起全文，可上下滑动阅读")
+                        .accessibilityIdentifier("latestCompanionReply")
+                    }
+                    .frame(maxHeight: captionExpanded ? 290 : 108)
                 }
                 .background(palette.hudGlass, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.borderHairline))
-                .contentShape(Rectangle())
-                .onTapGesture { sheet = .history }
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 14)
-                        .onEnded { value in
-                            if value.translation.height < -20 && !captionExpanded {
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) { captionExpanded = true }
-                            } else if value.translation.height > 20 && captionExpanded {
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) { captionExpanded = false }
-                            }
-                        }
-                )
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel(reply.displayContent)
-                .accessibilityHint("上下轻滑展开或收起全文，轻点查看历史对话")
-                .accessibilityIdentifier("latestCompanionReply")
                 .padding(.horizontal, 20)
                 if let sources = reply.sources, !sources.isEmpty {
                     Menu {
@@ -1052,8 +1124,8 @@ struct CompanionHome: View {
         .background(LinearGradient(colors: [.clear, palette.hudScrimBottom], startPoint: .top, endPoint: .bottom))
     }
 
-    private func circle(_ icon: String, label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        let palette = activePalette
+    private func circle(_ icon: String, label: String, enabled: Bool = true, palette overridePalette: QibanThemePalette? = nil, action: @escaping () -> Void) -> some View {
+        let palette = overridePalette ?? stageHudPalette
         return Button(action: action) {
             Image(systemName: icon).font(.system(size: 22, weight: .regular))
                 .foregroundStyle(palette.primaryText).frame(width: 46, height: 46)
@@ -1158,16 +1230,36 @@ struct CompanionHome: View {
     }
 
     private func withClose<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content().safeAreaInset(edge: .top) {
-            HStack { Spacer(); Button("完成") { sheet = nil }.padding(.horizontal) }.padding(.vertical, 8)
-        }
+        let palette = activePalette
+        return content()
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Button { sheet = nil } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                            Text("返回")
+                        }
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                    }
+                    Spacer()
+                    Button("完成") { sheet = nil }
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(palette.canvas)
+            }
+            .preferredColorScheme(palette.colorScheme)
+            .tint(palette.accent)
     }
 
     private var homeSettings: some View {
         let palette = activePalette
         return ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                circle("chevron.left", label: "返回陪伴") { sheet = nil }
+            LazyVStack(alignment: .leading, spacing: 26) {
+                circle("chevron.left", label: "返回陪伴", palette: palette) { sheet = nil }
                 Text("设置").font(.system(size: 34, weight: .bold))
                 HStack(spacing: 12) {
                     Button { openHotChat() } label: {
@@ -1201,14 +1293,14 @@ struct CompanionHome: View {
                         })) {
                             Text("本地伙伴").tag("native")
                             if !portrait.models.isEmpty { Text("官方 2D · " + portrait.name).tag("portrait") }
-                            if snowbreak.library.hasCurrent || isSnowbreak { Text(snowbreak.characterName).tag("snowbreak") }
+                            if snowbreak.hasSavedCurrent || isSnowbreak { Text(snowbreak.characterName).tag("snowbreak") }
                         }
                         if isSnowbreak { Toggle(snowbreak.characterName + "原声", isOn: $snowbreakVoice).tint(palette.accent) }
-                        if isSnowbreak, CharacterLibrary().hasCurrent {
+                        if isSnowbreak, cachedHasNativeCharacter {
                             Button("显示已保存的 Yuki / 本地伙伴") { engine = "native" }
                                 .accessibilityIdentifier("switchToNative")
                         }
-                        if !isSnowbreak, snowbreak.library.hasCurrent {
+                        if !isSnowbreak, snowbreak.hasSavedCurrent {
                             Button("显示" + snowbreak.characterName) { engine = "snowbreak" }.accessibilityIdentifier("switchToSnowbreak")
                         }
                         Button { sheet = .character } label: {
@@ -1297,7 +1389,7 @@ struct CompanionHome: View {
                 }
                 settingsSection("自检与诊断") {
                     HStack {
-                        Text("主进程内存：\(String(format: "%.1f", AppleHardwareBudget.memoryFootprintMB)) MB")
+                        Text("主进程内存：\(String(format: "%.1f", cachedMemoryMB)) MB")
                         Spacer()
                         Text("热状态：\(AppleHardwareBudget.thermalLabel)")
                     }.font(.caption.monospacedDigit()).foregroundStyle(palette.secondaryText).padding(16)
@@ -1321,6 +1413,14 @@ struct CompanionHome: View {
         .foregroundStyle(palette.primaryText)
         .preferredColorScheme(palette.colorScheme)
         .tint(palette.accent)
+        .task {
+            snowbreak.refreshLibrarySnapshotAsync()
+            let snap = await Task.detached(priority: .utility) {
+                (CharacterLibrary().hasCurrent, AppleHardwareBudget.memoryFootprintMB)
+            }.value
+            cachedHasNativeCharacter = snap.0
+            cachedMemoryMB = snap.1
+        }
     }
 
     private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

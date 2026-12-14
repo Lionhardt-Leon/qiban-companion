@@ -121,9 +121,14 @@ export function openMoreSheet(modal, {
   </div>`;
 
   modal.onclick = e => {
-    if (e.target === modal || e.target.closest?.('[data-more-close]')) { modal.hidden = true; return; }
+    if (e.target === modal || e.target.closest?.('[data-more-close]')) {
+      e.stopPropagation?.();
+      modal.hidden = true;
+      return;
+    }
     const tile = e.target.closest?.('[data-more-act]');
     if (!tile) return;
+    e.stopPropagation?.();
     const key = tile.dataset.moreAct;
     modal.hidden = true;
     actions[key]?.();

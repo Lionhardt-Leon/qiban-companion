@@ -44,8 +44,44 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     var modelKey:String {"portrait:"+(selected?.id ?? "none")}
     var actions:[String] {ready ? (selected?.model["animations"] as? [String] ?? []) : []}
     var bodyState:BodyState {BodyState(lastResult:"当前为官方剧情 2D 动态立绘，只支持素材已有的表情和动画。不能执行 3D 肢体、服饰切换或离屏动作。")}
-    override init(){super.init();refresh()}
-    func refresh(){do{models=try (library.catalog()["models"] as? [[String:Any]] ?? []).map{PortraitSelection(id:$0["id"] as! String,name:$0["name"] as! String,model:$0)};if !models.contains(where:{$0.id==selectedID}){selectedID=models.first?.id ?? ""};error=nil}catch{self.error=error.localizedDescription}}
+    private static var cachedModels: [PortraitSelection] = []
+    override convenience init() { self.init(deferInitialLoad: false) }
+    init(deferInitialLoad: Bool){
+        super.init()
+        models = Self.cachedModels
+        if !models.contains(where: { $0.id == selectedID }) { selectedID = models.first?.id ?? "" }
+        if !deferInitialLoad { refreshAsync() }
+    }
+    func refreshAsync() {
+        let lib = self.library
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let raw = try lib.catalog()["models"] as? [[String: Any]] ?? []
+                let list = raw.compactMap { row -> PortraitSelection? in
+                    guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
+                    return PortraitSelection(id: id, name: name, model: row)
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    Self.cachedModels = list
+                    self.models = list
+                    if !list.contains(where: { $0.id == self.selectedID }) { self.selectedID = list.first?.id ?? "" }
+                    self.error = nil
+                }
+            } catch {
+                await MainActor.run { self?.error = error.localizedDescription }
+            }
+        }
+    }
+    func refresh(){
+        do {
+            let list = try (library.catalog()["models"] as? [[String:Any]] ?? []).map{PortraitSelection(id:$0["id"] as! String,name:$0["name"] as! String,model:$0)}
+            Self.cachedModels = list
+            models = list
+            if !models.contains(where:{$0.id==selectedID}){selectedID=models.first?.id ?? ""}
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
     func makeView()->WKWebView {
         if let view=view{return view}
         let config=WKWebViewConfiguration();config.setURLSchemeHandler(PortraitScheme(),forURLScheme:"companion-portrait");config.userContentController.add(PortraitMessageHandler(self),name:"qibanStage")
@@ -163,7 +199,11 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     }
     func stop(){interactionRevision+=1;activeAction=nil;send(["type":"mood","value":"neutral"])}
     func setSpeechLevel(_ value:Float){if ready{send(["type":"speechLevel","value":value])}}
-    func pause(){paused=true;send(["type":"pause","value":true])}
+    func pause(){
+        guard !paused else { return }
+        paused = true
+        if view != nil && hostReady { send(["type":"pause","value":true]) }
+    }
     func resume(){paused=false;if view != nil{load();send(["type":"pause","value":false])}}
     func portrait() async throws -> CameraFrame {
         guard let view, let request = loadRequest, ready, request.selectionID == selected?.id else {

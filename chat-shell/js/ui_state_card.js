@@ -10,7 +10,12 @@ import {
   deriveStateCard, getCompactFields, isStateCardEnabled, rebaseStateCard
 } from './state_card.js';
 
-let dockEl = null, editingKey = '', mounted = false, pendingCollapsed = null, persistTimer = 0;
+let dockEl = null, editingKey = '', mounted = false, pendingCollapsed = null, persistTimer = 0, suppressOutsideClick = false;
+
+function guardOutsideClick() {
+  suppressOutsideClick = true;
+  setTimeout(() => { suppressOutsideClick = false; }, 0);
+}
 
 function scheduleCollapsedPersist(nextCollapsed) {
   pendingCollapsed = nextCollapsed;
@@ -194,7 +199,8 @@ export function renderStateCard() {
     el('span', 'soul-bar-preview', preview),
     el('span', 'soul-bar-chev', '▾')
   );
-  trigger.onclick = () => {
+  trigger.onclick = e => {
+    e?.stopPropagation?.();
     editingKey = '';
     scheduleCollapsedPersist(!collapsed);
     renderStateCard();
@@ -218,10 +224,13 @@ export function mountStateCard() {
     if (header) header.after(dockEl);
     else host.prepend(dockEl);
   }
+  dockEl.addEventListener('click', e => e.stopPropagation());
   document.addEventListener('click', e => {
-    if (!dockEl || dockEl.hidden) return;
+    if (suppressOutsideClick || !dockEl || dockEl.hidden) return;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (path.includes(dockEl) || dockEl.contains(e.target)) return;
     const collapsed = typeof pendingCollapsed === 'boolean' ? pendingCollapsed : Boolean(loadSoulPrefs().cardCollapsed);
-    if (!collapsed && !dockEl.contains(e.target)) {
+    if (!collapsed) {
       editingKey = '';
       scheduleCollapsedPersist(true);
       renderStateCard();
@@ -240,6 +249,8 @@ export function openStateCardPanel() {
   clearTimeout(persistTimer);
   persistTimer = 0;
   pendingCollapsed = null;
+  guardOutsideClick();
+  if (!mounted && typeof document !== 'undefined') mountStateCard();
   if (!prefs.stateCard) saveSoulPrefs({ stateCard: true, cardCollapsed: false });
   else if (prefs.cardCollapsed) saveSoulPrefs({ cardCollapsed: false });
   if (conv.qibanStateCardEnabled === false) toggleConversationCard(conv.id, true);

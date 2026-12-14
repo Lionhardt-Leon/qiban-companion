@@ -189,10 +189,11 @@ final class EdgeQuickRailView extends View {
             if (action == MotionEvent.ACTION_UP) {
                 if (panelRect.contains(x, y)) {
                     int idx = Math.max(0, Math.min(SLOT_IDS.length - 1, (int) Math.floor((y - anchorTopY) / slotHeightPx)));
+                    String chosenId = SLOT_IDS[idx];
                     tapMenuOpen = false;
                     taptic.play(TapticAudioEngine.Cue.CONFIRM, idx, 0f);
                     invalidate();
-                    onSelect.accept(SLOT_IDS[idx]);
+                    post(() -> onSelect.accept(chosenId));
                 } else {
                     tapMenuOpen = false;
                     invalidate();
@@ -318,8 +319,9 @@ final class EdgeQuickRailView extends View {
                 if (wasRevealed) {
                     invalidate();
                     if (!wasCancelled && chosen >= 0 && chosen < SLOT_IDS.length) {
+                        String chosenId = SLOT_IDS[chosen];
                         taptic.play(TapticAudioEngine.Cue.CONFIRM, chosen, 0f);
-                        onSelect.accept(SLOT_IDS[chosen]);
+                        post(() -> onSelect.accept(chosenId));
                     }
                 } else if (!cancelledBySlope && action == MotionEvent.ACTION_UP && moved < 10f * density && elapsed < 350L) {
                     float barCy = getHeight() * 0.48f;

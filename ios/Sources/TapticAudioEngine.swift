@@ -115,15 +115,12 @@ enum TapticCue: Equatable {
     private let prefs = TapticPreferences.shared
     private var hapticEngine: CHHapticEngine?
     private var engineRunning = false
+    private var hapticStarting = false
     private let supportsCoreHaptics: Bool
     private var lastTickUptime: TimeInterval = 0
 
-    // Audio engine + small rotating pool for zero-clipping <5ms micro-sounds
-    private var audioEngine: AVAudioEngine?
-    private var playerNodes: [AVAudioPlayerNode] = []
-    private var nextNodeIndex = 0
-    private var pcmFormat: AVAudioFormat?
-    private var buffers: [String: AVAudioPCMBuffer] = [:]
+    // Dedicated off-main audio engine worker so AVAudioSession / AVAudioEngine NEVER block main thread
+    private let soundWorker = TapticSoundWorker()
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     /// Connected by CompanionHome so UI micro-sounds automatically silence during active call or TTS playback.
@@ -135,8 +132,7 @@ enum TapticCue: Equatable {
 
     private init() {
         supportsCoreHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-        pcmFormat = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1)
-        preRenderAllBuffers()
+        soundWorker.preRenderAllBuffers(sampleRate: Self.sampleRate, pentatonicHz: Self.pentatonicHz)
         installLifecycleObservers()
         prepareHapticEngine()
     }
@@ -166,6 +162,10 @@ enum TapticCue: Equatable {
 
     func prepare() {
         restartHapticEngineIfNeeded()
+        let speechOrCallActive = isVoiceOrSpeechActive?() ?? false
+        if !speechOrCallActive && prefs.soundEnabled && prefs.soundVolume > 0.005 {
+            soundWorker.prewarmIfNeeded()
+        }
     }
 
     func play(_ cue: TapticCue) {
@@ -188,41 +188,56 @@ enum TapticCue: Equatable {
     // MARK: - CoreHaptics + Fallback
 
     private func prepareHapticEngine() {
-        guard supportsCoreHaptics else { return }
+        guard supportsCoreHaptics, !hapticStarting else { return }
         do {
             let engine = try CHHapticEngine()
             engine.isAutoShutdownEnabled = true
             engine.stoppedHandler = { [weak self] _ in
-                Task { @MainActor in self?.engineRunning = false }
+                Task { @MainActor in
+                    self?.engineRunning = false
+                    self?.hapticStarting = false
+                }
             }
             engine.resetHandler = { [weak self] in
                 Task { @MainActor in
                     self?.engineRunning = false
+                    self?.hapticStarting = false
                     self?.restartHapticEngineIfNeeded()
                 }
             }
-            try engine.start()
             hapticEngine = engine
-            engineRunning = true
+            hapticStarting = true
+            engine.start { [weak self] error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.hapticStarting = false
+                    self.engineRunning = (error == nil)
+                }
+            }
         } catch {
             hapticEngine = nil
             engineRunning = false
+            hapticStarting = false
         }
     }
 
     private func restartHapticEngineIfNeeded() {
-        guard supportsCoreHaptics else { return }
+        guard supportsCoreHaptics, !engineRunning, !hapticStarting else { return }
         if hapticEngine == nil {
             prepareHapticEngine()
             return
         }
-        if !engineRunning {
-            do {
-                try hapticEngine?.start()
-                engineRunning = true
-            } catch {
-                hapticEngine = nil
-                prepareHapticEngine()
+        hapticStarting = true
+        hapticEngine?.start { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.hapticStarting = false
+                if error == nil {
+                    self.engineRunning = true
+                } else {
+                    self.hapticEngine = nil
+                    self.engineRunning = false
+                }
             }
         }
     }
@@ -290,29 +305,121 @@ enum TapticCue: Equatable {
         gen.impactOccurred(intensity: CGFloat(beats.first?.2 ?? 0.6))
     }
 
-    // MARK: - Procedural In-Memory PCM Micro-Sound Synthesis (Zero External Audio Files)
+    private func stopAudioEngineForBackground() {
+        soundWorker.stopForBackground()
+    }
 
-    private func preRenderAllBuffers() {
-        guard let format = pcmFormat else { return }
-        for timbre in TapticTimbre.allCases {
-            let p = timbre.rawValue + ":"
-            buffers[p + "reveal"] = synthesizeReveal(format: format, timbre: timbre)
-            for idx in 0..<Self.pentatonicHz.count {
-                buffers[p + "tick_\(idx)"] = synthesizeTick(format: format, freq: Self.pentatonicHz[idx], timbre: timbre)
+    private func playMicroSound(_ cue: TapticCue, volume: Float) {
+        let key: String
+        let prefix = prefs.timbre.rawValue + ":"
+        switch cue {
+        case .reveal: key = prefix + "reveal"
+        case .tick(let idx, _):
+            let clamped = max(0, min(Self.pentatonicHz.count - 1, idx - 1))
+            key = prefix + "tick_\(clamped)"
+        case .homeAnchor: key = prefix + "homeAnchor"
+        case .confirm: key = prefix + "confirm"
+        case .cancel: key = prefix + "cancel"
+        case .boundary: return
+        }
+        soundWorker.play(key: key, volume: volume)
+    }
+}
+
+/// Off-main serial audio worker: keeps AVAudioSession.setCategory & AVAudioEngine.start() 100% off @MainActor.
+private final class TapticSoundWorker: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "qiban.taptic.audio", qos: .userInteractive)
+    private var sampleRate: Double = 44100.0
+    private var pcmFormat: AVAudioFormat?
+    private var audioEngine: AVAudioEngine?
+    private var playerNodes: [AVAudioPlayerNode] = []
+    private var nextNodeIndex = 0
+    private var buffers: [String: AVAudioPCMBuffer] = [:]
+    private var sessionConfigured = false
+
+    func preRenderAllBuffers(sampleRate: Double, pentatonicHz: [Double]) {
+        queue.async { [self] in
+            self.sampleRate = sampleRate
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return }
+            self.pcmFormat = format
+            for timbre in TapticTimbre.allCases {
+                let p = timbre.rawValue + ":"
+                buffers[p + "reveal"] = synthesizeReveal(format: format, timbre: timbre)
+                for idx in 0..<pentatonicHz.count {
+                    buffers[p + "tick_\(idx)"] = synthesizeTick(format: format, freq: pentatonicHz[idx], timbre: timbre)
+                }
+                buffers[p + "homeAnchor"] = synthesizeChord(format: format, f1: 523.25, f2: 783.99, durationMs: 22, timbre: timbre)
+                buffers[p + "confirm"] = synthesizeChord(format: format, f1: 659.25, f2: 987.77, durationMs: 90, timbre: timbre)
+                buffers[p + "cancel"] = synthesizeSweep(format: format, f0: 420.0, f1: 260.0, durationMs: 25, timbre: timbre)
             }
-            buffers[p + "homeAnchor"] = synthesizeChord(format: format, f1: 523.25, f2: 783.99, durationMs: 22, timbre: timbre)
-            buffers[p + "confirm"] = synthesizeChord(format: format, f1: 659.25, f2: 987.77, durationMs: 90, timbre: timbre)
-            buffers[p + "cancel"] = synthesizeSweep(format: format, f0: 420.0, f1: 260.0, durationMs: 25, timbre: timbre)
         }
     }
 
+    func prewarmIfNeeded() {
+        queue.async { [self] in
+            _ = ensureAudioEngineReady()
+        }
+    }
+
+    func play(key: String, volume: Float) {
+        queue.async { [self] in
+            guard let buffer = buffers[key], let node = ensureAudioEngineReady() else { return }
+            node.stop()
+            node.volume = volume
+            node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            if !node.isPlaying { node.play() }
+        }
+    }
+
+    func stopForBackground() {
+        queue.async { [self] in
+            for n in playerNodes { n.stop() }
+            audioEngine?.pause()
+            sessionConfigured = false
+        }
+    }
+
+    private func ensureAudioEngineReady() -> AVAudioPlayerNode? {
+        guard let format = pcmFormat else { return nil }
+        // Audio coexistence red line: NEVER overwrite VoiceCallManager or TTS active audio session.
+        if !sessionConfigured {
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playAndRecord && session.category != .playback {
+                if session.category != .ambient || !session.categoryOptions.contains(.mixWithOthers) {
+                    try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+                }
+            }
+            sessionConfigured = true
+        }
+        if audioEngine == nil {
+            let engine = AVAudioEngine()
+            var nodes: [AVAudioPlayerNode] = []
+            for _ in 0..<3 {
+                let node = AVAudioPlayerNode()
+                engine.attach(node)
+                engine.connect(node, to: engine.mainMixerNode, format: format)
+                nodes.append(node)
+            }
+            engine.prepare()
+            audioEngine = engine
+            playerNodes = nodes
+        }
+        guard let engine = audioEngine, !playerNodes.isEmpty else { return nil }
+        if !engine.isRunning {
+            do { try engine.start() } catch { sessionConfigured = false; return nil }
+        }
+        let node = playerNodes[nextNodeIndex % playerNodes.count]
+        nextNodeIndex = (nextNodeIndex + 1) % playerNodes.count
+        return node
+    }
+
     private func makeBuffer(format: AVAudioFormat, durationMs: Double, fill: (Int, Int, Double) -> Float) -> AVAudioPCMBuffer? {
-        let count = max(32, Int(Self.sampleRate * durationMs / 1000.0))
+        let count = max(32, Int(sampleRate * durationMs / 1000.0))
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return nil }
         buf.frameLength = AVAudioFrameCount(count)
         guard let ch = buf.floatChannelData?[0] else { return nil }
         for i in 0..<count {
-            let t = Double(i) / Self.sampleRate
+            let t = Double(i) / sampleRate
             ch[i] = max(-0.95, min(0.95, fill(i, count, t)))
         }
         return buf
@@ -326,13 +433,12 @@ enum TapticCue: Equatable {
         return makeBuffer(format: format, durationMs: 18.0) { i, count, t in
             let progress = Double(i) / Double(max(1, count - 1))
             let env = sin(Double.pi * pow(progress, 0.65)) * exp(-progress * 1.4)
-            // Deterministic LCG white noise passed through 1-pole lowpass for velvet slide texture
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             let white = (Double((seed >> 33) & 0x7FFFFFFF) / Double(0x7FFFFFFF)) * 2.0 - 1.0
             let alpha = timbre == .wood ? 0.14 : 0.24
             lp += alpha * (white - lp)
             let freq = 380.0 + (520.0 - 380.0) * (t / dur)
-            phase += 2.0 * Double.pi * freq / Self.sampleRate
+            phase += 2.0 * Double.pi * freq / sampleRate
             let tone = sin(phase) + (timbre == .crystal ? 0.22 * sin(phase * 2.0) : 0.08 * sin(phase * 1.5))
             return Float((0.42 * lp + 0.58 * tone) * env * 0.55)
         }
@@ -376,64 +482,8 @@ enum TapticCue: Equatable {
             let p = Double(i) / Double(max(1, count - 1))
             let env = min(1.0, p * 8.0) * exp(-p * (wood ? 4.8 : 3.6))
             let freq = (f0 + (f1 - f0) * (t / dur)) * (wood ? 0.85 : 1.0)
-            phase += 2.0 * Double.pi * freq / Self.sampleRate
+            phase += 2.0 * Double.pi * freq / sampleRate
             return Float(sin(phase) * env * 0.46)
         }
-    }
-
-    private func ensureAudioEngineReady() -> AVAudioPlayerNode? {
-        guard let format = pcmFormat else { return nil }
-        // Audio coexistence red line: NEVER overwrite VoiceCallManager or TTS active audio session.
-        let session = AVAudioSession.sharedInstance()
-        if session.category != .playAndRecord && session.category != .playback {
-            if session.category != .ambient || !session.categoryOptions.contains(.mixWithOthers) {
-                try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            }
-        }
-        if audioEngine == nil {
-            let engine = AVAudioEngine()
-            var nodes: [AVAudioPlayerNode] = []
-            for _ in 0..<3 {
-                let node = AVAudioPlayerNode()
-                engine.attach(node)
-                engine.connect(node, to: engine.mainMixerNode, format: format)
-                nodes.append(node)
-            }
-            engine.prepare()
-            audioEngine = engine
-            playerNodes = nodes
-        }
-        guard let engine = audioEngine, !playerNodes.isEmpty else { return nil }
-        if !engine.isRunning {
-            do { try engine.start() } catch { return nil }
-        }
-        let node = playerNodes[nextNodeIndex % playerNodes.count]
-        nextNodeIndex = (nextNodeIndex + 1) % playerNodes.count
-        return node
-    }
-
-    private func stopAudioEngineForBackground() {
-        for n in playerNodes { n.stop() }
-        audioEngine?.pause()
-    }
-
-    private func playMicroSound(_ cue: TapticCue, volume: Float) {
-        let key: String
-        let prefix = prefs.timbre.rawValue + ":"
-        switch cue {
-        case .reveal: key = prefix + "reveal"
-        case .tick(let idx, _):
-            let clamped = max(0, min(Self.pentatonicHz.count - 1, idx - 1))
-            key = prefix + "tick_\(clamped)"
-        case .homeAnchor: key = prefix + "homeAnchor"
-        case .confirm: key = prefix + "confirm"
-        case .cancel: key = prefix + "cancel"
-        case .boundary: return
-        }
-        guard let buffer = buffers[key], let node = ensureAudioEngineReady() else { return }
-        node.stop()
-        node.volume = volume
-        node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        if !node.isPlaying { node.play() }
     }
 }

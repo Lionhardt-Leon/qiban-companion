@@ -7,12 +7,19 @@ struct SnowbreakLibrary {
     static let maxDecodedBytes = 1536 * 1024 * 1024 // 1.5 GB decoded
     static let supportedCharacters = ["Enya","Fenny","Katya","Cherno","Longyan","Nerida","Mia","Clarina","HeimdallQ"]
     let directory: URL
+    private static let deprecatedCleanupOnce: Void = {
+        let dir = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appendingPathComponent(AppIdentity.storageNamespace+"/SnowbreakLibrary",isDirectory:true)
+        DispatchQueue.global(qos: .background).async {
+            for deprecated in ["Augusta.snowbreak","Qingxiao.snowbreak"] {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(deprecated))
+            }
+        }
+    }()
     init(directory: URL? = nil) {
         self.directory = directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace+"/SnowbreakLibrary",isDirectory:true)
-        for deprecated in ["Augusta.snowbreak","Qingxiao.snowbreak"] {
-            try? FileManager.default.removeItem(at: self.directory.appendingPathComponent(deprecated))
-        }
+        _ = Self.deprecatedCleanupOnce
     }
     var current: URL { directory.appendingPathComponent("current.snowbreak") }
     var universalMotionsURL: URL { directory.appendingPathComponent("universal-motions.json") }
@@ -312,6 +319,7 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     var characterName:String {Self.displayName(for: characterID)}
     var modelKey:String {characterID.lowercased()}
     @Published private(set) var savedCharacters:[String]=[]
+    @Published private(set) var hasSavedCurrent = false
     @Published private(set) var sampleLabels:[String:String]=[:]
     @Published private(set) var universalLabels:[String:String]=[:]
     @Published private(set) var ready = false
@@ -408,8 +416,8 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
 
     init(library:SnowbreakLibrary = SnowbreakLibrary()) {
         self.library = library
-        self.savedCharacters = library.savedCharacters
         super.init()
+        refreshLibrarySnapshotAsync()
         let o1 = NotificationCenter.default.addObserver(forName: AppleHardwareBudget.modeChangedNotification, object: nil, queue: .main) { [weak self] note in
             let reload = (note.userInfo?["reloadOnTierChange"] as? Bool) ?? false
             Task { @MainActor in self?.applyHardwareBudget(reloadOnTierChange: reload) }
@@ -419,6 +427,17 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
             Task { @MainActor in self?.releaseMemory(reload: reload) }
         }
         budgetObservers = [o1, o2]
+    }
+    func refreshLibrarySnapshotAsync() {
+        let lib = self.library
+        Task.detached(priority: .utility) { [weak self] in
+            let chars = lib.savedCharacters
+            let hasCur = lib.hasCurrent
+            await MainActor.run {
+                self?.savedCharacters = chars
+                self?.hasSavedCurrent = hasCur
+            }
+        }
     }
     deinit {
         for o in budgetObservers { NotificationCenter.default.removeObserver(o) }
@@ -526,7 +545,7 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
             do {
                 if staged == nil { try library.ensureSavedCopy(for: identity) }
                 if let staged = staged { try library.commit(staged,characterID:identity);self.staged = nil;schemeHandler?.clearCache() }
-                characterID=identity;savedCharacters=library.savedCharacters
+                characterID=identity;savedCharacters=library.savedCharacters;hasSavedCurrent=true
                 let variants = body["variants"] as? [[String:String]] ?? []
                 let allowedVariants: Set<String> = ["standing_normal","standing_nude","standing_underwear","standing_lv2","interaction_normal","interaction_nude","interaction_underwear","interaction_lv2"]
                 var vIDs: [String] = []
@@ -614,7 +633,10 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
         send(["type":"sample","id":String(id.dropFirst("snowbreak_".count)),"withVoice":withVoice,"automatic":automatic])
     }
     func stop() { interactionRevision += 1;send(["type":"stop"]);activeAction = nil }
-    func pause() { paused = true;isEditing=false;isInteracting=false;interactionRevision += 1;send(["type":"pause"]);activeAction = nil }
+    func pause() {
+        guard !paused || isEditing || isInteracting || activeAction != nil else { return }
+        paused = true;isEditing=false;isInteracting=false;interactionRevision += 1;send(["type":"pause"]);activeAction = nil
+    }
     func resume() { paused = false;if needsRenderRecovery {recoverRenderProcess();return};applyHardwareBudget();send(["type":"resume"]) }
     func ensureRunning() { guard !paused, pageReady else { return }; if needsRenderRecovery { recoverRenderProcess(); return }; send(["type":"resume"]) }
     func applyHardwareBudget(reloadOnTierChange: Bool = false){send(["type":"hardwareBudget","mode":AppleHardwareBudget.currentMode.webMode,"thermal":AppleHardwareBudget.thermal,"lowPower":ProcessInfo.processInfo.isLowPowerModeEnabled,"reloadOnTierChange":reloadOnTierChange])}

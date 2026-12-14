@@ -19,12 +19,23 @@ enum APIPresetStore {
             .appendingPathComponent("api-presets-v1.json")
     }
 
+    private static let cacheLock = NSLock()
+    private static var cachedList: [APIPreset]?
+
+    static func cachedSnapshot() -> [APIPreset] {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return cachedList ?? []
+    }
+
     static func load() -> [APIPreset] {
         guard let data = try? Data(contentsOf: fileURL),
               let list = try? JSONDecoder().decode([APIPreset].self, from: data) else {
+            cacheLock.lock(); cachedList = []; cacheLock.unlock()
             return []
         }
-        return list.sorted { $0.updatedAt > $1.updatedAt }
+        let sorted = list.sorted { $0.updatedAt > $1.updatedAt }
+        cacheLock.lock(); cachedList = sorted; cacheLock.unlock()
+        return sorted
     }
 
     static func save(_ presets: [APIPreset]) throws {
@@ -32,6 +43,8 @@ enum APIPresetStore {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(presets)
         try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+        let sorted = presets.sorted { $0.updatedAt > $1.updatedAt }
+        cacheLock.lock(); cachedList = sorted; cacheLock.unlock()
     }
 
     @discardableResult

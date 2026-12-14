@@ -8,7 +8,7 @@ import WebKit
     @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
     @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
     @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
-    @StateObject private var portraits = PortraitStage()
+    @StateObject private var portraits = PortraitStage(deferInitialLoad: true)
     private let disposeOnDisappear: Bool
     let isVisible: Bool
 
@@ -112,7 +112,7 @@ import WebKit
         .sheet(item: $controller.pane, onDismiss: { if controller.ready { controller.refresh() } }) { pane in
             Group {
                 switch pane {
-                case .portrait: PortraitImportView(stage: portraits).safeAreaInset(edge: .top) { HStack { Spacer(); Button("完成") { controller.pane = nil }.padding() } }
+                case .portrait: PortraitImportView(stage: portraits).onAppear { portraits.refreshAsync() }.safeAreaInset(edge: .top) { HStack { Spacer(); Button("完成") { controller.pane = nil }.padding() } }
                 case .api: SettingsView(onClose: { controller.pane = nil })
                 case .speech: SpeechSettingsView().safeAreaInset(edge: .top) { HStack { Spacer(); Button("完成") { controller.pane = nil }.padding() } }
                 case .persona: PersonaView(modelKey: "native", modelName: "即时通讯", actions: [], onClose: { controller.pane = nil }, initialCardID: controller.selectedCardID, applyToModel: false)

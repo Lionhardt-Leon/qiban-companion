@@ -123,7 +123,10 @@ struct EdgeQuickRailView: View {
                                 isCancelling = false
                             }
                             if let slot = committedSlot {
-                                onSelect(slot)
+                                // Decouple destination navigation to the next render frame so rail collapse qiban at 0ms.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
+                                    onSelect(slot)
+                                }
                             }
                         },
                         onTapBar: { side, tapY in
@@ -222,7 +225,9 @@ struct EdgeQuickRailView: View {
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                                 isTapMenuOpen = false
                             }
-                            onSelect(slot)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
+                                onSelect(slot)
+                            }
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)

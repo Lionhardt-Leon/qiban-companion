@@ -412,6 +412,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         return fastVoices.first(where:{$0.language==preferences.language})
     }
     func stop() {
+        guard busy || player != nil || remoteTask != nil || cancellation != nil || systemUtterance != nil || !queued.isEmpty || completion != nil || !status.isEmpty || mouthLevel != 0 || streamContinuation != nil else { return }
         let pendingCompletion=completion;completion=nil
         streamContinuation?.finish();streamContinuation=nil;streamPreferences=nil;streamInCall=false;streamUsesSystem=false;systemUtterances=[]
         remoteTask?.cancel();remoteTask=nil;remotePlayback=false;playerRate=1

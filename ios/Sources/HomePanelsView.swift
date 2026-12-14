@@ -350,3 +350,157 @@ struct HomeStageSheetView: View {
         .tint(palette.accent)
     }
 }
+
+/// Phase 6D Partner Hub Sheet opened via Edge Quick Rail slot 2 ("伙伴"):
+/// Direct switcher & importer for 3D Snowbreak characters, 2D official portraits, and native models.
+struct PartnerHubSheetView: View {
+    let palette: QibanThemePalette
+    let currentName: String
+    let activeEngine: String
+    let snowbreakCharacterID: String
+    let snowbreakSavedCharacters: [String]
+    let portraitModels: [PortraitSelection]
+    let portraitSelectedID: String
+    let hasNativeCharacter: Bool
+    let nativeCharacterName: String
+
+    let onClose: () -> Void
+    let onSelectSnowbreak: (String) -> Void
+    let onSelectPortrait: (PortraitSelection) -> Void
+    let onSelectNative: () -> Void
+    let onImportSnowbreak: () -> Void
+    let onImportPortrait: () -> Void
+    let onOpenNativePreview: () -> Void
+    let onOpenPersona: () -> Void
+
+    private var engineLabel: String {
+        switch activeEngine {
+        case "snowbreak": return "3D 互动舞台"
+        case "portrait": return "官方 2D 立绘"
+        default: return "本地 3D 伙伴"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("当前陪伴") {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(palette.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(currentName).font(.headline).foregroundStyle(palette.primaryText)
+                            Text(engineLabel).font(.caption).foregroundStyle(palette.secondaryText)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !snowbreakSavedCharacters.isEmpty {
+                    Section("已保存的 3D 伙伴") {
+                        ForEach(snowbreakSavedCharacters, id: \.self) { id in
+                            let isCurrent = activeEngine == "snowbreak" && snowbreakCharacterID == id
+                            Button {
+                                onClose()
+                                onSelectSnowbreak(id)
+                            } label: {
+                                HStack {
+                                    Text(SnowbreakStage.displayName(for: id)).foregroundStyle(palette.primaryText)
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.accent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !portraitModels.isEmpty {
+                    Section("官方 2D 动态立绘") {
+                        ForEach(portraitModels) { model in
+                            let isCurrent = activeEngine == "portrait" && portraitSelectedID == model.id
+                            Button {
+                                onClose()
+                                onSelectPortrait(model)
+                            } label: {
+                                HStack {
+                                    Text(model.name).foregroundStyle(palette.primaryText)
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.accent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if hasNativeCharacter {
+                    Section("本地 3D 模型") {
+                        Button {
+                            onClose()
+                            onSelectNative()
+                        } label: {
+                            HStack {
+                                Text(nativeCharacterName.isEmpty ? "本地伙伴" : nativeCharacterName).foregroundStyle(palette.primaryText)
+                                Spacer()
+                                if activeEngine == "native" {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("导入与管理") {
+                    Button {
+                        onClose()
+                        onImportSnowbreak()
+                    } label: {
+                        Label("导入 3D 角色包 (.snowbreak) / 通用动作", systemImage: "person.crop.rectangle.stack")
+                    }
+                    Button {
+                        onClose()
+                        onImportPortrait()
+                    } label: {
+                        Label("导入官方 2D 立绘 (.qstage)", systemImage: "person.crop.rectangle")
+                    }
+                    Button {
+                        onClose()
+                        onOpenNativePreview()
+                    } label: {
+                        Label("本地 3D 角色导入与预览 (.character.json)", systemImage: "cube")
+                    }
+                    Button {
+                        onClose()
+                        onOpenPersona()
+                    } label: {
+                        Label("人设卡与陪伴设定", systemImage: "person.text.rectangle")
+                    }
+                }
+            }
+            .navigationTitle("切换 / 导入伙伴")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { onClose() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                            Text("返回")
+                        }
+                    }
+                    .foregroundStyle(palette.accent)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成", action: onClose)
+                        .foregroundStyle(palette.accent)
+                }
+            }
+        }
+        .preferredColorScheme(palette.colorScheme)
+        .tint(palette.accent)
+    }
+}
