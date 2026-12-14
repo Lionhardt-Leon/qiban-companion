@@ -1409,6 +1409,7 @@ struct CompanionHome: View {
                     .font(.footnote).foregroundStyle(palette.secondaryText)
             }.padding(20)
         }
+        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 1).background(palette.canvas) }
         .background(palette.canvas)
         .foregroundStyle(palette.primaryText)
         .preferredColorScheme(palette.colorScheme)
