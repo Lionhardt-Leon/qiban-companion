@@ -3,6 +3,7 @@
 import { deleteUnifiedMemoryScope, upsertRpgUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { createId, normalizeConversationRecord, now } from './storage.js';
 import { normalizeRpgCampaign } from './rpg_schema.js';
+import { splitDirtyListTokens } from './rpg_parser.js';
 
 export const RPG_STORE_KEY = 'fritia_qiban_rpg_store_v1';
 export const MAX_RPG_STORE_BYTES = 1024 * 1024;
@@ -37,7 +38,7 @@ export function normalizeRpgSlot(raw = {}) {
   if (raw.baseState && typeof raw.baseState === 'object' && !Array.isArray(raw.baseState)) {
     for (const [k, v] of Object.entries(raw.baseState)) {
       const ck = clampStr(k, 32); if (!ck) continue;
-      if (Array.isArray(v)) baseState[ck] = v.map(x => clampStr(x, 48)).filter(Boolean).slice(0, 24);
+      if (Array.isArray(v)) baseState[ck] = splitDirtyListTokens(v);
       else if (typeof v === 'number' && Number.isFinite(v)) baseState[ck] = v;
       else baseState[ck] = clampStr(v, 160);
     }

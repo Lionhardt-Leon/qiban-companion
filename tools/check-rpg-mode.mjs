@@ -20,13 +20,19 @@ import {
   DEFAULT_RPG_SUMMARY_TEMPLATE,
   RPG_DIFFICULTY_PACING,
   RPG_DIFFICULTY_WORLD,
+  RPG_FIELD_OWNERS,
   RPG_FIELD_TYPES,
   RPG_PRESETS,
+  RPG_SENSITIVITY_LEVELS,
   buildAiBlueprintPrompt,
   createCampaignFromPreset,
+  createParallelCampaignForChar,
   exportCampaignBlueprintJson,
   importCampaignBlueprintJson,
-  parseAiBlueprintJson
+  normalizeRpgCampaign,
+  normalizeRpgField,
+  parseAiBlueprintJson,
+  readGlobalUserPersona
 } from '../chat-shell/js/rpg_schema.js';
 import {
   RPG_STORE_KEY,
@@ -34,6 +40,7 @@ import {
   deleteRpgCampaign,
   loadRpgStore,
   mergeRpgStoreSnapshots,
+  normalizeRpgSlot,
   resolveRpgContext,
   saveRpgStore,
   upsertRpgCampaign,
@@ -41,15 +48,22 @@ import {
 } from '../chat-shell/js/rpg_store.js';
 import {
   applyRpgPatch,
+  applyRpgPatchToMessage,
   deriveRpgState,
   evaluateRpgThreshold,
+  hasMissingRpgState,
   maskStreamingRpgBlocks,
+  parseRpgStateBody,
   rebaseRpgState,
+  splitDirtyListTokens,
   splitRpgBlocks
 } from '../chat-shell/js/rpg_state.js';
 import {
   RPG_LEDGER_MAX_CHARS,
+  backfillRpgStateWithAi,
+  buildDiceCheckEnforcementTail,
   buildRpgDynamicTail,
+  buildRpgSettlementTail,
   buildRpgSystemPrompt,
   ensureRpgEpoch,
   formatRpgLedgerTail,
@@ -79,17 +93,20 @@ import { computeHeaderActionVisibility } from '../chat-shell/js/ui_header.js';
 import { buildMoreGroups } from '../chat-shell/js/ui_more_sheet.js';
 import {
   RPG_SKIN_IDS,
+  computeDiceFallbackPatch,
   computeRpgAtmosphere,
   diffRpgStates,
   evaluateD100Check,
   extractLatestRpgChoices,
   formatDiceCheckTag,
+  parseDiceCheckTag,
   partitionRpgFields,
   prependDiceCheckTag,
   resolveRpgSkin,
   rollD100
 } from '../chat-shell/js/rpg_dice.js';
 import { syncRpgVisualState } from '../chat-shell/js/ui_rpg_hud.js';
+import { renderUserMessageHtml } from '../chat-shell/js/ui_message_row.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 let checks = 0;
@@ -460,7 +477,13 @@ function makeStorage(seed = {}) {
   assert.ok(await countLines('chat-shell/js/webdav_sync.js') <= 286, 'webdav_sync.js <= 286 lines'); checks++;
   assert.ok(await countLines('chat-shell/js/ui.js') <= 290, 'ui.js <= 290 lines'); checks++;
   assert.ok(await countLines('chat-shell/js/ui_sessions.js') <= 275, 'ui_sessions.js <= 275 lines'); checks++;
-  for (const rel of ['chat-shell/js/rpg_presets.js', 'chat-shell/js/rpg_schema.js', 'chat-shell/js/rpg_store.js', 'chat-shell/js/rpg_state.js', 'chat-shell/js/rpg_prompt.js', 'chat-shell/js/rpg_dice.js', 'chat-shell/js/ui_rpg_drawer.js', 'chat-shell/js/ui_rpg_hud.js', 'chat-shell/js/ui_rpg_controls.js', 'chat-shell/js/ui_rpg_studio.js', 'chat-shell/css/rpg_mode.css', 'chat-shell/css/rpg_themes.css']) {
+  for (const rel of [
+    'chat-shell/js/rpg_presets.js', 'chat-shell/js/rpg_schema.js', 'chat-shell/js/rpg_parser.js', 'chat-shell/js/rpg_store.js',
+    'chat-shell/js/rpg_state.js', 'chat-shell/js/rpg_ai.js', 'chat-shell/js/rpg_prompt.js', 'chat-shell/js/rpg_dice.js',
+    'chat-shell/js/ui_rpg_drawer.js', 'chat-shell/js/ui_rpg_hud.js', 'chat-shell/js/ui_rpg_hud_panel.js',
+    'chat-shell/js/ui_rpg_controls.js', 'chat-shell/js/ui_rpg_studio.js', 'chat-shell/js/ui_rpg_studio_fields.js',
+    'chat-shell/js/ui_rpg_studio_cast.js', 'chat-shell/css/rpg_mode.css', 'chat-shell/css/rpg_themes.css'
+  ]) {
     assert.ok(await countLines(rel) <= 280, `${rel} <= 280 lines`); checks++;
   }
 }
@@ -600,6 +623,156 @@ function makeStorage(seed = {}) {
   check(() => assert.ok(bridgeSrc.includes("async playTaptic(cue = 'tick', extra = {})") && bridgeSrc.includes("call('playTaptic'"), 'JS bridge exposes playTaptic'));
   check(() => assert.ok(swiftSrc.includes('case "playTaptic":') && swiftSrc.includes('TapticAudioEngine.shared.play(cue)'), 'iOS ChatModuleController wires playTaptic'));
   check(() => assert.ok(androidSrc.includes('"playTaptic"') && androidSrc.includes('command.equals("playTaptic")') && androidSrc.includes('taptic.playByName(cue)'), 'Android MainActivity wires playTaptic in CHAT_COMMANDS & shared dispatch'));
+}
+
+// 9. Phase 8C: Tri-party owner isolation, dirty token cleanup, tolerant parsing, forced settlement, personas/cast, parallel inheritance & decoupled dice mechanics
+{
+  // 9.1 Owner tri-party filtering without cross-talk
+  check(() => assert.deepEqual([...RPG_FIELD_OWNERS], ['partner', 'player', 'shared']));
+  check(() => assert.deepEqual(Object.keys(RPG_SENSITIVITY_LEVELS), ['low', 'normal', 'high']));
+  const duoCamp = createCampaignFromPreset('intimate_sim');
+  const mouthF = normalizeRpgField({ key: 'mouth', label: '嘴巴', type: 'text', value: '-', owner: 'partner', hint: '有亲吻或咬唇时更新' }, 10, { perspective: 'duo' });
+  const shameF = normalizeRpgField({ key: 'shame', label: '羞耻', type: 'bar', value: 15, max: 100, owner: 'partner', pinned: true }, 11, { perspective: 'duo' });
+  const duoFields = [...duoCamp.fields, mouthF, shameF];
+  const partPartner = partitionRpgFields(duoFields, { perspective: 'duo', duoSide: 'partner' });
+  const partPlayer = partitionRpgFields(duoFields, { perspective: 'duo', duoSide: 'player' });
+  check(() => assert.ok(partPartner.statusFields.some(f => f.key === 'mouth') && partPartner.statusFields.some(f => f.key === 'shame') && partPartner.statusFields.some(f => f.key === 'outfit') && partPartner.statusFields.some(f => f.key === 'pulse'), 'partner tab includes all partner & custom body fields'));
+  check(() => assert.ok(!partPartner.statusFields.some(f => f.key === 'stamina' || f.key === 'affection' || f.key === 'clock'), 'partner tab excludes player and shared fields'));
+  check(() => assert.ok(partPlayer.statusFields.some(f => f.key === 'stamina'), 'player tab includes player stamina'));
+  check(() => assert.ok(!partPlayer.statusFields.some(f => f.key === 'outfit' || f.key === 'mouth' || f.key === 'pulse' || f.key === 'shame'), 'player tab NEVER leaks partner outfit or partner custom body parts'));
+  check(() => assert.ok(partPartner.sharedFields.some(f => f.key === 'affection') && partPartner.sharedFields.some(f => f.key === 'clock') && partPartner.sharedFields.some(f => f.key === 'location'), 'shared fields cleanly isolated'));
+
+  // Legacy campaign migration: infers owner & pinned
+  const legacyCamp = normalizeRpgCampaign({
+    title: '旧版双人档', perspective: 'duo',
+    fields: [
+      { key: 'affection', label: '好感', type: 'bar', value: 50, max: 100 },
+      { key: 'pulse', label: '悸动', type: 'bar', value: 20, max: 100 },
+      { key: 'stamina', label: '体力', type: 'bar', value: 90, max: 100 },
+      { key: 'outfit', label: '穿着', type: 'text', value: '丝绸长裙' }
+    ]
+  });
+  check(() => assert.equal(legacyCamp.fields.find(f => f.key === 'affection').owner, 'shared'));
+  check(() => assert.equal(legacyCamp.fields.find(f => f.key === 'pulse').owner, 'partner'));
+  check(() => assert.equal(legacyCamp.fields.find(f => f.key === 'stamina').owner, 'player'));
+  check(() => assert.equal(legacyCamp.fields.find(f => f.key === 'outfit').owner, 'partner'));
+  check(() => assert.equal(legacyCamp.fields.find(f => f.key === 'affection').pinned, true, 'legacy save auto-pins bar fields'));
+
+  // 9.2 Dirty token splitting & deduplication (微雨夜/心绪微澜)
+  check(() => assert.deepEqual(splitDirtyListTokens(['微雨夜/心绪微澜', '微雨夜', '心绪微澜|灯影']), ['微雨夜', '心绪微澜', '灯影']));
+  const dirtySlot = normalizeRpgSlot({ campaignId: duoCamp.id, conversationId: 'rpg:dirty', baseState: { status: ['微雨夜/心绪微澜', '微雨夜'] } });
+  check(() => assert.deepEqual(dirtySlot.baseState.status, ['微雨夜', '心绪微澜'], 'normalizeRpgSlot cleans legacy concatenated tags'));
+  const derivedClean = deriveRpgState({ campaign: duoCamp, slot: { baseState: { status: ['微雨夜/心绪微澜'] } }, messages: [] }).state;
+  check(() => assert.deepEqual(derivedClean.status, ['微雨夜', '心绪微澜'], 'deriveRpgState cleans concatenated tags'));
+
+  // 9.3 Tolerant parsing: bullets, character/owner prefix, arrows (46 -> 58 / 46→58), equals (嘴巴=微张发烫)
+  const playerOutfit = normalizeRpgField({ key: 'player_outfit', label: '穿着', type: 'text', value: '青衫', owner: 'player' }, 12, { perspective: 'duo' });
+  const parseFields = [...duoFields, playerOutfit];
+  const parsedPatch = parseRpgStateBody(`
+    - 宫茹月.嘴巴: 微张发烫
+    * 对方·穿着=松散滑落肩头
+    • 主角.穿着: 披着外袍
+    - 悸动: 46 -> 58
+    - 羞耻: 15→32
+    - 好感：+8
+    - 状态词条: +微雨夜/心绪微澜, 微雨夜
+  `, parseFields);
+  check(() => assert.deepEqual(parsedPatch.mouth, { op: 'set', value: '微张发烫' }));
+  check(() => assert.deepEqual(parsedPatch.outfit, { op: 'set', value: '松散滑落肩头' }, 'partner prefix resolves to partner outfit'));
+  check(() => assert.deepEqual(parsedPatch.player_outfit, { op: 'set', value: '披着外袍' }, 'player prefix resolves to player outfit'));
+  check(() => assert.deepEqual(parsedPatch.pulse, { op: 'set', value: 58 }, 'arrow 46 -> 58 parses to set 58'));
+  check(() => assert.deepEqual(parsedPatch.shame, { op: 'set', value: 32 }, 'unicode arrow 15→32 parses to set 32'));
+  check(() => assert.deepEqual(parsedPatch.affection, { op: 'add', delta: 8 }));
+  check(() => assert.deepEqual(parsedPatch.status, { op: 'delta', add: ['微雨夜', '心绪微澜'], remove: [] }, 'tags split & deduped'));
+
+  // 9.4 Forced settlement tail checklist, missing-state check & backfill AI
+  const settleTail = buildRpgSettlementTail({ ...duoCamp, fields: duoFields, sensitivity: 'high' });
+  check(() => assert.ok(settleTail.includes('每轮回复末尾必须输出 <rpg_state>...</rpg_state>')));
+  check(() => assert.ok(settleTail.includes('对方：') && settleTail.includes('主角：') && settleTail.includes('公共：')));
+  check(() => assert.ok(settleTail.includes('有亲吻或咬唇时更新'), 'field hint included in forced checklist'));
+  check(() => assert.ok(settleTail.includes('±4~10') && settleTail.includes('拉扯慢热只体现在角色言行克制'), 'sensitivity ruler & slowburn distinction present'));
+
+  const openOnlyMsgs = [{ id: 'm0', role: 'assistant', text: '开场白', status: 'sent', meta: { qibanRpgOpening: true } }];
+  check(() => assert.equal(hasMissingRpgState(openOnlyMsgs).missing, false, 'opening message does not trigger backfill'));
+  const missedMsgs = [...openOnlyMsgs, { id: 'u1', role: 'user', text: '我握住她的手', status: 'sent' }, { id: 'a1', role: 'assistant', text: '她耳尖微微泛红。', status: 'sent', meta: {} }];
+  check(() => assert.equal(hasMissingRpgState(missedMsgs).missing, true, 'reply without rpgPatch flags missing'));
+  const bfRes = await backfillRpgStateWithAi({
+    campaign: { ...duoCamp, fields: duoFields }, currentState: { pulse: 20, mouth: '-' },
+    userText: '我轻吻她的嘴角', assistantText: '她呼吸一滞，嘴唇微张发烫。',
+    chatSettings: { chatProviders: [{ id: 'p1', protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-1', model: 'gpt-4o' }], defaultChatProviderId: 'p1', stream: false },
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '<rpg_state>\n悸动: +14\n嘴巴=微张发烫\n</rpg_state>' } }] }) })
+  });
+  check(() => assert.deepEqual(bfRes.patch.pulse, { op: 'add', delta: 14 }));
+  check(() => assert.deepEqual(bfRes.patch.mouth, { op: 'set', value: '微张发烫' }));
+  const patchedStore = applyRpgPatchToMessage({ conversations: [], messages: { 'rpg:1': missedMsgs } }, 'rpg:1', 'a1', bfRes.patch);
+  check(() => assert.equal(hasMissingRpgState(patchedStore.messages['rpg:1']).missing, false, 'after backfill patch, missing flag clears'));
+
+  // 9.5 Parallel campaign does NOT overwrite with modern cohabitation template; playerPersona & cast freeze into messages[0]
+  const guChar = { id: 'c_gu', name: '宫茹月', description: '冷艳古风剑修师姐', prompt: '身着霜白道袍，居于雪峰剑阁，外冷内热。' };
+  const parallelCamp = createParallelCampaignForChar(guChar, {
+    playerPersona: { name: '林渊', identity: '剑阁新晋小师弟', traits: '沉稳敏锐、善于察言观色', relation: '宫茹月的贴身师弟' }
+  });
+  check(() => assert.equal(parallelCamp.worldSetting, '', 'parallel campaign leaves worldSetting clean (no modern cohabitation overwrite)'));
+  check(() => assert.equal(parallelCamp.opening, '', 'parallel campaign leaves opening clean'));
+  check(() => assert.ok(!JSON.stringify(parallelCamp).includes('客厅落地窗') && !JSON.stringify(parallelCamp).includes('宽松居家针织衫'), 'parallel campaign never injects 客厅落地窗 or 宽松居家针织衫'));
+  check(() => assert.equal(parallelCamp.partnerPersona.name, '宫茹月'));
+  check(() => assert.ok(parallelCamp.partnerPersona.prompt.includes('霜白道袍')));
+
+  const st8c = makeStorage();
+  const createdParallel = createRpgCampaignSession({ appStore: { version: 1, characters: [guChar], conversations: [], messages: {} }, campaign: parallelCamp, sourceChar: guChar, storage: st8c });
+  const sysParallel = buildRpgSystemPrompt({ conversation: createdParallel.conversation, storage: st8c });
+  check(() => assert.ok(sysParallel.includes('【主角档案】') && sysParallel.includes('林渊') && sysParallel.includes('剑阁新晋小师弟'), 'playerPersona freezes into messages[0]'));
+  check(() => assert.ok(sysParallel.includes('霜白道袍') && sysParallel.includes('严禁擅自改写成现代都市同居场景'), 'partner persona & clean inheritance rule frozen in messages[0]'));
+
+  // Global user persona reader works with QibanProfile
+  const readGp = readGlobalUserPersona({ userName: '青川', globalPrompt: '【App系统提示词】\n规则\n【用户人设】\n称呼：青川\n喜欢雨夜喝茶的剑客\n【本App当前界面】\n文字模式' });
+  check(() => assert.equal(readGp.name, '青川') && assert.equal(readGp.identity, '喜欢雨夜喝茶的剑客'));
+
+  // Standalone campaign cast freezes into messages[0]
+  const standaloneCamp = createCampaignFromPreset('fantasy', {
+    title: '星塔小队',
+    playerPersona: { name: '艾伦', identity: '流浪星术师', traits: '谨慎冷静' },
+    cast: [
+      { name: '莉亚', relation: '公会斥候', appearance: '银色短发', personality: '直率果断', outfit: '深青皮甲' },
+      { name: '巴克', relation: '铁匠老友', appearance: '浓眉大汉', personality: '豪爽护短', outfit: '焦痕皮围裙' }
+    ]
+  });
+  const createdStand = createRpgCampaignSession({ appStore: { version: 1, characters: [], conversations: [], messages: {} }, campaign: standaloneCamp, storage: st8c });
+  const sysStand = buildRpgSystemPrompt({ conversation: createdStand.conversation, storage: st8c });
+  check(() => assert.ok(sysStand.includes('【核心角色 / 初始 NPC 设定】') && sysStand.includes('莉亚') && sysStand.includes('巴克') && sysStand.includes('深青皮甲'), 'standalone cast freezes into messages[0]'));
+
+  // 9.6 Decoupled dice check badge rendering, dynamic tail enforcement & fallback patch
+  const diceUserText = `${formatDiceCheckTag({ fieldLabel: '悸动', intent: '撩拨', roll: 68, label: '成功' })}\n我低声凑近她耳畔，指尖轻轻勾住她的袖口。`;
+  const parsedDice = parseDiceCheckTag(diceUserText);
+  check(() => assert.equal(parsedDice.roll, 68) && assert.equal(parsedDice.tierId, 'success') && assert.equal(parsedDice.body, '我低声凑近她耳畔，指尖轻轻勾住她的袖口。'));
+  const bubbleHtml = renderUserMessageHtml(diceUserText);
+  check(() => assert.ok(bubbleHtml.includes('class="rpg-check-badge is-ok"') && bubbleHtml.includes('<p>我低声凑近她耳畔，指尖轻轻勾住她的袖口。</p>'), 'user bubble separates dice check badge from dialogue'));
+
+  const diceDirective = buildDiceCheckEnforcementTail(diceUserText, createdParallel.campaign);
+  check(() => assert.ok(diceDirective.includes('【强制检定结算指令】') && diceDirective.includes('关联字段「悸动」') && diceDirective.includes('+8~15'), 'dice enforcement directive injected'));
+
+  // End-to-end fallback patch when AI forgets <rpg_state> on a dice roll turn
+  const pulseField = createdParallel.campaign.fields.find(f => f.key === 'pulse');
+  check(() => assert.deepEqual(computeDiceFallbackPatch({ field: pulseField, tierId: 'crit_success' }), { pulse: { op: 'add', delta: 15 } }));
+  const diceApp = appendMessage(createdParallel.appStore, createdParallel.conversation.id, {
+    id: 'u_dice', role: 'user', text: diceUserText, createdAt: 3000, status: 'sent',
+    meta: { qibanRpgDice: { fieldKey: 'pulse', tierId: 'success', fallbackEnabled: true } }
+  });
+  let diceFinalStore = null;
+  await completePrivateMessageReply({
+    store: diceApp, conversation: createdParallel.conversation, character: guChar,
+    userMessage: diceApp.messages[createdParallel.conversation.id].at(-1), text: diceUserText,
+    chatSettings: { chatProviders: [{ id: 'p1', protocol: 'openai-chat', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', model: 'gpt-4o' }], defaultChatProviderId: 'p1', stream: false },
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ choices: [{ message: { content: '她纤指微顿，眼波闪过一丝不易察觉的涟漪。' } }] }) }),
+    storage: st8c,
+    onStore: (s, m) => { if (m?.phase === 'final') diceFinalStore = s; }
+  });
+  const diceReply = diceFinalStore.messages[createdParallel.conversation.id].at(-1);
+  check(() => assert.deepEqual(diceReply.meta.qibanRpgPatch.pulse, { op: 'add', delta: 8 }, 'dice fallback guarantees base delta when AI omits <rpg_state>'));
+
+  // HUD default partner side & compact skin dropdown check
+  const hudSrc = await readFile(join(ROOT, 'chat-shell/js/ui_rpg_hud.js'), 'utf-8');
+  check(() => assert.ok(hudSrc.includes("duoSide: 'partner'") && hudSrc.includes('rpg-skin-menu') && hudSrc.includes('data-hud-backfill'), 'HUD defaults to partner side, uses compact skin menu & exposes backfill button'));
 }
 
 console.log(JSON.stringify({ rpgModeChecks: checks, passed: true, noNetwork: true }));

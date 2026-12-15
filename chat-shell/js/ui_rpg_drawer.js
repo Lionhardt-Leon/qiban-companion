@@ -18,7 +18,7 @@ import {
 } from './rpg_store.js';
 import { launchParallelRpgForCharacter, openRpgStudioModal } from './ui_rpg_studio.js';
 import { archiveCurrentRpgAct, exportActiveRpgBlueprint, openRpgHudTab, renderRpgHudBar } from './ui_rpg_hud.js';
-import { renderRpgControls } from './ui_rpg_controls.js';
+import { consumePendingDiceCheck, renderRpgControls } from './ui_rpg_controls.js';
 
 export function renderRpgDrawer(listEl, {
   store, searchQuery = '', onSelectConv, onStoreMutated, onOpenStudio, showToast
@@ -165,9 +165,10 @@ export function createRpgUiBridge({ getStore, setStore, activeConv, convChar, ge
     renderDrawer: (listEl, { searchQuery, onSelectConv }) => renderRpgDrawer(listEl, { store: getStore(), searchQuery, onSelectConv, onStoreMutated: onLaunched, onOpenStudio: openStudio, showToast }),
     renderHud: () => {
       const store = getStore(), conv = activeConv();
-      renderRpgHudBar(getHudBar(), { store, conv, onOpenStudio: () => openStudio(resolveRpgContext(conv).campaign), onUpdated: renderAll, showToast });
+      renderRpgHudBar(getHudBar(), { store, conv, onOpenStudio: () => openStudio(resolveRpgContext(conv).campaign), onStoreMutated: next => { setStore(next); renderAll(); }, onUpdated: renderAll, showToast });
       renderRpgControls({ conv, store, busy: Boolean(isBusy?.()), onSendChoice: t => { if (!isBusy?.()) void sendText?.(t); }, showToast });
     },
+    consumePendingDice: convId => consumePendingDiceCheck(convId),
     moreActions: {
       openRpgStudio: () => openStudio(resolveRpgContext(activeConv()).campaign),
       openRpgStatus: () => openRpgHudTab('status'),

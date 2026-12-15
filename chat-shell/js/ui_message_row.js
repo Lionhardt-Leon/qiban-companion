@@ -6,6 +6,15 @@ import { renderSafeDisplayHtml } from './regex_engine.js';
 import { formatAttachmentChipLabel } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
 import { TTS_TONE_OPTIONS } from '../adapter/tts-director.js';
+import { parseDiceCheckTag } from './rpg_dice.js';
+
+export function renderUserMessageHtml(text = '') {
+  const parsed = parseDiceCheckTag(text);
+  if (!parsed) return `<p>${escapeHtml(text || '').replace(/\n/g, '<br>')}</p>`;
+  const badge = `<div class="rpg-check-badge is-${escapeHtml(parsed.tone)}"><span>🎲 ${escapeHtml(parsed.subject)}</span><span class="rpg-check-roll">1d100=${parsed.roll ?? '?'}</span><span class="rpg-check-tier">${escapeHtml(parsed.tierLabel)}</span></div>`;
+  const body = parsed.body ? `<p>${escapeHtml(parsed.body).replace(/\n/g, '<br>')}</p>` : '';
+  return `${badge}${body}`;
+}
 
 export function msgSignature(m, isLastAssistant) {
   return JSON.stringify([
@@ -127,7 +136,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
     ? '<span class="qiban-thinking-live">正在思考…</span>'
     : (m.role === 'assistant'
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
-      : `<p>${escapeHtml(m.text || '').replace(/\n/g, '<br>')}</p>`);
+      : renderUserMessageHtml(m.text || ''));
   bubble.appendChild(content);
 
   const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');

@@ -1,133 +1,21 @@
-/* Pure RPG <rpg_state> / <rpg_choices> streaming mask, tolerant delta parser & deterministic rollback (zero DOM). */
+/* Pure RPG state derivation, deterministic rollback, missing-state check & message patcher (zero DOM). */
 
-const NO_CHANGE_RE = /^(?:同上|无变化|不变|保持不变|暂无变化|没变化|unchanged|same|n\/a|none|null|-+|—+|无)$/i;
-const cleanToken = s => String(s || '').replace(/^[\s\-*•·|｜【\[「]+|[\s】\]」:：=]+$/g, '').trim();
-const rewindFenceBefore = (raw, pos) => {
-  const fence = raw.slice(0, pos).match(/(?:^|\r?\n)[ \t]*```[a-zA-Z0-9_-]*[ \t]*\r?\n[ \t]*$/);
-  return fence ? pos - fence[0].length : pos;
-};
+import { updateMessage } from './storage.js';
+import {
+  maskStreamingRpgBlocks,
+  parseRpgStateBody,
+  splitDirtyListTokens,
+  splitRpgBlocks
+} from './rpg_parser.js';
 
-export function maskStreamingRpgBlocks(text) {
-  const raw = String(text ?? '');
-  if (!raw) return '';
-  let cutPos = raw.length;
-  const lower = raw.toLowerCase();
-  for (const tag of ['<rpg_state', '<rpg_choices']) {
-    const idx = lower.lastIndexOf(tag);
-    if (idx >= 0 && idx < cutPos) {
-      const closeTag = tag === '<rpg_state' ? '</rpg_state>' : '</rpg_choices>';
-      const after = lower.slice(idx), closeIdx = after.indexOf(closeTag);
-      if (closeIdx < 0 || /^[ \t]*(?:\r?\n[ \t]*(?:```|<rpg_(?:state|choices)[\s\S]*))?[ \t]*$/.test(after.slice(closeIdx + closeTag.length))) {
-        cutPos = Math.min(cutPos, rewindFenceBefore(raw, idx));
-      }
-    }
-  }
-  const head = raw.slice(0, cutPos);
-  const partial = head.match(/(?:\r?\n[ \t]*(?:```[a-zA-Z0-9_-]*[ \t]*\r?\n)?[ \t]*<(?:r(?:p(?:g(?:_(?:s(?:t(?:a(?:t(?:e)?)?)?)?|c(?:h(?:o(?:i(?:c(?:e(?:s)?)?)?)?)?)?)?)?)?)?)?|<rpg(?:_(?:s(?:t(?:a(?:t(?:e)?)?)?)?|c(?:h(?:o(?:i(?:c(?:e(?:s)?)?)?)?)?)?)?)?)[ \t]*$/i);
-  return (partial ? head.slice(0, partial.index) : head).trimEnd();
-}
-
-function buildFieldIndex(fields = []) {
-  const byAlias = new Map();
-  for (const f of fields || []) {
-    if (!f?.key) continue;
-    for (const k of [f.key, f.label, ...(Array.isArray(f.aliases) ? f.aliases : [])]) {
-      const norm = cleanToken(k).toLowerCase();
-      if (norm && !byAlias.has(norm)) byAlias.set(norm, f);
-    }
-  }
-  return byAlias;
-}
-
-function parseNumericExpr(rawVal) {
-  const s = String(rawVal || '').trim();
-  const dm = s.match(/^([+-])\s*(\d+(?:\.\d+)?)/);
-  if (dm) return { op: 'add', delta: (dm[1] === '-' ? -1 : 1) * Number(dm[2]) };
-  const sm = s.match(/^=?\s*(-?\d+(?:\.\d+)?)/);
-  return sm ? { op: 'set', value: Number(sm[1]) } : null;
-}
-
-function parseListExpr(rawVal) {
-  const s = String(rawVal || '').trim();
-  if (!s || NO_CHANGE_RE.test(s)) return null;
-  if (s.startsWith('=')) {
-    return { op: 'set', value: [...new Set(s.slice(1).split(/[,，、;；|｜]+/).map(x => x.trim().slice(0, 48)).filter(Boolean))].slice(0, 24) };
-  }
-  const add = [], remove = [];
-  for (const part of s.split(/[,，、;；|｜]+/)) {
-    const t = part.trim(); if (!t) continue;
-    if (t.startsWith('+')) { const v = t.slice(1).trim().slice(0, 48); if (v && !add.includes(v)) add.push(v); }
-    else if (t.startsWith('-')) { const v = t.slice(1).trim().slice(0, 48); if (v && !remove.includes(v)) remove.push(v); }
-    else { const v = t.slice(0, 48); if (v && !add.includes(v)) add.push(v); }
-  }
-  return add.length || remove.length ? { op: 'delta', add, remove } : null;
-}
-
-export function parseRpgStateBody(body = '', fields = []) {
-  const index = buildFieldIndex(fields), patch = {};
-  for (const rawLine of String(body || '').split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^[-*•·|｜]+\s*/, '');
-    if (!line || /^```/.test(line)) continue;
-    const m = line.match(/^([^:：=]{1,24}?)\s*[:：]\s*(.+)$/);
-    if (!m) continue;
-    const rawKey = cleanToken(m[1]), rawVal = m[2].trim();
-    if (!rawKey || !rawVal || NO_CHANGE_RE.test(rawVal)) continue;
-    const field = index.get(rawKey.toLowerCase());
-    if (!field) continue;
-    if (field.type === 'bar' || field.type === 'counter') {
-      const parsed = parseNumericExpr(rawVal); if (parsed) patch[field.key] = parsed;
-    } else if (field.type === 'tags' || field.type === 'list') {
-      const parsed = parseListExpr(rawVal); if (parsed) patch[field.key] = parsed;
-    } else {
-      const val = rawVal.replace(/^=\s*/, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
-      if (val && !NO_CHANGE_RE.test(val)) patch[field.key] = { op: 'set', value: val };
-    }
-  }
-  return Object.keys(patch).length ? patch : null;
-}
-
-function parseChoicesBody(body = '') {
-  const out = [];
-  for (const rawLine of String(body || '').split(/\r?\n/)) {
-    const item = rawLine.trim().replace(/^(?:[-*•·]|\d+[.)、])\s*/, '').trim().slice(0, 120);
-    if (item && !out.includes(item) && out.length < 4) out.push(item);
-  }
-  return out;
-}
-
-function extractTrailingTag(raw, tagName) {
-  const open = `<${tagName}>`, close = `</${tagName}>`, openIdx = raw.toLowerCase().lastIndexOf(open);
-  if (openIdx < 0) return null;
-  const after = raw.slice(openIdx + open.length), closeIdx = after.toLowerCase().indexOf(close);
-  if (closeIdx >= 0) {
-    const tail = after.slice(closeIdx + close.length);
-    if (!/^[ \t]*(?:\r?\n[ \t]*```)?[ \t]*$/.test(tail)) return null;
-    const cut = tail.includes('```') ? rewindFenceBefore(raw, openIdx) : openIdx;
-    return { text: raw.slice(0, cut).trimEnd(), body: after.slice(0, closeIdx) };
-  }
-  const linePrefix = raw.slice(raw.lastIndexOf('\n', openIdx) + 1, openIdx);
-  if (linePrefix.trim()) return null;
-  const cut = after.includes('```') ? rewindFenceBefore(raw, openIdx) : openIdx;
-  return { text: raw.slice(0, cut).trimEnd(), body: after.replace(/\r?\n[ \t]*```[ \t]*$/, '') };
-}
-
-export function splitRpgBlocks(text = '', fields = []) {
-  let working = String(text ?? '');
-  if (!working.trim()) return { text: working, patch: null, choices: [], matched: false };
-  let patch = null, choices = [], matched = false;
-  for (let pass = 0; pass < 2; pass++) {
-    const ch = extractTrailingTag(working, 'rpg_choices');
-    if (ch) { working = ch.text; choices = parseChoicesBody(ch.body); matched = true; continue; }
-    const st = extractTrailingTag(working, 'rpg_state');
-    if (st) { working = st.text; const p = parseRpgStateBody(st.body, fields); if (p) patch = patch ? { ...p, ...patch } : p; matched = true; continue; }
-    break;
-  }
-  return { text: working.trimEnd(), patch, choices, matched };
-}
+export { maskStreamingRpgBlocks, parseRpgStateBody, splitDirtyListTokens, splitRpgBlocks };
 
 export function initialStateFromFields(fields = []) {
   const out = {};
-  for (const f of fields || []) if (f?.key) out[f.key] = Array.isArray(f.value) ? [...f.value] : f.value;
+  for (const f of fields || []) {
+    if (!f?.key) continue;
+    out[f.key] = f.type === 'tags' || f.type === 'list' ? splitDirtyListTokens(f.value) : (Array.isArray(f.value) ? [...f.value] : f.value);
+  }
   return out;
 }
 
@@ -149,14 +37,13 @@ export function applyRpgPatch(stateMap = {}, patch = null, fields = []) {
       next[k] = clamped;
       if (clamped !== prev) changes.push({ key: k, label: f.label, prev, next: clamped, delta: clamped - prev });
     } else if (f.type === 'tags' || f.type === 'list') {
-      const prev = Array.isArray(next[k]) ? [...next[k]] : (Array.isArray(f.value) ? [...f.value] : []);
+      const prev = splitDirtyListTokens(Array.isArray(next[k]) ? next[k] : f.value);
       let cur;
-      if (opObj.op === 'set') cur = [...new Set((opObj.value || []).map(x => String(x || '').trim().slice(0, 48)).filter(Boolean))].slice(0, 24);
+      if (opObj.op === 'set') cur = splitDirtyListTokens(opObj.value || []);
       else {
-        const rm = new Set((opObj.remove || []).map(x => String(x || '').trim()));
+        const rm = new Set(splitDirtyListTokens(opObj.remove || []));
         cur = prev.filter(x => !rm.has(x));
-        for (const item of opObj.add || []) { const c = String(item || '').trim().slice(0, 48); if (c && !cur.includes(c)) cur.push(c); }
-        cur = cur.slice(0, 24);
+        for (const item of splitDirtyListTokens(opObj.add || [])) { if (!cur.includes(item) && cur.length < 24) cur.push(item); }
       }
       next[k] = cur;
       if (JSON.stringify(prev) !== JSON.stringify(cur)) changes.push({ key: k, label: f.label, prev, next: cur });
@@ -188,7 +75,7 @@ export function deriveRpgState({ campaign, slot = null, messages = [] } = {}) {
     for (const f of fields) {
       if (Object.prototype.hasOwnProperty.call(slot.baseState, f.key)) {
         const v = slot.baseState[f.key];
-        state[f.key] = Array.isArray(v) ? [...v] : v;
+        state[f.key] = f.type === 'tags' || f.type === 'list' ? splitDirtyListTokens(v) : (Array.isArray(v) ? [...v] : v);
       }
     }
   }
@@ -212,7 +99,7 @@ export function rebaseRpgState({ campaign, slot = null, messages = [], manualEdi
   for (const [k, v] of Object.entries(manualEdits || {})) {
     const f = fields.find(x => x.key === k); if (!f) continue;
     if (f.type === 'bar' || f.type === 'counter') patch[k] = { op: 'set', value: Number(v) };
-    else if (f.type === 'tags' || f.type === 'list') patch[k] = { op: 'set', value: Array.isArray(v) ? v : String(v || '').split(/[,，、;\n]+/).map(x => x.trim()).filter(Boolean) };
+    else if (f.type === 'tags' || f.type === 'list') patch[k] = { op: 'set', value: splitDirtyListTokens(v) };
     else patch[k] = { op: 'set', value: String(v ?? '') };
   }
   const { nextState } = applyRpgPatch(state, patch, fields);
@@ -237,4 +124,35 @@ export function evaluateRpgThreshold(condition, stateMap = {}, fields = []) {
   const nc = Number(cur), nt = Number(condition.value);
   if (!Number.isFinite(nc) || !Number.isFinite(nt)) return op === '==' ? String(cur) === String(condition.value) : false;
   return op === '>=' ? nc >= nt : op === '<=' ? nc <= nt : op === '>' ? nc > nt : op === '<' ? nc < nt : op === '==' ? nc === nt : false;
+}
+
+export function hasMissingRpgState(messages = []) {
+  const list = Array.isArray(messages) ? messages : [];
+  let assistantIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m?.role === 'assistant' && m.status !== 'typing' && m.status !== 'error') { assistantIdx = i; break; }
+  }
+  if (assistantIdx < 0) return { missing: false, messageId: '', assistantMsg: null, userMsg: null };
+  const assistantMsg = list[assistantIdx];
+  if (assistantMsg.meta?.qibanRpgOpening) return { missing: false, messageId: '', assistantMsg, userMsg: null };
+  const patch = rpgPatchOf(assistantMsg);
+  if (patch) return { missing: false, messageId: assistantMsg.id, assistantMsg, userMsg: null };
+  let userMsg = null;
+  for (let i = assistantIdx - 1; i >= 0; i--) {
+    if (list[i]?.role === 'user') { userMsg = list[i]; break; }
+  }
+  return { missing: true, messageId: assistantMsg.id, assistantMsg, userMsg };
+}
+
+export function applyRpgPatchToMessage(store, conversationId, messageId, patch) {
+  if (!store || !conversationId || !messageId || !patch || !Object.keys(patch).length) return store;
+  return updateMessage(store, conversationId, messageId, m => {
+    const meta = { ...(m.meta || {}), qibanRpgPatch: { ...(m.meta?.qibanRpgPatch || {}), ...patch } };
+    if (Array.isArray(meta.swipes) && meta.swipes.length) {
+      const idx = Math.max(0, Math.min(meta.swipes.length - 1, Math.floor(Number(meta.swipeIndex) || 0)));
+      meta.swipes = meta.swipes.map((s, i) => (i === idx ? { ...s, rpgPatch: { ...(s.rpgPatch || {}), ...patch } } : s));
+    }
+    return { ...m, meta };
+  });
 }

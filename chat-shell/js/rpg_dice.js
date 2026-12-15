@@ -1,6 +1,7 @@
-/* Pure RPG 1d100 dice checker, state-driven atmosphere, delta diffing & choice extraction (zero DOM). */
+/* Pure RPG 1d100 dice checker, mechanical enforcement helpers, atmosphere, delta diffing & owner partitioning (zero DOM). */
 
 export const RPG_SKIN_IDS = Object.freeze(['ink', 'tactical', 'velvet', 'wasteland']);
+export const RPG_DICE_INTENT_PRESETS = Object.freeze(['撩拨', '劝说', '强硬压制', '察言观色', '潜行', '强行突破']);
 
 export const RPG_SKIN_PRESET_MAP = Object.freeze({
   xianxia: 'ink',
@@ -10,12 +11,14 @@ export const RPG_SKIN_PRESET_MAP = Object.freeze({
 });
 
 export const RPG_CHECK_TIERS = Object.freeze({
-  crit_success: { id: 'crit_success', label: '大成功', cue: 'homeAnchor', tone: 'crit-ok' },
-  success: { id: 'success', label: '成功', cue: 'confirm', tone: 'ok' },
-  partial: { id: 'partial', label: '勉强', cue: 'tick', tone: 'partial' },
-  fail: { id: 'fail', label: '失败', cue: 'cancel', tone: 'fail' },
-  crit_fail: { id: 'crit_fail', label: '大失败', cue: 'cancel', tone: 'crit-fail' }
+  crit_success: { id: 'crit_success', label: '大成功', cue: 'homeAnchor', tone: 'crit-ok', delta: 15, rule: '+15~25 与突破性让步/重大收益' },
+  success: { id: 'success', label: '成功', cue: 'confirm', tone: 'ok', delta: 8, rule: '+8~15 与实质推进' },
+  partial: { id: 'partial', label: '勉强', cue: 'tick', tone: 'partial', delta: 3, rule: '±3~6 并附带代价或条件' },
+  fail: { id: 'fail', label: '失败', cue: 'cancel', tone: 'fail', delta: -5, rule: '明确拒绝、受阻或扣减（-5~12）' },
+  crit_fail: { id: 'crit_fail', label: '大失败', cue: 'cancel', tone: 'crit-fail', delta: -12, rule: '明显反噬（-12~20）并挂负面状态词条' }
 });
+
+const TIER_BY_LABEL = Object.freeze(Object.fromEntries(Object.values(RPG_CHECK_TIERS).map(t => [t.label, t])));
 
 const WORLD_CHECK_TABLE = Object.freeze({
   relaxed: { successMin: 40, partialMin: 20, critHigh: 92, critLow: 3 },
@@ -24,19 +27,14 @@ const WORLD_CHECK_TABLE = Object.freeze({
   nightmare: { successMin: 78, partialMin: 58, critHigh: 99, critLow: 10 }
 });
 
-const PACING_CHECK_SHIFT = Object.freeze({
-  smooth: -5,
-  slowburn: 0,
-  high_resistance: 6
-});
+const PACING_CHECK_SHIFT = Object.freeze({ smooth: -5, slowburn: 0, high_resistance: 6 });
 
 const NEGATIVE_BAR_RE = /(?:心魔|魔念|感染|辐射|压力|疲惫|疲劳|诅咒|污染|腐化|焦躁|通缉|风险)/i;
 const WARMTH_BAR_RE = /(?:性欲|情欲|悸动|心动|好感|亲密|欲望|张力|动情|羞耻|暧昧|兴奋)/i;
 const MILESTONE_TAG_RE = /(?:突破|晋升|筑基|金丹|元婴|化神|升级|满级|觉醒|渡劫|定情|结契)/;
 const NEGATIVE_TAG_RE = /(?:负伤|重伤|轻伤|流血|失血|中毒|虚弱|晕眩|昏迷|感染|告急|崩溃|濒死|心魔|灼痛|饥渴)/;
-const PARTNER_FIELD_RE = /(?:partner|伴侣|好感|悸动|心动|亲密|关系|情绪|心境|穿着|衣着|服饰|性欲|情欲|态度|信任)/i;
 const AMBIENT_RULES = [
-  ['combat', /(?:战|厮杀|交锋|追杀|包围|危机|血|劫|警报|濒死| ambush|battle)/i],
+  ['combat', /(?:战|厮杀|交锋|追杀|包围|危机|血|劫|警报|濒死|ambush|battle)/i],
   ['intimate', /(?:旖旎|暧昧|悸动|微醺|红晕|床|浴|吻|夜深|温存|暖灯|亲密)/i],
   ['rain', /(?:雨|雷|暴风|雪|霜|灰雾|迷雾|潮湿|孢子|阴霾)/i],
   ['night', /(?:深夜|子时|亥时|丑时|午夜|半夜|月夜|星夜|黑夜|夜色|晚|21:|22:|23:|00:|01:|02:)/i],
@@ -69,12 +67,7 @@ export function rollD100(rng = null) {
   return Math.floor(Math.random() * 100) + 1;
 }
 
-export function evaluateD100Check({
-  roll = rollD100(),
-  difficulty = null,
-  field = null,
-  fieldValue = null
-} = {}) {
+export function evaluateD100Check({ roll = rollD100(), difficulty = null, field = null, fieldValue = null } = {}) {
   const r = Math.max(1, Math.min(100, Math.round(Number(roll) || 1)));
   const worldKey = difficulty?.world && WORLD_CHECK_TABLE[difficulty.world] ? difficulty.world : 'standard';
   const pacingKey = difficulty?.pacing && Object.prototype.hasOwnProperty.call(PACING_CHECK_SHIFT, difficulty.pacing) ? difficulty.pacing : 'slowburn';
@@ -109,7 +102,37 @@ export function prependDiceCheckTag(existingText = '', tag = '') {
   const cleanTag = String(tag || '').trim();
   if (!cleanTag) return String(existingText || '');
   const stripped = String(existingText || '').replace(/^\[系统检定：[^\]]+\]\s*/u, '');
-  return stripped ? `${cleanTag}\n${stripped}` : `${cleanTag} `;
+  return stripped ? `${cleanTag}\n${stripped}` : cleanTag;
+}
+
+export function parseDiceCheckTag(text = '') {
+  const raw = String(text ?? '');
+  const m = raw.match(/^\s*(\[系统检定：([^\]]+)\])(?:\r?\n|\s+)?([\s\S]*)$/u);
+  if (!m) return null;
+  const tag = m[1], inner = m[2].trim(), body = m[3] || '';
+  const parts = inner.split(/\s*·\s*/).filter(Boolean);
+  let roll = null, tierLabel = '', subjectParts = [];
+  for (const part of parts) {
+    const rm = part.match(/^1d100\s*=\s*(\d{1,3})$/i);
+    if (rm) { roll = Number(rm[1]); continue; }
+    if (TIER_BY_LABEL[part]) { tierLabel = part; continue; }
+    subjectParts.push(part);
+  }
+  const tierObj = TIER_BY_LABEL[tierLabel] || RPG_CHECK_TIERS.partial;
+  const subject = subjectParts.join(' · ') || '命运检定';
+  return {
+    tag, subject, subjectParts, roll,
+    tierId: tierObj.id, tierLabel: tierObj.label, tone: tierObj.tone, rule: tierObj.rule,
+    body: body.trim()
+  };
+}
+
+export function computeDiceFallbackPatch({ field = null, tierId = 'partial' } = {}) {
+  if (!field || field.type !== 'bar') return null;
+  const tier = RPG_CHECK_TIERS[tierId] || RPG_CHECK_TIERS.partial;
+  const isNeg = NEGATIVE_BAR_RE.test(`${field.key} ${field.label}`);
+  const delta = isNeg ? -tier.delta : tier.delta;
+  return delta ? { [field.key]: { op: 'add', delta } } : null;
 }
 
 export function computeRpgAtmosphere({ campaign = null, state = {} } = {}) {
@@ -146,9 +169,7 @@ export function computeRpgAtmosphere({ campaign = null, state = {} } = {}) {
   if (lowDanger) ambientMood = 'combat';
   else if (highWarmth) ambientMood = 'intimate';
   else {
-    for (const [mood, re] of AMBIENT_RULES) {
-      if (re.test(probeText)) { ambientMood = mood; break; }
-    }
+    for (const [mood, re] of AMBIENT_RULES) { if (re.test(probeText)) { ambientMood = mood; break; } }
   }
   return { skin, ambientMood, lowDanger, highArousal, highWarmth, lowAlertKeys, highAlertKeys };
 }
@@ -164,34 +185,22 @@ export function diffRpgStates(prevState = null, nextState = null, fields = []) {
       const a = Number(pv), b = Number(nv);
       if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) continue;
       const diff = Math.round((b - a) * 100) / 100;
-      const negTheme = NEGATIVE_BAR_RE.test(`${f.key} ${f.label}`);
-      const isBad = negTheme ? diff > 0 : diff < 0;
+      const isBad = NEGATIVE_BAR_RE.test(`${f.key} ${f.label}`) ? diff > 0 : diff < 0;
       if (isBad) hasLoss = true; else hasGain = true;
       deltas.push({ key: f.key, label: f.label, text: `${diff > 0 ? '+' : ''}${diff} ${f.label}`, kind: isBad ? 'loss' : 'gain' });
     } else if (f.type === 'tags' || f.type === 'list') {
       const pa = Array.isArray(pv) ? pv : [], na = Array.isArray(nv) ? nv : [];
       for (const item of na) {
         if (pa.includes(item)) continue;
-        if (MILESTONE_TAG_RE.test(item)) {
-          hasMilestone = true;
-          deltas.push({ key: f.key, label: f.label, text: `↑ ${item}`, kind: 'milestone' });
-        } else if (NEGATIVE_TAG_RE.test(item)) {
-          hasLoss = true;
-          deltas.push({ key: f.key, label: f.label, text: `+${item}`, kind: 'loss' });
-        } else {
-          hasGain = true;
-          deltas.push({ key: f.key, label: f.label, text: `+${item}`, kind: 'gain' });
-        }
+        if (MILESTONE_TAG_RE.test(item)) { hasMilestone = true; deltas.push({ key: f.key, label: f.label, text: `↑ ${item}`, kind: 'milestone' }); }
+        else if (NEGATIVE_TAG_RE.test(item)) { hasLoss = true; deltas.push({ key: f.key, label: f.label, text: `+${item}`, kind: 'loss' }); }
+        else { hasGain = true; deltas.push({ key: f.key, label: f.label, text: `+${item}`, kind: 'gain' }); }
       }
-      for (const item of pa) {
-        if (!na.includes(item)) deltas.push({ key: f.key, label: f.label, text: `-${item}`, kind: 'neutral' });
-      }
+      for (const item of pa) if (!na.includes(item)) deltas.push({ key: f.key, label: f.label, text: `-${item}`, kind: 'neutral' });
     } else if (String(pv ?? '') !== String(nv ?? '') && String(nv ?? '').trim()) {
       const nextStr = String(nv).trim();
-      if (MILESTONE_TAG_RE.test(nextStr)) {
-        hasMilestone = true;
-        deltas.push({ key: f.key, label: f.label, text: `↑ ${nextStr.slice(0, 14)}`, kind: 'milestone' });
-      }
+      if (MILESTONE_TAG_RE.test(nextStr)) { hasMilestone = true; deltas.push({ key: f.key, label: f.label, text: `↑ ${nextStr.slice(0, 14)}`, kind: 'milestone' }); }
+      else { hasGain = true; deltas.push({ key: f.key, label: f.label, text: `${f.label}: ${nextStr.slice(0, 12)}`, kind: 'neutral' }); }
     }
   }
   const cue = hasMilestone ? 'homeAnchor' : (hasLoss ? 'cancel' : (hasGain ? 'confirm' : (deltas.length ? 'tick' : null)));
@@ -215,13 +224,14 @@ export function extractLatestRpgChoices(messages = [], campaign = null) {
   return [...new Set(raw.map(x => String(x || '').trim().slice(0, 120)).filter(Boolean))].slice(0, 4);
 }
 
-export function partitionRpgFields(fields = [], { perspective = 'world', duoSide = 'protagonist' } = {}) {
+export function partitionRpgFields(fields = [], { perspective = 'world', duoSide = 'partner' } = {}) {
   const all = Array.isArray(fields) ? fields : [];
   const bagFields = all.filter(f => f.type === 'list');
   const statusAll = all.filter(f => f.type !== 'list');
-  if (perspective !== 'duo') return { statusFields: statusAll, bagFields };
-  const partnerFields = statusAll.filter(f => PARTNER_FIELD_RE.test(`${f.key} ${f.label} ${(f.aliases || []).join(' ')}`));
-  if (duoSide === 'partner') return { statusFields: partnerFields.length ? partnerFields : statusAll, bagFields };
-  const ownFields = statusAll.filter(f => !/^partner_/i.test(f.key));
-  return { statusFields: ownFields.length ? ownFields : statusAll, bagFields };
+  const sharedFields = statusAll.filter(f => f.owner === 'shared');
+  const partnerFields = statusAll.filter(f => f.owner === 'partner');
+  const playerFields = statusAll.filter(f => f.owner === 'player');
+  if (perspective !== 'duo') return { sharedFields, statusFields: statusAll, partnerFields, playerFields, bagFields };
+  const side = duoSide === 'player' || duoSide === 'protagonist' ? 'player' : 'partner';
+  return { sharedFields, statusFields: side === 'partner' ? partnerFields : playerFields, partnerFields, playerFields, bagFields };
 }

@@ -20,6 +20,7 @@ import { buildRecallLocalTools } from './memory_recall.js';
 import { buildRpgDynamicTail } from './rpg_prompt.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
+import { computeDiceFallbackPatch } from './rpg_dice.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
 
@@ -166,6 +167,13 @@ export async function completePrivateMessageReply({
     const stateRes = cardOn ? splitStateBlock(afterAct, prefs) : { text: afterAct, patch: null };
     const rpgCtx = isRpg ? resolveRpgContext(conversation, storage) : { campaign: null, slot: null };
     const rpgRes = isRpg ? splitRpgBlocks(stateRes.text, rpgCtx.campaign?.fields || []) : { text: stateRes.text, patch: null, choices: [] };
+    if (isRpg && userMessage?.meta?.qibanRpgDice?.fallbackEnabled && userMessage.meta.qibanRpgDice.fieldKey) {
+      const df = (rpgCtx.campaign?.fields || []).find(f => f.key === userMessage.meta.qibanRpgDice.fieldKey);
+      if (df && !rpgRes.patch?.[df.key]) {
+        const fb = computeDiceFallbackPatch({ field: df, tierId: userMessage.meta.qibanRpgDice.tierId });
+        if (fb) rpgRes.patch = { ...(rpgRes.patch || {}), ...fb };
+      }
+    }
     const galRes = extractActiveGalExpression(rpgRes.text, character, { isAssistant: !isCompanion });
     const stickerRes = applyCharacterStickerReply(galRes.text, character, { isAssistant: !isCompanion, storage });
     const finalText = stickerRes.text;

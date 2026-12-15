@@ -120,7 +120,7 @@ const renderAll = () => {
 
 const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('message-list'));
 
-async function dispatchUserMessage(text, atts = []) {
+async function dispatchUserMessage(text, atts = [], extraMeta = null) {
   flushPendingDrawerSave();
   const conv = activeConv();
   if (!conv) return showToast('请先新建或选择一个角色会话');
@@ -141,7 +141,7 @@ async function dispatchUserMessage(text, atts = []) {
       const after = await runRoundtableTurn({ store: sent.store, conversation: conv, characters: sent.store.characters, triggerText: text, triggerAttachments: atts, triggerMessageId: sent.message?.id || '', signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
       if (after) { state.store = after; hasPersistedUpdate = true; }
     } else {
-      const ch = convChar(conv), userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: {} };
+      const ch = convChar(conv), userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: extraMeta || {} };
       state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg)); hasPersistedUpdate = true;
       const reply = await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
       if (reply) completedPrivate = { convId: conv.id, character: ch };
@@ -154,11 +154,14 @@ async function dispatchUserMessage(text, atts = []) {
 async function sendCurrentInput() {
   if (state.busy) { state.abortCtrl?.abort(); if (activeConv()?.type === 'group') preemptRoundtable(activeConv().id); return; }
   mentionPicker?.hide();
-  const input = $('composer-input'), text = input.value.trim();
+  const input = $('composer-input'), rawText = input.value.trim();
+  const dice = activeConv()?.mode === 'rpg' ? rpgUi.consumePendingDice(activeConv()?.id) : null;
+  const text = dice ? (rawText ? `${dice.tag}\n${rawText}` : dice.tag) : rawText;
+  const extraMeta = dice ? { qibanRpgDice: { fieldKey: dice.fieldKey, tierId: dice.tier, fallbackEnabled: dice.fallbackEnabled } } : null;
   const atts = state.pendingAttachments.map(({ previewUrl, ...rest }) => rest);
   if (!text && !atts.length && !(activeConv()?.type === 'group' && activeConv()?.groupSettings?.idleTalk)) return;
   input.value = ''; input.style.height = 'auto'; state.pendingAttachments = []; renderAttachments();
-  await dispatchUserMessage(text, atts);
+  await dispatchUserMessage(text, atts, extraMeta);
 }
 
 async function handleContinueLast(mid = '') {
