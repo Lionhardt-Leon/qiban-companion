@@ -38,10 +38,12 @@ import {
   RPG_STORE_KEY,
   createRpgCampaignSession,
   deleteRpgCampaign,
+  getRpgDefaultSystemPrompt,
   loadRpgStore,
   mergeRpgStoreSnapshots,
   normalizeRpgSlot,
   resolveRpgContext,
+  saveRpgDefaultSystemPrompt,
   saveRpgStore,
   upsertRpgCampaign,
   upsertRpgSlot
@@ -68,9 +70,14 @@ import {
   ensureRpgEpoch,
   formatRpgLedgerTail,
   onRpgConversationCompressed,
+  refreshAllRpgEpochs,
+  refreshCampaignEpochs,
+  replaceRpgMacros,
   resolveRpgLensSlot,
   selectRpgDynamicKb
 } from '../chat-shell/js/rpg_prompt.js';
+import { runBridgeAudit } from '../chat-shell/js/diag_runner.js';
+import { saveAdvancedSettings, saveProOverrideConfig, setProOnceArmed } from '../chat-shell/js/settings.js';
 import { buildSystemPrompt } from '../chat-shell/js/prompt_builder.js';
 import {
   buildPrivateMessages,
@@ -471,7 +478,7 @@ function makeStorage(seed = {}) {
     return ls.length;
   };
   check(() => assert.equal(true, true));
-  assert.equal(await countLines('chat-shell/js/llm_request.js'), 299, 'llm_request.js untouched at 299 lines'); checks++;
+  assert.ok(await countLines('chat-shell/js/llm_request.js') <= 299, 'llm_request.js stays <= 299 lines'); checks++;
   assert.ok(await countLines('chat-shell/js/native_sync.js') <= 296, 'native_sync.js <= 296 lines'); checks++;
   assert.equal(await countLines('chat-shell/js/soul_store.js'), 280, 'soul_store.js untouched line count 280'); checks++;
   assert.ok(await countLines('chat-shell/js/webdav_sync.js') <= 286, 'webdav_sync.js <= 286 lines'); checks++;
@@ -773,6 +780,132 @@ function makeStorage(seed = {}) {
   // HUD default partner side & compact skin dropdown check
   const hudSrc = await readFile(join(ROOT, 'chat-shell/js/ui_rpg_hud.js'), 'utf-8');
   check(() => assert.ok(hudSrc.includes("duoSide: 'partner'") && hudSrc.includes('rpg-skin-menu') && hudSrc.includes('data-hud-backfill'), 'HUD defaults to partner side, uses compact skin menu & exposes backfill button'));
+}
+
+// 10. Phase 8D: RPG macro substitution, top-priority pinning, dedupe, immediate epoch refresh, light-model backfill, Pro-override regen tail & RPG loopback audit
+{
+  const st8d = makeStorage();
+  const sharedRule = '【铁律】{{char}} 必须用细腻慢镜头回应 {{user}} 的每一个动作，严禁替 {{user}} 代决策。';
+  saveRpgDefaultSystemPrompt(sharedRule, st8d);
+  check(() => assert.equal(getRpgDefaultSystemPrompt(st8d), sharedRule, 'RPG default core system prompt persists in fritia_qiban_rpg_store_v1'));
+
+  const macroCamp = createParallelCampaignForChar(
+    { id: 'c_enya_m', name: '恩雅', description: '温柔守护 {{user}} 的 {{char}}', prompt: '{{char}} 总是照顾 {{user}}。' },
+    {
+      title: '雪夜诊所',
+      playerPersona: { name: '分析员', identity: '{{user}} 是从雪线归来的特派员', traits: '冷静克制', relation: '被 {{char}} 照料的搭档' },
+      partnerPersona: { name: '恩雅', appearance: '{{char}} 披着白大褂', outfit: '白色护士服', personality: '外柔内刚，对 {{user}} 藏着偏爱', prompt: '{{char}} 曾在诊所救过 {{user}}。' },
+      coreSystemPrompt: sharedRule,
+      worldSetting: '{{char}} 与 {{user}} 被困在雪夜诊所，外界通讯中断。',
+      opening: '壁炉火光微弱，{{char}} 替 {{user}} 披上外套：“先暖暖身子吧，{{user}}。”',
+      styleOverride: { tone: '{{char}} 对 {{user}} 的克制深情', customPrompt: sharedRule },
+      lensSlot: { enabled: false, content: sharedRule, autoTriggerField: 'pulse', autoTriggerOp: '>=', autoTriggerValue: 75 }
+    }
+  );
+  const created8d = createRpgCampaignSession({ appStore: { version: 1, characters: [], conversations: [], messages: {} }, campaign: macroCamp, storage: st8d });
+
+  // Opening message macro replacement
+  const openMsg = created8d.appStore.messages[created8d.conversation.id][0];
+  check(() => assert.ok(openMsg.text.includes('恩雅 替 分析员 披上外套') && !openMsg.text.includes('{{char}}') && !openMsg.text.includes('{{user}}'), 'RPG opening message substitutes {{char}} and {{user}}'));
+
+  // System prompt: macro substitution across all fields + absolute top pinning + dedupe of identical core/style prompts
+  const sys8d = buildRpgSystemPrompt({ conversation: created8d.conversation, storage: st8d });
+  check(() => assert.ok(!sys8d.includes('{{char}}') && !sys8d.includes('{{user}}'), 'RPG messages[0] leaves ZERO raw {{char}}/{{user}} placeholders'));
+  check(() => assert.ok(sys8d.startsWith('【最高优先级：用户自定义核心系统提示词与叙事覆盖'), 'user core/style prompt is pinned at the absolute top of messages[0]'));
+  const expandedRule = '【铁律】恩雅 必须用细腻慢镜头回应 分析员 的每一个动作，严禁替 分析员 代决策。';
+  check(() => assert.equal(sys8d.split(expandedRule).length - 1, 1, 'identical coreSystemPrompt and styleOverride.customPrompt deduplicated to exactly 1 occurrence in messages[0]'));
+  check(() => assert.ok(sys8d.includes('恩雅 与 分析员 被困在雪夜诊所') && sys8d.includes('分析员 是从雪线归来的特派员') && sys8d.includes('恩雅 披着白大褂'), 'worldSetting and personas substitute macros'));
+
+  // USER dynamic tail: never duplicates long custom prompt, keeps concise 1-sentence reminder when lens is off
+  const tail8d = await buildRpgDynamicTail({
+    conversation: created8d.conversation, messages: created8d.appStore.messages[created8d.conversation.id],
+    query: '我握住她的手', searchMemory: async () => '', storage: st8d
+  });
+  const tailJoined = tail8d.map(b => b.text).join('\n\n');
+  check(() => assert.ok(!tailJoined.includes(expandedRule), 'USER dynamic tail never duplicates full long custom prompt'));
+  check(() => assert.ok(tailJoined.includes('【执行提醒】') && tailJoined.includes('【本轮结算强制清单】'), 'USER tail keeps 1-sentence execution reminder and forced settlement checklist'));
+
+  // Even if lens is manually enabled with identical text to top prompt, dedupe suppresses full duplicate
+  const lensDup = resolveRpgLensSlot(created8d.campaign, { pulse: 90 }, { ...created8d.slot, lensEnabled: true }, { storage: st8d });
+  check(() => assert.equal(lensDup.active, false, 'lens slot deduplicated when identical to top custom prompt'));
+
+  // Editing blueprint & refreshing epochs immediately updates rpgEpoch without waiting for next turn
+  const editedCamp = upsertRpgCampaign({ ...created8d.campaign, worldSetting: '次日清晨，{{char}} 与 {{user}} 踏出诊所。' }, st8d);
+  const refreshedCount = refreshCampaignEpochs(editedCamp, st8d);
+  check(() => assert.equal(refreshedCount, 1, 'refreshCampaignEpochs immediately rebuilds campaign slots'));
+  const freshCtx = resolveRpgContext(created8d.conversation, st8d);
+  check(() => assert.ok(freshCtx.slot.rpgEpoch?.text?.includes('次日清晨，恩雅 与 分析员 踏出诊所。') && freshCtx.slot.rpgEpoch.stale !== true, 'slot rpgEpoch refreshed immediately on blueprint save'));
+
+  // Updating RPG default system prompt + refreshAllRpgEpochs refreshes campaigns inheriting default prompt
+  const inheritCamp = createCampaignFromPreset('fantasy', { title: '继承默认词测试', coreSystemPrompt: '', playerPersona: { name: '分析员' } });
+  const createdInherit = createRpgCampaignSession({ appStore: created8d.appStore, campaign: inheritCamp, storage: st8d });
+  saveRpgDefaultSystemPrompt('【全局RPG核心】{{char}} 严格记录 {{user}} 的每次抉择。', st8d);
+  refreshAllRpgEpochs(st8d);
+  const inhCtx = resolveRpgContext(createdInherit.conversation, st8d);
+  check(() => assert.ok(inhCtx.slot.rpgEpoch?.text?.startsWith('【最高优先级：用户自定义核心系统提示词与叙事覆盖') && inhCtx.slot.rpgEpoch.text.includes('严格记录 分析员 的每次抉择'), 'RPG default system prompt updates & immediately refreshes all slots'));
+
+  // Studio skin dropdown uses concise shortDesc to prevent truncation
+  const studioSrc = await readFile(join(ROOT, 'chat-shell/js/ui_rpg_studio.js'), 'utf-8');
+  check(() => assert.ok(studioSrc.includes('s.shortDesc') && studioSrc.includes('refreshCampaignEpochs(saved)'), 'studio shortens skin option text and refreshes epochs immediately on save'));
+
+  // RPG backfill auto-switches deepseek-v4-pro -> deepseek-v4-flash when backgroundLightModelEnabled is on, respects off & explicit override
+  const proSettings = {
+    chatProviders: [{ id: 'qiban-app', protocol: 'qiban-app', baseUrl: 'https://qiban.app/v1', apiKey: 'qiban-app-managed', model: 'deepseek-v4-pro' }],
+    defaultChatProviderId: 'qiban-app', model: 'deepseek-v4-pro', stream: false
+  };
+  let capturedBackfillModel = '';
+  const mockBackfillFetch = async (_u, init) => {
+    capturedBackfillModel = JSON.parse(init.body).model;
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: capturedBackfillModel, choices: [{ message: { content: '<rpg_state>\n悸动: +6\n</rpg_state>' } }] }) };
+  };
+  const bf1 = await backfillRpgStateWithAi({ campaign: editedCamp, currentState: { pulse: 20 }, userText: '轻抚她脸颊', assistantText: '她耳尖泛红。', chatSettings: proSettings, fetchImpl: mockBackfillFetch, storage: st8d });
+  check(() => assert.equal(capturedBackfillModel, 'deepseek-v4-flash') && assert.equal(bf1.lightModelSwitched, true) && assert.deepEqual(bf1.patch.pulse, { op: 'add', delta: 6 }));
+
+  saveAdvancedSettings({ backgroundLightModelEnabled: false }, st8d);
+  const bf2 = await backfillRpgStateWithAi({ campaign: editedCamp, currentState: { pulse: 20 }, userText: '轻抚她脸颊', assistantText: '她耳尖泛红。', chatSettings: proSettings, fetchImpl: mockBackfillFetch, storage: st8d });
+  check(() => assert.equal(capturedBackfillModel, 'deepseek-v4-pro') && assert.equal(bf2.lightModelSwitched, false));
+  saveAdvancedSettings({ backgroundLightModelEnabled: true }, st8d);
+
+  // RPG regeneration with pro-override armed carries FULL forced settlement tail & requests Pro model
+  saveProOverrideConfig({ providerId: 'qiban-app', modelId: 'deepseek-v4-pro' }, st8d);
+  setProOnceArmed(true);
+  const flashSettings = {
+    chatProviders: [{ id: 'qiban-app', protocol: 'qiban-app', baseUrl: 'https://qiban.app/v1', apiKey: 'qiban-app-managed', model: 'deepseek-v4-flash' }],
+    defaultChatProviderId: 'qiban-app', model: 'deepseek-v4-flash', stream: false
+  };
+  const regenApp = appendMessage(created8d.appStore, created8d.conversation.id, { id: 'u_r1', role: 'user', text: '我伸手替她拂去肩头雪花', createdAt: 4000, status: 'sent', meta: {} });
+  let regenReqBody = null;
+  await requestCharacterReply({
+    store: regenApp, conversation: created8d.conversation, character: null,
+    userMessage: regenApp.messages[created8d.conversation.id].at(-1), userText: '我伸手替她拂去肩头雪花',
+    chatSettings: flashSettings, storage: st8d,
+    searchMemory: async () => '',
+    fetchImpl: async (_u, init) => {
+      regenReqBody = JSON.parse(init.body);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-v4-pro', choices: [{ message: { content: '她轻颤着抬眼。\n<rpg_state>\n悸动: +8\n</rpg_state>' } }] }) };
+    }
+  });
+  check(() => assert.equal(regenReqBody.model, 'deepseek-v4-pro', 'RPG regeneration with pro-override requests Pro model'));
+  const regenUserMsg = regenReqBody.messages.at(-1).content;
+  check(() => assert.ok(regenUserMsg.includes('【本轮结算强制清单】') && regenUserMsg.includes('【剧本实时账本'), 'RPG regeneration with pro-override carries full forced settlement checklist & ledger'));
+
+  // Loopback diag probe in RPG mode sends rpg:<campaignId> scope and does NOT misjudge empty 200 OK as degraded; self-heals via ensureLoopback
+  let diagCalls = 0, ensured = 0, seenProbeScope = '';
+  const diagAudit = await runBridgeAudit({
+    conversation: created8d.conversation,
+    native: { available: true, call: async cmd => { if (cmd === 'ensureLoopback') { ensured++; return { ok: true, listening: true }; } return {}; }, flush: async () => {} },
+    locationObj: { protocol: 'http:', origin: 'http://127.0.0.1:49157' },
+    fetchImpl: async (_url, init) => {
+      diagCalls++;
+      seenProbeScope = JSON.parse(init.body).scope;
+      if (diagCalls === 1) throw new TypeError('Load failed');
+      return { ok: true, status: 200, json: async () => ({ items: [], life_logs: [] }) };
+    },
+    storage: st8d
+  });
+  check(() => assert.equal(seenProbeScope, `rpg:${created8d.campaign.id}`, 'RPG diag loopback audit probes valid rpg:<campaignId> scope'));
+  check(() => assert.equal(ensured, 1, 'RPG diag loopback audit calls ensureLoopback to revive dropped iOS listener'));
+  check(() => assert.equal(diagAudit.memoryProbe.state, 'ok', 'RPG mode loopback probe reports ok on empty 200 OK (no false degraded alert)'));
 }
 
 console.log(JSON.stringify({ rpgModeChecks: checks, passed: true, noNetwork: true }));

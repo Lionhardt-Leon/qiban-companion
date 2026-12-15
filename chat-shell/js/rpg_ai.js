@@ -1,6 +1,6 @@
 /* Pure RPG AI helpers: blueprint generation & one-click missing <rpg_state> backfill (zero DOM). */
 
-import { getSettings } from './settings.js';
+import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { RPG_SENSITIVITY_LEVELS, buildAiBlueprintPrompt, parseAiBlueprintJson } from './rpg_schema.js';
 import { parseRpgStateBody, splitRpgBlocks } from './rpg_state.js';
@@ -42,12 +42,16 @@ export function buildRpgBackfillMessages({ campaign, currentState = {}, userText
 
 export async function backfillRpgStateWithAi({
   campaign, currentState = {}, userText = '', assistantText = '',
-  chatSettings = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+  chatSettings = null, advancedSettings = null, lightModel = '', useLightModel = true,
+  fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   if (!campaign) throw new Error('未找到当前剧本配置');
   const messages = buildRpgBackfillMessages({ campaign, currentState, userText, assistantText });
+  const baseSettings = chatSettings || getSettings(storage);
+  const resolved = resolveBackgroundLightProvider(baseSettings, { lightModel, useLightModel, advancedSettings, storage });
   const raw = await requestLlmCompletion({
-    settings: chatSettings || getSettings(storage),
+    settings: resolved.settings,
+    provider: resolved.provider,
     messages,
     reasoningEffort: 'disabled',
     fetchImpl,
@@ -55,5 +59,5 @@ export async function backfillRpgStateWithAi({
   });
   const split = splitRpgBlocks(raw, campaign.fields || []);
   const patch = split.patch || parseRpgStateBody(raw, campaign.fields || []);
-  return { patch, raw };
+  return { patch, raw, modelUsed: resolved.model, lightModelSwitched: resolved.switched };
 }

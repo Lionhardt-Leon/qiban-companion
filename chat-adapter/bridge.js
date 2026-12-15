@@ -119,6 +119,14 @@
     if(event.type==='audioRoute'){document.dispatchEvent(new CustomEvent('qiban-audio-route',{detail:event}));return;}
     if(event.type==='callTurn'){document.dispatchEvent(new CustomEvent('qiban-call-turn',{detail:event}));return;}
     if(event.type==='themeSync'){document.dispatchEvent(new CustomEvent('qiban-theme-sync',{detail:event}));return;}
+    if(event.type==='globalPromptSync'){
+      if(profile){
+        if(typeof event.systemPrompt==='string')profile.systemPrompt=event.systemPrompt;
+        if(typeof event.globalPrompt==='string')profile.globalPrompt=event.globalPrompt;
+      }
+      document.dispatchEvent(new CustomEvent('qiban-global-prompt-sync',{detail:event}));
+      return;
+    }
     if(event.type==='reconcileLayout'){window.QibanNative?.reconcileLayout?.();return;}
     if (event.type==='speech') {
       document.dispatchEvent(new CustomEvent('qiban-speech-state',{detail:event}));
@@ -181,6 +189,26 @@
       catch{return call('returnToCompanion');}
     },
     async openCallTheme(){return call('openCallTheme');},
+    async getGlobalPrompt(){
+      if(!available)return {systemPrompt:profile?.systemPrompt || '',globalPrompt:profile?.globalPrompt || ''};
+      const res=await call('getGlobalPrompt');
+      if(profile && res){
+        if(typeof res.systemPrompt==='string')profile.systemPrompt=res.systemPrompt;
+        if(typeof res.globalPrompt==='string')profile.globalPrompt=res.globalPrompt;
+      }
+      return res;
+    },
+    async setGlobalPrompt(text){
+      const clean=String(text ?? '');
+      if(!available)return {ok:false,systemPrompt:clean,globalPrompt:clean};
+      const res=await call('setGlobalPrompt',{text:clean,systemPrompt:clean});
+      if(profile && res){
+        if(typeof res.systemPrompt==='string')profile.systemPrompt=res.systemPrompt;
+        if(typeof res.globalPrompt==='string')profile.globalPrompt=res.globalPrompt;
+      }
+      document.dispatchEvent(new CustomEvent('qiban-global-prompt-sync',{detail:res || {systemPrompt:clean}}));
+      return res;
+    },
     async setThemeMode(mode, extra = {}){if(!available)return {mode,...extra};try{return await call('setThemeMode',{mode,...extra});}catch{return {mode,...extra};}},
     async playTaptic(cue = 'tick', extra = {}){if(!available)return {ok:false};return call('playTaptic',{cue,...extra}).catch(()=>({ok:false}));},
     reconcileLayout(){
@@ -215,8 +243,18 @@
     characterPrompt(character){
       const gal = window.QibanNative.galContext?.(character) || '';
       const galTail = gal ? '\n' + gal : '';
-      if(character?.qibanId && profile?.contacts?.some(item=>item.qibanId===character.qibanId))return (character.prompt || '')+(profile?.bodyNotice || '')+'\n'+(profile?.speechFormat || '')+galTail;
-      return (profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+galTail;
+      const sub = txt => String(txt || '').replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, k) => (k.toLowerCase() === 'char' ? (character?.name || '伙伴') : (profile?.userName || '你')));
+      if(character?.qibanId && profile?.contacts?.some(item=>item.qibanId===character.qibanId)){
+        let base = String(character.prompt || '');
+        if(typeof profile?.systemPrompt === 'string'){
+          const sp = sub(profile.systemPrompt).trim();
+          const secRe = /^【全局系统规则】\r?\n[\s\S]*?(?=\r?\n\r?\n【|$)/;
+          if(secRe.test(base)) base = sp ? base.replace(secRe, '【全局系统规则】\n' + sp) : base.replace(/^【全局系统规则】\r?\n[\s\S]*?(?:\r?\n\r?\n(?=【)|$)/, '');
+          else if(sp) base = '【全局系统规则】\n' + sp + (base ? '\n\n' + base : '');
+        }
+        return base+(profile?.bodyNotice || '')+'\n'+(profile?.speechFormat || '')+galTail;
+      }
+      return sub(profile?.globalPrompt || '')+'\n【当前角色】\n'+(character?.prompt || '')+'\n'+(profile?.speechFormat || '')+galTail;
     },
     nativeMemory(character,mode){if(mode!=='private')return '';const item=profile?.contacts?.find(item=>item.id===character?.id);const current=this.currentConversation?.(),memories=item?.sessions?.find(s=>s.id===current?.qibanSessionId)?.memories || '';return (memories ? '【本体已有的本段对话记忆】\n'+memories : '')+(character?.id===profile?.activeId && profile?.appearance ? '\n【进入通讯时的载体状态，当前模型已暂停】\n'+profile.appearance : '');},
     // Streaming DOM updates are handled exclusively by chat-shell's single-path rAF renderer.

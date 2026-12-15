@@ -79,6 +79,9 @@ export function redactDiagValue(input, depth = 0, seen = new WeakSet()) {
 }
 
 export function recordDiagEvent(raw = {}) {
+  const reqModel = redactDiagText(String(raw.model || '')).slice(0, 120);
+  const actualModel = redactDiagText(String(raw.actualModel || '')).slice(0, 120);
+  const modelDisplay = actualModel && reqModel && actualModel !== reqModel ? `${reqModel}->${actualModel}` : (reqModel || actualModel);
   const entry = {
     id: `diag_${++seq}_${Date.now().toString(36)}`,
     ts: Number.isFinite(Number(raw.ts)) && Number(raw.ts) > 0 ? Math.floor(Number(raw.ts)) : Date.now(),
@@ -86,7 +89,9 @@ export function recordDiagEvent(raw = {}) {
     ok: raw.ok !== false,
     status: raw.status !== undefined && raw.status !== null && raw.status !== '' ? Number(raw.status) || String(raw.status) : null,
     protocol: redactDiagText(String(raw.protocol || '')).slice(0, 48),
-    model: redactDiagText(String(raw.model || '')).slice(0, 120),
+    model: modelDisplay,
+    ...(actualModel ? { actualModel } : {}),
+    ...(reqModel && actualModel && actualModel !== reqModel ? { requestedModel: reqModel } : {}),
     ttftMs: toNum(raw.ttftMs),
     totalMs: toNum(raw.totalMs),
     tokPerSec: toNum(raw.tokPerSec),

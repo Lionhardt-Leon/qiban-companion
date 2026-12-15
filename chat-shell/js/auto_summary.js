@@ -103,6 +103,8 @@ export async function maybeRunAutoSummary({
   inCall = false,
   advancedSettings = null,
   chatSettings = null,
+  lightModel = '',
+  useLightModel = true,
   onCompressed = null,
   fetchImpl = globalThis.fetch,
   storage = globalThis.localStorage
@@ -143,6 +145,9 @@ export async function maybeRunAutoSummary({
       keepRecent: evalRes.keepRecent,
       character,
       chatSettings,
+      advancedSettings,
+      lightModel,
+      useLightModel,
       fetchImpl,
       storage
     });
@@ -168,7 +173,7 @@ export async function maybeRunAutoSummary({
       ...(maint?.diary?.ran ? { diary: maint.diary.diary } : {})
     };
     onCompressed?.(out);
-    recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason})` });
+    recordDiagEvent({ kind: 'summary', ok: true, model: res.modelUsed || '', totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason}${res.lightModelSwitched ? ' · 轻量模型' : ''})` });
     return { triggered: true, reason: evalRes.reason, evaluation: evalRes, ...out };
   } catch (err) {
     recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });

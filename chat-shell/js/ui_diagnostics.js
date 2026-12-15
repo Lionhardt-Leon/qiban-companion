@@ -153,7 +153,7 @@ export function openDiagnosticsModal(modal, { getStore, getActiveConv, getCharac
         labState.progress = '正在体检本地存储与大存档读写耗时…'; render();
         upsertSuite(await runStorageAudit());
         labState.progress = '正在探测原生桥接与回环接口…'; render();
-        upsertSuite(await runBridgeAudit());
+        upsertSuite(await runBridgeAudit({ conversation: getActiveConv?.() || null }));
       }
       if (group === 'hardware' || group === 'all-free') {
         labState.progress = '正在实测本地离线语音 TTS 合成速度…'; render();

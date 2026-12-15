@@ -8,6 +8,12 @@ final class ChatModuleServer:@unchecked Sendable {
     private let queue=DispatchQueue(label:"qiban.chat.static")
     private var listener:NWListener?
     private var clients:[UUID:NWConnection]=[:]
+    private var running=false
+    private var stoppedExplicitly=false
+    private var restartWork:DispatchWorkItem?
+    private var restartAttempt=0
+    private var activeStartTask:Task<Bool,Never>?
+    private let stateLock=NSLock()
     private let root:URL
     private let bindPort:UInt16
     private let artRoot:URL?
@@ -17,6 +23,7 @@ final class ChatModuleServer:@unchecked Sendable {
     let token=UUID().uuidString
     static let port:UInt16=49157
     var pageURL:URL {URL(string:"http://127.0.0.1:\(bindPort)/\(token)/index.html")!}
+    var isListening:Bool { queue.sync { running && listener != nil } }
     init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil,postHandler:((String,Data)->(String,Data)?)?=nil){
         self.root=root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort=port
@@ -28,24 +35,45 @@ final class ChatModuleServer:@unchecked Sendable {
     func start() async throws {
         try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
             queue.async {
+                self.stoppedExplicitly=false
+                self.restartWork?.cancel(); self.restartWork=nil
+                self.listener?.stateUpdateHandler=nil
+                self.listener?.cancel(); self.listener=nil
+                self.running=false
                 do {
                     let parameters=NWParameters(tls:nil,tcp:NWProtocolTCP.Options())
                     parameters.allowLocalEndpointReuse = true
                     parameters.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:self.bindPort)!)
                     let listener=try NWListener(using:parameters);self.listener=listener
                     var answered=false
-                    let timeout=DispatchWorkItem { [weak self] in
+                    let timeout=DispatchWorkItem { [weak self, weak listener] in
                         guard !answered else { return }
                         answered=true
-                        self?.listener?.cancel(); self?.listener=nil
+                        if self?.listener === listener { self?.listener?.cancel(); self?.listener=nil; self?.running=false }
                         continuation.resume(throwing: CompanionError.message("本地静态服务启动超时，请重试。"))
                     }
                     self.queue.asyncAfter(deadline: .now() + 5, execute: timeout)
-                    listener.stateUpdateHandler={state in
-                        if case .ready=state,!answered {answered=true;timeout.cancel();continuation.resume()}
-                        else if case .failed(let error)=state,!answered {answered=true;timeout.cancel();continuation.resume(throwing:error)}
-                        else if case .waiting(let error)=state,!answered {answered=true;timeout.cancel();listener.cancel();continuation.resume(throwing:error)}
-                        else if case .cancelled=state,!answered {answered=true;timeout.cancel();continuation.resume(throwing:CancellationError())}
+                    listener.stateUpdateHandler={[weak self, weak listener] state in
+                        guard let self=self else { return }
+                        let isCurrent = (self.listener === listener)
+                        switch state {
+                        case .ready:
+                            if isCurrent { self.running=true; self.restartAttempt=0 }
+                            if !answered { answered=true; timeout.cancel(); continuation.resume() }
+                        case .failed(let error):
+                            if isCurrent { self.running=false; self.listener?.cancel(); self.listener=nil }
+                            if !answered { answered=true; timeout.cancel(); continuation.resume(throwing:error) }
+                            else if isCurrent, !self.stoppedExplicitly { self.scheduleRestartLocked() }
+                        case .waiting(let error):
+                            if isCurrent { self.running=false }
+                            if !answered { answered=true; timeout.cancel(); listener?.cancel(); if isCurrent { self.listener=nil }; continuation.resume(throwing:error) }
+                            else if isCurrent, !self.stoppedExplicitly { listener?.cancel(); self.listener=nil; self.scheduleRestartLocked() }
+                        case .cancelled:
+                            if isCurrent { self.running=false; self.listener=nil }
+                            if !answered { answered=true; timeout.cancel(); continuation.resume(throwing:CancellationError()) }
+                        default:
+                            break
+                        }
                     }
                     listener.newConnectionHandler={[weak self] connection in self?.accept(connection)}
                     listener.start(queue:self.queue)
@@ -53,7 +81,71 @@ final class ChatModuleServer:@unchecked Sendable {
             }
         }
     }
-    func stop(){queue.async{self.listener?.cancel();self.listener=nil;for client in self.clients.values{client.cancel()};self.clients.removeAll()}}
+    private func scheduleRestartLocked() {
+        guard !stoppedExplicitly, restartWork == nil, restartAttempt < 5 else { return }
+        restartAttempt += 1
+        let delay = min(2.0, 0.25 * Double(restartAttempt))
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.restartWork = nil
+            guard !self.stoppedExplicitly, !self.running else { return }
+            Task { _ = await self.ensureRunning() }
+        }
+        restartWork = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+    private func clearActiveStartTask() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        activeStartTask = nil
+    }
+    private func getOrCreateStartTask(_ factory: () -> Task<Bool, Never>) -> Task<Bool, Never> {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if let existing = activeStartTask { return existing }
+        let created = factory()
+        activeStartTask = created
+        return created
+    }
+    @discardableResult
+    func ensureRunning() async -> Bool {
+        if isListening { return true }
+        let stopped = queue.sync { stoppedExplicitly }
+        if stopped { return false }
+        let task = getOrCreateStartTask {
+            Task<Bool, Never> { [weak self] in
+                defer { self?.clearActiveStartTask() }
+                guard let self else { return false }
+                for attempt in 0..<2 {
+                    if self.isListening { return true }
+                    do { try await self.start(); return true }
+                    catch {
+                        if attempt == 0 { try? await Task.sleep(nanoseconds: 180_000_000) }
+                    }
+                }
+                return self.isListening
+            }
+        }
+        return await task.value
+    }
+    func simulateListenerDropForTesting() {
+        queue.sync {
+            self.running = false
+            self.listener?.stateUpdateHandler = nil
+            self.listener?.cancel()
+            self.listener = nil
+            for client in self.clients.values { client.cancel() }
+            self.clients.removeAll()
+        }
+    }
+    func stop(){
+        queue.async{
+            self.stoppedExplicitly=true
+            self.running=false
+            self.restartWork?.cancel(); self.restartWork=nil
+            self.listener?.stateUpdateHandler=nil
+            self.listener?.cancel();self.listener=nil
+            for client in self.clients.values{client.cancel()};self.clients.removeAll()
+        }
+    }
     private func accept(_ client:NWConnection) {
         guard clients.count < 32 else { client.cancel(); return }
         let id=UUID();clients[id]=client;client.start(queue:queue)
@@ -63,14 +155,14 @@ final class ChatModuleServer:@unchecked Sendable {
     private func read(_ client:NWConnection,id:UUID,header:Data) {
         client.receive(minimumIncompleteLength:1,maximumLength:16384){[weak self] data,_,complete,error in
             guard let self=self else{return};var buffer=header;if let data=data{buffer.append(data)}
-            guard buffer.count<=81920,error==nil else{self.close(client,id);return}
+            guard buffer.count<=540_672,error==nil else{self.close(client,id);return}
             if let sep=buffer.range(of:Data("\r\n\r\n".utf8)) {
                 guard sep.lowerBound<=16384 else{self.close(client,id);return}
                 let headData=buffer.subdata(in:0..<sep.lowerBound)
                 let headText=String(decoding:headData,as:UTF8.self)
                 let contentLength=headText.components(separatedBy:"\r\n").first(where:{$0.lowercased().hasPrefix("content-length:")})
                     .flatMap{Int($0.dropFirst(15).trimmingCharacters(in:.whitespaces))} ?? 0
-                guard contentLength>=0,contentLength<=65536 else{self.close(client,id);return}
+                guard contentLength>=0,contentLength<=524_288 else{self.close(client,id);return}
                 let bodyStart=sep.upperBound
                 if buffer.count-bodyStart >= contentLength {
                     let reqBody=contentLength>0 ? buffer.subdata(in:bodyStart..<(bodyStart+contentLength)) : Data()
@@ -85,7 +177,7 @@ final class ChatModuleServer:@unchecked Sendable {
         let request=(lines.first ?? "").split(separator:" ")
         var status="404 Not Found",body=Data("Not found".utf8),mime="text/plain; charset=utf-8"
         if request.count==3,
-           lines.contains(where:{$0.lowercased()=="host: 127.0.0.1:\(bindPort)"}),
+           lines.contains(where:{$0.lowercased().replacingOccurrences(of:" ",with:"").trimmingCharacters(in:.whitespacesAndNewlines)=="host:127.0.0.1:\(bindPort)"}),
            let path=String(request[1]).components(separatedBy:"?").first?.removingPercentEncoding,
            path.hasPrefix("/"+token+"/") {
             let method=String(request[0])

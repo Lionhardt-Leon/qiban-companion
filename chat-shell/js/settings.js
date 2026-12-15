@@ -7,6 +7,7 @@ export const SETTINGS_KEY = 'fritia_settings';
 export const ADVANCED_SETTINGS_KEY = 'fritia_advanced_settings';
 export const THEME_KEY = 'fritia_qiban_theme_v1';
 export const PRO_OVERRIDE_KEY = 'fritia_qiban_pro_override_v1';
+export const GLOBAL_PROMPT_KEY = 'fritia_qiban_global_prompt_v1';
 export const SETTINGS_UPDATED_EVENT = 'fritia-settings-updated';
 
 let proOnceArmed = false;
@@ -95,7 +96,9 @@ export const getAdvancedSettings = (storage = globalThis.localStorage) => {
     autoSummaryEnabled: raw.autoSummaryEnabled !== false,
     autoSummaryMsgThreshold: Math.round(clampNum(raw.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
     autoSummaryTokenThreshold: Math.round(clampNum(raw.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
-    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
+    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT)),
+    backgroundLightModelEnabled: raw.backgroundLightModelEnabled !== false,
+    backgroundLightModel: String(raw.backgroundLightModel || '').trim().slice(0, 120)
   };
 };
 export function saveAdvancedSettings(next = {}, storage = globalThis.localStorage) {
@@ -111,9 +114,50 @@ export function saveAdvancedSettings(next = {}, storage = globalThis.localStorag
     autoSummaryEnabled: (next.autoSummaryEnabled ?? prev.autoSummaryEnabled) !== false,
     autoSummaryMsgThreshold: Math.round(clampNum(next.autoSummaryMsgThreshold ?? prev.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
     autoSummaryTokenThreshold: Math.round(clampNum(next.autoSummaryTokenThreshold ?? prev.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
-    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT))
+    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT)),
+    backgroundLightModelEnabled: (next.backgroundLightModelEnabled ?? prev.backgroundLightModelEnabled) !== false,
+    backgroundLightModel: String(next.backgroundLightModel ?? prev.backgroundLightModel ?? '').trim().slice(0, 120)
   };
   storage?.setItem?.(ADVANCED_SETTINGS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export function resolveBackgroundLightProvider(baseSettings = getSettings(), {
+  provider = null, lightModel = '', useLightModel = true, advancedSettings = null, storage = globalThis.localStorage
+} = {}) {
+  const active = provider || getDefaultChatProvider(baseSettings);
+  const origModel = String(active?.model || baseSettings?.model || '').trim();
+  const adv = advancedSettings || getAdvancedSettings(storage);
+  const explicit = String(lightModel || '').trim();
+  let targetModel = origModel;
+  if (explicit) targetModel = explicit;
+  else if (useLightModel && adv.backgroundLightModelEnabled !== false) {
+    if (adv.backgroundLightModel) targetModel = adv.backgroundLightModel;
+    else if (/deepseek-v4-pro/i.test(origModel)) targetModel = 'deepseek-v4-flash';
+  }
+  if (!active || !targetModel || targetModel === origModel) {
+    return { settings: baseSettings, provider: active, switched: false, model: origModel };
+  }
+  const nextProvider = { ...active, model: targetModel };
+  const nextProviders = (baseSettings?.chatProviders || []).map(p => (p.id === nextProvider.id ? nextProvider : p));
+  return {
+    settings: { ...baseSettings, chatProviders: nextProviders.length ? nextProviders : [nextProvider], model: targetModel },
+    provider: nextProvider,
+    switched: true,
+    model: targetModel
+  };
+}
+
+export function getCompanionGlobalPrompt(storage = globalThis.localStorage) {
+  const p = globalThis.window?.QibanProfile;
+  if (typeof p?.systemPrompt === 'string') return p.systemPrompt;
+  try { return String(storage?.getItem?.(GLOBAL_PROMPT_KEY) || ''); } catch { return ''; }
+}
+
+export function saveCompanionGlobalPrompt(text = '', storage = globalThis.localStorage) {
+  const clean = String(text ?? '');
+  if (globalThis.window?.QibanProfile) globalThis.window.QibanProfile.systemPrompt = clean;
+  try { storage?.setItem?.(GLOBAL_PROMPT_KEY, clean); } catch {}
   return clean;
 }
 

@@ -3,20 +3,24 @@
 import { buildWeightedQueryWindow, scoreItemAgainstWindow } from '../adapter/kb-memory-core.js';
 import { searchUnifiedMemory } from '../adapter/kv-cache.js';
 import { shortHash } from './soul_store.js';
-import {
-  RPG_DIFFICULTY_PACING,
-  RPG_DIFFICULTY_WORLD,
-  RPG_SENSITIVITY_LEVELS,
-  readGlobalUserPersona
-} from './rpg_schema.js';
+import { RPG_DIFFICULTY_PACING, RPG_DIFFICULTY_WORLD, RPG_SENSITIVITY_LEVELS, readGlobalUserPersona, replaceRpgMacros, resolveRpgActorNames } from './rpg_schema.js';
 import { deriveRpgState, evaluateRpgThreshold } from './rpg_state.js';
-import { resolveRpgContext, upsertRpgSlot } from './rpg_store.js';
+import { getRpgDefaultSystemPrompt, listRpgCampaigns, listRpgSlotsForCampaign, resolveRpgContext, upsertRpgSlot } from './rpg_store.js';
 import { parseDiceCheckTag } from './rpg_dice.js';
 import { backfillRpgStateWithAi, generateRpgBlueprintWithAi } from './rpg_ai.js';
 
-export { backfillRpgStateWithAi, generateRpgBlueprintWithAi };
+export { backfillRpgStateWithAi, generateRpgBlueprintWithAi, replaceRpgMacros };
 export const RPG_LEDGER_MAX_CHARS = 300;
 const RPG_KB_TAIL_MAX_CHARS = 1200;
+const normPromptSig = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+function resolveTopCustomPrompts(campaign, storage, sub) {
+  const core = sub(String(campaign?.coreSystemPrompt || '').trim() || getRpgDefaultSystemPrompt(storage)).trim();
+  const style = sub(String(campaign?.styleOverride?.customPrompt || '').trim()).trim();
+  const seen = new Set(), items = [];
+  for (const part of [core, style]) { const sig = normPromptSig(part); if (sig && !seen.has(sig)) { seen.add(sig); items.push(part); } }
+  return { items, seen };
+}
 
 function formatFieldProtocolLine(f) {
   const hint = f.hint ? `｜更新指引：${f.hint}` : '';
@@ -32,53 +36,35 @@ function formatFieldProtocolLine(f) {
   return `- ${f.label}（文本，=简短具象描写）${hint}`;
 }
 
-function buildPersonaBlocks(campaign) {
-  const globalUser = readGlobalUserPersona();
-  const pp = campaign.playerPersona || {};
-  const userName = pp.name || globalUser.name || '你';
-  const playerLines = [
-    `- 称呼：${userName}`,
-    (pp.identity || globalUser.identity) ? `- 身份背景：${pp.identity || globalUser.identity}` : '',
-    pp.traits ? `- 性格外貌：${pp.traits}` : '',
-    pp.relation ? `- 与核心角色关系：${pp.relation}` : ''
-  ].filter(Boolean);
-  const playerBlock = `【主角档案】\n${playerLines.join('\n')}`;
-
-  const isDuo = campaign.perspective === 'duo';
-  const snap = campaign.sourceCharSnapshot || null;
-  const pt = campaign.partnerPersona || {};
+function buildPersonaBlocks(campaign, charName, userName, sub) {
+  const globalUser = readGlobalUserPersona(), pp = campaign.playerPersona || {};
+  const playerBlock = `【主角档案】\n${[`- 称呼：${userName}`, (pp.identity || globalUser.identity) ? `- 身份背景：${sub(pp.identity || globalUser.identity)}` : '', pp.traits ? `- 性格外貌：${sub(pp.traits)}` : '', pp.relation ? `- 与核心角色关系：${sub(pp.relation)}` : ''].filter(Boolean).join('\n')}`;
+  const isDuo = campaign.perspective === 'duo', snap = campaign.sourceCharSnapshot || null, pt = campaign.partnerPersona || {};
   let castBlock = '';
   if (isDuo && (snap || pt.name || pt.prompt || pt.personality || pt.appearance)) {
-    const pName = pt.name || snap?.name || campaign.title;
-    const parts = [
-      `【对方角色档案（${pName}）】`,
-      pt.appearance ? `- 外貌特征：${pt.appearance}` : '',
-      pt.outfit ? `- 初始衣着：${pt.outfit}` : '',
-      pt.personality ? `- 性格与核心设定：${pt.personality}` : '',
-      pt.prompt ? `【角色基础底色（仅本平行剧本静态底色）】\n${pt.prompt.slice(0, 12_000)}` : '',
-      (!campaign.worldSetting && snap) ? '- 承接原则：完整延续该角色原本的世界观、时代背景与衣着气质，严禁擅自改写成现代都市同居场景。' : ''
-    ].filter(Boolean);
-    castBlock = parts.join('\n');
+    const pName = pt.name || snap?.name || charName;
+    castBlock = [`【对方角色档案（${pName}）】`, pt.appearance ? `- 外貌特征：${sub(pt.appearance)}` : '', pt.outfit ? `- 初始衣着：${sub(pt.outfit)}` : '', pt.personality ? `- 性格与核心设定：${sub(pt.personality)}` : '', pt.prompt ? `【角色基础底色（仅本平行剧本静态底色）】\n${sub(pt.prompt.slice(0, 12_000))}` : '', (!campaign.worldSetting && snap) ? '- 承接原则：完整延续该角色原本的世界观、时代背景与衣着气质，严禁擅自改写成现代都市同居场景。' : ''].filter(Boolean).join('\n');
   } else if (Array.isArray(campaign.cast) && campaign.cast.length) {
-    const npcs = campaign.cast.map(c => {
-      const segs = [c.name, c.relation ? `关系:${c.relation}` : '', c.appearance ? `外貌:${c.appearance}` : '', c.personality ? `性格:${c.personality}` : '', c.outfit ? `穿着:${c.outfit}` : ''].filter(Boolean);
-      return `- ${segs.join('｜')}`;
-    });
-    castBlock = `【核心角色 / 初始 NPC 设定】\n${npcs.join('\n')}`;
+    castBlock = `【核心角色 / 初始 NPC 设定】\n${campaign.cast.map(c => `- ${[c.name, c.relation ? `关系:${sub(c.relation)}` : '', c.appearance ? `外貌:${sub(c.appearance)}` : '', c.personality ? `性格:${sub(c.personality)}` : '', c.outfit ? `穿着:${sub(c.outfit)}` : ''].filter(Boolean).join('｜')}`).join('\n')}`;
   }
   return { userName, playerBlock, castBlock };
 }
 
-function buildStaticBlocksText(campaign, slot) {
+function buildStaticBlocksText(campaign, slot, storage = globalThis.localStorage) {
   const isDuo = campaign.perspective === 'duo';
-  const snap = campaign.sourceCharSnapshot || null;
-  const { userName, playerBlock, castBlock } = buildPersonaBlocks(campaign);
-  const partnerName = campaign.partnerPersona?.name || snap?.name || campaign.title;
-
+  const { charName, userName } = resolveRpgActorNames(campaign);
+  const sub = t => replaceRpgMacros(t, charName, userName);
+  const { items: topItems, seen: topSigs } = resolveTopCustomPrompts(campaign, storage, sub);
+  const topPriorityBlock = topItems.length
+    ? `【最高优先级：用户自定义核心系统提示词与叙事覆盖（高于以下所有默认模板规则，冲突时一律严格以此段为准）】\n${topItems.join('\n\n')}`
+    : '';
+  const { playerBlock, castBlock } = buildPersonaBlocks(campaign, charName, userName, sub);
   const roleLine = isDuo
-    ? `【剧本视角：伴侣双人平行世界】\n你将在本平行剧本中扮演「${partnerName}」，与「${userName}」展开独立于现实主线的平行互动与冒险。`
+    ? `【剧本视角：伴侣双人平行世界】\n你将在本平行剧本中扮演「${charName}」，与「${userName}」展开独立于现实主线的平行互动与冒险。`
     : `【剧本视角：世界冒险 GM】\n你是严谨而富有沉浸感的世界主持人（GM），统筹「${campaign.title}」中的场景、NPC、因果与环境变化，引导「${userName}」推进冒险。`;
-  const worldBlock = [roleLine, campaign.worldSetting ? `【世界观与背景】\n${campaign.worldSetting}` : '', playerBlock, castBlock].filter(Boolean).join('\n\n');
+  const worldSub = sub(campaign.worldSetting || '').trim();
+  const worldLine = worldSub && !topSigs.has(normPromptSig(worldSub)) ? `【世界观与背景】\n${worldSub}` : '';
+  const worldBlock = [roleLine, worldLine, playerBlock, castBlock].filter(Boolean).join('\n\n');
 
   const wDiff = RPG_DIFFICULTY_WORLD[campaign.difficulty?.world] || RPG_DIFFICULTY_WORLD.standard;
   const pDiff = RPG_DIFFICULTY_PACING[campaign.difficulty?.pacing] || RPG_DIFFICULTY_PACING.slowburn;
@@ -106,25 +92,24 @@ ${grouped}${choicesRule}`;
   if (st.pacingDualSpeed !== false) styleParts.push('- 双速叙事节奏：日常过渡保持简练；进入高张力冲突、关键抉择或亲密互动时，自动切入细腻慢镜头，铺陈感官、动作与心理细节。');
   if (st.noSkipTime !== false) styleParts.push('- 禁止擅自快进时间、一笔带过关键过程或跳过正在进行的互动。');
   if (st.noGodMod !== false) styleParts.push(`- 禁止替「${userName}」做决定、代说台词或强行推进其行动结果。`);
-  if (st.tone) styleParts.push(`- 叙事基调：${st.tone}`);
-  if (st.customPrompt) styleParts.push(`【用户专属叙事与尺度覆盖】\n${st.customPrompt}`);
+  if (st.tone) styleParts.push(`- 叙事基调：${sub(st.tone)}`);
   const styleBlock = styleParts.join('\n');
 
   const staticKb = (campaign.kbEntries || [])
     .filter(e => e && e.enabled !== false && e.activation === 'static' && e.content)
-    .sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, 12).map(e => `- [${e.title}] ${e.content}`);
+    .sort((a, b) => (b.weight || 0) - (a.weight || 0)).slice(0, 12).map(e => `- [${sub(e.title)}] ${sub(e.content)}`);
   const wm = slot?.worldMemory || campaign.worldMemory || {};
   const wmLines = [
-    wm.chronicle ? `### 世界编年史\n${wm.chronicle}` : '',
-    wm.npcs ? `### NPC 人物志\n${wm.npcs}` : '',
-    wm.milestones ? `### 关键里程碑与刻痕\n${wm.milestones}` : ''
+    wm.chronicle ? `### 世界编年史\n${sub(wm.chronicle)}` : '',
+    wm.npcs ? `### NPC 人物志\n${sub(wm.npcs)}` : '',
+    wm.milestones ? `### 关键里程碑与刻痕\n${sub(wm.milestones)}` : ''
   ].filter(Boolean);
   const loreBlock = [
     staticKb.length ? `【常驻世界书（锁定规则）】\n${staticKb.join('\n')}` : '',
     wmLines.length ? `【世界记忆账本（冻结纪元快照）】\n${wmLines.join('\n\n')}` : ''
   ].filter(Boolean).join('\n\n');
 
-  return [worldBlock, diffBlock, settleBlock, styleBlock, loreBlock].filter(Boolean).join('\n\n');
+  return [topPriorityBlock, worldBlock, diffBlock, settleBlock, styleBlock, loreBlock].filter(Boolean).join('\n\n');
 }
 
 export function ensureRpgEpoch({ campaign, slot = null, storage = globalThis.localStorage, force = false } = {}) {
@@ -132,14 +117,28 @@ export function ensureRpgEpoch({ campaign, slot = null, storage = globalThis.loc
   if (!force && slot?.rpgEpoch?.text && slot.rpgEpoch.stale !== true) {
     return { text: slot.rpgEpoch.text, epoch: slot.rpgEpoch, refreshed: false };
   }
-  const text = buildStaticBlocksText(campaign, slot);
+  const text = buildStaticBlocksText(campaign, slot, storage);
   const epoch = { rev: shortHash(text), builtAt: Date.now(), text };
   if (slot) {
     const updatedSlot = { ...slot, rpgEpoch: epoch };
-    if (!Object.isFrozen(slot)) slot.rpgEpoch = epoch;
+    delete updatedSlot.frozenSystemPrompt;
+    if (!Object.isFrozen(slot)) { slot.rpgEpoch = epoch; delete slot.frozenSystemPrompt; }
     if (storage) upsertRpgSlot(updatedSlot, storage);
   }
   return { text, epoch, refreshed: true };
+}
+
+export function refreshCampaignEpochs(campaign, storage = globalThis.localStorage) {
+  if (!campaign?.id) return 0;
+  const slots = listRpgSlotsForCampaign(campaign.id, storage);
+  for (const slot of slots) ensureRpgEpoch({ campaign, slot, storage, force: true });
+  return slots.length;
+}
+
+export function refreshAllRpgEpochs(storage = globalThis.localStorage) {
+  let count = 0;
+  for (const camp of listRpgCampaigns(storage)) count += refreshCampaignEpochs(camp, storage);
+  return count;
 }
 
 export function buildRpgSystemPrompt({ conversation, campaign = null, slot = null, storage = globalThis.localStorage, force = false } = {}) {
@@ -210,12 +209,17 @@ export function selectRpgDynamicKb({ campaign, derivedState = {}, query = '', hi
   return { thresholdEntries: thresholdHits.slice(0, 4), keywordEntries: keywordScored.slice(0, 5).map(x => x.item) };
 }
 
-export function resolveRpgLensSlot(campaign, derivedState = {}, slot = null) {
+export function resolveRpgLensSlot(campaign, derivedState = {}, slot = null, { storage = globalThis.localStorage } = {}) {
   const lens = campaign?.lensSlot;
   if (!lens || !String(lens.content || '').trim() || slot?.lensEnabled === false) return { active: false, reason: '', text: '' };
-  if (slot?.lensEnabled === true || lens.enabled === true) return { active: true, reason: 'manual', text: `【本轮剧本镜头特写】\n${lens.content.trim()}` };
+  const { charName, userName } = resolveRpgActorNames(campaign);
+  const sub = t => replaceRpgMacros(t, charName, userName);
+  const content = sub(lens.content).trim();
+  const { seen: topSigs } = resolveTopCustomPrompts(campaign, storage, sub);
+  if (topSigs.has(normPromptSig(content))) return { active: false, reason: 'deduped', text: '' };
+  if (slot?.lensEnabled === true || lens.enabled === true) return { active: true, reason: 'manual', text: `【本轮剧本镜头特写】\n${content}` };
   if (lens.autoTriggerField && evaluateRpgThreshold({ fieldKey: lens.autoTriggerField, op: lens.autoTriggerOp || '>=', value: lens.autoTriggerValue }, derivedState, campaign.fields)) {
-    return { active: true, reason: 'threshold', text: `【本轮剧本镜头特写（阈值自动触发）】\n${lens.content.trim()}` };
+    return { active: true, reason: 'threshold', text: `【本轮剧本镜头特写（阈值自动触发）】\n${content}` };
   }
   return { active: false, reason: '', text: '' };
 }
@@ -227,6 +231,9 @@ export async function buildRpgDynamicTail({
   const resolved = campaign ? { campaign, slot } : resolveRpgContext(conversation, storage);
   const camp = resolved.campaign;
   if (!camp) return [];
+  const { charName, userName } = resolveRpgActorNames(camp);
+  const sub = t => replaceRpgMacros(t, charName, userName);
+  const { items: topItems } = resolveTopCustomPrompts(camp, storage, sub);
   const { state: derived } = deriveRpgState({ campaign: camp, slot: resolved.slot, messages });
   const ledger = formatRpgLedgerTail(camp, derived, resolved.slot);
   const settleChecklist = buildRpgSettlementTail(camp);
@@ -234,16 +241,17 @@ export async function buildRpgDynamicTail({
   const { thresholdEntries, keywordEntries } = selectRpgDynamicKb({ campaign: camp, derivedState: derived, query, history: messages });
   const fmtKb = (title, list) => {
     if (!list.length) return '';
-    const text = `${title}\n${list.map(e => `- [${e.title}] ${e.content.slice(0, 260)}`).join('\n')}`;
+    const text = `${title}\n${list.map(e => `- [${sub(e.title)}] ${sub(e.content).slice(0, 260)}`).join('\n')}`;
     return text.length > RPG_KB_TAIL_MAX_CHARS ? `${text.slice(0, RPG_KB_TAIL_MAX_CHARS - 1)}…` : text;
   };
   const ftsBlock = searchMemory ? await searchMemory({ query, personaId: '', scope: `rpg:${camp.id}`, limit: 4 }).catch(() => '') : '';
-  const lens = resolveRpgLensSlot(camp, derived, resolved.slot);
+  const lens = resolveRpgLensSlot(camp, derived, resolved.slot, { storage });
+  const coreReminder = !lens.active && topItems.length ? '【执行提醒】严格优先遵循系统首段的用户自定义核心系统提示词与叙事覆盖规则，不得遗漏。' : '';
   return [
     { text: ledger, priority: 100, preserve: true },
     { text: diceDirective, priority: 98, preserve: true },
     { text: settleChecklist, priority: 95, preserve: true },
-    { text: lens.text, priority: 90 },
+    { text: lens.text || coreReminder, priority: 90 },
     { text: fmtKb('【状态阈值触发世界书】', thresholdEntries), priority: 85 },
     { text: fmtKb('【剧本动态世界书】', keywordEntries), priority: 60 },
     { text: ftsBlock, priority: 45 }

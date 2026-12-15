@@ -12,6 +12,7 @@ import { isSoulConversation, loadSoulPrefs } from './soul_store.js';
 import { isStateCardEnabled, splitStateBlock } from './state_card.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
+import { computeDiceFallbackPatch } from './rpg_dice.js';
 import {
   commitRegenerateSwipe, deleteMessage, editMessageWithSwipe, forkConversationAt,
   prepareRegenerateSwipe, rollbackRegenerateSwipe
@@ -70,13 +71,21 @@ export function createMessageActionHandler({
         prep = prepareRegenerateSwipe(state.store, conv.id, mid, ch);
         const trimmed = { ...state.store, messages: { ...state.store.messages, [conv.id]: prep.plan.history } };
         state.store = saveAppStore(prep.nextStore); state.busy = true; state.abortCtrl = new AbortController(); renderAll();
-        const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, text: prep.plan.user.text, signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
+        const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, userText: prep.plan.user?.text || '', signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
         const raw = String(res.text || '').trim();
         const afterAct = isComp ? stripAssistantTags(raw) : raw;
         const prefs = isSoulConversation(conv) ? loadSoulPrefs() : null;
         const cardOn = Boolean(prefs && isStateCardEnabled(conv, prefs));
         const stateRes = cardOn ? splitStateBlock(afterAct, prefs) : { text: afterAct, patch: null };
-        const rpgRes = isRpg ? splitRpgBlocks(stateRes.text, resolveRpgContext(conv).campaign?.fields || []) : { text: stateRes.text, patch: null };
+        const rpgCtx = isRpg ? resolveRpgContext(conv) : { campaign: null };
+        const rpgRes = isRpg ? splitRpgBlocks(stateRes.text, rpgCtx.campaign?.fields || []) : { text: stateRes.text, patch: null };
+        if (isRpg && prep.plan.user?.meta?.qibanRpgDice?.fallbackEnabled && prep.plan.user.meta.qibanRpgDice.fieldKey) {
+          const df = (rpgCtx.campaign?.fields || []).find(f => f.key === prep.plan.user.meta.qibanRpgDice.fieldKey);
+          if (df && !rpgRes.patch?.[df.key]) {
+            const fb = computeDiceFallbackPatch({ field: df, tierId: prep.plan.user.meta.qibanRpgDice.tierId });
+            if (fb) rpgRes.patch = { ...(rpgRes.patch || {}), ...fb };
+          }
+        }
         const galRes = extractActiveGalExpression(rpgRes.text, ch, { isAssistant: !isComp });
         const stkRes = applyCharacterStickerReply(galRes.text, ch, { isAssistant: !isComp });
         if (isComp) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });

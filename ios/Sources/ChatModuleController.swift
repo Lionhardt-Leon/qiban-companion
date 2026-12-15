@@ -34,8 +34,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var requests:[String:Task<Void,Never>]=[:]
     private var observation:AnyCancellable?
     private var settingsObservation:AnyCancellable?
+    private var globalPromptObservation:AnyCancellable?
     private var mouthObservation:AnyCancellable?
     private var routeObserver:NSObjectProtocol?
+    private var foregroundObserver:NSObjectProtocol?
+    private var activeObserver:NSObjectProtocol?
     private var sessionID=UUID()
     private var refreshID:UUID?
     private var contentProcessTerminated=false
@@ -110,8 +113,21 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     try? await self.emit(["type":"audioRoute","connected":connected,"routeName":name])
                 }
             }
+            foregroundObserver=NotificationCenter.default.addObserver(forName:UIApplication.willEnterForegroundNotification,object:nil,queue:.main){[weak self] _ in
+                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+            }
+            activeObserver=NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
+                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+            }
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
+            }
+            globalPromptObservation=store.$archive.map{$0.settings.personas?.systemPrompt ?? ""}.removeDuplicates().dropFirst().sink{[weak self] _ in
+                Task{@MainActor [weak self] in
+                    guard let self=self,self.ready,let snap=try? self.store.chatGlobalPromptSnapshot() else{return}
+                    var payload=snap;payload["type"]="globalPromptSync"
+                    try? await self.emit(payload)
+                }
             }
             view.load(URLRequest(url:server.pageURL));ready=true;status="正在连接人设与本地会话…"
         } catch {
@@ -142,7 +158,16 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             }
         }
     }
-    func suspend(_ value:Bool) {suspended=value;if value{cancelRequests();stopSpeech()}}
+    @discardableResult
+    func ensureLoopbackServerAlive() async -> Bool {
+        guard let server = server else { return false }
+        return await server.ensureRunning()
+    }
+    func suspend(_ value:Bool) {
+        suspended=value
+        if value { cancelRequests(); stopSpeech() }
+        else { Task { _ = await self.ensureLoopbackServerAlive() } }
+    }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
     func stopSpeech(){speechRevision=UUID();speechQueue=[];currentSpeechID="";speech.stop();Task{try? await emit(["type":"stopWebSpeech"])}}
     func setSpeechEnabled(_ enabled:Bool){do{try store.setSpeechEnabled(enabled);speechEnabled=enabled;if !enabled{stopSpeech()}}catch{self.error=error.localizedDescription}}
@@ -185,7 +210,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let accentId = UserDefaults.standard.string(forKey: QibanThemeTokens.accentDefaultsKey) ?? QibanThemeTokens.defaultAccentId(for: mode)
         let customHex = UserDefaults.standard.string(forKey: QibanThemeTokens.customAccentDefaultsKey) ?? ""
         applyThemeToWebView(mode: mode, accentId: accentId, customAccent: customHex)
-        Task { try? await emit(["type": "reconcileLayout"]) }
+        Task {
+            _ = await self.ensureLoopbackServerAlive()
+            if self.ready, let snap = try? self.store.chatGlobalPromptSnapshot() {
+                var payload = snap; payload["type"] = "globalPromptSync"
+                try? await self.emit(payload)
+            }
+            try? await self.emit(["type": "reconcileLayout"])
+        }
     }
     func applyThemeToWebView(mode: String, accentId: String, customAccent: String = "") {
         let normalized = QibanThemeTokens.normalize(mode)
@@ -200,8 +232,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func dispose() {
         GameOrientation.setGame(false)
-        sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;mouthObservation=nil
+        sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;globalPromptObservation=nil;mouthObservation=nil
         if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
+        if let obs=foregroundObserver{NotificationCenter.default.removeObserver(obs);foregroundObserver=nil}
+        if let obs=activeObserver{NotificationCenter.default.removeObserver(obs);activeObserver=nil}
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
         webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
@@ -321,6 +355,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return ["enabled":speechEnabled,"muted":!speechEnabled]
         case "getGlobalTtsState":
             return ["enabled":speechEnabled,"muted":!speechEnabled]
+        case "getGlobalPrompt":
+            return try store.chatGlobalPromptSnapshot()
+        case "setGlobalPrompt":
+            let text=(body["text"] as? String) ?? (body["systemPrompt"] as? String) ?? (body["globalPrompt"] as? String) ?? ""
+            return try store.updateGlobalSystemPrompt(text)
+        case "ensureLoopback":
+            let listening = await ensureLoopbackServerAlive()
+            return ["ok": listening, "listening": listening]
         case "returnToHome","returnToCompanion":
             close();return ["ok":true]
         case "openCallTheme":
@@ -477,6 +519,19 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
         if !chunk.isEmpty {try await send(chunk)}
     }
+    nonisolated static func resolveManagedPayload(_ rawObject:[String:Any],defaultModel:String,defaultTemperature:Double) -> [String:Any] {
+        var object = rawObject
+        let requestedModel = (object["model"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        if requestedModel.isEmpty || requestedModel == "qiban-chat" || requestedModel == "qiban-vision" {
+            object["model"] = defaultModel
+        } else {
+            object["model"] = requestedModel
+        }
+        if object["temperature"] == nil || object["temperature"] is NSNull {
+            object["temperature"] = defaultTemperature
+        }
+        return object
+    }
     private func managedRequest(_ original:URLRequest,session:URLSession) async throws -> URLRequest {
         var object=(try JSONSerialization.jsonObject(with:original.httpBody ?? Data())) as? [String:Any] ?? [:]
         let settings=store.archive.settings
@@ -489,7 +544,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let overrideKey=(original.value(forHTTPHeaderField:"X-Qiban-Api-Key") ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let mainKey=overrideKey.isEmpty ? (try store.mainKey()) : overrideKey
         request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization")
-        object["model"]=settings.model
+        object = Self.resolveManagedPayload(object, defaultModel: settings.model, defaultTemperature: settings.temperature)
         if let profile=settings.services?.vision,profile.enabled,var turns=object["messages"] as? [[String:Any]] {
             var images:[CameraFrame]=[],question=""
             let lastUser=turns.lastIndex{$0["role"] as? String=="user"}

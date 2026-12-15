@@ -2,7 +2,7 @@
 
 import { applyDepth0Tail, loadDepth0Config } from '../adapter/kv-cache.js';
 import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.js';
-import { extractResponsesToolCalls, mapResponsesToolMessage, mapResponsesTools, mergeChatToolCallDeltas, mergeResponsesToolSse, normalizeToolCalls } from './llm_tools.js';
+import { cloneSnapshotMessages, extractResponseModel, extractResponsesToolCalls, formatModelTelemetry, mapResponsesToolMessage, mapResponsesTools, mergeChatToolCallDeltas, mergeResponsesToolSse, normalizeToolCalls, sanitizeSnapshotUrl } from './llm_tools.js';
 import { recordDiagEvent } from './diag_logger.js';
 
 export const THINKING_LEVELS = ['disabled', 'low', 'medium', 'high', 'max'];
@@ -14,37 +14,12 @@ export const normalizeEffortForProvider = (p, raw) => {
   return lv === 'disabled' ? 'disabled' : (isDeepSeekEndpoint(p) ? (lv === 'medium' ? 'high' : lv) : (lv === 'max' ? 'high' : lv));
 };
 
-const SECRET_QUERY_RE = /(?:key|token|secret|auth|password|sig)/i;
 const SAFE_PARAM_KEYS = ['stream', 'temperature', 'frequency_penalty', 'presence_penalty', 'thinking', 'reasoning_effort', 'reasoning', 'max_tokens'];
 let lastRequestSnapshot = null;
 
 const clamp = (n, min, max, fb) => (Number.isFinite(Number(n)) ? Math.max(min, Math.min(max, Number(n))) : fb);
 const parseHost = (u = '') => { try { return new URL(String(u).trim()).hostname.toLowerCase(); } catch { return ''; } };
 const extractText = c => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
-
-function sanitizeSnapshotUrl(rawUrl = '') {
-  try {
-    const u = new URL(String(rawUrl || ''));
-    u.username = ''; u.password = '';
-    for (const k of [...u.searchParams.keys()]) if (SECRET_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]');
-    return u.toString();
-  } catch { return String(rawUrl || '').replace(/([?&](?:api_?key|key|token|secret|auth)=)[^&]*/gi, '$1[REDACTED]'); }
-}
-
-function cloneSnapshotMessages(messages = []) {
-  return (Array.isArray(messages) ? messages : []).map(m => {
-    if (!m || typeof m !== 'object') return m;
-    const extra = { ...(Array.isArray(m.tool_calls) && m.tool_calls.length ? { tool_calls: structuredClone(m.tool_calls) } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}), ...(m.name ? { name: String(m.name) } : {}) };
-    if (typeof m.content === 'string') return { role: String(m.role || ''), content: m.content, ...extra };
-    if (!Array.isArray(m.content)) return { role: String(m.role || ''), content: '', ...extra };
-    return {
-      role: String(m.role || ''), ...extra,
-      content: m.content.map(p => (p?.type === 'image_url' && typeof p.image_url?.url === 'string' && p.image_url.url.startsWith('data:') && p.image_url.url.length > 256
-        ? { type: 'image_url', image_url: { url: `[data-image omitted: ${p.image_url.url.length} chars]` } }
-        : (p && typeof p === 'object' ? { ...p } : p)))
-    };
-  });
-}
 
 export function extractUsageStats(raw = null) {
   if (!raw || typeof raw !== 'object') return null;
@@ -64,7 +39,8 @@ function recordRequestSnapshot(req, finalMessages) {
   for (const k of SAFE_PARAM_KEYS) if (req.body && req.body[k] !== undefined) params[k] = structuredClone(req.body[k]);
   lastRequestSnapshot = {
     timestamp: new Date().toISOString(), protocol: req.protocol, providerId: String(req.provider?.id || ''),
-    url: sanitizeSnapshotUrl(req.url), model: String(req.body?.model || ''), proOverride: Boolean(req.proOverride), params,
+    url: sanitizeSnapshotUrl(req.url), model: String(req.body?.model || ''), actualModel: '', modelMismatch: false,
+    proOverride: Boolean(req.proOverride), params,
     messages: cloneSnapshotMessages(finalMessages), usage: null, status: 'pending', httpStatus: null, durationMs: null
   };
   return lastRequestSnapshot;
@@ -139,9 +115,11 @@ function buildHeaders(provider, isManaged) {
 
 const parseChatJson = json => {
   const m = json?.choices?.[0]?.message || {};
-  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || ''), toolCalls: normalizeToolCalls(m.tool_calls), usage: extractUsageStats(json?.usage) };
+  return { text: extractText(m.content), reasoning: String(m.reasoning_content || m.reasoning || ''), toolCalls: normalizeToolCalls(m.tool_calls), usage: extractUsageStats(json?.usage), actualModel: extractResponseModel(json) };
 };
 const parseChatSse = (json, acc) => {
+  const rm = extractResponseModel(json);
+  if (rm) acc.actualModel = rm;
   const usage = extractUsageStats(json?.usage);
   if (usage) acc.usage = usage;
   const d = json?.choices?.[0]?.delta || {}, dt = extractText(d.content), dr = String(d.reasoning_content || d.reasoning || '');
@@ -182,23 +160,25 @@ export const PROTOCOL_TABLE = {
       return body;
     },
     parseJson: json => {
-      const usage = extractUsageStats(json?.usage), toolCalls = extractResponsesToolCalls(json?.output);
-      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '', toolCalls, usage };
+      const usage = extractUsageStats(json?.usage), toolCalls = extractResponsesToolCalls(json?.output), actualModel = extractResponseModel(json);
+      if (typeof json?.output_text === 'string' && json.output_text) return { text: json.output_text, reasoning: '', toolCalls, usage, actualModel };
       let text = '', reasoning = '';
       for (const item of json?.output || []) {
         if (item?.type === 'reasoning') for (const s of item.summary || []) if (s?.text) reasoning += s.text;
         for (const c of item?.content || []) if (c?.type === 'output_text' && typeof c.text === 'string') text += c.text;
       }
-      return { text, reasoning, toolCalls, usage };
+      return { text, reasoning, toolCalls, usage, actualModel };
     },
     parseSseEvent: (json, acc) => {
-      const t = String(json?.type || ''), usage = extractUsageStats(json?.response?.usage || json?.usage);
+      const t = String(json?.type || ''), usage = extractUsageStats(json?.response?.usage || json?.usage), rm = extractResponseModel(json);
+      if (rm) acc.actualModel = rm;
       if (usage) acc.usage = usage;
       if (t === 'response.output_text.delta' && typeof json.delta === 'string') { acc.text += json.delta; return true; }
       if ((t === 'response.reasoning_summary_text.delta' || t === 'response.reasoning_text.delta') && typeof json.delta === 'string') { acc.reasoning += json.delta; return true; }
       if (mergeResponsesToolSse(json, acc)) return true;
       if (t === 'response.completed' && json.response) {
         const parsed = PROTOCOL_TABLE['openai-responses'].parseJson(json.response);
+        if (parsed.actualModel) acc.actualModel = parsed.actualModel;
         if (!acc.text) acc.text = parsed.text;
         if (!acc.reasoning) acc.reasoning = parsed.reasoning;
         if (!acc.toolCalls?.length && parsed.toolCalls?.length) acc.toolCalls = parsed.toolCalls;
@@ -228,9 +208,9 @@ export async function parseSseStream(response, protocol = 'openai-chat', { onDel
   if (!ct.includes('text/event-stream')) {
     if (!response.body) return handler.parseJson(await response.json());
     const raw = await response.text();
-    try { return handler.parseJson(JSON.parse(raw)); } catch { return { text: raw, reasoning: '', usage: null }; }
+    try { return handler.parseJson(JSON.parse(raw)); } catch { return { text: raw, reasoning: '', usage: null, actualModel: '' }; }
   }
-  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '', toolCalls: [], usage: null };
+  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8'), acc = { text: '', reasoning: '', toolCalls: [], usage: null, actualModel: '' };
   let buf = '';
   const flush = final => {
     const lines = buf.split(/\r?\n/);
@@ -286,10 +266,12 @@ export async function requestLlmCompletion({
     const u = result.usage || null, compTok = u?.completion_tokens ?? null;
     const decMs = firstTokenAt && totalMs > ttftMs + 15 ? totalMs - ttftMs : totalMs;
     const tokPerSec = compTok > 0 && decMs > 0 ? Math.round((compTok / (decMs / 1000)) * 10) / 10 : null;
-    snap.usage = u; snap.status = 'ok'; snap.durationMs = totalMs;
-    const metrics = { httpStatus: response.status, protocol: req.protocol, model: req.body.model, ttftMs, totalMs, tokPerSec, reqBytes, usage: u };
-    recordDiagEvent({ kind: req.diagKind, ok: true, status: response.status, protocol: req.protocol, model: req.body.model, ttftMs, totalMs, tokPerSec, promptTokens: u?.prompt_tokens, cacheHitTokens: u?.prompt_cache_hit_tokens, cacheRate: u?.cache_hit_rate, completionTokens: compTok, reqBytes, detail: req.proOverride ? 'pro-override' : (req.body.stream ? 'sse' : 'json') });
-    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, tool_calls: result.toolCalls || [], usage: u, model: req.body.model }, req.provider, metrics);
+    const reqModel = String(req.body.model || ''), actualModel = String(result.actualModel || '').trim();
+    const modelLabel = formatModelTelemetry(reqModel, actualModel);
+    snap.usage = u; snap.status = 'ok'; snap.durationMs = totalMs; snap.actualModel = actualModel || reqModel; snap.modelMismatch = Boolean(actualModel && actualModel !== reqModel);
+    const metrics = { httpStatus: response.status, protocol: req.protocol, model: reqModel, actualModel: actualModel || reqModel, modelLabel, ttftMs, totalMs, tokPerSec, reqBytes, usage: u };
+    recordDiagEvent({ kind: req.diagKind, ok: true, status: response.status, protocol: req.protocol, model: reqModel, actualModel, ttftMs, totalMs, tokPerSec, promptTokens: u?.prompt_tokens, cacheHitTokens: u?.prompt_cache_hit_tokens, cacheRate: u?.cache_hit_rate, completionTokens: compTok, reqBytes, detail: req.proOverride ? 'pro-override' : (req.body.stream ? 'sse' : 'json') });
+    onCompletion?.({ role: 'assistant', content: result.text, reasoning_content: result.reasoning, tool_calls: result.toolCalls || [], usage: u, model: actualModel || reqModel, requestedModel: reqModel, actualModel: actualModel || reqModel }, req.provider, metrics);
     return result.text;
   } catch (err) {
     snap.status = err?.name === 'AbortError' ? 'aborted' : 'error'; snap.durationMs = Date.now() - startedAt;

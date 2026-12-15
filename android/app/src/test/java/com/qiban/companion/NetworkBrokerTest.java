@@ -227,4 +227,35 @@ public final class NetworkBrokerTest {
         }
         assertEquals(0, openCount.get());
     }
+
+    @Test
+    public void managedPayloadPreservesExplicitModelTemperatureAndMaxTokens() throws Exception {
+        JSONObject proReq = new JSONObject()
+                .put("model", "deepseek-v4-pro")
+                .put("temperature", 1.25)
+                .put("max_tokens", 4096);
+        JSONObject resolvedPro = NetworkBroker.resolveManagedPayload(proReq, "deepseek-v4-flash", 0.7);
+        assertEquals("deepseek-v4-pro", resolvedPro.getString("model"));
+        assertEquals(1.25, resolvedPro.getDouble("temperature"), 0.0001);
+        assertEquals(4096, resolvedPro.getInt("max_tokens"));
+
+        JSONObject lightReq = new JSONObject()
+                .put("model", "deepseek-v4-flash")
+                .put("temperature", 0.2)
+                .put("max_tokens", 600);
+        JSONObject resolvedLight = NetworkBroker.resolveManagedPayload(lightReq, "deepseek-v4-pro", 0.9);
+        assertEquals("deepseek-v4-flash", resolvedLight.getString("model"));
+        assertEquals(0.2, resolvedLight.getDouble("temperature"), 0.0001);
+        assertEquals(600, resolvedLight.getInt("max_tokens"));
+
+        JSONObject fallbackReq = new JSONObject().put("model", "qiban-chat");
+        JSONObject resolvedFallback = NetworkBroker.resolveManagedPayload(fallbackReq, "deepseek-v4-flash", 0.85);
+        assertEquals("deepseek-v4-flash", resolvedFallback.getString("model"));
+        assertEquals(0.85, resolvedFallback.getDouble("temperature"), 0.0001);
+
+        JSONObject emptyReq = new JSONObject().put("model", "   ");
+        JSONObject resolvedEmpty = NetworkBroker.resolveManagedPayload(emptyReq, "deepseek-chat", 0.7);
+        assertEquals("deepseek-chat", resolvedEmpty.getString("model"));
+        assertEquals(0.7, resolvedEmpty.getDouble("temperature"), 0.0001);
+    }
 }

@@ -2,7 +2,7 @@
 
 import { escapeHtml } from './markdown.js';
 import { saveAppStore } from './storage.js';
-import { flushNativeSettings } from './settings.js';
+import { flushNativeSettings, getAdvancedSettings, saveAdvancedSettings } from './settings.js';
 import {
   DEFAULT_RPG_SUMMARY_TEMPLATE,
   RPG_DIFFICULTY_PACING,
@@ -17,7 +17,7 @@ import {
   normalizeRpgCampaign,
   normalizeRpgKbEntry
 } from './rpg_schema.js';
-import { generateRpgBlueprintWithAi } from './rpg_prompt.js';
+import { generateRpgBlueprintWithAi, refreshCampaignEpochs } from './rpg_prompt.js';
 import { createRpgCampaignSession, upsertRpgCampaign } from './rpg_store.js';
 import { handleStudioFieldsClick, renderStudioFieldsTab } from './ui_rpg_studio_fields.js';
 import { handleStudioCastClick, hydrateStudioCastInputs, readStudioCastTab, renderStudioCastTab } from './ui_rpg_studio_cast.js';
@@ -43,6 +43,7 @@ export function openRpgStudioModal(modal, {
       draft.sensitivity = q('#rs-sens')?.value || draft.sensitivity;
       draft.difficulty.world = q('#rs-diff-w').value;
       draft.difficulty.pacing = q('#rs-diff-p').value;
+      draft.coreSystemPrompt = q('#rs-core-prompt')?.value ?? draft.coreSystemPrompt;
       draft.worldSetting = q('#rs-world').value;
       draft.opening = q('#rs-opening').value;
       draft.styleOverride.tone = q('#rs-tone').value;
@@ -65,13 +66,14 @@ export function openRpgStudioModal(modal, {
       draft.summaryConfig.msgThreshold = Number(q('#rs-sum-msg').value) || 48;
       draft.summaryConfig.keepRecent = Number(q('#rs-sum-keep').value) || 10;
       draft.summaryConfig.template = q('#rs-sum-tpl').value;
+      if (q('#rs-bg-light')) saveAdvancedSettings({ backgroundLightModelEnabled: q('#rs-bg-light').checked });
     }
   };
 
   const renderBasicTab = () => {
     const wOpts = Object.values(RPG_DIFFICULTY_WORLD).map(d => `<option value="${d.id}" ${draft.difficulty.world === d.id ? 'selected' : ''}>${d.label}</option>`).join('');
     const pOpts = Object.values(RPG_DIFFICULTY_PACING).map(d => `<option value="${d.id}" ${draft.difficulty.pacing === d.id ? 'selected' : ''}>${d.label}</option>`).join('');
-    const sOpts = Object.values(RPG_SKINS).map(s => `<option value="${s.id}" ${draft.skin === s.id ? 'selected' : ''}>${s.label}（${s.desc}）</option>`).join('');
+    const sOpts = Object.values(RPG_SKINS).map(s => `<option value="${s.id}" ${draft.skin === s.id ? 'selected' : ''}>${s.label}·${s.shortDesc || s.desc}</option>`).join('');
     const sensOpts = Object.values(RPG_SENSITIVITY_LEVELS).map(s => `<option value="${s.id}" ${(draft.sensitivity || 'high') === s.id ? 'selected' : ''}>${s.label}${s.id === 'high' ? '（默认）' : ''}</option>`).join('');
     const isBound = Boolean(draft.sourceCharId || draft.sourceCharSnapshot?.name);
     const tplOpts = (isBound ? '<option value="parallel_neutral">承接原角色设定（推荐）</option>' : '') +
@@ -96,6 +98,7 @@ export function openRpgStudioModal(modal, {
       <label class="field-label">剧本美术皮肤<select id="rs-skin">${sOpts}</select></label>
     </div>
     <label class="field-label">叙事基调<input id="rs-tone" type="text" value="${escapeHtml(draft.styleOverride.tone || '')}" placeholder="如：冷峻悬疑 / 细腻慢热 / 古风克制"></label>
+    <label class="field-label">核心系统提示词（置顶最高优先级，留空继承 RPG 默认核心词，支持 {{char}}/{{user}}）<textarea id="rs-core-prompt" rows="2" placeholder="置顶于本剧本系统首段，效力高于默认模板…"></textarea></label>
     <label class="field-label">世界观与规则设定${isBound ? '（留空则完全承接原角色世界观）' : ''}<textarea id="rs-world" rows="3"></textarea></label>
     <label class="field-label">开场白（创建新存档时自动发首条，留空由你主动开场）<textarea id="rs-opening" rows="2"></textarea></label>
     <label class="field-label">专属叙事风格与尺度覆盖槽位（完全自定义）<textarea id="rs-style" rows="3" placeholder="可自由编写文风、感官描写深度与互动边界规则…"></textarea></label>
@@ -143,6 +146,7 @@ export function openRpgStudioModal(modal, {
     <div class="rpg-edit-card">
       <strong>剧本专属压缩与纪实模板（绝不触发伴侣 Rollout/Fusion）</strong>
       <label class="soul-pin-label"><input id="rs-sum-on" type="checkbox" ${draft.summaryConfig.enabled !== false ? 'checked' : ''}> 启用本剧本自动压缩</label>
+      <label class="soul-pin-label"><input id="rs-bg-light" type="checkbox" ${getAdvancedSettings().backgroundLightModelEnabled !== false ? 'checked' : ''}> 后台压缩与补算切轻量模型（Pro→Flash，省额度提速）</label>
       <div class="rpg-grid-2">
         <label class="field-label">触发消息数阈值<input id="rs-sum-msg" type="number" min="16" max="200" value="${draft.summaryConfig.msgThreshold || 48}"></label>
         <label class="field-label">保留最近原文条数<input id="rs-sum-keep" type="number" min="4" max="40" value="${draft.summaryConfig.keepRecent || 10}"></label>
@@ -172,6 +176,7 @@ export function openRpgStudioModal(modal, {
       </div>
     </div>`;
     if (tab === 'basic') {
+      modal.querySelector('#rs-core-prompt').value = draft.coreSystemPrompt || '';
       modal.querySelector('#rs-world').value = draft.worldSetting || '';
       modal.querySelector('#rs-opening').value = draft.opening || '';
       modal.querySelector('#rs-style').value = draft.styleOverride.customPrompt || '';
@@ -235,8 +240,9 @@ export function openRpgStudioModal(modal, {
     if (e.target.closest?.('[data-rs-save]')) {
       readCurrentTabIntoDraft();
       const saved = upsertRpgCampaign(draft);
+      refreshCampaignEpochs(saved);
       flushNativeSettings(); modal.hidden = true; onSaved?.(saved);
-      showToast?.(`已保存剧本「${saved.title}」（纪元将在下轮自动刷新）`); return;
+      showToast?.(`已保存剧本「${saved.title}」并立即刷新冻结纪元`); return;
     }
     if (e.target.closest?.('[data-rs-launch]')) {
       readCurrentTabIntoDraft();

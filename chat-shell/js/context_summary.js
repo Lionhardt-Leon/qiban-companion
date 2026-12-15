@@ -2,7 +2,7 @@
 
 import { sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
 import { getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
-import { getSettings } from './settings.js';
+import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { DEFAULT_RPG_SUMMARY_TEMPLATE } from './rpg_schema.js';
 import { resolveRpgContext } from './rpg_store.js';
@@ -161,6 +161,9 @@ export async function compressConversationHistory({
   keepRecent = DEFAULT_SUMMARY_KEEP_RECENT,
   character = null,
   chatSettings = null,
+  advancedSettings = null,
+  lightModel = '',
+  useLightModel = true,
   signal = null,
   fetchImpl = globalThis.fetch,
   storage = globalThis.localStorage
@@ -189,9 +192,11 @@ export async function compressConversationHistory({
     previousSummary: prevIdx >= 0 ? prevSummary : '',
     storage
   });
-  const settings = chatSettings || getSettings(storage);
+  const baseSettings = chatSettings || getSettings(storage);
+  const resolved = resolveBackgroundLightProvider(baseSettings, { lightModel, useLightModel, advancedSettings, storage });
   const rawSummary = await requestLlmCompletion({
-    settings,
+    settings: resolved.settings,
+    provider: resolved.provider,
     messages: promptMessages,
     reasoningEffort: 'disabled',
     signal,
@@ -208,6 +213,8 @@ export async function compressConversationHistory({
     summary,
     upToId: newAnchor.id,
     compressedCount: toCompressAll.length,
-    keptCount: valid.length - toCompressAll.length
+    keptCount: valid.length - toCompressAll.length,
+    modelUsed: resolved.model,
+    lightModelSwitched: resolved.switched
   };
 }

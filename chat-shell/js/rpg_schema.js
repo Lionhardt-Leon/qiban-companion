@@ -91,6 +91,21 @@ export function normalizeRpgKbEntry(raw = {}, idx = 0) {
   };
 }
 
+export function replaceRpgMacros(text = '', charName = '伙伴', userName = '你') {
+  const s = String(text ?? '');
+  if (!s || !s.includes('{{')) return s;
+  const c = String(charName || '伙伴').trim() || '伙伴', u = String(userName || '你').trim() || '你';
+  return s.replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, k) => (k.toLowerCase() === 'char' ? c : u));
+}
+
+export function resolveRpgActorNames(campaign = null, profile = globalThis.window?.QibanProfile) {
+  const userName = clampStr(campaign?.playerPersona?.name || readGlobalUserPersona(profile).name || '你', 40) || '你';
+  const snapName = campaign?.sourceCharSnapshot?.name || '', partnerName = campaign?.partnerPersona?.name || '';
+  const firstCast = Array.isArray(campaign?.cast) ? (campaign.cast[0]?.name || '') : '';
+  const charName = clampStr(campaign?.perspective === 'duo' ? (partnerName || snapName || campaign?.title || '伙伴') : (firstCast || partnerName || snapName || campaign?.title || '伙伴'), 60) || '伙伴';
+  return { charName, userName };
+}
+
 export function readGlobalUserPersona(profile = globalThis.window?.QibanProfile) {
   const p = profile && typeof profile === 'object' ? profile : {};
   let name = clampStr(p.userName || '', 40);
@@ -117,13 +132,7 @@ const normalizePlayerPersona = (raw = {}) => {
 
 const normalizePartnerPersona = (raw = {}, snap = null) => {
   const r = raw && typeof raw === 'object' ? raw : {};
-  return {
-    name: clampStr(r.name || snap?.name || '', 60),
-    appearance: clampStr(r.appearance || '', 500),
-    personality: clampStr(r.personality || snap?.description || '', 800),
-    outfit: clampStr(r.outfit || '', 240),
-    prompt: clampStr(r.prompt || snap?.prompt || '', 12_000)
-  };
+  return { name: clampStr(r.name || snap?.name || '', 60), appearance: clampStr(r.appearance || '', 500), personality: clampStr(r.personality || snap?.description || '', 800), outfit: clampStr(r.outfit || '', 240), prompt: clampStr(r.prompt || snap?.prompt || '', 12_000) };
 };
 
 export function normalizeCastMember(raw = {}, idx = 0) {
@@ -132,10 +141,8 @@ export function normalizeCastMember(raw = {}, idx = 0) {
   if (!name) return null;
   return {
     id: clampStr(raw.id || createId(`npc${idx}`), 64), name,
-    appearance: clampStr(raw.appearance || '', 320),
-    personality: clampStr(raw.personality || '', 400),
-    relation: clampStr(raw.relation || '', 160),
-    outfit: clampStr(raw.outfit || '', 200)
+    appearance: clampStr(raw.appearance || '', 320), personality: clampStr(raw.personality || '', 400),
+    relation: clampStr(raw.relation || '', 160), outfit: clampStr(raw.outfit || '', 200)
   };
 }
 
@@ -171,6 +178,7 @@ export function normalizeRpgCampaign(raw = {}) {
     playerPersona: normalizePlayerPersona(src.playerPersona),
     partnerPersona: normalizePartnerPersona(src.partnerPersona, snapNorm),
     cast,
+    coreSystemPrompt: clampStr(src.coreSystemPrompt || '', 24_000),
     worldSetting: clampStr(src.worldSetting || '', 40_000),
     opening: clampStr(src.opening || '', 8_000),
     difficulty: { world: RPG_DIFFICULTY_WORLD[d.world] ? d.world : 'standard', pacing: RPG_DIFFICULTY_PACING[d.pacing] ? d.pacing : 'slowburn' },

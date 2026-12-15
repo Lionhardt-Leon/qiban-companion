@@ -21,6 +21,7 @@ import {
   SETTINGS_KEY,
   THEME_KEY,
   getAdvancedSettings,
+  getCompanionGlobalPrompt,
   getDefaultChatProvider,
   getDefaultTtsProvider,
   getProOverrideConfig,
@@ -29,7 +30,9 @@ import {
   isProOnceArmed,
   isProOverrideConfigured,
   onSettingsUpdated,
+  resolveBackgroundLightProvider,
   saveAdvancedSettings,
+  saveCompanionGlobalPrompt,
   saveProOverrideConfig,
   saveSettings,
   saveThemeSettings,
@@ -5182,6 +5185,102 @@ clearDiagLogs();
   const grpVis = computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: true });
   check(() => assert.ok(dmVis.showCall === true && dmVis.showGroupVoice === false && dmVis.showTtsMute === true && dmVis.showMore === true && grpVis.showCall === false && grpVis.showGroupVoice === true, 'Phase 6D Polish 1: DM header keeps only 1 call + TTS mute + More; group chat shows group voice'));
   check(() => assert.ok(iosTheme6d.includes('static func stageDarkPalette(') && iosHome6d.includes('.preferredColorScheme(chatVisible ? palette.colorScheme : .dark)') && androidMain6d.includes('!game&&!home&&ThemeTokens.isLight(chatTheme)'), 'Phase 6D Polish 2: 3D dark stage forces light status bar & dark frosted HUD even in Paper theme'));
+}
+
+// 33. Phase 8D: Managed model passthrough, actualModel req->actual telemetry, light-model summary & globalPrompt hot-sync
+{
+  const st8d = makeStorage();
+  clearDiagLogs();
+
+  // 33.1 Managed qiban-app model preserved across cold restart when customized in chat-shell
+  configureManagedProviders({ model: 'deepseek-v4-flash', temperature: 0.7 }, st8d);
+  saveSettings({ chatProviders: [{ id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: 'deepseek-v4-pro' }], defaultChatProviderId: 'qiban-app' }, st8d);
+  const afterManagedRestart = configureManagedProviders({ model: 'deepseek-v4-flash', temperature: 0.7 }, st8d);
+  check(() => assert.equal(afterManagedRestart.chatProviders.find(p => p.id === 'qiban-app')?.model, 'deepseek-v4-pro', 'configureManagedProviders preserves user-selected Pro model across cold start'));
+
+  // 33.2 Non-SSE JSON & SSE stream capture actualModel and annotate req->actual when mismatched
+  const proProv = { id: 'qiban-app', protocol: 'qiban-app', baseUrl: 'https://qiban.app/v1', apiKey: 'qiban-app-managed', model: 'deepseek-v4-pro' };
+  let jsonMetrics = null;
+  await requestLlmCompletion({
+    provider: proProv,
+    settings: { chatProviders: [proProv], defaultChatProviderId: 'qiban-app', stream: false, temperature: 1.1 },
+    messages: [{ role: 'user', content: 'hi' }],
+    body: { stream: false, temperature: 1.1, max_tokens: 128 },
+    onCompletion: (_m, _p, metrics) => { jsonMetrics = metrics; },
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ model: 'deepseek-v4-flash', choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 2 } })
+    })
+  });
+  check(() => assert.equal(jsonMetrics.actualModel, 'deepseek-v4-flash') && assert.equal(jsonMetrics.modelLabel, 'deepseek-v4-pro->deepseek-v4-flash'));
+  const snapMismatch = getLastRequestSnapshot();
+  check(() => assert.equal(snapMismatch.model, 'deepseek-v4-pro') && assert.equal(snapMismatch.actualModel, 'deepseek-v4-flash') && assert.equal(snapMismatch.modelMismatch, true));
+  const lastLog = getDiagLogs({ kind: 'chat' }).at(-1);
+  check(() => assert.equal(lastLog.model, 'deepseek-v4-pro->deepseek-v4-flash') && assert.equal(lastLog.actualModel, 'deepseek-v4-flash'));
+
+  const sseEncoder = new TextEncoder();
+  const sseBody = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(sseEncoder.encode('data: {"model":"deepseek-v4-pro","choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'));
+      ctrl.close();
+    }
+  });
+  let sseMetrics = null;
+  await requestLlmCompletion({
+    provider: proProv,
+    settings: { chatProviders: [proProv], defaultChatProviderId: 'qiban-app', stream: true, temperature: 1.0 },
+    messages: [{ role: 'user', content: 'hi' }],
+    body: { stream: true },
+    onCompletion: (_m, _p, metrics) => { sseMetrics = metrics; },
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'text/event-stream' }), body: sseBody })
+  });
+  check(() => assert.equal(sseMetrics.actualModel, 'deepseek-v4-pro') && assert.equal(sseMetrics.modelLabel, 'deepseek-v4-pro'));
+  check(() => assert.equal(getLastRequestSnapshot().modelMismatch, false));
+
+  // 33.3 Context summary & auto_summary auto-switch deepseek-v4-pro -> deepseek-v4-flash unless disabled
+  const sumSt = makeStorage();
+  const sumConvStore = saveAppStore({
+    version: 1,
+    characters: [{ id: 'c1', name: '恩雅', prompt: '温柔' }],
+    conversations: [{ id: 'private:c1', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['c1'] }],
+    messages: {
+      'private:c1': Array.from({ length: 14 }, (_, i) => ({
+        id: `m${i}`, role: i % 2 === 0 ? 'user' : 'assistant', text: `第 ${i + 1} 轮对话内容`, createdAt: 1000 + i * 100, status: 'sent'
+      }))
+    }
+  }, sumSt);
+  let sumModel = '';
+  const sumRes = await compressConversationHistory({
+    store: sumConvStore, conversationId: 'private:c1', keepRecent: 4,
+    chatSettings: { chatProviders: [proProv], defaultChatProviderId: 'qiban-app', model: 'deepseek-v4-pro', stream: false },
+    storage: sumSt,
+    fetchImpl: async (_u, init) => {
+      sumModel = JSON.parse(init.body).model;
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: sumModel, choices: [{ message: { content: '精简摘要内容' } }] }) };
+    }
+  });
+  check(() => assert.equal(sumModel, 'deepseek-v4-flash', 'summary compression auto-switches deepseek-v4-pro to deepseek-v4-flash'));
+  check(() => assert.equal(sumRes.lightModelSwitched, true) && assert.equal(sumRes.modelUsed, 'deepseek-v4-flash'));
+
+  const noSwitch = resolveBackgroundLightProvider({ chatProviders: [proProv], defaultChatProviderId: 'qiban-app', model: 'deepseek-v4-pro' }, { advancedSettings: { backgroundLightModelEnabled: false }, storage: sumSt });
+  check(() => assert.equal(noSwitch.switched, false) && assert.equal(noSwitch.model, 'deepseek-v4-pro'));
+
+  // 33.4 Global system prompt persistence & prompt_builder injection + native source contract checks
+  saveCompanionGlobalPrompt('全局铁律：{{char}} 温柔回应 {{user}}。', sumSt);
+  check(() => assert.equal(getCompanionGlobalPrompt(sumSt), '全局铁律：{{char}} 温柔回应 {{user}}。'));
+  const webSys = buildSystemPrompt({ character: { id: 'c1', name: '恩雅', prompt: '角色卡' }, conversation: { id: 'private:c1', mode: 'companion' }, storage: sumSt });
+  check(() => assert.ok(webSys.includes('【全局系统规则】') && webSys.includes('全局铁律：恩雅 温柔回应 你。'), 'Web fallback injects saved companion globalPrompt with macro substitution'));
+
+  const swiftCtrl = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
+  const swiftSrv = await readFile(join(ROOT, 'ios/Sources/ChatModuleServer.swift'), 'utf-8');
+  const javaBroker = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/NetworkBroker.java'), 'utf-8');
+  const javaMain = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+  const bridgeSrc = await readFile(join(ROOT, 'chat-adapter/bridge.js'), 'utf-8');
+  check(() => assert.ok(swiftCtrl.includes('resolveManagedPayload(') && javaBroker.includes('resolveManagedPayload('), 'both iOS & Android managed proxies preserve explicit frontend model/temperature'));
+  check(() => assert.ok(swiftCtrl.includes('case "getGlobalPrompt":') && swiftCtrl.includes('case "setGlobalPrompt":') && swiftCtrl.includes('globalPromptSync'), 'iOS exposes globalPrompt bridge & hot-sync'));
+  check(() => assert.ok(javaMain.includes('"getGlobalPrompt"') && javaMain.includes('"setGlobalPrompt"') && javaMain.includes('globalPromptSync'), 'Android exposes globalPrompt bridge & hot-sync'));
+  check(() => assert.ok(bridgeSrc.includes('getGlobalPrompt()') && bridgeSrc.includes('setGlobalPrompt(text)') && bridgeSrc.includes("event.type==='globalPromptSync'"), 'bridge.js exposes globalPrompt read/write & hot-sync'));
+  check(() => assert.ok(swiftSrv.includes('func ensureRunning()') && swiftCtrl.includes('willEnterForegroundNotification') && swiftCtrl.includes('case "ensureLoopback":'), 'iOS loopback server keeps alive and auto-restarts on foreground/lock recovery'));
 }
 clearDiagLogs();
 

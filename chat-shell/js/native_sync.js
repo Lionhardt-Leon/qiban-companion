@@ -98,7 +98,10 @@ export function installSafeNativeHooks(callbacks = {}) {
 export function configureManagedProviders(profile = {}, storage = globalThis.localStorage) {
   const rawSaved = readRawSettings(storage);
   const old = getSettings(storage);
-  const managed = { id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: profile?.model || 'qiban-chat' };
+  const prevManaged = (old.chatProviders || []).find(p => p.id === 'qiban-app');
+  const savedManagedModel = String(prevManaged?.model || '').trim();
+  const managedModel = savedManagedModel && savedManagedModel !== 'qiban-chat' ? savedManagedModel : (profile?.model || 'qiban-chat');
+  const managed = { id: 'qiban-app', name: '栖伴 App 托管接口', protocol: 'qiban-app', apiKey: prevManaged?.apiKey || 'qiban-app-managed', baseUrl: 'https://qiban.app/v1', model: managedModel };
   const vision = { id: 'qiban-app-vision', name: '栖伴识图托管', protocol: 'qiban-app', apiKey: 'qiban-app-managed', baseUrl: 'https://qiban.app/vision/v1', model: 'qiban-vision' };
   let configured = false;
   try { configured = Boolean(JSON.parse(storage?.getItem?.(CONFIGURED_KEY) || 'false')); } catch { configured = false; }

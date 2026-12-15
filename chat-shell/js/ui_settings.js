@@ -43,7 +43,7 @@ export async function applyTheme(theme = getThemeSettings(), { syncNative = true
   document.body.classList.remove('has-bg');
 }
 
-export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
+export function openSettingsModal(container, { onUpdated, showToast, onOpenPrompts, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
   let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config(), proCfg = getProOverrideConfig();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
   let pendingSettingsPatch = null, pendingThemePatch = null, pendingDepth0 = null, sliderTimer = 0;
@@ -113,6 +113,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
         </section>
         <section class="card-section"><h3>分块自动上下文压缩（零额外判定费）</h3>
           <label class="switch-row"><span>自动压缩上下文（默认开启）</span><input id="set-autosum-on" class="ui-switch" type="checkbox" ${advanced.autoSummaryEnabled ? 'checked' : ''}></label>
+          <label class="switch-row"><span>后台摘要与 RPG 补算自动切轻量模型（Pro→Flash）</span><input id="set-bg-light" class="ui-switch" type="checkbox" ${advanced.backgroundLightModelEnabled !== false ? 'checked' : ''}></label>
           <div class="settings-grid-2">
             <label class="field-label">消息触发阈值（条）<input id="set-autosum-msg" type="number" min="24" max="200" value="${advanced.autoSummaryMsgThreshold}"></label>
             <label class="field-label">估算 Token 阈值<input id="set-autosum-tok" type="number" min="4000" max="120000" step="1000" value="${advanced.autoSummaryTokenThreshold}"></label>
@@ -143,8 +144,9 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
           </div>
           <p class="hint-text">PDF 文档解析：${canExtractPdfNative() ? 'iOS 原生 PDFKit 已就绪（点击输入框附件按钮即可选择 .pdf 提取纯文本）。' : '当前平台暂不支持本地 PDF 提取（仅 iOS 原生 PDFKit 支持）。'}</p>
         </section>
-        <section class="card-section"><h3>RP 净化与发包诊断</h3>
+        <section class="card-section"><h3>系统提示词与 RP 净化诊断</h3>
           <div class="row-inline">
+            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词管理（伴侣 / RPG）</button>
             <button type="button" class="btn" id="btn-set-regex">展示 / 语音正则规则</button>
             <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
           </div>
@@ -200,6 +202,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     q('#set-stream').onchange = e => { settings = saveSettings({ stream: e.target.checked }); flushNativeSettings(); };
     q('#set-hist').onchange = e => { advanced = saveAdvancedSettings({ historyLimit: Number(e.target.value) }); flushNativeSettings(); };
     q('#set-autosum-on').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryEnabled: e.target.checked }); flushNativeSettings(); };
+    q('#set-bg-light').onchange = e => { advanced = saveAdvancedSettings({ backgroundLightModelEnabled: e.target.checked }); flushNativeSettings(); };
     q('#set-autosum-msg').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryMsgThreshold: Number(e.target.value) }); flushNativeSettings(); };
     q('#set-autosum-tok').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryTokenThreshold: Number(e.target.value) }); flushNativeSettings(); };
     q('#set-autosum-keep').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryKeepRecent: Number(e.target.value) }); flushNativeSettings(); };
@@ -227,6 +230,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     if (q('#btn-set-mcp')) q('#btn-set-mcp').onclick = () => { commitPendingNow(); container.hidden = true; onOpenMcp?.(); };
     if (q('#btn-set-webdav')) q('#btn-set-webdav').onclick = () => { commitPendingNow(); container.hidden = true; onOpenWebDav?.(); };
     if (q('#btn-set-summary')) q('#btn-set-summary').onclick = () => { commitPendingNow(); container.hidden = true; onOpenSummary?.(); };
+    if (q('#btn-set-prompts')) q('#btn-set-prompts').onclick = () => { commitPendingNow(); container.hidden = true; onOpenPrompts?.(); };
     if (q('#btn-set-regex')) q('#btn-set-regex').onclick = () => { commitPendingNow(); container.hidden = true; onOpenRegex?.(); };
     if (q('#btn-set-inspector')) q('#btn-set-inspector').onclick = () => { commitPendingNow(); container.hidden = true; onOpenInspector?.(); };
     if (q('#btn-set-diag')) q('#btn-set-diag').onclick = () => { commitPendingNow(); container.hidden = true; onOpenDiagnostics?.(); };

@@ -7,10 +7,10 @@ export const RPG_PERSPECTIVES = Object.freeze(['duo', 'world']);
 export const RPG_THRESHOLD_OPS = Object.freeze(['>=', '<=', '>', '<', '==', 'has']);
 
 export const RPG_SKINS = Object.freeze({
-  ink: { id: 'ink', label: '水墨描金', desc: '仙侠 / 古风卷轴' },
-  tactical: { id: 'tactical', label: '冷光战术', desc: 'JRPG / 奇幻面板' },
-  velvet: { id: 'velvet', label: '暗夜丝绒', desc: '亲密 / 慢热养成' },
-  wasteland: { id: 'wasteland', label: '废土荧光', desc: '末日 / 赛博终端' }
+  ink: { id: 'ink', label: '水墨描金', shortDesc: '古风', desc: '仙侠 / 古风卷轴' },
+  tactical: { id: 'tactical', label: '冷光战术', shortDesc: '奇幻', desc: 'JRPG / 奇幻面板' },
+  velvet: { id: 'velvet', label: '暗夜丝绒', shortDesc: '亲密', desc: '亲密 / 慢热养成' },
+  wasteland: { id: 'wasteland', label: '废土荧光', shortDesc: '末日', desc: '末日 / 赛博终端' }
 });
 
 export const RPG_SENSITIVITY_LEVELS = Object.freeze({

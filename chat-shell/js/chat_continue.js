@@ -13,6 +13,7 @@ import { isStateCardEnabled, splitStateBlock } from './state_card.js';
 import { ensureMemEpoch } from './memory_epoch.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
+import { buildRpgSettlementTail } from './rpg_prompt.js';
 
 export async function buildContinueContext({
   conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
@@ -43,7 +44,9 @@ export async function buildContinueContext({
     if (typeof content === 'string' ? content.trim() : content.length) recent.push({ role: item.role, content });
   }
   const summaryAnchor = buildSummaryAnchorMessages(sliced.summaryBlock, recent[0]?.role || 'user');
-  return buildContinueMessages([{ role: 'system', content: system }, ...summaryAnchor, ...recent], instruction);
+  const rpgSettle = conversation?.mode === 'rpg' ? buildRpgSettlementTail(resolveRpgContext(conversation, storage).campaign) : '';
+  const finalInstruction = rpgSettle ? `${rpgSettle}\n\n${instruction}` : instruction;
+  return buildContinueMessages([{ role: 'system', content: system }, ...summaryAnchor, ...recent], finalInstruction);
 }
 
 export async function continuePrivateMessageReply({

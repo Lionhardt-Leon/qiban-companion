@@ -2,7 +2,7 @@
 
 import { deleteUnifiedMemoryScope, upsertRpgUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { createId, normalizeConversationRecord, now } from './storage.js';
-import { normalizeRpgCampaign } from './rpg_schema.js';
+import { normalizeRpgCampaign, replaceRpgMacros, resolveRpgActorNames } from './rpg_schema.js';
 import { splitDirtyListTokens } from './rpg_parser.js';
 
 export const RPG_STORE_KEY = 'fritia_qiban_rpg_store_v1';
@@ -69,7 +69,7 @@ export function normalizeRpgStore(raw = {}) {
   for (const s of Array.isArray(src.slots) ? src.slots : Object.values(src.slots || {})) {
     const norm = normalizeRpgSlot(s); if (norm?.id && campaigns[norm.campaignId]) slots[norm.id] = norm;
   }
-  return { v: 1, updatedAt: Math.max(0, Number(src.updatedAt) || 0), campaigns, slots };
+  return { v: 1, updatedAt: Math.max(0, Number(src.updatedAt) || 0), defaultSystemPrompt: clampStr(src.defaultSystemPrompt || '', 24_000), campaigns, slots };
 }
 
 function enforceStoreLimit(store) {
@@ -108,7 +108,16 @@ export function mergeRpgStoreSnapshots(localRaw = {}, remoteRaw = {}) {
   for (const [id, slot] of Object.entries(rem.slots)) {
     if (!slots[id] || (Number(slot.updatedAt) || 0) >= (Number(slots[id].updatedAt) || 0)) slots[id] = slot;
   }
-  return normalizeRpgStore({ v: 1, updatedAt: Math.max(loc.updatedAt, rem.updatedAt, now()), campaigns, slots });
+  const defaultSystemPrompt = (rem.updatedAt >= loc.updatedAt ? rem.defaultSystemPrompt : loc.defaultSystemPrompt) || loc.defaultSystemPrompt || rem.defaultSystemPrompt || '';
+  return normalizeRpgStore({ v: 1, updatedAt: Math.max(loc.updatedAt, rem.updatedAt, now()), defaultSystemPrompt, campaigns, slots });
+}
+
+export const getRpgDefaultSystemPrompt = (storage = globalThis.localStorage) => loadRpgStore(storage).defaultSystemPrompt || '';
+export function saveRpgDefaultSystemPrompt(text = '', storage = globalThis.localStorage) {
+  const st = loadRpgStore(storage);
+  st.defaultSystemPrompt = clampStr(text || '', 24_000);
+  for (const slot of Object.values(st.slots)) if (slot.rpgEpoch) slot.rpgEpoch = { ...slot.rpgEpoch, stale: true };
+  return saveRpgStore(st, storage).defaultSystemPrompt;
 }
 
 export const getRpgCampaign = (campaignId, storage = globalThis.localStorage) => (campaignId ? loadRpgStore(storage).campaigns[campaignId] || null : null);
@@ -205,8 +214,10 @@ export function createRpgCampaignSession({ appStore, campaign, slotTitle = '', s
     qibanRpgCampaignId: normCamp.id, qibanRpgSourceCharId: normCamp.sourceCharId || '', qibanRpgMuteTts: normCamp.muteAutoTts === true,
     createdAt: ts, updatedAt: ts, unread: 0
   });
-  const initMsgs = normCamp.opening
-    ? [{ id: createId('msg'), role: 'assistant', speakerId: normCamp.sourceCharId || 'rpg_gm', speakerName: normCamp.perspective === 'duo' && charSnap?.name ? charSnap.name : normCamp.title, text: normCamp.opening, attachments: [], createdAt: ts, status: 'sent', meta: { qibanRpgOpening: true } }]
+  const { charName, userName } = resolveRpgActorNames(normCamp);
+  const openingText = normCamp.opening ? replaceRpgMacros(normCamp.opening, charName, userName) : '';
+  const initMsgs = openingText
+    ? [{ id: createId('msg'), role: 'assistant', speakerId: normCamp.sourceCharId || 'rpg_gm', speakerName: normCamp.perspective === 'duo' && charSnap?.name ? charSnap.name : normCamp.title, text: openingText, attachments: [], createdAt: ts, status: 'sent', meta: { qibanRpgOpening: true } }]
     : [];
   const nextAppStore = { ...appStore, conversations: [conv, ...(appStore?.conversations || [])], messages: { ...(appStore?.messages || {}), [conv.id]: initMsgs }, activeConversationId: conv.id, updatedAt: ts };
   return { appStore: nextAppStore, rpgStore, campaign: normCamp, slot, conversation: conv };

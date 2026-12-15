@@ -242,7 +242,7 @@ export function resetLocalMemoryCircuitBreaker() {
   unavailableLocalRoutes.clear();
 }
 
-async function postLocalMemory(path, payload, timeoutMs = 300) {
+async function postLocalMemory(path, payload, timeoutMs = 300, retried = false) {
   if (typeof fetch !== 'function' || typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return null;
   if (isLocalMemoryRouteUnsupported(path)) return null;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -261,6 +261,10 @@ async function postLocalMemory(path, payload, timeoutMs = 300) {
     if (!resp.ok) return null;
     return await resp.json();
   } catch {
+    if (!retried && globalThis.window?.QibanNative?.available && typeof globalThis.window?.QibanNative?.call === 'function' && !globalThis.window?.QibanAndroid) {
+      const revived = await globalThis.window.QibanNative.call('ensureLoopback').catch(() => null);
+      if (revived?.listening) return postLocalMemory(path, payload, Math.max(timeoutMs, 800), true);
+    }
     return null;
   } finally {
     if (timer) clearTimeout(timer);

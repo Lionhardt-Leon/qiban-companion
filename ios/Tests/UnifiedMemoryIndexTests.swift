@@ -227,4 +227,69 @@ final class UnifiedMemoryIndexTests: XCTestCase {
         XCTAssertFalse(index.search(query: "剑阁长老苏清风", personaID: "", scope: "rpg:camp_rebuilt", now: now).isEmpty)
         XCTAssertTrue(index.search(query: "青冥古剑诀", personaID: "enya", scope: "private", now: now).isEmpty)
     }
+
+    func testManagedPayloadPassthroughAndFallback() throws {
+        let proOut = ChatModuleController.resolveManagedPayload(
+            ["model": "deepseek-v4-pro", "temperature": 1.25, "max_tokens": 4096],
+            defaultModel: "deepseek-v4-flash",
+            defaultTemperature: 0.7
+        )
+        XCTAssertEqual(proOut["model"] as? String, "deepseek-v4-pro")
+        XCTAssertEqual(proOut["temperature"] as? Double, 1.25)
+        XCTAssertEqual(proOut["max_tokens"] as? Int, 4096)
+
+        let lightOut = ChatModuleController.resolveManagedPayload(
+            ["model": "deepseek-v4-flash", "temperature": 0.2, "max_tokens": 600],
+            defaultModel: "deepseek-v4-pro",
+            defaultTemperature: 0.9
+        )
+        XCTAssertEqual(lightOut["model"] as? String, "deepseek-v4-flash")
+        XCTAssertEqual(lightOut["temperature"] as? Double, 0.2)
+        XCTAssertEqual(lightOut["max_tokens"] as? Int, 600)
+
+        let fallbackOut = ChatModuleController.resolveManagedPayload(
+            ["model": "qiban-chat"],
+            defaultModel: "deepseek-v4-flash",
+            defaultTemperature: 0.85
+        )
+        XCTAssertEqual(fallbackOut["model"] as? String, "deepseek-v4-flash")
+        XCTAssertEqual(fallbackOut["temperature"] as? Double, 0.85)
+    }
+
+    func testLoopbackServerRecoversAfterListenerDropAndServesRpgScope() async throws {
+        let (dir, dbURL) = try makeTempDB(); defer { try? FileManager.default.removeItem(at: dir) }
+        let index = UnifiedMemoryIndex(url: dbURL)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        try FileManager.default.createDirectory(at: siteDir, withIntermediateDirectories: true)
+        try Data("<html></html>".utf8).write(to: siteDir.appendingPathComponent("index.html"))
+
+        let port: UInt16 = 49321
+        let server = ChatModuleServer(root: siteDir, port: port, postHandler: ChatModuleController.makeLoopbackAPIHandler(memoryIndex: index))
+        defer { server.stop() }
+        try await server.start()
+        XCTAssertTrue(server.isListening)
+        let originalToken = server.token
+
+        // Simulate iOS reclaiming the listening socket after background / lock screen
+        server.simulateListenerDropForTesting()
+        XCTAssertFalse(server.isListening)
+
+        // ensureRunning restores listening on the exact same port & session token
+        let revived = await server.ensureRunning()
+        XCTAssertTrue(revived)
+        XCTAssertTrue(server.isListening)
+        XCTAssertEqual(server.token, originalToken)
+
+        // Verify api/memory/search returns 200 OK for RPG scope after recovery
+        let url = URL(string: "http://127.0.0.1:\(port)/\(originalToken)/api/memory/search")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["query": "ping", "persona_id": "", "scope": "rpg:camp_test", "limit": 1])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+        let obj = try XCTUnwrap((try JSONSerialization.jsonObject(with: data)) as? [String: Any])
+        XCTAssertNotNil(obj["items"])
+    }
 }

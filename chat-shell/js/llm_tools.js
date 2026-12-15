@@ -99,3 +99,41 @@ export function mergeResponsesToolSse(json, acc) {
   }
   return false;
 }
+
+const SECRET_QUERY_RE = /(?:key|token|secret|auth|password|sig)/i;
+
+export function sanitizeSnapshotUrl(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    u.username = ''; u.password = '';
+    for (const k of [...u.searchParams.keys()]) if (SECRET_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]');
+    return u.toString();
+  } catch { return String(rawUrl || '').replace(/([?&](?:api_?key|key|token|secret|auth)=)[^&]*/gi, '$1[REDACTED]'); }
+}
+
+export function cloneSnapshotMessages(messages = []) {
+  return (Array.isArray(messages) ? messages : []).map(m => {
+    if (!m || typeof m !== 'object') return m;
+    const extra = { ...(Array.isArray(m.tool_calls) && m.tool_calls.length ? { tool_calls: structuredClone(m.tool_calls) } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}), ...(m.name ? { name: String(m.name) } : {}) };
+    if (typeof m.content === 'string') return { role: String(m.role || ''), content: m.content, ...extra };
+    if (!Array.isArray(m.content)) return { role: String(m.role || ''), content: '', ...extra };
+    return {
+      role: String(m.role || ''), ...extra,
+      content: m.content.map(p => (p?.type === 'image_url' && typeof p.image_url?.url === 'string' && p.image_url.url.startsWith('data:') && p.image_url.url.length > 256
+        ? { type: 'image_url', image_url: { url: `[data-image omitted: ${p.image_url.url.length} chars]` } }
+        : (p && typeof p === 'object' ? { ...p } : p)))
+    };
+  });
+}
+
+export function extractResponseModel(json = null) {
+  const raw = json?.model ?? json?.response?.model ?? '';
+  return typeof raw === 'string' ? raw.trim().slice(0, 120) : '';
+}
+
+export function formatModelTelemetry(reqModel = '', actualModel = '') {
+  const req = String(reqModel || '').trim();
+  const act = String(actualModel || '').trim();
+  if (!act || !req || act === req) return act || req;
+  return `${req}->${act}`;
+}

@@ -1,7 +1,7 @@
 /* CSP-safe UI host bootstrap: wire document event bridge & lifecycle hooks, then mount UI. */
 
 import { onStoreUpdated, STORE_UPDATED_EVENT } from './storage.js';
-import { getThemeSettings, onSettingsUpdated, saveThemeSettings, SETTINGS_UPDATED_EVENT } from './settings.js';
+import { getThemeSettings, onSettingsUpdated, saveCompanionGlobalPrompt, saveThemeSettings, SETTINGS_UPDATED_EVENT } from './settings.js';
 import { pairedAccentForMode } from './theme_tokens.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
 import { reconcileUnifiedChatMemory } from './kb_memory_service.js';
@@ -40,6 +40,10 @@ document.addEventListener('qiban-theme-sync', ev => {
   if (detail.customAccent) patch.customAccent = detail.customAccent;
   const saved = saveThemeSettings(patch);
   void applyTheme(saved, { syncNative: false });
+});
+document.addEventListener('qiban-global-prompt-sync', ev => {
+  const detail = ev.detail || {};
+  if (typeof detail.systemPrompt === 'string') saveCompanionGlobalPrompt(detail.systemPrompt);
 });
 document.addEventListener('qiban-reconcile-layout', () => {
   const vvh = Math.round(window.visualViewport?.height || window.innerHeight);
