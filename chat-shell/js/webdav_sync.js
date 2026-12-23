@@ -17,7 +17,7 @@ export const DEFAULT_WEBDAV_FILE = 'qiban-chat-sync.json';
 export const WEBDAV_ALLOWED_KEYS = Object.freeze([
   STORAGE_KEY, KB_STORAGE_KEY, MEM_STORAGE_KEY, REGEX_STORAGE_KEY, THEME_KEY,
   'fritia_qiban_depth0_v1', STICKER_STORAGE_KEY, 'fritia_qiban_group_tts_v1',
-  ADVANCED_SETTINGS_KEY, ...SOUL_SYNC_KEYS, RPG_STORE_KEY
+  'fritia_qiban_reply_length_v1', ADVANCED_SETTINGS_KEY, ...SOUL_SYNC_KEYS, RPG_STORE_KEY
 ]);
 
 export const WEBDAV_FORBIDDEN_KEYS = Object.freeze([

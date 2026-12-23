@@ -22,6 +22,13 @@ export const DEFAULT_AUTO_SUMMARY_ENABLED = true;
 export const DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD = 60;
 export const DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD = 20_000;
 export const DEFAULT_AUTO_SUMMARY_KEEP_RECENT = 20;
+export const AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS = 12;
+export const DEFAULT_AUTO_SUMMARY_LAZY_ENABLED = true;
+export const DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD = 35_000;
+export const DEFAULT_AUTO_SUMMARY_HARD_TOKEN_THRESHOLD = 70_000;
+export const DEFAULT_AUTO_SUMMARY_LAZY_IDLE_MINUTES = 25;
+export const DEFAULT_TAIL_SAVER_ENABLED = false;
+export const STICKER_VISION_PROMPT_MAX_CHARS = 1000;
 
 const clampNum = (v, min, max, fb) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Number(v))) : fb);
 const readObj = (s, k) => { try { return JSON.parse(s?.getItem?.(k) || '{}') || {}; } catch { return {}; } };
@@ -86,6 +93,10 @@ export const getDefaultTtsProvider = (s = getSettings()) =>
 
 export const getAdvancedSettings = (storage = globalThis.localStorage) => {
   const raw = readObj(storage, ADVANCED_SETTINGS_KEY);
+  const autoSummaryMsgThreshold = Math.round(clampNum(raw.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD));
+  const maxKeepRecent = Math.max(6, Math.min(60, autoSummaryMsgThreshold - AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS));
+  const softTokenThreshold = Math.round(clampNum(raw.softTokenThreshold, 4_000, 110_000, DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD));
+  const hardTokenThreshold = Math.round(clampNum(raw.hardTokenThreshold, softTokenThreshold, 120_000, Math.max(softTokenThreshold, DEFAULT_AUTO_SUMMARY_HARD_TOKEN_THRESHOLD)));
   return {
     ...raw,
     historyLimit: Math.round(clampNum(raw.historyLimit, 4, 240, 80)),
@@ -94,15 +105,26 @@ export const getAdvancedSettings = (storage = globalThis.localStorage) => {
     roundtableCallLimit: Math.round(clampNum(raw.roundtableCallLimit, 1, 500, 240)),
     roundtableTokenHardLimit: Math.round(clampNum(raw.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
     autoSummaryEnabled: raw.autoSummaryEnabled !== false,
-    autoSummaryMsgThreshold: Math.round(clampNum(raw.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryMsgThreshold,
     autoSummaryTokenThreshold: Math.round(clampNum(raw.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
-    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT)),
+    autoSummaryKeepRecent: Math.round(clampNum(raw.autoSummaryKeepRecent, 6, maxKeepRecent, Math.min(DEFAULT_AUTO_SUMMARY_KEEP_RECENT, maxKeepRecent))),
+    autoSummaryLazyEnabled: raw.autoSummaryLazyEnabled !== false,
+    softTokenThreshold,
+    hardTokenThreshold,
+    lazyIdleMinutes: Math.round(clampNum(raw.lazyIdleMinutes, 5, 240, DEFAULT_AUTO_SUMMARY_LAZY_IDLE_MINUTES)),
     backgroundLightModelEnabled: raw.backgroundLightModelEnabled !== false,
-    backgroundLightModel: String(raw.backgroundLightModel || '').trim().slice(0, 120)
+    backgroundLightModel: String(raw.backgroundLightModel || '').trim().slice(0, 120),
+    tailSaverEnabled: raw.tailSaverEnabled === true,
+    stickerVisionPrompt: String(raw.stickerVisionPrompt || '').trim().slice(0, STICKER_VISION_PROMPT_MAX_CHARS),
+    stickerVisionProviderId: String(raw.stickerVisionProviderId || '').trim().slice(0, 80)
   };
 };
 export function saveAdvancedSettings(next = {}, storage = globalThis.localStorage) {
   const prev = getAdvancedSettings(storage);
+  const autoSummaryMsgThreshold = Math.round(clampNum(next.autoSummaryMsgThreshold ?? prev.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD));
+  const maxKeepRecent = Math.max(6, Math.min(60, autoSummaryMsgThreshold - AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS));
+  const softTokenThreshold = Math.round(clampNum(next.softTokenThreshold ?? prev.softTokenThreshold, 4_000, 110_000, DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD));
+  const hardTokenThreshold = Math.round(clampNum(next.hardTokenThreshold ?? prev.hardTokenThreshold, softTokenThreshold, 120_000, Math.max(softTokenThreshold, DEFAULT_AUTO_SUMMARY_HARD_TOKEN_THRESHOLD)));
   const clean = {
     ...prev,
     ...next,
@@ -112,11 +134,18 @@ export function saveAdvancedSettings(next = {}, storage = globalThis.localStorag
     roundtableCallLimit: Math.round(clampNum(next.roundtableCallLimit ?? prev.roundtableCallLimit, 1, 500, 240)),
     roundtableTokenHardLimit: Math.round(clampNum(next.roundtableTokenHardLimit ?? prev.roundtableTokenHardLimit, 1000, 20_000_000, 12_000_000)),
     autoSummaryEnabled: (next.autoSummaryEnabled ?? prev.autoSummaryEnabled) !== false,
-    autoSummaryMsgThreshold: Math.round(clampNum(next.autoSummaryMsgThreshold ?? prev.autoSummaryMsgThreshold, 24, 200, DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)),
+    autoSummaryMsgThreshold,
     autoSummaryTokenThreshold: Math.round(clampNum(next.autoSummaryTokenThreshold ?? prev.autoSummaryTokenThreshold, 4_000, 120_000, DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)),
-    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, 60, DEFAULT_AUTO_SUMMARY_KEEP_RECENT)),
+    autoSummaryKeepRecent: Math.round(clampNum(next.autoSummaryKeepRecent ?? prev.autoSummaryKeepRecent, 6, maxKeepRecent, Math.min(DEFAULT_AUTO_SUMMARY_KEEP_RECENT, maxKeepRecent))),
+    autoSummaryLazyEnabled: (next.autoSummaryLazyEnabled ?? prev.autoSummaryLazyEnabled) !== false,
+    softTokenThreshold,
+    hardTokenThreshold,
+    lazyIdleMinutes: Math.round(clampNum(next.lazyIdleMinutes ?? prev.lazyIdleMinutes, 5, 240, DEFAULT_AUTO_SUMMARY_LAZY_IDLE_MINUTES)),
     backgroundLightModelEnabled: (next.backgroundLightModelEnabled ?? prev.backgroundLightModelEnabled) !== false,
-    backgroundLightModel: String(next.backgroundLightModel ?? prev.backgroundLightModel ?? '').trim().slice(0, 120)
+    backgroundLightModel: String(next.backgroundLightModel ?? prev.backgroundLightModel ?? '').trim().slice(0, 120),
+    tailSaverEnabled: (next.tailSaverEnabled ?? prev.tailSaverEnabled) === true,
+    stickerVisionPrompt: String(next.stickerVisionPrompt ?? prev.stickerVisionPrompt ?? '').trim().slice(0, STICKER_VISION_PROMPT_MAX_CHARS),
+    stickerVisionProviderId: String(next.stickerVisionProviderId ?? prev.stickerVisionProviderId ?? '').trim().slice(0, 80)
   };
   storage?.setItem?.(ADVANCED_SETTINGS_KEY, JSON.stringify(clean));
   return clean;
@@ -134,6 +163,7 @@ export function resolveBackgroundLightProvider(baseSettings = getSettings(), {
   else if (useLightModel && adv.backgroundLightModelEnabled !== false) {
     if (adv.backgroundLightModel) targetModel = adv.backgroundLightModel;
     else if (/deepseek-v4-pro/i.test(origModel)) targetModel = 'deepseek-v4-flash';
+    else if (/^deepseek-pro$/i.test(origModel)) targetModel = 'deepseek-flash';
   }
   if (!active || !targetModel || targetModel === origModel) {
     return { settings: baseSettings, provider: active, switched: false, model: origModel };

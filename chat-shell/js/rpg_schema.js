@@ -198,7 +198,9 @@ export function normalizeRpgCampaign(raw = {}) {
     summaryConfig: {
       enabled: sm.enabled !== false, msgThreshold: Math.round(clampNum(sm.msgThreshold, 16, 200, 48)),
       tokenThreshold: Math.round(clampNum(sm.tokenThreshold, 4000, 120_000, 24_000)),
-      keepRecent: Math.round(clampNum(sm.keepRecent, 4, 40, 10)), template: clampStr(sm.template || '', 6000)
+      keepRecent: Math.round(clampNum(sm.keepRecent, 4, 40, 10)), template: clampStr(sm.template || '', 6000),
+      ...(typeof sm.lazyEnabled === 'boolean' ? { lazyEnabled: sm.lazyEnabled } : {}), ...(sm.lazyIdleMinutes != null ? { lazyIdleMinutes: Math.round(clampNum(sm.lazyIdleMinutes, 5, 240, 25)) } : {}),
+      ...(sm.softTokenThreshold != null ? { softTokenThreshold: Math.round(clampNum(sm.softTokenThreshold, 4000, 110_000, 24_000)) } : {}), ...(sm.hardTokenThreshold != null ? { hardTokenThreshold: Math.round(clampNum(sm.hardTokenThreshold, 8000, 120_000, 70_000)) } : {})
     },
     muteAutoTts: src.muteAutoTts === true,
     createdAt: Number(src.createdAt) || ts, updatedAt: Number(src.updatedAt) || ts

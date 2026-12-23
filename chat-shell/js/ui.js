@@ -11,10 +11,10 @@ import { stickerToAttachment } from './sticker_service.js';
 import { createThread, deleteThread, renameThread, switchMessageSwipe } from './message_actions.js';
 import { processSelectedFiles } from './pdf_service.js';
 import { openOrCreateCharacterConversation } from './contacts_directory.js';
-import { maybeRunAutoSummary } from './auto_summary.js';
+import { maybeRunAutoSummary, maybeRunPreSendLazySummary } from './auto_summary.js';
 import { iconSvg, mountChromeIcons } from './ui_icons.js';
 import { bindHeaderEvents, renderHeaderBar } from './ui_header.js';
-import { bindComposerControls, renderComposerControls, setControlsPopoverOpen } from './ui_composer_controls.js';
+import { bindComposerControls, hideProColdSwitchBar, renderComposerControls, setControlsPopoverOpen } from './ui_composer_controls.js';
 import { createMoreDrawerOpener } from './ui_more_sheet.js';
 import { applyTheme, openSettingsModal } from './ui_settings.js';
 import { openSystemPromptsModal } from './ui_prompts.js';
@@ -93,7 +93,7 @@ function renderSidebar() {
   const drawerOpen = () => $('sidebar')?.classList.contains('is-open');
   const commitConvSwitch = nextStore => {
     const animating = drawerOpen();
-    toggleDrawer(false); mentionPicker?.hide(); setControlsPopoverOpen(false);
+    toggleDrawer(false); mentionPicker?.hide(); setControlsPopoverOpen(false); hideProColdSwitchBar();
     if (animating) scheduleStoreSaveAfterMotion(nextStore);
     else { clearTimeout(drawerPersistTimer); drawerPersistTimer = 0; state.store = saveAppStore(nextStore); }
     renderAll();
@@ -142,10 +142,12 @@ async function dispatchUserMessage(text, atts = [], extraMeta = null) {
       const after = await runRoundtableTurn({ store: sent.store, conversation: conv, characters: sent.store.characters, triggerText: text, triggerAttachments: atts, triggerMessageId: sent.message?.id || '', signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
       if (after) { state.store = after; hasPersistedUpdate = true; }
     } else {
-      const ch = convChar(conv), userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: extraMeta || {} };
-      state.store = saveAppStore(appendMessage(state.store, conv.id, userMsg)); hasPersistedUpdate = true;
-      const reply = await completePrivateMessageReply({ store: state.store, conversation: conv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
-      if (reply) completedPrivate = { convId: conv.id, character: ch };
+      const ch = convChar(conv), preSum = await maybeRunPreSendLazySummary({ store: state.store, conversationId: conv.id, character: ch, inCall: isGroupCallActiveFor(conv.id), signal: state.abortCtrl.signal, onBeforeCompress: ev => { if (ev?.isColdIdleReturn) showToast('轻量整理前情中…'); } });
+      if (preSum?.triggered && preSum.store) { state.store = preSum.store; hasPersistedUpdate = true; }
+      const effConv = (state.store.conversations || []).find(c => c.id === conv.id) || conv, userMsg = { id: createId('msg'), role: 'user', speakerId: 'player', speakerName: window.QibanProfile?.userName || '你', text, attachments: atts, createdAt: now(), status: 'sent', meta: extraMeta || {} };
+      state.store = saveAppStore(appendMessage(state.store, effConv.id, userMsg)); hasPersistedUpdate = true;
+      const reply = await completePrivateMessageReply({ store: state.store, conversation: effConv, character: ch, userMessage: userMsg, text, signal: state.abortCtrl.signal, onStore: applyStore, onDelta: onLiveDelta });
+      if (reply) completedPrivate = { convId: effConv.id, character: ch };
     }
   } catch (err) { showToast(err?.message || '发送失败'); }
   finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; if (!hasPersistedUpdate) state.store = loadAppStore(); renderAll(); }
@@ -177,7 +179,7 @@ async function handleContinueLast(mid = '') {
 }
 
 const handleMessageAction = createMessageActionHandler({
-  state, activeConv, convChar, onLiveDelta, onContinue: handleContinueLast, renderAll, showToast
+  state, activeConv, convChar, onLiveDelta, onContinue: handleContinueLast, onOpenSettings: () => openSet(), renderAll, showToast
 });
 
 const openPoolSheet = () => openRoundtablePoolModal($('pool-modal'), { getStore: () => state.store, getActiveConv: activeConv, onUpdated: renderHeaderAndToolbar, showToast });

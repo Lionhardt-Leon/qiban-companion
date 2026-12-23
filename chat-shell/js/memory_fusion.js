@@ -4,7 +4,7 @@ import { loadStructuredItems, normalizeItem } from '../adapter/kb-memory-core.js
 import { deleteUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { isLockedMemory, persistStructuredItems } from './kb_memory_service.js';
 import { requestLlmCompletion } from './llm_request.js';
-import { flushNativeSettings, getSettings } from './settings.js';
+import { flushNativeSettings, getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { recordDiagEvent } from './diag_logger.js';
 import { hasMemoryTombstone, loadSoulPrefs, loadSoulVault, memoryFingerprint, personaIdOf, saveSoulVault } from './soul_store.js';
 
@@ -183,7 +183,8 @@ export function applyFusionOps({ ops = [], existingItems = [], indexedMemories =
 
 export async function maybeRunMemoryFusion({
   pid = '', character = null, inCall = false, force = false, date = new Date(),
-  chatSettings = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage, flush = flushNativeSettings
+  chatSettings = null, advancedSettings = null, lightModel = '', useLightModel = true,
+  fetchImpl = globalThis.fetch, storage = globalThis.localStorage, flush = flushNativeSettings
 } = {}) {
   const key = clamp(pid || personaIdOf(character), 100);
   const plan = evaluateFusionTrigger({ pid: key, storage, date, inCall, force });
@@ -195,9 +196,10 @@ export async function maybeRunMemoryFusion({
     const bucketSnap = loadSoulVault(storage).personas?.[key] || {};
     const promptMems = selectFusionMemories(loadStructuredItems('memory', storage), key, charId, nowMs);
     const prompt = buildFusionPrompt({ characterName: character?.name || '伙伴', directory: bucketSnap.directory || null, memories: promptMems, rollouts: plan.pendingRollouts });
+    const resolved = resolveBackgroundLightProvider(chatSettings || getSettings(storage), { lightModel, useLightModel, advancedSettings, storage });
     const raw = await requestLlmCompletion({
-      settings: chatSettings || getSettings(storage), messages: prompt, reasoningEffort: 'disabled', fetchImpl,
-      body: { stream: false, temperature: 0.25, max_tokens: 1800, __qibanDepth0: false, __qibanDiagKind: 'fusion' }
+      settings: resolved.settings, provider: resolved.provider, messages: prompt, reasoningEffort: 'disabled', fetchImpl,
+      body: { stream: false, temperature: 0.25, max_tokens: 1800, __qibanDepth0: false, __qibanDiagKind: 'fusion', __qibanBackground: true }
     });
     const parsed = parseFusionOutput(raw);
     if (!parsed) {
@@ -214,8 +216,8 @@ export async function maybeRunMemoryFusion({
     latestVault.personas[key] = { ...bucket, directory: nextDir, rollouts: (Array.isArray(bucket.rollouts) ? bucket.rollouts : []).map(r => (r && usedIds.has(r.id) ? { ...r, fused: true } : r)), lastFusedAt: nowMs };
     if (applied.added || applied.updated || applied.deleted) persistStructuredItems(applied.items, 'memory', storage);
     saveSoulVault(latestVault, storage); flush?.();
-    recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `Phase2 融合 ${usedIds.size} 卷宗 → dir v${nextDir.rev} (+${applied.added}/~${applied.updated}/-${applied.deleted})` });
-    return { ran: true, pid: key, directory: nextDir, fusedRolloutIds: [...usedIds], ops: applied, matchedSections: parsed.matchedSections };
+    recordDiagEvent({ kind: 'summary', ok: true, model: resolved.model || '', totalMs: Date.now() - startedAt, detail: `Phase2 融合 ${usedIds.size} 卷宗 → dir v${nextDir.rev} (+${applied.added}/~${applied.updated}/-${applied.deleted}${resolved.switched ? ' · 轻量模型' : ''})` });
+    return { ran: true, pid: key, directory: nextDir, fusedRolloutIds: [...usedIds], ops: applied, matchedSections: parsed.matchedSections, modelUsed: resolved.model, lightModelSwitched: resolved.switched };
   } catch (err) {
     recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
     return { ran: false, failed: true, reason: 'error', pid: key, error: String(err?.message || err) };

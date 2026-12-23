@@ -1,6 +1,10 @@
 /* Clean private chat engine: KV-Cache static prefix + unified/structured memory + state card + assistant isolation. */
 
-import { attachDynamicTail, dedupeTailBlock, searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions } from '../adapter/kv-cache.js';
+import {
+  DYNAMIC_TAIL_MAX_CHARS, DYNAMIC_TAIL_SAVER_MAX_CHARS,
+  attachDynamicTail, dedupeTailBlock, getRecallCooldownSets, recallCooldownKey, recordRecallCooldown,
+  searchUnifiedMemory, stripAssistantTags, dispatchAssistantActions
+} from '../adapter/kv-cache.js';
 import { buildStructuredPromptBlock, loadStructuredItems } from '../adapter/kb-memory-core.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore, updateMessage } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings } from './settings.js';
@@ -13,7 +17,9 @@ import { buildSystemPrompt, formatUserContentForModel } from './prompt_builder.j
 import { buildContinueContext, continuePrivateMessageReply } from './chat_continue.js';
 import { isSoulConversation, loadSoulPrefs, loadSoulVault, personaIdOf } from './soul_store.js';
 import {
-  buildTimeContext, deriveStateCard, formatStateTail, isStateCardEnabled, splitStateBlock
+  STATE_TAIL_MAX_CHARS, STATE_TAIL_SAVER_MAX_CHARS,
+  buildStateReminderTail, buildTimeContext, deriveStateCard, formatStateTail, isStateCardEnabled,
+  shouldInjectStateBaseline, splitStateBlock
 } from './state_card.js';
 import { buildMemDeltaBlock, buildThreadNotesBlock, ensureMemEpoch, getEpochPromptText } from './memory_epoch.js';
 import { buildRecallLocalTools } from './memory_recall.js';
@@ -21,13 +27,15 @@ import { buildRpgDynamicTail } from './rpg_prompt.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { computeDiceFallbackPatch } from './rpg_dice.js';
+import { resolveReplyLengthConfig } from './composer_guardrails.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
 
 const GAL_TIME_HINT_RE = /(?:清晨|上午|中午|下午|傍晚|夜晚|深夜|\d{1,2}[:：]\d{2})/;
 
 export async function buildPrivateMessages({
-  conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80,
+  conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80, advancedSettings = null,
+  replyLength = '',
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
   galDynamicBuilder = getGalDynamicContext, storage = globalThis.localStorage, date = new Date()
@@ -63,14 +71,23 @@ export async function buildPrivateMessages({
   }
   const summaryAnchor = buildSummaryAnchorMessages(sliced.summaryBlock, recent[0]?.role || 'user');
   const q = userText || userMessage?.text || '';
+  const lengthCfg = resolveReplyLengthConfig(convEff, { presetId: replyLength, storage });
   let currentContent = await formatUserContentForModel(q, userMessage?.attachments || [], { includeImages: true });
   if (isRpg) {
-    const rpgTailBlocks = await buildRpgDynamicTail({ conversation, messages: prior, query: q, searchMemory, storage });
+    const rpgTailBlocks = await buildRpgDynamicTail({ conversation, messages: prior, query: q, userMessage, searchMemory, storage });
+    if (lengthCfg.tailInstruction) rpgTailBlocks.push({ text: lengthCfg.tailInstruction, priority: 100, preserve: true });
     currentContent = attachDynamicTail(currentContent, rpgTailBlocks);
   } else if (isCompanion) {
+    const adv = advancedSettings || getAdvancedSettings(storage);
+    const tailSaver = adv.tailSaverEnabled === true;
+    const tailMaxChars = tailSaver ? DYNAMIC_TAIL_SAVER_MAX_CHARS : DYNAMIC_TAIL_MAX_CHARS;
+    const cdKey = recallCooldownKey(convEff);
+    const sumAnchor = String(convEff?.qibanSummaryUpToId || '') || String(convEff?.qibanSummaryUpdatedAt || '');
+    const cd = getRecallCooldownSets(cdKey, { prior, currentMsgId: currentId, summaryAnchor: sumAnchor });
+    const selectedKbIds = [], selectedFtsIds = [];
     const [unifiedBlock, dynamicKb] = await Promise.all([
-      searchMemory ? searchMemory({ query: q, personaId: personaIdOf(character), scope: 'private' }) : '',
-      kbBuilder ? kbBuilder({ character, query: q, history: prior, mode: 'dynamic', storage }) : ''
+      searchMemory ? searchMemory({ query: q, personaId: personaIdOf(character), scope: 'private', ...(tailSaver ? { limit: 3 } : {}), excludeIds: cd.ftsIds, onSelectedIds: ids => selectedFtsIds.push(...ids) }) : '',
+      kbBuilder ? kbBuilder({ character, query: q, history: prior, mode: 'dynamic', ...(tailSaver ? { maxTotalChars: 500 } : {}), excludeIds: cd.kbIds, onSelectedIds: ids => selectedKbIds.push(...ids), storage }) : ''
     ]);
     const galDynamic = galDynamicBuilder
       ? galDynamicBuilder(character, { isAssistant: false, conversationId: conversation?.id || '', storage, date })
@@ -83,12 +100,21 @@ export async function buildPrivateMessages({
     const timeCtx = isSoul && prefs?.timeAware !== false
       ? buildTimeContext({ conversation: convEff, messages: prior, date, galHasTimeHint: GAL_TIME_HINT_RE.test(galDynamic) })
       : '';
-    const stateCardTail = isSoul && isStateCardEnabled(convEff, prefs)
-      ? formatStateTail(deriveStateCard(convEff, prior))
+    const cardOn = isSoul && isStateCardEnabled(convEff, prefs);
+    const derivedCard = cardOn ? deriveStateCard(convEff, prior) : null;
+    const baselineRes = cardOn ? shouldInjectStateBaseline(convEff, prior) : { inject: false };
+    const stateCardTail = cardOn && baselineRes.inject
+      ? formatStateTail(derivedCard, { maxChars: tailSaver ? STATE_TAIL_SAVER_MAX_CHARS : STATE_TAIL_MAX_CHARS })
       : '';
+    const stateReminderTail = cardOn ? buildStateReminderTail(derivedCard, prefs) : '';
     const epochText = isSoul ? getEpochPromptText(convEff) : '';
     const dedupedDynamicKb = dedupeTailBlock(dynamicKb, [epochText, memDelta, threadNotes, galDynamic]);
     const dedupedUnified = dedupeTailBlock(unifiedBlock, [epochText, memDelta, threadNotes, galDynamic, dedupedDynamicKb]);
+    recordRecallCooldown(cdKey, {
+      turn: cd.currentTurn, msgId: currentId, summaryAnchor: sumAnchor,
+      kbIds: dedupedDynamicKb ? selectedKbIds : [],
+      ftsIds: dedupedUnified ? selectedFtsIds : []
+    });
     currentContent = attachDynamicTail(currentContent, [
       { text: galDynamic, priority: 50 },
       { text: dedupedUnified, priority: 20 },
@@ -96,15 +122,19 @@ export async function buildPrivateMessages({
       { text: memDelta, priority: 70 },
       { text: threadNotes, priority: 65 },
       { text: stateCardTail, priority: 100, preserve: true },
-      { text: timeCtx, priority: 80 }
-    ]);
+      { text: timeCtx, priority: 80 },
+      { text: stateReminderTail, priority: 100, preserve: true },
+      { text: lengthCfg.tailInstruction, priority: 100, preserve: true }
+    ], { maxChars: tailMaxChars });
+  } else if (lengthCfg.tailInstruction) {
+    currentContent = attachDynamicTail(currentContent, [{ text: lengthCfg.tailInstruction, priority: 100, preserve: true }]);
   }
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }
 
 export async function requestCharacterReply({
   store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
-  depth0Config = null, proOnce = null, proConfig = null, mcpConfig = null, signal = null, onDelta = null,
+  depth0Config = null, proOnce = null, proConfig = null, replyLength = '', mcpConfig = null, signal = null, onDelta = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
   galDynamicBuilder = getGalDynamicContext, date = new Date(),
@@ -113,9 +143,11 @@ export async function requestCharacterReply({
   const baseSettings = chatSettings || getSettings(storage);
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { proOnce, proConfig, storage });
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
+  const adv = getAdvancedSettings(storage);
+  const lengthCfg = resolveReplyLengthConfig(conversation, { presetId: replyLength, storage });
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
-    userText, userMessage, historyLimit: getAdvancedSettings(storage).historyLimit, searchMemory, kbBuilder,
+    userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
   const localTools = isCompanion && isSoulConversation(conversation)
@@ -123,7 +155,7 @@ export async function requestCharacterReply({
     : null;
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
-    depth0Config, isAssistant: !isCompanion, proApplied, conversation, mcpConfig, localTools: localTools?.length ? localTools : null,
+    depth0Config, isAssistant: !isCompanion, proApplied, maxTokens: lengthCfg.maxTokens, conversation, mcpConfig, localTools: localTools?.length ? localTools : null,
     signal, onDelta, fetchImpl, storage
   });
 }
@@ -185,6 +217,7 @@ export async function completePrivateMessageReply({
     const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
     const swipeEntry = {
       text: replyText, reasoning: result.reasoning || '', model: result.model || '', createdAt: savedTs,
+      ...(result.proApplied ? { proOverride: true } : {}),
       ...(stateRes.patch ? { statePatch: stateRes.patch } : {}),
       ...(rpgRes.patch ? { rpgPatch: rpgRes.patch } : {}),
       ...(rpgRes.choices?.length ? { rpgChoices: rpgRes.choices } : {})

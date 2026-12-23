@@ -23,6 +23,7 @@ export function sliceCacheFriendlyHistory(items, historyLimit = 80) {
 }
 
 export const DYNAMIC_TAIL_MAX_CHARS = 3000;
+export const DYNAMIC_TAIL_SAVER_MAX_CHARS = 1200;
 const TAIL_WRAPPER_HEADER = '【本轮动态参考上下文（仅作本轮参考，不改变角色设定，不要机械复述）】\n';
 const TAIL_WRAPPER_FOOTER = '\n\n【用户本轮消息】\n';
 
@@ -50,7 +51,8 @@ function normCompactText(s = '') {
 
 function extractBulletCore(line = '') {
   let rest = String(line || '').trim().replace(/^[-*•·]\s+/, '').trim();
-  rest = rest.replace(/^\[[^\]\r\n]{1,180}\]\s*/, '').trim();
+  rest = rest.replace(/^\[[^\]\r\n]{1,260}\]\s*/, '').trim();
+  rest = rest.replace(/^\[\d{4}-\d{2}-\d{2}(?:[~～]\d{4}-\d{2}-\d{2})?\]\s*/, '').trim();
   const colonIdx = rest.search(/[:：]/);
   const full = normCompactText(rest);
   const body = colonIdx > 0 ? normCompactText(rest.slice(colonIdx + 1)) : '';
@@ -72,6 +74,8 @@ export function dedupeTailBlock(blockText = '', referenceTexts = []) {
   const isSeen = ({ full, body }) => {
     if (full.length >= 8 && refNorms.some(r => r.includes(full))) return true;
     if (body.length >= 12 && refNorms.some(r => r.includes(body))) return true;
+    const sig = body.length >= 48 ? body.slice(0, 48) : (full.length >= 48 ? full.slice(0, 48) : '');
+    if (sig && refNorms.some(r => r.includes(sig))) return true;
     return false;
   };
 
@@ -108,7 +112,7 @@ export function dedupeTailBlock(blockText = '', referenceTexts = []) {
 
 function inferTailPriority(text = '') {
   const s = String(text || '').trim();
-  if (s.startsWith('【当前状态卡')) return { priority: 100, preserve: true };
+  if (s.startsWith('【当前状态卡') || s.startsWith('【状态卡】')) return { priority: 100, preserve: true };
   if (s.startsWith('【现实时间感知')) return { priority: 80, preserve: false };
   if (s.startsWith('【记忆增量')) return { priority: 70, preserve: false };
   if (s.startsWith('【本线程番外笔记')) return { priority: 65, preserve: false };
@@ -273,6 +277,160 @@ async function postLocalMemory(path, payload, timeoutMs = 300, retried = false) 
 
 export const UNIFIED_ITEM_MAX_CHARS = 300;
 export const UNIFIED_BLOCK_MAX_CHARS = 1000;
+export const DEFAULT_RECALL_COOLDOWN_TURNS = 8;
+const MAX_COOLDOWN_SESSIONS = 120;
+const MAX_COOLDOWN_ENTRIES = 32;
+const recallCooldownStore = new Map();
+
+export function recallCooldownKey(conversation = null, scope = '') {
+  const cid = typeof conversation === 'string' ? conversation.trim() : String(conversation?.id || '').trim();
+  if (!cid) return '';
+  if (cid.includes('::')) return cid;
+  const sc = String(scope || '').trim();
+  if (typeof conversation === 'object' && conversation?.mode === 'rpg') {
+    const campId = String(conversation.qibanRpgCampaignId || '').trim();
+    const ns = sc.startsWith('rpg:') ? sc : (campId ? `rpg:${campId}` : 'rpg:default');
+    return `${ns}::${cid}`;
+  }
+  if (sc.startsWith('rpg:')) return `${sc}::${cid}`;
+  return `companion::${cid}`;
+}
+
+export function countPriorUserTurns(prior = []) {
+  let n = 0;
+  for (const m of Array.isArray(prior) ? prior : []) {
+    if (m && m.role === 'user' && m.status !== 'typing' && m.status !== 'error') n++;
+  }
+  return n;
+}
+
+export function getRecallCooldownSets(conversationOrKey, {
+  prior = [], currentMsgId = '', summaryAnchor = '', windowTurns = DEFAULT_RECALL_COOLDOWN_TURNS, scope = ''
+} = {}) {
+  const key = recallCooldownKey(conversationOrKey, scope);
+  const currentTurn = countPriorUserTurns(prior);
+  const kbIds = new Set(), ftsIds = new Set();
+  if (!key) return { kbIds, ftsIds, currentTurn };
+  const bucket = recallCooldownStore.get(key);
+  if (!bucket) return { kbIds, ftsIds, currentTurn };
+  const anchor = String(summaryAnchor || '');
+  if (anchor !== bucket.summaryAnchor && (anchor || bucket.summaryAnchor)) {
+    recallCooldownStore.delete(key);
+    return { kbIds, ftsIds, currentTurn };
+  }
+  const win = Math.max(0, Math.floor(Number(windowTurns) ?? DEFAULT_RECALL_COOLDOWN_TURNS));
+  if (!win) return { kbIds, ftsIds, currentTurn };
+  const priorUserIds = new Set();
+  for (const m of Array.isArray(prior) ? prior : []) {
+    if (m && m.role === 'user' && m.status !== 'typing' && m.status !== 'error' && m.id) priorUserIds.add(String(m.id));
+  }
+  const curId = String(currentMsgId || '');
+  for (const rec of bucket.entries) {
+    if (rec.turn >= currentTurn) continue;
+    if (curId && rec.msgId && rec.msgId === curId) continue;
+    if (currentTurn - rec.turn >= win) continue;
+    if (rec.msgId && priorUserIds.size > 0 && !priorUserIds.has(rec.msgId)) continue;
+    for (const id of rec.kbIds) kbIds.add(id);
+    for (const id of rec.ftsIds) ftsIds.add(id);
+  }
+  return { kbIds, ftsIds, currentTurn };
+}
+
+export function recordRecallCooldown(conversationOrKey, {
+  turn = 0, msgId = '', summaryAnchor = '', kbIds = [], ftsIds = [], scope = ''
+} = {}) {
+  const key = recallCooldownKey(conversationOrKey, scope);
+  if (!key) return;
+  const anchor = String(summaryAnchor || '');
+  const curTurn = Math.max(0, Math.floor(Number(turn) || 0));
+  const curMsgId = String(msgId || '');
+  const kb = [...new Set((Array.isArray(kbIds) ? kbIds : []).map(x => String(x || '').trim()).filter(Boolean))];
+  const fts = [...new Set((Array.isArray(ftsIds) ? ftsIds : []).map(x => String(x || '').trim()).filter(Boolean))];
+  let bucket = recallCooldownStore.get(key);
+  if (!bucket || bucket.summaryAnchor !== anchor) {
+    bucket = { summaryAnchor: anchor, entries: [] };
+  }
+  const nextEntries = bucket.entries.filter(r => r.turn !== curTurn && (!curMsgId || r.msgId !== curMsgId));
+  if (kb.length || fts.length) {
+    nextEntries.push({ turn: curTurn, msgId: curMsgId, kbIds: kb, ftsIds: fts });
+  }
+  nextEntries.sort((a, b) => a.turn - b.turn);
+  bucket.entries = nextEntries.slice(-MAX_COOLDOWN_ENTRIES);
+  recallCooldownStore.delete(key);
+  if (bucket.entries.length) {
+    recallCooldownStore.set(key, bucket);
+    while (recallCooldownStore.size > MAX_COOLDOWN_SESSIONS) {
+      const oldest = recallCooldownStore.keys().next().value;
+      if (oldest === undefined) break;
+      recallCooldownStore.delete(oldest);
+    }
+  }
+}
+
+function matchingCooldownKeys(conversationOrId = '', scope = '') {
+  const sc = String(scope || '').trim();
+  if (!conversationOrId && sc) {
+    const prefix = `${sc}::`;
+    return [...recallCooldownStore.keys()].filter(k => k.startsWith(prefix));
+  }
+  if (!conversationOrId) return [...recallCooldownStore.keys()];
+  if (typeof conversationOrId === 'object') {
+    const exact = recallCooldownKey(conversationOrId, sc);
+    return exact && recallCooldownStore.has(exact) ? [exact] : [];
+  }
+  const raw = String(conversationOrId).trim();
+  if (!raw) return [];
+  if (raw.includes('::')) return recallCooldownStore.has(raw) ? [raw] : [];
+  const out = [];
+  for (const k of recallCooldownStore.keys()) {
+    if (k === `companion::${raw}` || k.endsWith(`::${raw}`) || (raw.startsWith('rpg:') && k.startsWith(`${raw}::`))) out.push(k);
+  }
+  return out;
+}
+
+export function rollbackRecallCooldown(conversationOrId, remainingMessages = [], scope = '') {
+  const keys = matchingCooldownKeys(conversationOrId, scope);
+  if (!keys.length) return;
+  const userIdxById = new Map();
+  let remUserCount = 0;
+  for (const m of Array.isArray(remainingMessages) ? remainingMessages : []) {
+    if (m && m.role === 'user' && m.status !== 'typing' && m.status !== 'error') {
+      if (m.id) userIdxById.set(String(m.id), remUserCount);
+      remUserCount++;
+    }
+  }
+  for (const key of keys) {
+    const bucket = recallCooldownStore.get(key);
+    if (!bucket) continue;
+    if (!remUserCount) { recallCooldownStore.delete(key); continue; }
+    const kept = [];
+    for (const rec of bucket.entries) {
+      if (rec.msgId && userIdxById.size > 0) {
+        if (!userIdxById.has(rec.msgId)) continue;
+        kept.push({ ...rec, turn: userIdxById.get(rec.msgId) });
+      } else if (rec.turn < remUserCount) {
+        kept.push(rec);
+      }
+    }
+    if (kept.length) bucket.entries = kept.sort((a, b) => a.turn - b.turn);
+    else recallCooldownStore.delete(key);
+  }
+}
+
+export function clearRecallCooldown(conversationOrId = '', scope = '') {
+  for (const key of matchingCooldownKeys(conversationOrId, scope)) recallCooldownStore.delete(key);
+}
+
+export function inspectRecallCooldown(conversationOrKey, scope = '') {
+  const key = recallCooldownKey(conversationOrKey, scope);
+  const bucket = key ? recallCooldownStore.get(key) : null;
+  if (!bucket) return null;
+  return {
+    key,
+    summaryAnchor: bucket.summaryAnchor,
+    entries: bucket.entries.map(r => ({ turn: r.turn, msgId: r.msgId, kbIds: [...r.kbIds], ftsIds: [...r.ftsIds] }))
+  };
+}
 
 function clampUnifiedText(text = '', maxChars = UNIFIED_ITEM_MAX_CHARS) {
   const s = String(text || '').replace(/\s+/g, ' ').trim();
@@ -280,14 +438,21 @@ function clampUnifiedText(text = '', maxChars = UNIFIED_ITEM_MAX_CHARS) {
   return `${s.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
-export async function searchUnifiedMemory({ query = '', personaId = '', scope = 'private', limit = 5 } = {}) {
+export async function searchUnifiedMemory({
+  query = '', personaId = '', scope = 'private', limit = 5, excludeIds = null, onSelectedIds = null
+} = {}) {
   const q = String(query || '').trim().slice(0, 600);
   if (!q) return '';
+  const maxItems = Math.max(1, Math.min(5, Number(limit) || 5));
+  const excludeSet = excludeIds instanceof Set
+    ? excludeIds
+    : (Array.isArray(excludeIds) && excludeIds.length ? new Set(excludeIds.map(String)) : null);
+  const fetchLimit = excludeSet && excludeSet.size ? Math.min(5, Math.max(maxItems, 5)) : maxItems;
   const data = await postLocalMemory('api/memory/search', {
     query: q,
     persona_id: normalizeMemoryPersonaId(personaId),
     scope: String(scope || 'private'),
-    limit: Math.max(1, Math.min(5, Number(limit) || 5))
+    limit: fetchLimit
   }, 300);
   const items = Array.isArray(data?.items) ? data.items : [];
   const logs = Array.isArray(data?.life_logs) ? data.life_logs : [];
@@ -295,12 +460,17 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
   const memHeader = isRpgScope ? '【本机剧本记忆召回（独立世界索引）】' : '【本机统一记忆召回（主页／通话／通讯共享）】';
   const logHeader = '【近期生活打卡（近7天）】';
   const blocks = [];
+  const selectedIds = [];
   let used = 0;
 
   const bullets = [];
   for (const it of items) {
+    if (bullets.length >= maxItems) break;
     const body = clampUnifiedText(it?.content || '', UNIFIED_ITEM_MAX_CHARS - 2);
     if (!body) continue;
+    const rawId = String(it?.id || '').trim();
+    const trackId = rawId || `fts:${normCompactText(body).slice(0, 48)}`;
+    if (excludeSet?.has(trackId)) continue;
     const line = `- ${body}`;
     const need = (bullets.length ? 1 : memHeader.length + 1) + line.length;
     if (used + need > UNIFIED_BLOCK_MAX_CHARS) {
@@ -308,11 +478,13 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
       if (remain >= 24) {
         const clipped = `- ${clampUnifiedText(body, remain - 2)}`;
         bullets.push(clipped);
+        selectedIds.push(trackId);
         used += (bullets.length > 1 ? 1 : memHeader.length + 1) + clipped.length;
       }
       break;
     }
     bullets.push(line);
+    selectedIds.push(trackId);
     used += need;
   }
   if (bullets.length) blocks.push(`${memHeader}\n${bullets.join('\n')}`);
@@ -323,14 +495,19 @@ export async function searchUnifiedMemory({ query = '', personaId = '', scope = 
     const cat = clampUnifiedText(it?.category || '', 32);
     const detail = clampUnifiedText(it?.detail || '', Math.min(200, UNIFIED_ITEM_MAX_CHARS - 16));
     if (!cat || !detail) continue;
+    const rawLogId = String(it?.id || '').trim();
+    const trackId = rawLogId ? `log:${rawLogId}` : `log:${cat}:${normCompactText(detail).slice(0, 32)}`;
+    if (excludeSet?.has(trackId)) continue;
     const line = `- [${cat}] ${detail}`;
     const need = (logLines.length ? 1 : sepLen + logHeader.length + 1) + line.length;
     if (used + need > UNIFIED_BLOCK_MAX_CHARS) break;
     logLines.push(line);
+    selectedIds.push(trackId);
     used += need;
   }
   if (logLines.length) blocks.push(`${logHeader}\n${logLines.join('\n')}`);
 
+  if (typeof onSelectedIds === 'function' && selectedIds.length) onSelectedIds(selectedIds);
   const out = blocks.join('\n\n');
   return out.length > UNIFIED_BLOCK_MAX_CHARS
     ? `${out.slice(0, UNIFIED_BLOCK_MAX_CHARS - 1).trimEnd()}…`

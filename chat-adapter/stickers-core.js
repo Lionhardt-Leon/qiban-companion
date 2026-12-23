@@ -312,31 +312,123 @@ export function normalizeTags(raw) {
   return out;
 }
 
-export function parseVisionMetadata(rawText, fallbackLabel = '') {
+const VISION_REFUSAL_RE = /(?:无法描述|无法识别|无法生成|无法处理|无法提供|无法完成|不能提供|不能描述|不能处理|抱歉|对不起|很遗憾|违规|敏感(?:内容|画面|图像|信息)?|不便(?:描述|展示|提供|处理)?|不符合(?:规范|政策|安全)|安全政策|色情|低俗|露骨|成人内容|nsfw|\bsorry\b|\bapologize\b|\bcannot\b|\bcan't\b|\bunable\s+to\b|\binappropriate\b|\bpolicy\b|\bguidelines?\b|\bexplicit\b|\bviolat(?:e|es|ion)\b|\brefus(?:e|al)\b)/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GARBAGE_FILE_RE = /^(?:(?:img|gem[_-]?photo|dsc|dcim|pxl|mvimg|screenshot|wx[_-]?camera|mmexport|retouch|photo|image|sticker|pic|file|tmp|temp|untitled)[\s._\-]*[\da-f_\-]*|[\da-f]{12,}|[\d\s._\-()]+|表情\d+|w\d+|s\d+)$/i;
+
+export function isVisionRefusalText(rawText = '') {
+  const s = String(rawText || '').trim();
+  if (!s) return true;
+  return VISION_REFUSAL_RE.test(s);
+}
+
+export function extractMeaningfulFilenameLabel(filename = '') {
+  const base = (String(filename || '').split(/[\\/]/).pop() || '').replace(/\.[^.]+$/, '').trim();
+  if (!base || UUID_RE.test(base) || GARBAGE_FILE_RE.test(base)) return '';
+  let cleaned = base
+    .replace(/^(?:img|gem[_-]?photo|dsc|dcim|pxl|mvimg|screenshot|wx[_-]?camera|mmexport|retouch)[\s._\-]+/i, '')
+    .replace(/^\d+[\s._\-]+/, '')
+    .replace(/[\s._\-]+\d{6,}$/, '')
+    .replace(/\(\d+\)$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || UUID_RE.test(cleaned) || GARBAGE_FILE_RE.test(cleaned) || isVisionRefusalText(cleaned)) return '';
+  const hasCjk = /[\u4e00-\u9fff]/.test(cleaned);
+  const hasWord = /[a-zA-Z]{2,}/.test(cleaned);
+  if (!hasCjk && !hasWord) return '';
+  return cleaned.slice(0, 30);
+}
+
+export function isStickerPendingTag(sticker) {
+  if (!sticker || typeof sticker !== 'object') return true;
+  if (sticker.tagStatus === 'pending') return true;
+  const label = String(sticker.label || '').trim();
+  if (!label || isVisionRefusalText(label) || (sticker.details && isVisionRefusalText(sticker.details))) return true;
+  if (!sticker.analyzed && !(sticker.tags || []).length && !String(sticker.details || '').trim()) return true;
+  return false;
+}
+
+function buildPendingFallback(fallbackLabel = '', filename = '') {
+  const fnLabel = extractMeaningfulFilenameLabel(filename) || extractMeaningfulFilenameLabel(fallbackLabel);
+  const safePrev = fallbackLabel && !isVisionRefusalText(fallbackLabel) ? String(fallbackLabel).trim().slice(0, 40) : '';
+  return {
+    label: fnLabel || safePrev,
+    tags: fnLabel ? normalizeTags([fnLabel]) : [],
+    details: '',
+    background: '',
+    usage: '',
+    analyzed: false,
+    tagStatus: 'pending',
+    refused: true,
+    fallbackUsed: Boolean(fnLabel)
+  };
+}
+
+export function parseVisionMetadata(rawText, fallbackLabel = '', { filename = '' } = {}) {
   const text = String(rawText || '').trim();
-  let candidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  if (isVisionRefusalText(text)) return buildPendingFallback(fallbackLabel, filename);
+  const candidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  if (isVisionRefusalText(candidate)) return buildPendingFallback(fallbackLabel, filename);
+
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start >= 0 && end > start) {
     try {
       const obj = JSON.parse(candidate.slice(start, end + 1));
       if (obj && typeof obj === 'object') {
+        const probe = [obj.label, obj.details, obj.description, obj.background, obj.usage].filter(Boolean).join(' ');
+        if (!probe.trim() || isVisionRefusalText(probe)) return buildPendingFallback(fallbackLabel, filename);
         const label = String(obj.label || '').trim().slice(0, 40) || fallbackLabel;
         const tags = normalizeTags(obj.tags);
         const details = String(obj.details || obj.description || '').trim().slice(0, 300);
         const background = String(obj.background || '').trim().slice(0, 160);
         const usage = String(obj.usage || '').trim().slice(0, 160);
-        return { label, tags, details, background, usage, analyzed: true };
+        return { label, tags, details, background, usage, analyzed: true, tagStatus: 'done', refused: false };
       }
     } catch {}
   }
+
+  const firstLine = candidate.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+  const segs = firstLine.split(/[|｜]/).map(s => s.trim()).filter(Boolean);
+  let mood = '', expr = '', usage = '';
+  for (const seg of segs) {
+    const m = seg.match(/^(情绪|神态|表情|适用场景|场景|语境)\s*[:：]\s*(.+)$/);
+    if (!m) continue;
+    const k = m[1], v = m[2].trim();
+    if (!v || isVisionRefusalText(v)) continue;
+    if (k === '情绪') mood = v;
+    else if (k === '神态' || k === '表情') expr = v;
+    else usage = v;
+  }
+  if (mood || expr || usage) {
+    const label = (mood || expr || fallbackLabel || '表情').slice(0, 40);
+    const tags = normalizeTags([mood, ...expr.split(/[、，,\s/／]+/), ...usage.split(/[、，,\s/／]+/)].filter(Boolean));
+    const summary = [mood ? `情绪：${mood}` : '', expr ? `神态：${expr}` : '', usage ? `适用场景：${usage}` : ''].filter(Boolean).join('｜').slice(0, 60);
+    return {
+      label,
+      tags: tags.length ? tags : normalizeTags([label]),
+      details: summary,
+      background: '',
+      usage: usage.slice(0, 160),
+      analyzed: true,
+      tagStatus: 'done',
+      refused: false
+    };
+  }
+
+  const compact = firstLine.replace(/^["'「『【]+|["'」』】]+$/g, '').trim();
+  if (!compact || isVisionRefusalText(compact)) return buildPendingFallback(fallbackLabel, filename);
+  const label = compact.slice(0, 30) || fallbackLabel;
   return {
-    label: fallbackLabel,
-    tags: fallbackLabel ? [fallbackLabel] : [],
-    details: text.slice(0, 300),
+    label,
+    tags: normalizeTags(label ? [label] : []),
+    details: candidate.slice(0, 300),
     background: '',
     usage: '',
-    analyzed: Boolean(text)
+    analyzed: true,
+    tagStatus: 'done',
+    refused: false
   };
 }
 
@@ -401,6 +493,7 @@ export function resolveCharacterStickerPack(character, webStore = {}, nativeCont
         background: String(override.background ?? item.background ?? '').slice(0, 160),
         usage: String(override.usage ?? item.usage ?? '').slice(0, 160),
         analyzed: Boolean(override.analyzed ?? item.analyzed),
+        ...(override.tagStatus || item.tagStatus ? { tagStatus: String(override.tagStatus || item.tagStatus) } : {}),
         width: Number(item.width) || 256,
         height: Number(item.height) || 256,
         origin: 'native',
@@ -429,6 +522,7 @@ export function resolveCharacterStickerPack(character, webStore = {}, nativeCont
         background: String(item.background || '').slice(0, 160),
         usage: String(item.usage || '').slice(0, 160),
         analyzed: Boolean(item.analyzed),
+        ...(item.tagStatus ? { tagStatus: String(item.tagStatus) } : {}),
         width: Number(item.width) || 256,
         height: Number(item.height) || 256,
         origin: 'web'

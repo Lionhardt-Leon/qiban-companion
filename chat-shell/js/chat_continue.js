@@ -14,6 +14,7 @@ import { ensureMemEpoch } from './memory_epoch.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { buildRpgSettlementTail } from './rpg_prompt.js';
+import { resolveReplyLengthConfig } from './composer_guardrails.js';
 
 export async function buildContinueContext({
   conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
@@ -60,6 +61,7 @@ export async function continuePrivateMessageReply({
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
   const baseSettings = chatSettings || getSettings(storage);
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
+  const lengthCfg = resolveReplyLengthConfig(conversation, { storage });
   const baseText = String(target.text || '');
   const baseReasoning = String(target.meta?.reasoning || '');
   const messages = await buildContinueContext({
@@ -72,7 +74,7 @@ export async function continuePrivateMessageReply({
       depth0Config, signal, fetchImpl,
       body: {
         temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
-        stream: settings.stream !== false, __qibanDepth0: isCompanion, __qibanProOverride: proApplied
+        stream: settings.stream !== false, ...(lengthCfg.maxTokens > 0 ? { max_tokens: lengthCfg.maxTokens } : {}), __qibanDepth0: isCompanion, __qibanProOverride: proApplied
       },
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();

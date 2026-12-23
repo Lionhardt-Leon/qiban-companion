@@ -20,7 +20,7 @@ import {
 } from '../adapter/kb-memory-core.js';
 import { replaceChatUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { requestLlmCompletion } from './llm_request.js';
-import { getSettings } from './settings.js';
+import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { STORAGE_KEY, loadAppStore, saveAppStore } from './storage.js';
 import { isParallelThread, isSoulConversation, personaIdOf, recordMemoryTombstone } from './soul_store.js';
 
@@ -174,6 +174,7 @@ export async function importStructuredDocs({
   for (const doc of docs) for (const chunk of splitTextChunks(doc.text, 6000)) tasks.push({ name: doc.name, text: chunk });
   const maxBatches = Math.min(tasks.length, 24);
   const activeSettings = settings || getSettings(storage);
+  const routed = resolveBackgroundLightProvider(activeSettings, { storage });
   const collected = [];
   let done = 0, cursor = 0, aiSucceeded = 0, fallbackCount = 0, lastError = '';
 
@@ -184,7 +185,7 @@ export async function importStructuredDocs({
       let parsed = [];
       try {
         const prompt = buildAiOrganizePrompt({ kind, fileName: task.name, characterName, chunkText: task.text });
-        const raw = await requestLlmCompletion({ settings: activeSettings, messages: prompt, reasoningEffort: 'disabled', body: { temperature: 0.2, max_tokens: 2400, stream: false, __qibanDiagKind: 'summary', __qibanBackground: true }, fetchImpl });
+        const raw = await requestLlmCompletion({ settings: routed.settings, provider: routed.provider, messages: prompt, reasoningEffort: 'disabled', body: { temperature: 0.2, max_tokens: 2400, stream: false, __qibanDepth0: false, __qibanDiagKind: 'summary', __qibanBackground: true }, fetchImpl });
         parsed = parseAiOrganizedItems(raw, { kind, scope, source: 'ai-import' });
         if (parsed.length) aiSucceeded++; else lastError = '模型未返回标准 JSON 条目';
       } catch (err) {
@@ -214,8 +215,10 @@ export async function extractChatMemoryWithAi({
   const valid = (messages || []).filter(m => m && ['user', 'assistant'].includes(m.role) && m.text);
   if (!character || !valid.length) throw new Error('当前对话暂无可提炼的聊天记录。');
   const prompt = buildAiExtractMemoryPrompt({ characterName: character.name || '角色', userName, messages: valid });
+  const routed = resolveBackgroundLightProvider(settings || getSettings(storage), { storage });
   const raw = await requestLlmCompletion({
-    settings: settings || getSettings(storage),
+    settings: routed.settings,
+    provider: routed.provider,
     messages: prompt,
     reasoningEffort: 'disabled',
     body: { temperature: 0.2, max_tokens: 1800, stream: false, __qibanDepth0: false, __qibanDiagKind: 'summary', __qibanBackground: true },

@@ -175,6 +175,8 @@ import {
 import {
   AUTO_REBASE_THRESHOLD,
   DEFAULT_STATE_FIELDS,
+  STATE_TAIL_MAX_CHARS,
+  STATE_TAIL_SAVER_MAX_CHARS,
   buildStateProtocol,
   buildTimeContext,
   deriveStateCard,
@@ -291,6 +293,7 @@ import {
 } from '../chat-shell/js/group_call_service.js';
 import {
   DYNAMIC_TAIL_MAX_CHARS,
+  DYNAMIC_TAIL_SAVER_MAX_CHARS,
   UNIFIED_BLOCK_MAX_CHARS,
   UNIFIED_ITEM_MAX_CHARS,
   attachDynamicTail,
@@ -357,10 +360,12 @@ import {
   openOrCreateCharacterConversation
 } from '../chat-shell/js/contacts_directory.js';
 import {
+  AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS,
   estimateTextTokens,
   evaluateAutoSummaryTrigger,
   maybeRunAutoSummary
 } from '../chat-shell/js/auto_summary.js';
+import { collectSettingsSummary } from '../chat-shell/js/diag_export.js';
 import {
   DIAG_KINDS,
   DIAG_SCHEMA,
@@ -2210,12 +2215,20 @@ check(() => assert.equal(evalAt60.shouldTrigger, true, '60 uncompressed messages
 check(() => assert.equal(evalAt60.reason, 'message-threshold'));
 check(() => assert.equal(evalAt60.keepRecent, 20));
 
-// At token threshold (>= 20,000 estimated tokens with only 25 messages): MUST trigger
-const longMsgs = makeSeries(25, 1400);
-check(() => assert.ok(estimateTextTokens(longMsgs.map(m => m.text).join('')) >= 20_000));
-const evalTok = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: longMsgs, storage: autoStorage });
-check(() => assert.equal(evalTok.shouldTrigger, true, '25 messages exceeding 20,000 estimated tokens triggers compression'));
+// At token threshold: 25 messages with keepRecent=20 only has 5 compressible (< 12 guardrail) -> MUST NOT trigger; 32 messages (12 compressible) -> MUST trigger
+const longMsgs25 = makeSeries(25, 1400);
+check(() => assert.ok(estimateTextTokens(longMsgs25.map(m => m.text).join('')) >= 20_000));
+const evalTokBlocked = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: longMsgs25, storage: autoStorage });
+check(() => assert.equal(evalTokBlocked.shouldTrigger, false, '25 messages (compressible=5 < 12) blocked by min-delta-cooldown guardrail'));
+check(() => assert.equal(evalTokBlocked.reason, 'min-delta-cooldown'));
+check(() => assert.equal(evalTokBlocked.compressibleCount, 5));
+
+const longMsgs32 = makeSeries(32, 1400);
+check(() => assert.ok(estimateTextTokens(longMsgs32.map(m => m.text).join('')) >= 20_000));
+const evalTok = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: longMsgs32, storage: autoStorage });
+check(() => assert.equal(evalTok.shouldTrigger, true, '32 messages (compressible=12 >= 12) exceeding 20,000 estimated tokens triggers compression'));
 check(() => assert.equal(evalTok.reason, 'token-threshold'));
+check(() => assert.equal(evalTok.compressibleCount, 12));
 
 // inCall=true MUST skip even when over threshold
 const evalInCall = evaluateAutoSummaryTrigger({ conversation: autoConvBase, messages: makeSeries(70, 20), inCall: true, storage: autoStorage });
@@ -5281,6 +5294,209 @@ clearDiagLogs();
   check(() => assert.ok(javaMain.includes('"getGlobalPrompt"') && javaMain.includes('"setGlobalPrompt"') && javaMain.includes('globalPromptSync'), 'Android exposes globalPrompt bridge & hot-sync'));
   check(() => assert.ok(bridgeSrc.includes('getGlobalPrompt()') && bridgeSrc.includes('setGlobalPrompt(text)') && bridgeSrc.includes("event.type==='globalPromptSync'"), 'bridge.js exposes globalPrompt read/write & hot-sync'));
   check(() => assert.ok(swiftSrv.includes('func ensureRunning()') && swiftCtrl.includes('willEnterForegroundNotification') && swiftCtrl.includes('case "ensureLoopback":'), 'iOS loopback server keeps alive and auto-restarts on foreground/lock recovery'));
+}
+
+// 34. Pro Cost Hemostasis: background memory tasks -> Flash, auto_summary min-delta >=12 guardrail & dynamic tail tightening / Tail-Saver mode
+{
+  // 34.1 Background rollout / fusion / bond_diary auto-route deepseek-v4-pro -> deepseek-v4-flash (and respect opt-out)
+  const bgSt = makeStorage();
+  const proProv8e = { id: 'qiban-app', protocol: 'qiban-app', baseUrl: 'https://qiban.app/v1', apiKey: 'qiban-app-managed', model: 'deepseek-v4-pro' };
+  const proSettings8e = { chatProviders: [proProv8e], defaultChatProviderId: 'qiban-app', model: 'deepseek-v4-pro', stream: true, reasoningEffort: 'high' };
+  const char8e = { id: 'c_8e', qibanId: 'qb_8e', name: '恩雅', prompt: '温柔细腻的伴侣' };
+  const conv8e = { id: 'private:c_8e', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['c_8e'] };
+  const baseTs = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const idleMsgs = Array.from({ length: 14 }, (_, i) => ({
+    id: `r8e_${i + 1}`, role: i % 2 === 0 ? 'user' : 'assistant',
+    text: `第 ${i + 1} 轮伴侣对话细节：傍晚散步与手冲咖啡`,
+    createdAt: i < 12 ? baseTs + i * 60_000 : baseTs + 5 * 3600_000 + (i - 12) * 60_000,
+    status: 'sent'
+  }));
+  saveAppStore({ version: 1, characters: [char8e], conversations: [conv8e], messages: { [conv8e.id]: idleMsgs }, activeConversationId: conv8e.id }, bgSt);
+
+  // Seed main chat snapshot to verify background rollout/fusion/diary never overwrite it
+  await requestLlmCompletion({
+    provider: proProv8e, settings: { ...proSettings8e, stream: false },
+    messages: [{ role: 'user', content: 'MAIN_CHAT_SNAP_GUARD' }],
+    body: { stream: false, __qibanDiagKind: 'chat' },
+    fetchImpl: async () => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-v4-pro', choices: [{ message: { content: 'ok' } }] }) })
+  });
+
+  // 34.1a memory_rollout routes Pro -> Flash
+  const rolloutReqModels = [];
+  const validRolloutTxt = '标题: 傍晚散步与手冲咖啡\n日期: 2026-12-18\n标签: 散步、咖啡\n心情: 温暖松弛\n摘要: 两人傍晚沿江散步并聊起手冲耶加雪菲的香气，约定周末再去老书店。\n瞬间: “周末一起去老书店吧”';
+  const rollResPro = await maybeRunMemoryRollout({
+    conversationId: conv8e.id, character: char8e, reason: 'idle',
+    chatSettings: proSettings8e, storage: bgSt, upsertUnifiedMemory: async () => true,
+    fetchImpl: async (_u, init) => {
+      const body = JSON.parse(init.body);
+      rolloutReqModels.push(body.model);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-flash', choices: [{ message: { content: validRolloutTxt } }] }) };
+    }
+  });
+  check(() => assert.equal(rollResPro.ran, true, 'rollout succeeds under Pro chat settings'));
+  check(() => assert.equal(rolloutReqModels[0], 'deepseek-v4-flash', 'memory_rollout auto-switches deepseek-v4-pro -> deepseek-v4-flash'));
+  check(() => assert.equal(rollResPro.modelUsed, 'deepseek-v4-flash') && assert.equal(rollResPro.lightModelSwitched, true));
+
+  // 34.1b memory_fusion routes Pro -> Flash
+  const v8e = loadSoulVault(bgSt);
+  const baseRoll = v8e.personas.qb_8e.rollouts[0];
+  v8e.personas.qb_8e.rollouts = [0, 1, 2, 3].map(idx => ({
+    ...baseRoll, id: `rol_8e_${idx}`, title: `卷宗${idx + 1}`, date: `2026-12-${15 + idx}`, fused: false, isolated: false, createdAt: baseTs + idx * 1000
+  }));
+  saveSoulVault(v8e, bgSt);
+  const fusionReqModels = [];
+  const validFusionTxt = '无\n===目录===\n【关系基线】彼此默契陪伴。\n【称呼与雷区】自然称呼。\n【偏好习惯】喜欢手冲耶加雪菲。\n【共同回忆索引】2026-12-18 傍晚江边散步。\n【近期心事】期待周末老书店。\n【可查档主题】咖啡、散步。';
+  const fusResPro = await maybeRunMemoryFusion({
+    pid: 'qb_8e', character: char8e, date: new Date(baseTs + 10_000),
+    chatSettings: proSettings8e, storage: bgSt, flush: () => {},
+    fetchImpl: async (_u, init) => {
+      const body = JSON.parse(init.body);
+      fusionReqModels.push(body.model);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-flash', choices: [{ message: { content: validFusionTxt } }] }) };
+    }
+  });
+  check(() => assert.equal(fusResPro.ran, true, 'memory_fusion succeeds under Pro chat settings'));
+  check(() => assert.equal(fusionReqModels[0], 'deepseek-v4-flash', 'memory_fusion auto-switches deepseek-v4-pro -> deepseek-v4-flash'));
+  check(() => assert.equal(fusResPro.modelUsed, 'deepseek-v4-flash') && assert.equal(fusResPro.lightModelSwitched, true));
+
+  // 34.1c bond_diary routes Pro -> Flash (and respects backgroundLightModelEnabled=false opt-out)
+  const diaryReqModels = [];
+  const diaryResPro = await generateBondDiary({
+    character: char8e, pid: 'qb_8e', date: new Date(baseTs + 20_000),
+    chatSettings: proSettings8e, storage: bgSt, searchUnified: async () => '', flush: () => {},
+    fetchImpl: async (_u, init) => {
+      const body = JSON.parse(init.body);
+      diaryReqModels.push(body.model);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-flash', choices: [{ message: { content: '今晚江风很轻，想起你聊起耶加雪菲和周末老书店时的神情，心里悄悄暖了一下。' } }] }) };
+    }
+  });
+  check(() => assert.equal(diaryResPro.ok, true, 'bond_diary succeeds under Pro chat settings'));
+  check(() => assert.equal(diaryReqModels[0], 'deepseek-v4-flash', 'bond_diary auto-switches deepseek-v4-pro -> deepseek-v4-flash'));
+  check(() => assert.equal(diaryResPro.modelUsed, 'deepseek-v4-flash') && assert.equal(diaryResPro.lightModelSwitched, true));
+  check(() => assert.ok(getLastRequestSnapshot().messages.some(m => m.content === 'MAIN_CHAT_SNAP_GUARD'), 'rollout/fusion/diary background calls never overwrite main chat lastRequestSnapshot'));
+
+  const diaryOptOut = await generateBondDiary({
+    character: char8e, pid: 'qb_8e', date: new Date(baseTs + 30_000),
+    chatSettings: proSettings8e, advancedSettings: { backgroundLightModelEnabled: false }, storage: bgSt, searchUnified: async () => '', flush: () => {},
+    fetchImpl: async (_u, init) => {
+      const body = JSON.parse(init.body);
+      diaryReqModels.push(body.model);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ model: 'deepseek-v4-pro', choices: [{ message: { content: '关掉轻量开关时保持原模型。' } }] }) };
+    }
+  });
+  check(() => assert.equal(diaryOptOut.ok, true) && assert.equal(diaryReqModels[1], 'deepseek-v4-pro') && assert.equal(diaryOptOut.lightModelSwitched, false, 'backgroundLightModelEnabled=false keeps original Pro model'));
+
+  // Also verify deepseek-pro -> deepseek-flash fallback
+  const shortProProv = { id: 'custom_ds', protocol: 'openai-chat', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test', model: 'deepseek-pro' };
+  const shortSwitch = resolveBackgroundLightProvider({ chatProviders: [shortProProv], defaultChatProviderId: 'custom_ds', model: 'deepseek-pro' }, { storage: bgSt });
+  check(() => assert.equal(shortSwitch.switched, true) && assert.equal(shortSwitch.model, 'deepseek-flash', 'deepseek-pro switches to deepseek-flash'));
+
+  // 34.2 auto_summary minimum compressible delta guardrail (uncompressedCount - keepRecent >= 12) + keepRecent validation
+  check(() => assert.equal(AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS, 12));
+  const loopSt = makeStorage();
+  const makeLongReplySeries = (count, startIdx = 1) => Array.from({ length: count }, (_, i) => ({
+    id: `lr_${startIdx + i}`, role: i % 2 === 0 ? 'user' : 'assistant',
+    text: i % 2 === 0 ? `第${startIdx + i}轮用户发言：` + '继续聊聊刚才的剧情细节和约定吧。'.repeat(12) : `第${startIdx + i}轮长文回复：` + '窗外雨声敲打着琉璃瓦，灯光在木桌上投下温润光晕。'.repeat(110),
+    attachments: [], createdAt: 100_000 + (startIdx + i) * 1000, status: 'sent', meta: {}
+  }));
+  const loopConv = { id: 'private:c_loop', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['c_loop'], qibanContextSummary: '前情摘要', qibanSummaryUpToId: 'lr_20' };
+  // 20 compressed + 22 uncompressed (keepRecent=20 -> only 2 compressible, yet estimatedTokens > 20,000!)
+  const msgsAfter2Turns = makeLongReplySeries(42, 1);
+  const evalLoop2 = evaluateAutoSummaryTrigger({ conversation: loopConv, messages: msgsAfter2Turns, storage: loopSt });
+  check(() => assert.ok(evalLoop2.estimatedTokens >= 20_000, 'reproduces real-device 22 long uncompressed messages > 20,000 tok'));
+  check(() => assert.equal(evalLoop2.uncompressedCount, 22) && assert.equal(evalLoop2.compressibleCount, 2));
+  check(() => assert.equal(evalLoop2.shouldTrigger, false, '22 uncompressed messages (delta=2 < 12) MUST NOT re-trigger compression loop'));
+  check(() => assert.equal(evalLoop2.reason, 'min-delta-cooldown'));
+
+  // 20 compressed + 31 uncompressed (delta=11 < 12) -> still blocked
+  const evalLoop11 = evaluateAutoSummaryTrigger({ conversation: loopConv, messages: makeLongReplySeries(51, 1), storage: loopSt });
+  check(() => assert.equal(evalLoop11.compressibleCount, 11) && assert.equal(evalLoop11.shouldTrigger, false) && assert.equal(evalLoop11.reason, 'min-delta-cooldown', 'delta=11 still cooled down'));
+
+  // 20 compressed + 32 uncompressed (delta=12 >= 12) -> triggers cleanly
+  const evalLoop12 = evaluateAutoSummaryTrigger({ conversation: loopConv, messages: makeLongReplySeries(52, 1), storage: loopSt });
+  check(() => assert.equal(evalLoop12.compressibleCount, 12) && assert.equal(evalLoop12.shouldTrigger, true) && assert.equal(evalLoop12.reason, 'token-threshold', 'delta=12 allows token-threshold compression'));
+
+  // Settings keepRecent validation: never closer than 12 to msgThreshold
+  const clampedAdv = saveAdvancedSettings({ autoSummaryMsgThreshold: 24, autoSummaryKeepRecent: 20 }, loopSt);
+  check(() => assert.equal(clampedAdv.autoSummaryMsgThreshold, 24) && assert.equal(clampedAdv.autoSummaryKeepRecent, 12, 'saveAdvancedSettings clamps keepRecent <= msgThreshold - 12'));
+
+  // 34.3 stateCardTail cap (core + newest fields), dedupeTailBlock asymmetric truncation fix, and Tail-Saver mode (3,000 -> 1,200)
+  check(() => assert.equal(DYNAMIC_TAIL_SAVER_MAX_CHARS, 1200));
+  const bloatedCard = {
+    场景: '深夜灯火柔和的顶层书房窗边，雨滴敲打落地窗',
+    穿着: '米白色羊毛针织开衫与深蓝长裙',
+    身体: '靠在沙发扶手边，呼吸平稳放松',
+    心境: '温柔安心且略带困意',
+    旧字段1: '最早写入且已经陈旧的详细状态描写，'.repeat(8),
+    旧字段2: '第二早写入的陈旧详细状态描写，'.repeat(8),
+    旧字段3: '第三早写入的陈旧详细状态描写，'.repeat(8),
+    旧字段4: '第四早写入的陈旧详细状态描写，'.repeat(8),
+    旧字段5: '第五早写入的陈旧详细状态描写，'.repeat(8),
+    旧字段6: '第六早写入的陈旧详细状态描写，'.repeat(8),
+    最新情绪细节: '眼角微弯，指尖轻轻搭在杯沿上',
+    最新互动距离: '两人并肩坐在地毯旁，相距半步'
+  };
+  const cappedStd = formatStateTail(bloatedCard);
+  const cappedSaver = formatStateTail(bloatedCard, { maxChars: STATE_TAIL_SAVER_MAX_CHARS });
+  check(() => assert.ok(cappedStd.length <= STATE_TAIL_MAX_CHARS, `standard formatStateTail capped <= ${STATE_TAIL_MAX_CHARS} (got ${cappedStd.length})`));
+  check(() => assert.ok(cappedSaver.length <= STATE_TAIL_SAVER_MAX_CHARS, `saver formatStateTail capped <= ${STATE_TAIL_SAVER_MAX_CHARS} (got ${cappedSaver.length})`));
+  for (const coreKey of DEFAULT_STATE_FIELDS) {
+    check(() => assert.ok(cappedStd.includes(`${coreKey}:`) && cappedSaver.includes(`${coreKey}:`), `capped stateCardTail preserves core field ${coreKey}`));
+  }
+  check(() => assert.ok(cappedStd.includes('最新互动距离:') && cappedStd.includes('最新情绪细节:') && !cappedStd.includes('旧字段1:'), 'capped stateCardTail prioritizes newest extra fields over oldest stale fields'));
+
+  // Even when all 4 core fields are max-length (160 chars each), saver cap still preserves all 4 core fields within budget
+  const hugeCoreCard = { 场景: '景'.repeat(160), 穿着: '衣'.repeat(160), 身体: '身'.repeat(160), 心境: '心'.repeat(160) };
+  const hugeCoreTail = formatStateTail(hugeCoreCard, { maxChars: STATE_TAIL_SAVER_MAX_CHARS });
+  check(() => assert.ok(hugeCoreTail.length <= STATE_TAIL_SAVER_MAX_CHARS && DEFAULT_STATE_FIELDS.every(k => hugeCoreTail.includes(`${k}:`)), 'huge 4x160 core fields survive inside STATE_TAIL_SAVER_MAX_CHARS cap'));
+
+  // dedupeTailBlock catches asymmetric truncation between dynamicKb (shorter body due to metadata prefix) and unifiedBlock (longer body)
+  const longSharedMem = '傍晚在老城区书店避雨时一起挑选绝版诗集，老板送了两张手绘书签，后来又去街角喝了桂花酒酿圆子并约好下个月看流星雨。'.repeat(6);
+  const kbTruncBullet = `【智能长期记忆（结构化记忆库）】\n- [共同经历｜触发｜重要度80｜用途：自然衔接彼此一起经历过的事，保持情感温度与连续记忆细节描写] 书店避雨：${longSharedMem.slice(0, 260)}…`;
+  const uniLongBullet = `【本机统一记忆召回（主页／通话／通讯共享）】\n- 书店避雨：${longSharedMem.slice(0, 290)}…\n- 独有记忆：喜欢在深夜听黑胶大提琴独奏`;
+  const uniDedupAsym = dedupeTailBlock(uniLongBullet, [kbTruncBullet]);
+  check(() => assert.ok(!uniDedupAsym.includes('书店避雨') && uniDedupAsym.includes('黑胶大提琴独奏'), 'dedupeTailBlock deduplicates asymmetrically truncated unifiedBlock vs dynamicKb bullets'));
+
+  // End-to-end buildPrivateMessages with Tail-Saver mode ON vs OFF
+  const tsSt = makeStorage();
+  saveSoulPrefs({ stateCard: true, stateCardMode: 'detailed', timeAware: true }, tsSt);
+  const tsChar = { id: 'c_ts', qibanId: 'qb_ts', name: '恩雅', prompt: '温柔陪伴' };
+  const tsConv = { id: 'private:c_ts', type: 'private', mode: 'companion', title: '恩雅', memberIds: ['c_ts'], qibanStateCard: { base: bloatedCard, baseMsgId: 'm0', updatedAt: 1000 } };
+  const hugeKbFn = ({ maxTotalChars }) => {
+    const raw = `【智能知识库（按分类、权重与提示词映射自动激活）】\n- [故事｜触发｜权重80] 长设定：${'动态知识库详细世界观设定说明。'.repeat(80)}`;
+    return maxTotalChars > 0 ? raw.slice(0, maxTotalChars) : raw;
+  };
+  const hugeUniFn = async () => `【本机统一记忆召回（主页／通话／通讯共享）】\n- ${'统一记忆召回片段内容。'.repeat(45)}`;
+  const userQ = '今晚月色真好，我们聊会儿天吧。';
+
+  const stdMsgs = await buildPrivateMessages({
+    conversation: tsConv, character: tsChar, history: [], userText: userQ,
+    searchMemory: hugeUniFn, kbBuilder: hugeKbFn, storage: tsSt, date: new Date(2026, 11, 18, 22, 0)
+  });
+  const stdUser = stdMsgs.at(-1).content;
+  const stdPrefix = stdUser.slice(0, stdUser.indexOf('【用户本轮消息】\n') + '【用户本轮消息】\n'.length);
+  check(() => assert.ok(stdPrefix.length <= DYNAMIC_TAIL_MAX_CHARS && stdPrefix.length > DYNAMIC_TAIL_SAVER_MAX_CHARS, `default tail mode allows up to 3,000 chars (got ${stdPrefix.length})`));
+
+  saveAdvancedSettings({ tailSaverEnabled: true }, tsSt);
+  check(() => assert.equal(getAdvancedSettings(tsSt).tailSaverEnabled, true, 'tailSaverEnabled persists in advanced settings'));
+  const saverMsgs = await buildPrivateMessages({
+    conversation: tsConv, character: tsChar, history: [], userText: userQ,
+    searchMemory: hugeUniFn, kbBuilder: hugeKbFn, storage: tsSt, date: new Date(2026, 11, 18, 22, 0)
+  });
+  const saverUser = saverMsgs.at(-1).content;
+  const saverPrefix = saverUser.slice(0, saverUser.indexOf('【用户本轮消息】\n') + '【用户本轮消息】\n'.length);
+  check(() => assert.ok(saverPrefix.length <= DYNAMIC_TAIL_SAVER_MAX_CHARS, `Tail-Saver mode caps total dynamic tail <= ${DYNAMIC_TAIL_SAVER_MAX_CHARS} chars (got ${saverPrefix.length})`));
+  check(() => assert.ok(saverPrefix.includes('【当前状态卡') && saverPrefix.includes('场景:') && saverPrefix.includes('【现实时间感知】'), 'Tail-Saver preserves stateCardTail & timeCtx'));
+  check(() => assert.ok(saverUser.endsWith(`【用户本轮消息】\n${userQ}`), 'Tail-Saver never truncates user message'));
+  check(() => assert.ok(saverPrefix.length < stdPrefix.length, `Tail-Saver significantly shrinks tail (${saverPrefix.length} < ${stdPrefix.length})`));
+
+  // Diagnostics summary & settings UI wiring check
+  const diagSum8e = collectSettingsSummary({ storage: tsSt });
+  check(() => assert.equal(diagSum8e.tailSaverEnabled, true));
+  const diagMd8e = buildDiagnosticsMarkdown({ settingsSummary: diagSum8e, logs: [] });
+  check(() => assert.ok(diagMd8e.includes('尾槽省流: 开(1200字)'), 'diagnostics markdown reports tail-saver mode status'));
+  const uiSetSrc = await readFile(join(SHELL, 'js/ui_settings.js'), 'utf-8');
+  check(() => assert.ok(uiSetSrc.includes('id="set-tail-saver"') && uiSetSrc.includes('AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS'), 'ui_settings.js exposes tail-saver toggle & keepRecent min-delta guardrail'));
 }
 clearDiagLogs();
 

@@ -116,7 +116,7 @@ export function normalizeConversationSoulFields(conv) {
     const base = sanitizeStateMap(conv.qibanStateCard.base, MAX_STATE_KEYS);
     const baseMsgId = clampStr(conv.qibanStateCard.baseMsgId || '', 100);
     const updatedAt = Math.max(0, Number(conv.qibanStateCard.updatedAt) || 0);
-    if (Object.keys(base).length || baseMsgId || updatedAt) next.qibanStateCard = { base, baseMsgId, updatedAt };
+    if (Object.keys(base).length || baseMsgId || updatedAt) next.qibanStateCard = { base, baseMsgId, updatedAt, ...(conv.qibanStateCard.manualEdit === true ? { manualEdit: true } : (conv.qibanStateCard.autoRebased === true ? { autoRebased: true } : {})) };
     else delete next.qibanStateCard;
   } else delete next.qibanStateCard;
 

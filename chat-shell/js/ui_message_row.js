@@ -40,7 +40,7 @@ export function buildToolCallsEl(toolCalls = []) {
 }
 
 export function buildActionBarEl(msg, isLastAssistant, isGroup = false) {
-  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
+  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成'], ['pro-override', '⚡Pro 重生']];
   if (msg.role === 'assistant') items.push(['speak', '朗读']);
   if (!isGroup && isLastAssistant) items.push(['continue', '续写']);
   if (!isGroup) items.push(['fork', '开分支']);

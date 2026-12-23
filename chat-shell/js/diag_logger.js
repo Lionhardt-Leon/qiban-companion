@@ -179,7 +179,7 @@ export function buildDiagnosticsMarkdown({
     '## 2. 当前脱敏配置摘要',
     `- 主力通道: ${mdCell(safeSet.providerName || safeSet.providerId || '未配置')} (${mdCell(safeSet.providerType || '—')} / ${mdCell(safeSet.protocol || '—')})`,
     `- 模型 ID: \`${mdCell(safeSet.model || '未填')}\` · 思考档位: \`${mdCell(safeSet.reasoningEffort || 'disabled')}\` · 温度: \`${mdCell(safeSet.temperature ?? '—')}\` · SSE流式: \`${safeSet.stream !== false ? '开' : '关'}\``,
-    `- 历史上限: \`${mdCell(safeSet.historyLimit ?? '—')}\` · 自动压缩: ${safeSet.autoSummaryEnabled ? `开 (≥${safeSet.autoSummaryMsgThreshold ?? '—'}条 / ≥${safeSet.autoSummaryTokenThreshold ?? '—'}tok, 保留${safeSet.autoSummaryKeepRecent ?? '—'}条)` : '关'}`,
+    `- 历史上限: \`${mdCell(safeSet.historyLimit ?? '—')}\` · 自动压缩: ${safeSet.autoSummaryEnabled ? `开 (≥${safeSet.autoSummaryMsgThreshold ?? '—'}条 / ≥${safeSet.autoSummaryTokenThreshold ?? '—'}tok, 保留${safeSet.autoSummaryKeepRecent ?? '—'}条)` : '关'} · 尾槽省流: ${safeSet.tailSaverEnabled ? '开(1200字)' : '关(3000字)'}`,
     `- Depth 0 激活槽: \`${mdCell(safeSet.depth0Slot ?? 0)}\` · 远程 MCP: ${safeSet.mcpEnabled ? `开 (${safeSet.mcpServers || 0} 服务)` : '关'}`,
     '',
     '## 3. 最新专项自检结果'

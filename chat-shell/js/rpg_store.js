@@ -1,6 +1,6 @@
 /* Pure isolated RPG persistence store (fritia_qiban_rpg_store_v1), WebDAV merge & FTS5 sync (zero DOM). */
 
-import { deleteUnifiedMemoryScope, upsertRpgUnifiedMemoryItems } from '../adapter/kv-cache.js';
+import { clearRecallCooldown, deleteUnifiedMemoryScope, upsertRpgUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { createId, normalizeConversationRecord, now } from './storage.js';
 import { normalizeRpgCampaign, replaceRpgMacros, resolveRpgActorNames } from './rpg_schema.js';
 import { splitDirtyListTokens } from './rpg_parser.js';
@@ -8,6 +8,7 @@ import { splitDirtyListTokens } from './rpg_parser.js';
 export const RPG_STORE_KEY = 'fritia_qiban_rpg_store_v1';
 export const MAX_RPG_STORE_BYTES = 1024 * 1024;
 const SECRET_KEY_RE = /(?:api[_-]?key|token|secret|password|authorization|cookie|credential)/i;
+const SAFE_TOKEN_THRESHOLD_RE = /^(?:tokenThreshold|softTokenThreshold|hardTokenThreshold)$/;
 const listeners = new Set();
 
 export function onRpgStoreUpdated(fn) {
@@ -26,7 +27,7 @@ function stripSecrets(obj, depth = 0) {
   if (depth > 8 || !obj || typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) return obj.map(item => stripSecrets(item, depth + 1));
   const out = {};
-  for (const [k, v] of Object.entries(obj)) if (!SECRET_KEY_RE.test(k)) out[k] = stripSecrets(v, depth + 1);
+  for (const [k, v] of Object.entries(obj)) if (!SECRET_KEY_RE.test(k) || SAFE_TOKEN_THRESHOLD_RE.test(k)) out[k] = stripSecrets(v, depth + 1);
   return out;
 }
 
@@ -172,6 +173,7 @@ export function deleteRpgSlot(slotId, storage = globalThis.localStorage) {
   const st = loadRpgStore(storage), target = st.slots[slotId];
   if (!target) return { removed: null, store: st };
   delete st.slots[slotId];
+  clearRecallCooldown(target.conversationId);
   return { removed: target, store: saveRpgStore(st, storage) };
 }
 
@@ -184,6 +186,7 @@ export function deleteRpgCampaign(campaignId, storage = globalThis.localStorage)
     if (slot.campaignId === campaignId) { removedConvIds.push(slot.conversationId); delete st.slots[sid]; }
   }
   const saved = saveRpgStore(st, storage);
+  clearRecallCooldown('', `rpg:${campaignId}`);
   if (storage === globalThis.localStorage) void deleteUnifiedMemoryScope(`rpg:${campaignId}`);
   return { removedConvIds, store: saved };
 }
@@ -219,6 +222,7 @@ export function createRpgCampaignSession({ appStore, campaign, slotTitle = '', s
   const initMsgs = openingText
     ? [{ id: createId('msg'), role: 'assistant', speakerId: normCamp.sourceCharId || 'rpg_gm', speakerName: normCamp.perspective === 'duo' && charSnap?.name ? charSnap.name : normCamp.title, text: openingText, attachments: [], createdAt: ts, status: 'sent', meta: { qibanRpgOpening: true } }]
     : [];
+  clearRecallCooldown(convId, `rpg:${normCamp.id}`);
   const nextAppStore = { ...appStore, conversations: [conv, ...(appStore?.conversations || [])], messages: { ...(appStore?.messages || {}), [conv.id]: initMsgs }, activeConversationId: conv.id, updatedAt: ts };
   return { appStore: nextAppStore, rpgStore, campaign: normCamp, slot, conversation: conv };
 }

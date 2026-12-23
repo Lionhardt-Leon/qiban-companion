@@ -67,7 +67,17 @@
             <button type="button" id="pill-continue" class="tool-pill" title="续写最后一条 AI 回复" disabled>续写</button>
             <button type="button" id="pill-rpg-choices" class="tool-pill" title="开关 RPG 灵感胶囊" hidden>灵感: 开</button>
           </div>
+          <div class="composer-ctrl-sec">
+            <div class="composer-ctrl-subhead"><span>回复篇幅</span><span id="reply-len-hint">默认不限</span></div>
+            <div id="reply-len-seg" class="reply-len-seg" role="radiogroup" aria-label="回复篇幅">
+              <button type="button" class="reply-len-btn is-active" data-reply-len="default" role="radio" aria-checked="true">默认</button>
+              <button type="button" class="reply-len-btn" data-reply-len="concise" role="radio" aria-checked="false">简洁<small>~350字</small></button>
+              <button type="button" class="reply-len-btn" data-reply-len="standard" role="radio" aria-checked="false">标准<small>~600字</small></button>
+              <button type="button" class="reply-len-btn" data-reply-len="detailed" role="radio" aria-checked="false">细写<small>~1000字</small></button>
+            </div>
+          </div>
         </div>
+        <div id="pro-guard-bar" class="pro-guard-bar" hidden role="alertdialog" aria-label="冷切 Pro 提醒"></div>
         <div class="composer-toolbar">
           <button type="button" id="pill-thinking" class="tool-pill" title="切换思考强度">思考: 关</button>
           <button type="button" id="pill-depth0" class="tool-pill" title="切换 Depth 0 阅后即焚预设">特写: 关</button>

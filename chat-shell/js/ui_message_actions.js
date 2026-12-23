@@ -5,6 +5,7 @@ import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { getConversationMessages, loadAppStore, saveAppStore } from './storage.js';
 import { setProOnceArmed } from './settings.js';
 import { requestCharacterReply } from './chat_engine.js';
+import { guardProSwitchOrRun } from './ui_pro_guard.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { applyCharacterStickerReply } from './sticker_service.js';
 import { extractActiveGalExpression } from './gal_service.js';
@@ -19,7 +20,7 @@ import {
 } from './message_actions.js';
 
 export function createMessageActionHandler({
-  state, activeConv, convChar, onLiveDelta, onContinue, renderAll, showToast
+  state, activeConv, convChar, onLiveDelta, onContinue, onOpenSettings, renderAll, showToast
 }) {
   return async function handleMessageAction(action, mid) {
     const conv = activeConv(); if (!conv) return;
@@ -63,42 +64,51 @@ export function createMessageActionHandler({
       return;
     }
     if (action === 'continue') { await onContinue(mid); return; }
-    if (action === 'regen') {
+    if (action === 'regen' || action === 'pro-override') {
       if (state.busy) return showToast('请等待当前回复完成');
-      let prep = null;
-      try {
-        const ch = convChar(conv), isAssist = conv.mode === 'assistant', isRpg = conv.mode === 'rpg', isComp = !isAssist && !isRpg;
-        prep = prepareRegenerateSwipe(state.store, conv.id, mid, ch);
-        const trimmed = { ...state.store, messages: { ...state.store.messages, [conv.id]: prep.plan.history } };
-        state.store = saveAppStore(prep.nextStore); state.busy = true; state.abortCtrl = new AbortController(); renderAll();
-        const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, userText: prep.plan.user?.text || '', signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
-        const raw = String(res.text || '').trim();
-        const afterAct = isComp ? stripAssistantTags(raw) : raw;
-        const prefs = isSoulConversation(conv) ? loadSoulPrefs() : null;
-        const cardOn = Boolean(prefs && isStateCardEnabled(conv, prefs));
-        const stateRes = cardOn ? splitStateBlock(afterAct, prefs) : { text: afterAct, patch: null };
-        const rpgCtx = isRpg ? resolveRpgContext(conv) : { campaign: null };
-        const rpgRes = isRpg ? splitRpgBlocks(stateRes.text, rpgCtx.campaign?.fields || []) : { text: stateRes.text, patch: null };
-        if (isRpg && prep.plan.user?.meta?.qibanRpgDice?.fallbackEnabled && prep.plan.user.meta.qibanRpgDice.fieldKey) {
-          const df = (rpgCtx.campaign?.fields || []).find(f => f.key === prep.plan.user.meta.qibanRpgDice.fieldKey);
-          if (df && !rpgRes.patch?.[df.key]) {
-            const fb = computeDiceFallbackPatch({ field: df, tierId: prep.plan.user.meta.qibanRpgDice.tierId });
-            if (fb) rpgRes.patch = { ...(rpgRes.patch || {}), ...fb };
+      const runRegen = async (proOnce = null) => {
+        if (state.busy) return showToast('请等待当前回复完成');
+        let prep = null;
+        try {
+          const ch = convChar(conv), isAssist = conv.mode === 'assistant', isRpg = conv.mode === 'rpg', isComp = !isAssist && !isRpg;
+          prep = prepareRegenerateSwipe(state.store, conv.id, mid, ch);
+          const trimmed = { ...state.store, messages: { ...state.store.messages, [conv.id]: prep.plan.history } };
+          state.store = saveAppStore(prep.nextStore); state.busy = true; state.abortCtrl = new AbortController(); renderAll();
+          const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, userText: prep.plan.user?.text || '', proOnce, signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
+          const raw = String(res.text || '').trim();
+          const afterAct = isComp ? stripAssistantTags(raw) : raw;
+          const prefs = isSoulConversation(conv) ? loadSoulPrefs() : null;
+          const cardOn = Boolean(prefs && isStateCardEnabled(conv, prefs));
+          const stateRes = cardOn ? splitStateBlock(afterAct, prefs) : { text: afterAct, patch: null };
+          const rpgCtx = isRpg ? resolveRpgContext(conv) : { campaign: null };
+          const rpgRes = isRpg ? splitRpgBlocks(stateRes.text, rpgCtx.campaign?.fields || []) : { text: stateRes.text, patch: null };
+          if (isRpg && prep.plan.user?.meta?.qibanRpgDice?.fallbackEnabled && prep.plan.user.meta.qibanRpgDice.fieldKey) {
+            const df = (rpgCtx.campaign?.fields || []).find(f => f.key === prep.plan.user.meta.qibanRpgDice.fieldKey);
+            if (df && !rpgRes.patch?.[df.key]) {
+              const fb = computeDiceFallbackPatch({ field: df, tierId: prep.plan.user.meta.qibanRpgDice.tierId });
+              if (fb) rpgRes.patch = { ...(rpgRes.patch || {}), ...fb };
+            }
           }
-        }
-        const galRes = extractActiveGalExpression(rpgRes.text, ch, { isAssistant: !isComp });
-        const stkRes = applyCharacterStickerReply(galRes.text, ch, { isAssistant: !isComp });
-        if (isComp) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });
-        state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, {
-          text: stkRes.text, reasoning: res.reasoning, model: res.model,
-          ...(cardOn ? { statePatch: stateRes.patch } : {}),
-          ...(isRpg ? { rpgPatch: rpgRes.patch, rpgChoices: rpgRes.choices } : {}),
-          ...(conv.qibanMemEpoch ? { memEpoch: conv.qibanMemEpoch } : {})
-        }));
-      } catch (e) {
-        if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));
-        if (e?.name !== 'AbortError') showToast(e?.message || '重生成失败');
-      } finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; renderAll(); }
+          const galRes = extractActiveGalExpression(rpgRes.text, ch, { isAssistant: !isComp });
+          const stkRes = applyCharacterStickerReply(galRes.text, ch, { isAssistant: !isComp });
+          if (isComp) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });
+          state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, {
+            text: stkRes.text, reasoning: res.reasoning, model: res.model, proOverride: Boolean(res.proApplied),
+            ...(cardOn ? { statePatch: stateRes.patch } : {}),
+            ...(isRpg ? { rpgPatch: rpgRes.patch, rpgChoices: rpgRes.choices } : {}),
+            ...(conv.qibanMemEpoch ? { memEpoch: conv.qibanMemEpoch } : {})
+          }));
+        } catch (e) {
+          if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));
+          if (e?.name !== 'AbortError') showToast(e?.message || '重生成失败');
+        } finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; renderAll(); }
+      };
+      if (action === 'regen') { await runRegen(null); return; }
+      guardProSwitchOrRun({
+        conv, store: state.store, confirmLabel: '确定切 Pro 重生', showToast,
+        onMissingConfig: () => onOpenSettings?.(),
+        onProceed: () => runRegen(true)
+      });
     }
   };
 }

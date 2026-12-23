@@ -1,7 +1,7 @@
 /* Pure RPG system prompt (epoch-frozen), forced settlement tail, dice enforcement & threshold lorebook (zero DOM). */
 
 import { buildWeightedQueryWindow, scoreItemAgainstWindow } from '../adapter/kb-memory-core.js';
-import { searchUnifiedMemory } from '../adapter/kv-cache.js';
+import { clearRecallCooldown, getRecallCooldownSets, recallCooldownKey, recordRecallCooldown, searchUnifiedMemory } from '../adapter/kv-cache.js';
 import { shortHash } from './soul_store.js';
 import { RPG_DIFFICULTY_PACING, RPG_DIFFICULTY_WORLD, RPG_SENSITIVITY_LEVELS, readGlobalUserPersona, replaceRpgMacros, resolveRpgActorNames } from './rpg_schema.js';
 import { deriveRpgState, evaluateRpgThreshold } from './rpg_state.js';
@@ -197,12 +197,13 @@ export function buildDiceCheckEnforcementTail(query = '', campaign = null) {
   return `【强制检定结算指令】本轮触发「${parsed.subject}」（1d100=${parsed.roll ?? '?'}，结果：${parsed.tierLabel}）。${fieldNote}剧情结果与 <rpg_state> 必须严格落地：${parsed.rule}（绝不可无视检定或给零变化）。`;
 }
 
-export function selectRpgDynamicKb({ campaign, derivedState = {}, query = '', history = [] } = {}) {
+export function selectRpgDynamicKb({ campaign, derivedState = {}, query = '', history = [], excludeIds = null } = {}) {
   const entries = (campaign?.kbEntries || []).filter(e => e && e.enabled !== false && e.content);
+  const excludeSet = excludeIds instanceof Set ? excludeIds : (Array.isArray(excludeIds) && excludeIds.length ? new Set(excludeIds.map(String)) : null);
   const thresholdHits = [], keywordScored = [], win = buildWeightedQueryWindow(query, history);
   for (const e of entries) {
     if (e.activation === 'threshold') { if (evaluateRpgThreshold(e.threshold, derivedState, campaign.fields)) thresholdHits.push(e); }
-    else if (e.activation === 'keyword') { const s = scoreItemAgainstWindow(e, win); if (s.score > 0) keywordScored.push({ item: e, score: s.finalScore }); }
+    else if (e.activation === 'keyword' && !excludeSet?.has(String(e.id || ''))) { const s = scoreItemAgainstWindow(e, win); if (s.score > 0) keywordScored.push({ item: e, score: s.finalScore }); }
   }
   thresholdHits.sort((a, b) => (b.weight || 0) - (a.weight || 0));
   keywordScored.sort((a, b) => b.score - a.score || (b.item.weight || 0) - (a.item.weight || 0));
@@ -225,40 +226,41 @@ export function resolveRpgLensSlot(campaign, derivedState = {}, slot = null, { s
 }
 
 export async function buildRpgDynamicTail({
-  conversation, campaign = null, slot = null, messages = [], query = '',
+  conversation, campaign = null, slot = null, messages = [], query = '', userMessage = null,
   searchMemory = searchUnifiedMemory, storage = globalThis.localStorage
 } = {}) {
-  const resolved = campaign ? { campaign, slot } : resolveRpgContext(conversation, storage);
-  const camp = resolved.campaign;
+  const resolved = campaign ? { campaign, slot } : resolveRpgContext(conversation, storage), camp = resolved.campaign;
   if (!camp) return [];
-  const { charName, userName } = resolveRpgActorNames(camp);
-  const sub = t => replaceRpgMacros(t, charName, userName);
+  const { charName, userName } = resolveRpgActorNames(camp), sub = t => replaceRpgMacros(t, charName, userName);
   const { items: topItems } = resolveTopCustomPrompts(camp, storage, sub);
   const { state: derived } = deriveRpgState({ campaign: camp, slot: resolved.slot, messages });
-  const ledger = formatRpgLedgerTail(camp, derived, resolved.slot);
-  const settleChecklist = buildRpgSettlementTail(camp);
-  const diceDirective = buildDiceCheckEnforcementTail(query, camp);
-  const { thresholdEntries, keywordEntries } = selectRpgDynamicKb({ campaign: camp, derivedState: derived, query, history: messages });
+  const rpgScope = `rpg:${camp.id}`, cdKey = recallCooldownKey(conversation, rpgScope), curId = String(userMessage?.id || '');
+  const sumAnchor = String(conversation?.qibanSummaryUpToId || '') || String(conversation?.qibanSummaryUpdatedAt || '');
+  const cd = getRecallCooldownSets(cdKey, { prior: messages, currentMsgId: curId, summaryAnchor: sumAnchor, scope: rpgScope });
+  const { thresholdEntries, keywordEntries } = selectRpgDynamicKb({ campaign: camp, derivedState: derived, query, history: messages, excludeIds: cd.kbIds });
   const fmtKb = (title, list) => {
     if (!list.length) return '';
     const text = `${title}\n${list.map(e => `- [${sub(e.title)}] ${sub(e.content).slice(0, 260)}`).join('\n')}`;
     return text.length > RPG_KB_TAIL_MAX_CHARS ? `${text.slice(0, RPG_KB_TAIL_MAX_CHARS - 1)}…` : text;
   };
-  const ftsBlock = searchMemory ? await searchMemory({ query, personaId: '', scope: `rpg:${camp.id}`, limit: 4 }).catch(() => '') : '';
+  const selectedFtsIds = [], kwText = fmtKb('【剧本动态世界书】', keywordEntries);
+  const ftsBlock = searchMemory ? await searchMemory({ query, personaId: '', scope: rpgScope, limit: 4, excludeIds: cd.ftsIds, onSelectedIds: ids => selectedFtsIds.push(...ids) }).catch(() => '') : '';
+  recordRecallCooldown(cdKey, { turn: cd.currentTurn, msgId: curId, summaryAnchor: sumAnchor, scope: rpgScope, kbIds: kwText ? keywordEntries.map(e => e.id).filter(Boolean) : [], ftsIds: ftsBlock ? selectedFtsIds : [] });
   const lens = resolveRpgLensSlot(camp, derived, resolved.slot, { storage });
   const coreReminder = !lens.active && topItems.length ? '【执行提醒】严格优先遵循系统首段的用户自定义核心系统提示词与叙事覆盖规则，不得遗漏。' : '';
   return [
-    { text: ledger, priority: 100, preserve: true },
-    { text: diceDirective, priority: 98, preserve: true },
-    { text: settleChecklist, priority: 95, preserve: true },
+    { text: formatRpgLedgerTail(camp, derived, resolved.slot), priority: 100, preserve: true },
+    { text: buildDiceCheckEnforcementTail(query, camp), priority: 98, preserve: true },
+    { text: buildRpgSettlementTail(camp), priority: 95, preserve: true },
     { text: lens.text || coreReminder, priority: 90 },
     { text: fmtKb('【状态阈值触发世界书】', thresholdEntries), priority: 85 },
-    { text: fmtKb('【剧本动态世界书】', keywordEntries), priority: 60 },
+    { text: kwText, priority: 60 },
     { text: ftsBlock, priority: 45 }
   ].filter(b => b.text);
 }
 
 export function onRpgConversationCompressed({ conversationId, summary = '', storage = globalThis.localStorage } = {}) {
+  clearRecallCooldown(conversationId);
   const resolved = resolveRpgContext({ id: conversationId, mode: 'rpg' }, storage);
   if (!resolved.campaign || !resolved.slot) return null;
   const clean = String(summary || '').trim(), prev = String(resolved.slot.worldMemory?.chronicle || '').trim();

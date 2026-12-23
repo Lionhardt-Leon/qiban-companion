@@ -1,6 +1,6 @@
 /* One-click conversation context summary compression & KV-Cache-friendly anchor slicing (non-destructive). */
 
-import { sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
+import { clearRecallCooldown, sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
 import { getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
 import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
@@ -148,6 +148,7 @@ export function saveConversationSummary(store, conversationId, { summary = '', u
     }),
     updatedAt: now()
   };
+  clearRecallCooldown(conversationId);
   return saveAppStore(next, storage);
 }
 

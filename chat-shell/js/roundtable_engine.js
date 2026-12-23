@@ -9,6 +9,7 @@ import {
   appendMessage, createId, getConversationMessages, loadAppStore, normalizeGroupSettings, now, saveAppStore, updateMessage
 } from './storage.js';
 import { consumeProOnce, getAdvancedSettings, getSettings, setProOnceArmed } from './settings.js';
+import { resolveReplyLengthConfig } from './composer_guardrails.js';
 import { applyCharacterStickerReply } from './sticker_service.js';
 import {
   ALL_ID, HANDOFF_INTENT, PLAYER_ID, chooseFollowUpSpeaker, chooseSpeaker, collectBotMentionCandidates,
@@ -215,11 +216,12 @@ export async function runRoundtableTurn({
           const msgs = await buildGroupMessages({ conversation, speaker: task.speaker, participants, history: getConversationMessages(persistedStore, conversation.id), event: evObj, waveCompleted, callContext: task.ev.callContext, historyLimit: adv.historyLimit, searchMemory, kbBuilder, storage });
           // Depth 0 strong isolation: strictly skipped during group voice/video calls!
           const allowDepth0 = !task.ev.callContext?.inCall && conversation.mode !== 'assistant';
+          const lengthCfg = resolveReplyLengthConfig(conversation, { storage });
           let lastEmit = 0;
           const res = await requestPooledCompletion({
             settings, provider, proApplied, messages: msgs, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
             depth0Config, speakerId: task.speaker.id, speakerIndex: task.speakerIndex, signal: ctrl.signal, fetchImpl, storage,
-            body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, __qibanDepth0: allowDepth0, __qibanProOverride: proApplied, __qibanDiagKind: 'roundtable' },
+            body: { temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty, stream: settings.stream !== false, ...(lengthCfg.maxTokens > 0 ? { max_tokens: lengthCfg.maxTokens } : {}), __qibanDepth0: allowDepth0, __qibanProOverride: proApplied, __qibanDiagKind: 'roundtable' },
             onDelta: delta => {
               const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
               if (t - lastEmit < 50) return;

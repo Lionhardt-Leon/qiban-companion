@@ -9,6 +9,9 @@ import {
 import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { loadMcpConfig, shouldEnableMcpForConversation } from './mcp_client.js';
 import { resolveRpgContext, upsertRpgCampaign, upsertRpgSlot } from './rpg_store.js';
+import { bindReplyLengthControl, guardProSwitchOrRun, hideProColdSwitchBar, renderReplyLengthControl } from './ui_pro_guard.js';
+
+export { hideProColdSwitchBar };
 
 const $ = id => (typeof document === 'undefined' ? null : document.getElementById(id));
 
@@ -106,9 +109,11 @@ export function renderComposerControls({ conv = null, store = null, busy = false
     }
   }
 
+  const lengthCfg = renderReplyLengthControl(conv);
+
   const ctrlBtn = $('pill-controls');
   if (ctrlBtn) {
-    const activeCount = (proOn ? 1 : 0) + (isAssist && isPriv ? 1 : 0) + (mcpOn ? 1 : 0);
+    const activeCount = (proOn ? 1 : 0) + (isAssist && isPriv ? 1 : 0) + (mcpOn ? 1 : 0) + (lengthCfg.id !== 'default' ? 1 : 0);
     ctrlBtn.textContent = activeCount > 0 ? `🎛️ 调控 · ${activeCount}` : '🎛️ 调控';
     ctrlBtn.classList.toggle('is-active', activeCount > 0);
   }
@@ -172,18 +177,17 @@ export function bindComposerControls({
   const proBtn = $('pill-pro');
   if (proBtn) {
     proBtn.onclick = () => {
-      if (isProOnceArmed()) { setProOnceArmed(false); onToolbarRefresh?.(); return; }
-      if (!isProOverrideConfigured(getProOverrideConfig(), getSettings())) {
-        setControlsPopoverOpen(false);
-        showToast?.('请先在设置 → 模型区配置「单轮高配（Pro）覆盖模型」');
-        onOpenSettings?.();
-        return;
-      }
-      setProOnceArmed(true);
-      onToolbarRefresh?.();
-      showToast?.('已开启本轮 Pro 临时覆盖，发送下一条后自动复位');
+      if (isProOnceArmed()) { setProOnceArmed(false); hideProColdSwitchBar(); onToolbarRefresh?.(); return; }
+      guardProSwitchOrRun({
+        conv: getActiveConv?.(), store: getStore?.(), confirmLabel: '确定切 Pro', showToast,
+        onMissingConfig: () => { setControlsPopoverOpen(false); onOpenSettings?.(); },
+        onWarnShown: () => setControlsPopoverOpen(false),
+        onProceed: () => { setProOnceArmed(true); onToolbarRefresh?.(); showToast?.('已开启本轮 Pro 临时覆盖，发送下一条后自动复位'); }
+      });
     };
   }
+
+  bindReplyLengthControl({ getActiveConv, onToolbarRefresh, showToast });
 
   const modeBtn = $('pill-mode');
   if (modeBtn) {
