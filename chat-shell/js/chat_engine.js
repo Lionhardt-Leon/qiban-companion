@@ -144,7 +144,8 @@ export async function requestCharacterReply({
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { proOnce, proConfig, storage });
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
   const adv = getAdvancedSettings(storage);
-  const lengthCfg = resolveReplyLengthConfig(conversation, { presetId: replyLength, storage });
+  const effEffort = reasoningEffort || settings.reasoningEffort || 'disabled';
+  const lengthCfg = resolveReplyLengthConfig(conversation, { presetId: replyLength, reasoningEffort: effEffort, storage });
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
     userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, searchMemory, kbBuilder,
@@ -154,7 +155,7 @@ export async function requestCharacterReply({
     ? buildRecallLocalTools({ conversation, character, storage, searchUnified: searchMemory })
     : null;
   return runLlmWithMcpTools({
-    settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
+    settings, provider, messages, reasoningEffort: effEffort,
     depth0Config, isAssistant: !isCompanion, proApplied, maxTokens: lengthCfg.maxTokens, conversation, mcpConfig, localTools: localTools?.length ? localTools : null,
     signal, onDelta, fetchImpl, storage
   });

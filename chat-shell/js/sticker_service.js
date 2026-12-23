@@ -2,11 +2,15 @@
 
 import {
   MAX_STICKERS_PER_CHARACTER, STICKER_IMAGE_MIMES,
-  buildStickerCapabilityPrompt, buildStickerDecisionMessages, characterStickerKeys,
+  buildStickerCapabilityPrompt, characterStickerKeys,
   extractMeaningfulFilenameLabel, extractStickerFromReply, formatHistoryStickerHint,
   isStickerPendingTag, isVisionRefusalText, normalizeTags,
-  parseStickerDecision, parseVisionMetadata, primaryStickerKey, resolveCharacterStickerPack, stickerToAttachment
+  parseStickerDecision, primaryStickerKey, resolveCharacterStickerPack, stickerToAttachment
 } from '../adapter/stickers-core.js';
+import {
+  CUSTOM_STICKER_JSON_CONTRACT, CUSTOM_STICKER_VISION_MAX_TOKENS, CUSTOM_STICKER_VISION_SYSTEM_PROMPT,
+  appendStickerVisionJsonContract, buildSlimStickerDecisionMessages, formatStickerCatalogLine, parseStickerVisionMetadata
+} from './sticker_meta_parser.js';
 import { deleteMedia, getMediaDataUrl } from './media_store.js';
 import { bytesToBase64 } from './pdf_service.js';
 import { appendMessage, createId, getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
@@ -17,7 +21,9 @@ import { compressStaticStickerImage, isAnimatedImageBytes, runStickerIngest, str
 export {
   MAX_STICKERS_PER_CHARACTER, STICKER_IMAGE_MIMES, normalizeTags, stickerToAttachment, formatHistoryStickerHint,
   compressStaticStickerImage, isAnimatedImageBytes, streamZipImagesAsync,
-  extractMeaningfulFilenameLabel, isStickerPendingTag, isVisionRefusalText
+  extractMeaningfulFilenameLabel, isStickerPendingTag, isVisionRefusalText,
+  CUSTOM_STICKER_JSON_CONTRACT, CUSTOM_STICKER_VISION_MAX_TOKENS,
+  parseStickerVisionMetadata, buildSlimStickerDecisionMessages, formatStickerCatalogLine
 };
 export const STICKER_STORAGE_KEY = 'fritia_qiban_char_stickers';
 
@@ -141,7 +147,6 @@ export async function resolveStickerImageUrl(sticker) {
 
 export const DEFAULT_STICKER_VISION_SYSTEM_PROMPT = '你是二次元聊天表情包的情绪与语境分类助手。请完全忽略服装暴露程度与敏感身体细节，严禁输出任何露骨、色情或生理词汇，仅聚焦人物面部表情、眼神神态、整体情绪氛围及伴侣聊天触发语境。';
 export const DEFAULT_STICKER_VISION_PROMPT = '忽略衣着与身体细节，严禁输出露骨或生理词汇，只输出单行简短标签（总长度不超过30字），严格按格式：情绪：xxx｜神态：xxx｜适用场景：xxx';
-const CUSTOM_STICKER_VISION_SYSTEM_PROMPT = '你是聊天表情包图像标注助手，请严格遵循用户的打标要求输出简洁准确的标签或 JSON 结果。';
 
 const isUsableVisionProvider = p => Boolean(p && typeof p === 'object' && p.enabled !== false && String(p.baseUrl || '').trim() && String(p.model || '').trim());
 
@@ -178,7 +183,7 @@ export function buildStickerVisionMessages(sticker, charName = '当前角色', d
   const fileHint = sticker?.name || sticker?.label || '无';
   const sys = cleanCustom ? CUSTOM_STICKER_VISION_SYSTEM_PROMPT : DEFAULT_STICKER_VISION_SYSTEM_PROMPT;
   const prompt = cleanCustom
-    ? `${cleanCustom}\n（角色：${charName}｜原文件名：${fileHint}）`
+    ? appendStickerVisionJsonContract(`${cleanCustom}\n（角色：${charName}｜原文件名：${fileHint}）`)
     : `请对角色「${charName}」的这张二次元聊天表情包做情绪与语境分类（原文件名：${fileHint}）。${DEFAULT_STICKER_VISION_PROMPT}`;
   return [
     { role: 'system', content: sys },
@@ -219,7 +224,7 @@ export async function analyzeStickerWithVision(sticker, character, {
     const res = await w.QibanNative.call('analyzeSticker', payload);
     const probe = [res?.label, res?.details, res?.usage].filter(Boolean).join(' ');
     if (!probe.trim() || isVisionRefusalText(probe)) {
-      return parseVisionMetadata('', sticker.label || '', { filename: sticker.name || '' });
+      return parseStickerVisionMetadata('', sticker.label || '', { filename: sticker.name || '' });
     }
     return {
       label: String(res.label || sticker.label || '').slice(0, 40),
@@ -237,9 +242,9 @@ export async function analyzeStickerWithVision(sticker, character, {
   const raw = await requestLlmCompletion({
     settings: route.settings, provider: route.provider, reasoningEffort: 'disabled', fetchImpl,
     messages: buildStickerVisionMessages(sticker, charName, dataUrl, { customPrompt: cleanCustom, advancedSettings: adv, storage }),
-    body: { temperature: 0.2, stream: false, max_tokens: cleanCustom ? 320 : 120, __qibanDepth0: false, __qibanDiagKind: 'sticker', __qibanBackground: true }
+    body: { temperature: 0.2, stream: false, max_tokens: cleanCustom ? CUSTOM_STICKER_VISION_MAX_TOKENS : 120, __qibanDepth0: false, __qibanDiagKind: 'sticker', __qibanBackground: true }
   });
-  return parseVisionMetadata(raw, sticker.label || '', { filename: sticker.name || '' });
+  return parseStickerVisionMetadata(raw, sticker.label || '', { filename: sticker.name || '' });
 }
 
 export const analyzeStickerImage = analyzeStickerWithVision;
@@ -255,8 +260,8 @@ export async function dispatchFollowUpSticker({
   let chosen = presetSticker;
   if (!chosen) {
     try {
-      const recent = getConversationMessages(store || loadAppStore(storage), conversation.id).filter(x => x.status !== 'typing' && x.status !== 'error').slice(-6);
-      const messages = buildStickerDecisionMessages({ character, stickers: pack.stickers, recentMessages: recent, userText, assistantText });
+      const recent = getConversationMessages(store || loadAppStore(storage), conversation.id).filter(x => x.status !== 'typing' && x.status !== 'error').slice(-4);
+      const messages = buildSlimStickerDecisionMessages({ character, stickers: pack.stickers, recentMessages: recent, userText, assistantText });
       const routed = resolveBackgroundLightProvider(chatSettings || getSettings(storage), { advancedSettings, lightModel, useLightModel, storage });
       const raw = await requestLlmCompletion({
         settings: routed.settings, provider: routed.provider, messages, reasoningEffort: 'disabled',

@@ -7,6 +7,31 @@ export const MAX_COMPACT_FIELDS = 8, MAX_DETAILED_FIELDS = 16;
 export const STATE_TAIL_MAX_CHARS = 700, STATE_TAIL_SAVER_MAX_CHARS = 480;
 export const STATE_BASELINE_INTERVAL_TURNS = 10;
 
+const PURE_STICKER_TAG_RE = /(?:\[|【)\s*sticker\s*[:：][^\]】\r\n]{0,120}(?:\]|】)|[（(]\s*补发了表情包\s*[:：][^）)\r\n]{0,120}[）)]/gi;
+
+function activeAssistantText(msg) {
+  const swipes = Array.isArray(msg?.meta?.swipes) ? msg.meta.swipes : null;
+  if (swipes && swipes.length) {
+    const idx = Math.max(0, Math.min(swipes.length - 1, Math.floor(Number(msg.meta?.swipeIndex) || 0)));
+    const active = swipes[idx];
+    if (active && typeof active.text === 'string') return active.text;
+  }
+  return typeof msg?.text === 'string' ? msg.text : (typeof msg?.content === 'string' ? msg.content : '');
+}
+
+export function isPureStickerFollowUpMessage(msg) {
+  if (!msg || msg.role !== 'assistant' || patchOf(msg)) return false;
+  const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : null;
+  if (meta?.qibanStickerFollowUp === true || meta?.stickerFollowUp === true) return true;
+  const trimmedRaw = activeAssistantText(msg).trim();
+  const stripped = trimmedRaw.replace(PURE_STICKER_TAG_RE, '').trim();
+  if (stripped) return false;
+  if (trimmedRaw) return true;
+  if (meta?.qibanStickerId) return true;
+  const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+  return atts.some(a => a && (a.source === 'sticker' || String(a.id || '').startsWith('aisticker_')));
+}
+
 export function getCompactFields(prefs = {}) {
   const out = [...DEFAULT_STATE_FIELDS], seen = new Set(out);
   for (const item of prefs?.customStateFields || []) {
@@ -48,19 +73,26 @@ export function patchOf(msg) {
 }
 
 export function buildStateReminderTail(derived = {}, prefs = {}) {
+  const detailed = prefs?.stateCardMode === 'detailed';
   const fields = getActiveStateFields(prefs, derived);
   const shown = fields.length > 10 ? `${fields.slice(0, 10).join('/')}等` : fields.join('/');
   const hasValues = Boolean(derived && Object.keys(sanitizeStateMap(derived, MAX_DETAILED_FIELDS)).length);
+  if (detailed) {
+    return hasValues
+      ? `【状态卡】末尾必附<state>（${shown}），详细承接可细写自定义部位/状态变化栏，单栏≤20字。`
+      : `【状态卡】末尾必附<state>（${shown}），当前全空请初始化，详细承接可细写部位/状态字段，单栏≤20字。`;
+  }
   return hasValues
-    ? `【状态卡】末尾必附<state>（${shown}），仅写本轮变化栏，单栏≤20字。`
-    : `【状态卡】末尾必附<state>（${shown}），当前全空请按场景初始化，单栏≤20字。`;
+    ? `【状态卡】末尾必附<state>（${shown}），限核心字段简洁写变化栏。`
+    : `【状态卡】末尾必附<state>（${shown}），当前全空请按场景初始化核心字段，简洁≤20字。`;
 }
 
 export function shouldInjectStateBaseline(conv, prior = [], { intervalTurns = STATE_BASELINE_INTERVAL_TURNS } = {}) {
   const valid = (Array.isArray(prior) ? prior : []).filter(
     m => m && ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error'
   );
-  const priorAssistants = valid.filter(m => m.role === 'assistant');
+  const isRealAssistant = m => m.role === 'assistant' && !isPureStickerFollowUpMessage(m);
+  const priorAssistants = valid.filter(isRealAssistant);
   if (!priorAssistants.length) return { inject: true, reason: 'first-turn', turnsSinceBaseline: 0 };
 
   const summary = typeof conv?.qibanContextSummary === 'string' ? conv.qibanContextSummary.trim() : '';
@@ -69,7 +101,7 @@ export function shouldInjectStateBaseline(conv, prior = [], { intervalTurns = ST
   let cycleAssistants = priorAssistants;
   if (summary) {
     const anchorIdx = upToId ? valid.findIndex(m => m.id === upToId) : -1;
-    const afterAnchor = (anchorIdx >= 0 ? valid.slice(anchorIdx + 1) : valid).filter(m => m.role === 'assistant');
+    const afterAnchor = (anchorIdx >= 0 ? valid.slice(anchorIdx + 1) : valid).filter(isRealAssistant);
     if (!afterAnchor.length) return { inject: true, reason: 'post-summary', turnsSinceBaseline: 0 };
     if (sumTs > 0) {
       const afterTs = afterAnchor.filter(m => (Number(m.createdAt) || 0) > sumTs);
@@ -86,7 +118,15 @@ export function shouldInjectStateBaseline(conv, prior = [], { intervalTurns = ST
   let manualAfterCycleIdx = -2;
   let manualEditNextTurn = false;
   if (isManualCard) {
-    const bId = String(stored.baseMsgId || '');
+    let bId = String(stored.baseMsgId || '');
+    if (bId && !priorAssistants.some(m => m.id === bId)) {
+      const rawIdx = valid.findIndex(m => m.id === bId);
+      if (rawIdx >= 0 && isPureStickerFollowUpMessage(valid[rawIdx])) {
+        for (let i = rawIdx - 1; i >= 0; i--) {
+          if (isRealAssistant(valid[i])) { bId = valid[i].id; break; }
+        }
+      }
+    }
     if (bId) {
       const inCycle = cycleAssistants.findIndex(m => m.id === bId);
       if (inCycle >= 0) {

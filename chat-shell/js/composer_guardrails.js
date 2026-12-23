@@ -105,12 +105,34 @@ export function setReplyLengthPresetId(presetId = 'default', {
   return { presetId: clean, preset: REPLY_LENGTH_PRESETS[clean], store: saved };
 }
 
+const THINKING_OFF_VALUES = new Set(['', 'disabled', 'none', 'off', 'false', '0']);
+
+export function isThinkingEffortEnabled(reasoningEffort = '') {
+  return !THINKING_OFF_VALUES.has(String(reasoningEffort ?? '').trim().toLowerCase());
+}
+
+export function resolveEffectiveReplyMaxTokens(lengthConfigOrId = null, { reasoningEffort = '' } = {}) {
+  if (isThinkingEffortEnabled(reasoningEffort)) return 0;
+  const cfg = typeof lengthConfigOrId === 'string'
+    ? (REPLY_LENGTH_PRESETS[normalizeReplyLengthId(lengthConfigOrId)] || REPLY_LENGTH_PRESETS.default)
+    : (lengthConfigOrId || REPLY_LENGTH_PRESETS.default);
+  return Number(cfg?.maxTokens) > 0 ? Math.round(Number(cfg.maxTokens)) : 0;
+}
+
 export function resolveReplyLengthConfig(conversationOrId = null, {
   presetId = '',
+  reasoningEffort = '',
   storage = globalThis.localStorage
 } = {}) {
   const id = presetId ? normalizeReplyLengthId(presetId) : getReplyLengthPresetId(conversationOrId, storage);
-  return REPLY_LENGTH_PRESETS[id] || REPLY_LENGTH_PRESETS.default;
+  const preset = REPLY_LENGTH_PRESETS[id] || REPLY_LENGTH_PRESETS.default;
+  if (!isThinkingEffortEnabled(reasoningEffort)) return preset;
+  return {
+    ...preset,
+    maxTokens: 0,
+    baseMaxTokens: preset.maxTokens,
+    maxTokensSkippedForThinking: preset.maxTokens > 0
+  };
 }
 
 export function isFlashModelName(model = '') {

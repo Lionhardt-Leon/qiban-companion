@@ -61,7 +61,8 @@ export async function continuePrivateMessageReply({
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
   const baseSettings = chatSettings || getSettings(storage);
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
-  const lengthCfg = resolveReplyLengthConfig(conversation, { storage });
+  const effEffort = reasoningEffort || settings.reasoningEffort || 'disabled';
+  const lengthCfg = resolveReplyLengthConfig(conversation, { reasoningEffort: effEffort, storage });
   const baseText = String(target.text || '');
   const baseReasoning = String(target.meta?.reasoning || '');
   const messages = await buildContinueContext({
@@ -70,7 +71,7 @@ export async function continuePrivateMessageReply({
   let lastTick = 0, sawText = false, extraReasoning = '';
   try {
     const rawExtra = await requestLlmCompletion({
-      settings, provider, messages, reasoningEffort: reasoningEffort || settings.reasoningEffort || 'disabled',
+      settings, provider, messages, reasoningEffort: effEffort,
       depth0Config, signal, fetchImpl,
       body: {
         temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,

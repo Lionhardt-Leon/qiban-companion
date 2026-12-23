@@ -24,14 +24,19 @@ const cleanVal = v => String(v ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, M
 export const isStateCardEnabled = (conv, prefs = {}) =>
   (isSoulConversation(conv) ? (typeof conv?.qibanStateCardEnabled === 'boolean' ? conv.qibanStateCardEnabled : prefs?.stateCard !== false) : false);
 
+const STATIC_STATE_PROTOCOL = [
+  '【状态卡协议】',
+  '正文专注自然对白、神态与动作描写，不要在正文中插入状态栏或数值面板。',
+  '仅当角色场景、穿着、身体、心境或本轮约定的状态字段发生实际变化时，按末尾动态提示的粒度与字段范围，在回复最末尾另起一行输出（最多 16 项）：',
+  '<state>',
+  '字段名: 新值',
+  '</state>',
+  '仅输出发生变化的字段，严禁写“同上/无变化/SAME”；若无变化则完全不要输出 <state> 块。'
+].join('\n');
+
 export function buildStateProtocol(prefs = {}) {
   if (prefs && prefs.stateCard === false) return '';
-  const detailed = prefs?.stateCardMode === 'detailed';
-  const head = detailed ? '【状态卡协议（详细面板承接）】' : '【状态卡协议】';
-  const scope = detailed
-    ? '仅当场景、穿着、身体、心境或人设约定的各类面板字段发生实际变化时，在回复最末尾另起一行输出（最多 16 项）：'
-    : `仅当以下状态字段（${getCompactFields(prefs).join('、')}）发生实际变化时，在回复最末尾另起一行输出：`;
-  return `${head}\n正文专注自然对白、神态与动作描写，不要在正文中插入状态栏或数值面板。\n${scope}\n<state>\n字段名: 新值\n</state>\n仅输出发生变化的字段，严禁写“同上/无变化/SAME”；若无变化则完全不要输出 <state> 块。`;
+  return STATIC_STATE_PROTOCOL;
 }
 
 function parseKvLine(line, { allowBareArrow = false } = {}) {

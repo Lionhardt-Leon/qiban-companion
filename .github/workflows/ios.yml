@@ -41,6 +41,8 @@ jobs:
           node tools/check-chat-contacts.mjs
           node tools/check-chat-examples.mjs
           node tools/check-chat-stickers.mjs
+          node tools/check-chat-cooldown-state-stickers.mjs
+          node tools/check-chat-long-window-guardrails.mjs
           node tools/check-chat-shell-hygiene.mjs
           node tools/check-chat-shell.mjs
           node tools/check-rpg-mode.mjs
