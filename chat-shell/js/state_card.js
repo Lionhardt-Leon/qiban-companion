@@ -1,9 +1,18 @@
 /* Pure state card protocol, parser, rollback derivation & real-time awareness (zero DOM). */
 
 import { isSoulConversation, sanitizeFieldName, sanitizeStateMap } from './soul_store.js';
+import {
+  DEFAULT_STATE_FIELDS, MAX_COMPACT_FIELDS, MAX_DETAILED_FIELDS,
+  STATE_BASELINE_INTERVAL_TURNS, STATE_TAIL_MAX_CHARS, STATE_TAIL_SAVER_MAX_CHARS,
+  buildStateReminderTail, formatStateTail, getActiveStateFields, getCompactFields, patchOf, shouldInjectStateBaseline
+} from './state_card_tail.js';
 
-export const DEFAULT_STATE_FIELDS = Object.freeze(['场景', '穿着', '身体', '心境']);
-export const MAX_COMPACT_FIELDS = 8, MAX_DETAILED_FIELDS = 16, AUTO_REBASE_THRESHOLD = 30;
+export {
+  DEFAULT_STATE_FIELDS, MAX_COMPACT_FIELDS, MAX_DETAILED_FIELDS,
+  STATE_BASELINE_INTERVAL_TURNS, STATE_TAIL_MAX_CHARS, STATE_TAIL_SAVER_MAX_CHARS,
+  buildStateReminderTail, formatStateTail, getActiveStateFields, getCompactFields, patchOf, shouldInjectStateBaseline
+};
+export const AUTO_REBASE_THRESHOLD = 30;
 
 const MAX_VAL_LEN = 160;
 const NO_CHANGE_RE = /^(?:同上|无变化|不变|保持不变|暂无变化|没变化|没有变化|unchanged|same|n\/a|none|null|-+|—+|无)$/i;
@@ -12,42 +21,44 @@ const COMMON_KEYS = new Set(['场景', '穿着', '身体', '心境', '地点', '
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 const cleanVal = v => String(v ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_VAL_LEN);
 
-export function getCompactFields(prefs = {}) {
-  const out = [...DEFAULT_STATE_FIELDS], seen = new Set(out);
-  for (const item of prefs?.customStateFields || []) {
-    const name = sanitizeFieldName(item);
-    if (name && !seen.has(name) && out.length < MAX_COMPACT_FIELDS) { seen.add(name); out.push(name); }
-  }
-  return out;
-}
-
 export const isStateCardEnabled = (conv, prefs = {}) =>
   (isSoulConversation(conv) ? (typeof conv?.qibanStateCardEnabled === 'boolean' ? conv.qibanStateCardEnabled : prefs?.stateCard !== false) : false);
 
+const STATIC_STATE_PROTOCOL = [
+  '【状态卡协议】',
+  '正文专注自然对白、神态与动作描写，不要在正文中插入状态栏或数值面板。',
+  '仅当角色场景、穿着、身体、心境或本轮约定的状态字段发生实际变化时，按末尾动态提示的粒度与字段范围，在回复最末尾另起一行输出（最多 16 项）：',
+  '<state>',
+  '字段名: 新值',
+  '</state>',
+  '仅输出发生变化的字段，严禁写“同上/无变化/SAME”；若无变化则完全不要输出 <state> 块。'
+].join('\n');
+
 export function buildStateProtocol(prefs = {}) {
   if (prefs && prefs.stateCard === false) return '';
-  const detailed = prefs?.stateCardMode === 'detailed';
-  const head = detailed ? '【状态卡协议（详细面板承接）】' : '【状态卡协议】';
-  const scope = detailed
-    ? '仅当场景、穿着、身体、心境或人设约定的各类面板字段发生实际变化时，在回复最末尾另起一行输出（最多 16 项）：'
-    : `仅当以下状态字段（${getCompactFields(prefs).join('、')}）发生实际变化时，在回复最末尾另起一行输出：`;
-  return `${head}\n正文专注自然对白、神态与动作描写，不要在正文中插入状态栏或数值面板。\n${scope}\n<state>\n字段名: 新值\n</state>\n仅输出发生变化的字段，严禁写“同上/无变化/SAME”；若无变化则完全不要输出 <state> 块。`;
+  return STATIC_STATE_PROTOCOL;
 }
 
-function parseKvLine(line) {
-  const s = String(line || '').trim().replace(/^[-*•·|｜]+\s*/, '');
+function parseKvLine(line, { allowBareArrow = false } = {}) {
+  const s = String(line || '').trim()
+    .replace(/^[-*•·|｜>\u2022\u25aa]+\s*/, '')
+    .replace(/^\d+[.)、]\s*/, '');
   if (!s || PANEL_HEADER_RE.test(s) || /^```/.test(s)) return null;
-  const m = s.match(/^([^:：=]{1,18}?)\s*[:：=]\s*(.+)$/);
+  let m = s.match(/^([^:：=]{1,24}?)\s*[:：=]\s*(.+)$/);
+  if (!m && allowBareArrow) m = s.match(/^(.{1,24}?)\s*(?:->|→|=>)\s*(.+)$/);
   if (!m) return null;
-  const key = sanitizeFieldName(m[1]), val = cleanVal(m[2]);
+  const key = sanitizeFieldName(m[1].replace(/[*_`]+/g, ''));
+  const rawVal = String(m[2] || '').trim();
+  const arrowTxt = rawVal.match(/^.+?\s*(?:->|→|=>)\s*(.+)$/);
+  const val = cleanVal((arrowTxt ? arrowTxt[1] : rawVal).replace(/^=\s*/, ''));
   return key && val ? { key, val } : null;
 }
 
-function parsePatchLines(body, prefs = {}) {
+function parsePatchLines(body, prefs = {}, { allowBareArrow = true } = {}) {
   const detailed = prefs?.stateCardMode === 'detailed', allowed = detailed ? null : new Set(getCompactFields(prefs));
   const limit = detailed ? MAX_DETAILED_FIELDS : MAX_COMPACT_FIELDS, patch = {};
   for (const line of String(body || '').split(/\r?\n/)) {
-    const kv = parseKvLine(line);
+    const kv = parseKvLine(line, { allowBareArrow });
     if (!kv || NO_CHANGE_RE.test(kv.val) || (allowed && !allowed.has(kv.key))) continue;
     if (!(kv.key in patch) && Object.keys(patch).length >= limit) continue;
     patch[kv.key] = kv.val;
@@ -84,7 +95,7 @@ function stripTrailingLegacyPanel(raw, prefs = {}) {
   const known = new Set([...COMMON_KEYS, ...getCompactFields(prefs)]);
   const hits = kvLines.filter(kv => known.has(kv.key)).length;
   if (!hasHeader && (kvLines.some(kv => /^[“"「『]/.test(kv.val)) || hits < 2)) return null;
-  const patch = parsePatchLines(lines.slice(cur + 1, end + 1).join('\n'), prefs);
+  const patch = parsePatchLines(lines.slice(cur + 1, end + 1).join('\n'), prefs, { allowBareArrow: false });
   return patch ? { text: headText, patch, matched: true } : null;
 }
 
@@ -98,15 +109,15 @@ export function splitStateBlock(text, prefs = {}) {
       const tail = after.slice(closeIdx + 8);
       if (/^[ \t]*(?:\r?\n[ \t]*```)?[ \t]*$/.test(tail)) {
         const cut = tail.includes('```') ? rewindFenceBefore(raw, openIdx) : openIdx;
-        return { text: raw.slice(0, cut).trimEnd(), patch: parsePatchLines(after.slice(0, closeIdx), prefs), matched: true };
+        return { text: raw.slice(0, cut).trimEnd(), patch: parsePatchLines(after.slice(0, closeIdx), prefs, { allowBareArrow: true }), matched: true };
       }
     } else {
       const linePrefix = raw.slice(raw.lastIndexOf('\n', openIdx) + 1, openIdx);
       const inner = after.replace(/\r?\n[ \t]*```[ \t]*$/, '');
       const ls = inner.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (!linePrefix.trim() && ls.length <= 20 && ls.every(l => parseKvLine(l) || NO_CHANGE_RE.test(l) || PANEL_HEADER_RE.test(l))) {
+      if (!linePrefix.trim() && ls.length <= 20 && ls.every(l => parseKvLine(l, { allowBareArrow: true }) || NO_CHANGE_RE.test(l) || PANEL_HEADER_RE.test(l))) {
         const cut = after.includes('```') ? rewindFenceBefore(raw, openIdx) : openIdx;
-        return { text: raw.slice(0, cut).trimEnd(), patch: parsePatchLines(inner, prefs), matched: true };
+        return { text: raw.slice(0, cut).trimEnd(), patch: parsePatchLines(inner, prefs, { allowBareArrow: true }), matched: true };
       }
     }
   }
@@ -127,25 +138,12 @@ export function maskStreamingState(text) {
   return partial ? raw.slice(0, partial.index).trimEnd() : raw;
 }
 
-export function patchOf(msg) {
-  if (!msg || msg.role !== 'assistant' || msg.status === 'typing' || msg.status === 'error') return null;
-  const swipes = Array.isArray(msg.meta?.swipes) ? msg.meta.swipes : null;
-  let raw = msg.meta?.qibanStatePatch;
-  if (swipes && swipes.length) {
-    const idx = Math.max(0, Math.min(swipes.length - 1, Math.floor(Number(msg.meta?.swipeIndex) || 0)));
-    const active = swipes[idx];
-    if (active && Object.prototype.hasOwnProperty.call(active, 'statePatch')) raw = active.statePatch;
-    else if (swipes.some(s => s && Object.prototype.hasOwnProperty.call(s, 'statePatch'))) raw = null;
-  }
-  const clean = sanitizeStateMap(raw, MAX_DETAILED_FIELDS);
-  return Object.keys(clean).length ? clean : null;
-}
-
 function setBounded(map, key, val) {
   const ck = sanitizeFieldName(key), cv = cleanVal(val);
   if (!ck) return;
   if (!cv) { delete map[ck]; return; }
-  if (!(ck in map) && Object.keys(map).length >= MAX_DETAILED_FIELDS) delete map[Object.keys(map)[0]];
+  if (ck in map) delete map[ck];
+  else if (Object.keys(map).length >= MAX_DETAILED_FIELDS) delete map[Object.keys(map)[0]];
   map[ck] = cv;
 }
 
@@ -184,7 +182,13 @@ export function rebaseStateCard(conv, messages = [], edit = null) {
     const m = messages[i];
     if (m && m.role === 'assistant' && m.status !== 'typing' && m.status !== 'error' && m.id) { lastId = m.id; break; }
   }
-  const card = { base: sanitizeStateMap(nextBase, MAX_DETAILED_FIELDS), baseMsgId: lastId, updatedAt: Date.now() };
+  const isManual = Boolean(edit && typeof edit === 'object');
+  const card = {
+    base: sanitizeStateMap(nextBase, MAX_DETAILED_FIELDS),
+    baseMsgId: lastId,
+    updatedAt: Date.now(),
+    ...(isManual ? { manualEdit: true } : { autoRebased: true })
+  };
   if (conv && typeof conv === 'object' && !Object.isFrozen(conv)) conv.qibanStateCard = card;
   return card;
 }
@@ -192,13 +196,6 @@ export function rebaseStateCard(conv, messages = [], edit = null) {
 export function deriveStateCard(conv, messages = []) {
   const { fields, patchCount } = computeDerived(conv, messages);
   return patchCount > AUTO_REBASE_THRESHOLD ? rebaseStateCard(conv, messages).base : fields;
-}
-
-export function formatStateTail(card) {
-  const raw = card && typeof card === 'object' ? (card.base && typeof card.base === 'object' ? card.base : card) : null;
-  const entries = Object.entries(sanitizeStateMap(raw || {}, MAX_DETAILED_FIELDS));
-  if (!entries.length) return '';
-  return `【当前状态卡（权威记录，用户可能已手动校正，请自然延续；有变化时按协议在末尾输出<state>）】\n${entries.map(([k, v]) => `${k}: ${v}`).join('\n')}`;
 }
 
 const periodOfHour = h => (h < 5 || h >= 23 ? '深夜' : h < 8 ? '清晨' : h < 11 ? '上午' : h < 13 ? '中午' : h < 17 ? '下午' : h < 19 ? '傍晚' : '夜晚');

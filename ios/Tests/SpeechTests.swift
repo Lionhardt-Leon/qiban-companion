@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import CryptoKit
 import zlib
 import OnnxRuntimeBindings
@@ -237,5 +238,91 @@ final class SpeechTests:XCTestCase {
         store.appendVoiceCallTurn(cardID: nil, user: uMsg, assistant: aMsg)
         store.updateVoiceCallMessage(cardID: nil, messageID: aMsg.id, content: "一二三四五[被打断]")
         XCTAssertEqual(store.archive.messages.last?.content, "一二三四五[被打断]")
+    }
+
+    func testPhase7A2EmotionRefStoreFallbackBranchABAndResampling() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("phase7a2-" + UUID().uuidString, isDirectory: true)
+        let userRoot = tmp.appendingPathComponent("OfflineVoiceEmotionRefs", isDirectory: true)
+        let modelRoot = tmp.appendingPathComponent("pack/voices/zh", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelRoot.appendingPathComponent("refs"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let refStore = VoiceEmotionRefStore(root: userRoot)
+        let voiceID = "enya.zh"
+
+        // Helper: create mono 16kHz sine WAV to verify automatic resampling to 32kHz mono 16-bit PCM
+        func makeSineWav(rate: Int, seconds: Double, freq: Double = 1000) -> Data {
+            let n = Int(Double(rate) * seconds)
+            var samples = [Float](repeating: 0, count: n)
+            for i in 0..<n { samples[i] = Float(0.35 * sin(2.0 * Double.pi * freq * Double(i) / Double(rate))) }
+            return SpeechWAV.encode(samples, rate: rate)
+        }
+
+        // 1. Storage isolation & 16kHz -> 32kHz resampling + duration validation
+        let srcWav = tmp.appendingPathComponent("input16k.wav")
+        try makeSineWav(rate: 16000, seconds: 2.5).write(to: srcWav)
+        let imported = try refStore.importAudio(from: srcWav, voiceID: voiceID, modelRoot: modelRoot, emotion: .shy)
+        XCTAssertEqual(imported.durationSeconds, 2.5, accuracy: 0.15)
+        XCTAssertNil(imported.durationWarning)
+        XCTAssertEqual(imported.status.badge, .acoustic)
+        let storedWav = refStore.slotDirectory(voiceID: voiceID, emotion: .shy).appendingPathComponent("ref.wav")
+        XCTAssertTrue(storedWav.path.hasPrefix(userRoot.path))
+        let storedFile = try AVAudioFile(forReading: storedWav)
+        XCTAssertEqual(storedFile.fileFormat.sampleRate, 32000, accuracy: 1.0)
+        XCTAssertEqual(storedFile.fileFormat.channelCount, 1)
+
+        // Short duration warning (1.0s < 2.0s) & too-short rejection (0.1s < 0.3s)
+        let warnWav = tmp.appendingPathComponent("warn1s.wav")
+        try makeSineWav(rate: 32000, seconds: 1.0).write(to: warnWav)
+        let warnRes = try refStore.importAudio(from: warnWav, voiceID: voiceID, modelRoot: modelRoot, emotion: .tease)
+        XCTAssertNotNil(warnRes.durationWarning)
+        let tooShort = tmp.appendingPathComponent("short01s.wav")
+        try makeSineWav(rate: 32000, seconds: 0.1).write(to: tooShort)
+        XCTAssertThrowsError(try refStore.importAudio(from: tooShort, voiceID: voiceID, modelRoot: modelRoot, emotion: .happy))
+
+        // 2. Branch A vs Branch B anti-misalignment check:
+        // Adding ref.txt WITHOUT prompt_semantic.bin MUST stay .acoustic (never mix new phones/bert with defaultRef.prompt!)
+        _ = try refStore.saveReferenceText("唔，别这样看我啦。", voiceID: voiceID, modelRoot: modelRoot, emotion: .shy)
+        let branchB = try XCTUnwrap(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .shy))
+        XCTAssertEqual(branchB.mode, .acoustic)
+        XCTAssertEqual(OfflineVoiceEngine.selectRefBranch(hasWav: true, hasNonEmptyText: true, promptSemanticByteCount: nil), .acoustic)
+
+        // Invalid prompt_semantic.bin sizes rejected (7, 10, 4008 bytes)
+        for badLen in [7, 10, 4008] {
+            let badBin = tmp.appendingPathComponent("bad-\(badLen).bin")
+            try Data(repeating: 1, count: badLen).write(to: badBin)
+            XCTAssertThrowsError(try refStore.importPromptSemantic(from: badBin, voiceID: voiceID, modelRoot: modelRoot, emotion: .shy))
+        }
+        // Valid 64-byte prompt_semantic.bin + ref.txt + ref.wav -> upgrades to Branch A (.full)
+        let goodBin = tmp.appendingPathComponent("good.prompt_semantic.bin")
+        try Data(repeating: 0, count: 64).write(to: goodBin)
+        let fullStatus = try refStore.importPromptSemantic(from: goodBin, voiceID: voiceID, modelRoot: modelRoot, emotion: .shy)
+        XCTAssertEqual(fullStatus.badge, .full)
+        let branchA = try XCTUnwrap(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .shy))
+        XCTAssertEqual(branchA.mode, .full)
+        XCTAssertEqual(OfflineVoiceEngine.selectRefBranch(hasWav: true, hasNonEmptyText: true, promptSemanticByteCount: 64), .full)
+
+        // 3. 3-level fallback & close-kin degradation: intimate -> shy -> soft -> neutral
+        let bundledSoft = modelRoot.appendingPathComponent("refs/soft.wav")
+        try makeSineWav(rate: 32000, seconds: 2.0).write(to: bundledSoft)
+        // User shy exists, intimate unconfigured -> intimate degrades to user shy (ahead of bundled soft)
+        let intFromShy = try XCTUnwrap(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .intimate))
+        XCTAssertEqual(intFromShy.source, .user)
+        XCTAssertEqual(intFromShy.resolvedEmotion, .shy)
+        // Delete user shy -> both shy and intimate now degrade to bundled soft!
+        _ = try refStore.deleteSlot(voiceID: voiceID, modelRoot: modelRoot, emotion: .shy)
+        let intFromSoft = try XCTUnwrap(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .intimate))
+        XCTAssertEqual(intFromSoft.source, .bundled)
+        XCTAssertEqual(intFromSoft.resolvedEmotion, .soft)
+        XCTAssertEqual(refStore.status(voiceID: voiceID, modelRoot: modelRoot, emotion: .soft).badge, .bundled)
+        // Non-kin emotions (happy/angry/sad) degrade directly to nil (defaultRef)
+        XCTAssertNil(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .happy))
+        XCTAssertNil(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .angry))
+        XCTAssertNil(refStore.resolve(voiceID: voiceID, modelRoot: modelRoot, emotion: .sad))
+
+        // 4. STFT on converted 32kHz ref.wav produces [1, 1025, frames]
+        let specShape = try OfflineVoiceEngine.wavSpectrogram(bundledSoft).tensorTypeAndShapeInfo().shape.map(\.intValue)
+        XCTAssertEqual(Array(specShape.prefix(2)), [1, 1025])
+        XCTAssertGreaterThanOrEqual(specShape[2], 95)
     }
 }

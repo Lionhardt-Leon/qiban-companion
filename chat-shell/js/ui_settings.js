@@ -2,8 +2,8 @@
 
 import { loadDepth0Config, saveDepth0Config } from '../adapter/kv-cache.js';
 import {
-  ACCENT_PRESETS, flushNativeSettings, getAdvancedSettings, getProOverrideConfig, getSettings, getThemeSettings,
-  saveAdvancedSettings, saveProOverrideConfig, saveSettings, saveThemeSettings
+  ACCENT_PRESETS, AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS, flushNativeSettings, getAdvancedSettings, getProOverrideConfig,
+  getSettings, getThemeSettings, saveAdvancedSettings, saveProOverrideConfig, saveSettings, saveThemeSettings
 } from './settings.js';
 import { pairedAccentForMode, resolveThemeVisuals } from './theme_tokens.js';
 import { deleteMedia, getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
@@ -43,7 +43,7 @@ export async function applyTheme(theme = getThemeSettings(), { syncNative = true
   document.body.classList.remove('has-bg');
 }
 
-export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
+export function openSettingsModal(container, { onUpdated, showToast, onOpenPrompts, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
   let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config(), proCfg = getProOverrideConfig();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
   let pendingSettingsPatch = null, pendingThemePatch = null, pendingDepth0 = null, sliderTimer = 0;
@@ -113,12 +113,18 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
         </section>
         <section class="card-section"><h3>分块自动上下文压缩（零额外判定费）</h3>
           <label class="switch-row"><span>自动压缩上下文（默认开启）</span><input id="set-autosum-on" class="ui-switch" type="checkbox" ${advanced.autoSummaryEnabled ? 'checked' : ''}></label>
+          <label class="switch-row"><span>冷缓存懒压缩（长对话省流，默认开启）</span><input id="set-autosum-lazy" class="ui-switch" type="checkbox" ${advanced.autoSummaryLazyEnabled !== false ? 'checked' : ''}></label>
+          <label class="switch-row"><span>后台摘要、记忆任务与 RPG 补算切轻量模型（Pro→Flash）</span><input id="set-bg-light" class="ui-switch" type="checkbox" ${advanced.backgroundLightModelEnabled !== false ? 'checked' : ''}></label>
+          <label class="switch-row"><span>尾槽省流模式（动态尾槽 3,000→1,200 字，保状态卡与精简召回）</span><input id="set-tail-saver" class="ui-switch" type="checkbox" ${advanced.tailSaverEnabled ? 'checked' : ''}></label>
           <div class="settings-grid-2">
+            <label class="field-label">懒压缩软阈值（tok）<input id="set-autosum-soft" type="number" min="4000" max="110000" step="1000" value="${advanced.softTokenThreshold}"></label>
+            <label class="field-label">硬顶强压阈值（tok）<input id="set-autosum-hard" type="number" min="8000" max="120000" step="1000" value="${advanced.hardTokenThreshold}"></label>
+            <label class="field-label">离线懒触发时长（分钟）<input id="set-autosum-idle" type="number" min="5" max="240" step="5" value="${advanced.lazyIdleMinutes}"></label>
             <label class="field-label">消息触发阈值（条）<input id="set-autosum-msg" type="number" min="24" max="200" value="${advanced.autoSummaryMsgThreshold}"></label>
-            <label class="field-label">估算 Token 阈值<input id="set-autosum-tok" type="number" min="4000" max="120000" step="1000" value="${advanced.autoSummaryTokenThreshold}"></label>
-            <label class="field-label">保留最近原文（条）<input id="set-autosum-keep" type="number" min="6" max="60" value="${advanced.autoSummaryKeepRecent}"></label>
+            <label class="field-label">即时模式 Token 阈值<input id="set-autosum-tok" type="number" min="4000" max="120000" step="1000" value="${advanced.autoSummaryTokenThreshold}"></label>
+            <label class="field-label">保留最近原文（条，≤ 阈值-${AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS}）<input id="set-autosum-keep" type="number" min="6" max="${Math.max(6, advanced.autoSummaryMsgThreshold - AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS)}" value="${advanced.autoSummaryKeepRecent}"></label>
           </div>
-          <p class="hint-text">达到阈值后仅在回复落地后后台静默整理，通话期间自动跳过，不删改任何原始气泡并保护 KV-Cache 命中率。</p>
+          <p class="hint-text">开启冷缓存懒压缩时，估算在 [软阈值, 硬顶) 且热聊中（&lt;15分钟）延迟不压以保高命中缓存；离开 ≥${advanced.lazyIdleMinutes} 分钟回流发新消息前或触及硬顶时自动由轻量 Flash 压缩（仍需可压旧消息 ≥${AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS} 条）。</p>
         </section>
         <section class="card-section"><h3>Depth 0 阅后即焚预设（3 槽 · 不限字数）</h3>
           <p class="hint-text">仅伴侣模式发包时深拷贝追加至末尾，绝不入历史、不破坏 KV-Cache；办公模式自动跳过。</p>
@@ -143,8 +149,9 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
           </div>
           <p class="hint-text">PDF 文档解析：${canExtractPdfNative() ? 'iOS 原生 PDFKit 已就绪（点击输入框附件按钮即可选择 .pdf 提取纯文本）。' : '当前平台暂不支持本地 PDF 提取（仅 iOS 原生 PDFKit 支持）。'}</p>
         </section>
-        <section class="card-section"><h3>RP 净化与发包诊断</h3>
+        <section class="card-section"><h3>系统提示词与 RP 净化诊断</h3>
           <div class="row-inline">
+            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词管理（伴侣 / RPG）</button>
             <button type="button" class="btn" id="btn-set-regex">展示 / 语音正则规则</button>
             <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
           </div>
@@ -200,9 +207,38 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     q('#set-stream').onchange = e => { settings = saveSettings({ stream: e.target.checked }); flushNativeSettings(); };
     q('#set-hist').onchange = e => { advanced = saveAdvancedSettings({ historyLimit: Number(e.target.value) }); flushNativeSettings(); };
     q('#set-autosum-on').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryEnabled: e.target.checked }); flushNativeSettings(); };
-    q('#set-autosum-msg').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryMsgThreshold: Number(e.target.value) }); flushNativeSettings(); };
+    q('#set-autosum-lazy').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryLazyEnabled: e.target.checked }); flushNativeSettings(); };
+    q('#set-bg-light').onchange = e => { advanced = saveAdvancedSettings({ backgroundLightModelEnabled: e.target.checked }); flushNativeSettings(); };
+    q('#set-tail-saver').onchange = e => { advanced = saveAdvancedSettings({ tailSaverEnabled: e.target.checked }); flushNativeSettings(); };
+    q('#set-autosum-soft').onchange = e => {
+      advanced = saveAdvancedSettings({ softTokenThreshold: Number(e.target.value) }); flushNativeSettings();
+      e.target.value = String(advanced.softTokenThreshold);
+      if (q('#set-autosum-hard')) q('#set-autosum-hard').value = String(advanced.hardTokenThreshold);
+    };
+    q('#set-autosum-hard').onchange = e => {
+      advanced = saveAdvancedSettings({ hardTokenThreshold: Number(e.target.value) }); flushNativeSettings();
+      e.target.value = String(advanced.hardTokenThreshold);
+    };
+    q('#set-autosum-idle').onchange = e => {
+      advanced = saveAdvancedSettings({ lazyIdleMinutes: Number(e.target.value) }); flushNativeSettings();
+      e.target.value = String(advanced.lazyIdleMinutes);
+    };
+    q('#set-autosum-msg').onchange = e => {
+      const prevKeep = advanced.autoSummaryKeepRecent;
+      advanced = saveAdvancedSettings({ autoSummaryMsgThreshold: Number(e.target.value) });
+      flushNativeSettings();
+      const keepEl = q('#set-autosum-keep');
+      if (keepEl) { keepEl.max = String(Math.max(6, advanced.autoSummaryMsgThreshold - AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS)); keepEl.value = String(advanced.autoSummaryKeepRecent); }
+      if (advanced.autoSummaryKeepRecent !== prevKeep) showToast?.(`保留条数已校准为 ${advanced.autoSummaryKeepRecent}（需至少比消息阈值小 ${AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS} 条）`);
+    };
     q('#set-autosum-tok').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryTokenThreshold: Number(e.target.value) }); flushNativeSettings(); };
-    q('#set-autosum-keep').onchange = e => { advanced = saveAdvancedSettings({ autoSummaryKeepRecent: Number(e.target.value) }); flushNativeSettings(); };
+    q('#set-autosum-keep').onchange = e => {
+      const reqKeep = Math.round(Number(e.target.value));
+      advanced = saveAdvancedSettings({ autoSummaryKeepRecent: reqKeep });
+      flushNativeSettings();
+      e.target.value = String(advanced.autoSummaryKeepRecent);
+      if (Number.isFinite(reqKeep) && reqKeep > advanced.autoSummaryKeepRecent) showToast?.(`保留条数上限为消息阈值-${AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS}，已校准为 ${advanced.autoSummaryKeepRecent} 条`);
+    };
 
     const saveD0 = () => { depth0 = { ...depth0, slots: depth0.slots.map(s => ({ id: s.id, name: q(`[data-d0-name="${s.id}"]`)?.value.trim() || `槽${s.id}`, content: q(`[data-d0-txt="${s.id}"]`)?.value || '' })) }; saveDepth0Config(depth0); onUpdated?.(); };
     container.querySelectorAll('[data-d0-act]').forEach(b => { b.onclick = () => { depth0 = { ...depth0, activeSlot: Number(b.dataset.d0Act) || 0 }; saveDepth0Config(depth0); flushNativeSettings(); render(); onUpdated?.(); }; });
@@ -227,6 +263,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenRegex
     if (q('#btn-set-mcp')) q('#btn-set-mcp').onclick = () => { commitPendingNow(); container.hidden = true; onOpenMcp?.(); };
     if (q('#btn-set-webdav')) q('#btn-set-webdav').onclick = () => { commitPendingNow(); container.hidden = true; onOpenWebDav?.(); };
     if (q('#btn-set-summary')) q('#btn-set-summary').onclick = () => { commitPendingNow(); container.hidden = true; onOpenSummary?.(); };
+    if (q('#btn-set-prompts')) q('#btn-set-prompts').onclick = () => { commitPendingNow(); container.hidden = true; onOpenPrompts?.(); };
     if (q('#btn-set-regex')) q('#btn-set-regex').onclick = () => { commitPendingNow(); container.hidden = true; onOpenRegex?.(); };
     if (q('#btn-set-inspector')) q('#btn-set-inspector').onclick = () => { commitPendingNow(); container.hidden = true; onOpenInspector?.(); };
     if (q('#btn-set-diag')) q('#btn-set-diag').onclick = () => { commitPendingNow(); container.hidden = true; onOpenDiagnostics?.(); };

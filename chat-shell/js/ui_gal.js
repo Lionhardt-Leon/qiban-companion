@@ -4,6 +4,7 @@ import { PortraitPlayer } from '../stage2d/player.mjs';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages } from './storage.js';
 import { applySpeechRegex } from './regex_engine.js';
+import { buildSpeakPayload } from '../adapter/tts-director.js';
 import {
   ZONES,
   bindCharacterModel,
@@ -90,7 +91,8 @@ async function speakMsg(msg, automatic) {
   if (!root || !msg || msg.status === 'typing' || !api?.ttsEnabled?.()) return;
   const cleaned = applySpeechRegex(msg.text || '', { isAssistant: current?.conversation?.mode === 'assistant' });
   if (!cleaned) return;
-  await api.speak({ id: msg.id, text: cleaned, spokenChinese: msg.meta?.qibanSpokenChinese ?? cleaned, spokenJapanese: msg.meta?.qibanSpokenJapanese || '', automatic });
+  const payload = buildSpeakPayload(msg, { cleanedText: cleaned, automatic, voiceID: api.resolveVoiceForMessage?.(msg) || '' });
+  if (payload) await api.speak(payload);
 }
 
 async function mountModel() {
@@ -205,7 +207,7 @@ export async function openGalStage(mountEl, context) {
   host = context;
   const s = host.getState();
   if (!s.conversation || s.conversation.type !== 'private' || !s.character) { host.showToast?.('请先选择一个私聊角色'); return; }
-  if (s.conversation.mode === 'assistant') { host.showToast?.('当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
+  if (s.conversation.mode !== 'companion') { host.showToast?.(s.conversation.mode === 'rpg' ? '当前为 RPG 剧本模式，已隔离伴侣面对面舞台' : '当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
   await window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
   current = s;
   if (window.QibanNative?.available) {

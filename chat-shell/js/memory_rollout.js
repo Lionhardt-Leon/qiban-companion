@@ -3,7 +3,7 @@
 import { upsertUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { loadStructuredItems } from '../adapter/kb-memory-core.js';
 import { createId, getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
-import { getSettings } from './settings.js';
+import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { getValidHistoryMessages } from './context_summary.js';
 import { recordDiagEvent } from './diag_logger.js';
@@ -62,6 +62,7 @@ export function selectRolloutSlice({
   const unrolled = prevIdx >= 0 ? valid.slice(prevIdx + 1) : valid;
   if (!unrolled.length) return skip('no-new-messages');
 
+  if (conversation.mode === 'rpg') return skip('rpg-mode');
   const isAssistant = conversation.mode === 'assistant';
   if (reason === 'compressed') {
     const anchor = String(upToId || conversation.qibanSummaryUpToId || '').trim();
@@ -158,8 +159,8 @@ export function refreshConversationEpoch(store, conversationId, character = null
 export async function maybeRunMemoryRollout({
   store = null, conversationId = '', character = null, reason = 'idle', upToId = '', inCall = false,
   idleGapMs = DEFAULT_IDLE_GAP_MS, minMsgs = DEFAULT_MIN_MSGS, date = null, force = false,
-  chatSettings = null, userName = '你', fetchImpl = globalThis.fetch,
-  upsertUnifiedMemory = upsertUnifiedMemoryItems, storage = globalThis.localStorage
+  chatSettings = null, advancedSettings = null, lightModel = '', useLightModel = true, userName = '你',
+  fetchImpl = globalThis.fetch, upsertUnifiedMemory = upsertUnifiedMemoryItems, storage = globalThis.localStorage
 } = {}) {
   const curStore = store || loadAppStore(storage);
   const conv = (curStore.conversations || []).find(c => c.id === conversationId);
@@ -182,9 +183,10 @@ export async function maybeRunMemoryRollout({
   try {
     const range = dateRangeOf(plan.slice);
     const prompt = buildRolloutPrompt({ characterName: character?.name || conv.title || '伙伴', userName, messages: plan.slice, dateRange: range });
+    const resolved = resolveBackgroundLightProvider(chatSettings || getSettings(storage), { lightModel, useLightModel, advancedSettings, storage });
     const raw = await requestLlmCompletion({
-      settings: chatSettings || getSettings(storage), messages: prompt, reasoningEffort: 'disabled', fetchImpl,
-      body: { stream: false, temperature: 0.2, max_tokens: 600, __qibanDepth0: false, __qibanDiagKind: 'rollout' }
+      settings: resolved.settings, provider: resolved.provider, messages: prompt, reasoningEffort: 'disabled', fetchImpl,
+      body: { stream: false, temperature: 0.2, max_tokens: 600, __qibanDepth0: false, __qibanDiagKind: 'rollout', __qibanBackground: true }
     });
     const parsed = parseRolloutText(raw, { fallbackDate: range });
     if (!parsed) return { ran: false, failed: true, reason: 'parse-failed', store: curStore };
@@ -201,8 +203,8 @@ export async function maybeRunMemoryRollout({
       const content = `${rollout.date ? `[${rollout.date}] ` : ''}${rollout.summary}${rollout.moments.length ? `\n${rollout.moments.join('；')}` : ''}`;
       void upsertUnifiedMemory([{ id: rollout.id, title: rollout.title, content, scope: pid, weight: 70, enabled: true, createdAt: rollout.createdAt }]);
     }
-    recordDiagEvent({ kind: 'rollout', ok: true, totalMs: Date.now() - startedAt, detail: `${isolated ? '番外' : '主线'}卷宗「${rollout.title}」(${plan.slice.length}条)` });
-    return { ran: true, rollout, store: nextStore, reason: plan.reason };
+    recordDiagEvent({ kind: 'rollout', ok: true, model: resolved.model || '', totalMs: Date.now() - startedAt, detail: `${isolated ? '番外' : '主线'}卷宗「${rollout.title}」(${plan.slice.length}条${resolved.switched ? ' · 轻量模型' : ''})` });
+    return { ran: true, rollout, store: nextStore, reason: plan.reason, modelUsed: resolved.model, lightModelSwitched: resolved.switched };
   } catch (err) {
     recordDiagEvent({ kind: 'rollout', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
     return { ran: false, failed: true, reason: 'error', store: curStore };

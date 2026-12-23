@@ -1,7 +1,148 @@
 import Foundation
 
-enum SpeechEmotion: String, CaseIterable, Codable, Equatable {
-    case neutral, happy, shy, angry, sad, tease
+enum SpeechEmotion: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case neutral, happy, shy, angry, sad, tease, soft, intimate
+
+    var id: String { rawValue }
+
+    static let nonNeutralCases: [SpeechEmotion] = [.soft, .shy, .intimate, .tease, .happy, .angry, .sad]
+
+    var title: String {
+        switch self {
+        case .neutral: return "自然中性"
+        case .soft: return "轻柔耳语"
+        case .shy: return "害羞支吾"
+        case .intimate: return "亲密轻喘"
+        case .tease: return "轻笑调侃"
+        case .happy: return "欣喜明快"
+        case .angry: return "嗔怒威严"
+        case .sad: return "委屈低落"
+        }
+    }
+
+    var fallbackChain: [SpeechEmotion] {
+        switch self {
+        case .intimate: return [.intimate, .shy, .soft]
+        case .shy: return [.shy, .soft]
+        case .soft: return [.soft]
+        case .tease: return [.tease]
+        case .happy: return [.happy]
+        case .angry: return [.angry]
+        case .sad: return [.sad]
+        case .neutral: return []
+        }
+    }
+
+    func previewText(language: String) -> String {
+        if language == "ja" {
+            switch self {
+            case .soft: return "大丈夫、私がそばにいるから、ゆっくり休んで。"
+            case .shy: return "あっ、そんなに見つめられたら、恥ずかしいよ。"
+            case .intimate: return "んっ……もう少しだけ、近くにいて。"
+            case .tease: return "ふふ、そんなに慌てちゃって、可愛いね。"
+            case .happy: return "わあ、やっと会えた！今日もいい一日にしようね。"
+            case .angry: return "もう、勝手なことしないでって言ったでしょ。"
+            case .sad: return "なんだか少し寂しくなっちゃった……傍にいて。"
+            case .neutral: return "こんにちは。今日は何を話しましょうか。"
+            }
+        }
+        switch self {
+        case .soft: return "别担心，我就在这里轻声陪着你，慢慢放松吧。"
+        case .shy: return "唔……你别这样一直盯着我看啦，怪不好意思的。"
+        case .intimate: return "嗯……再靠近一点好不好，我想听你说话。"
+        case .tease: return "哼哼，怎么一下子脸就红了，真拿你没办法。"
+        case .happy: return "太好了，终于见到你啦！今天也一起开开心心的吧。"
+        case .angry: return "哼，不是说好不许乱来的吗，真是让人不省心。"
+        case .sad: return "总觉得心里空落落的……你能多陪我一会儿吗。"
+        case .neutral: return "下午好，我在这里陪着你。"
+        }
+    }
+
+    static func parse(_ raw: String?) -> SpeechEmotion {
+        let key = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = SpeechEmotion(rawValue: key) { return exact }
+        switch key {
+        case "teasing", "playful", "smirk": return .tease
+        case "whisper", "gentle", "warm", "calm": return .soft
+        case "breathy", "breath", "sensual", "tender": return .intimate
+        case "blush", "bashful", "flustered": return .shy
+        case "mad", "stern": return .angry
+        case "sorrow", "lonely", "cry": return .sad
+        case "joy", "cheerful", "excited": return .happy
+        default: return .neutral
+        }
+    }
+}
+
+enum SpeechActingIntensity: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case subtle, delicate, expressive
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .subtle: return "克制"
+        case .delicate: return "细腻"
+        case .expressive: return "戏剧"
+        }
+    }
+
+    var scale: Float {
+        switch self {
+        case .subtle: return 0.50
+        case .delicate: return 1.00
+        case .expressive: return 1.25
+        }
+    }
+
+    static func parse(_ raw: String?) -> SpeechActingIntensity? {
+        guard let raw = raw else { return nil }
+        return SpeechActingIntensity(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+}
+
+struct SpeechSegment: Equatable, Sendable {
+    let text: String
+    let lang: String
+    let emotion: SpeechEmotion
+    let pauseMs: Int
+}
+
+struct SpeechProsodyProfile: Equatable, Sendable {
+    let speedMultiplier: Float
+    let temperature: Float
+    let topK: Int
+    let topP: Float
+    let repetitionPenalty: Float
+    let pauseMs: Int
+    let gainDb: Float
+
+    private static func baseProfile(for emotion: SpeechEmotion) -> SpeechProsodyProfile {
+        switch emotion {
+        case .neutral:  return .init(speedMultiplier: 1.00, temperature: 0.80, topK: 15, topP: 0.90, repetitionPenalty: 1.35, pauseMs: 120, gainDb: 0.0)
+        case .soft:     return .init(speedMultiplier: 0.90, temperature: 0.74, topK: 12, topP: 0.86, repetitionPenalty: 1.32, pauseMs: 180, gainDb: -1.5)
+        case .shy:      return .init(speedMultiplier: 0.88, temperature: 0.84, topK: 15, topP: 0.90, repetitionPenalty: 1.32, pauseMs: 220, gainDb: -0.8)
+        case .intimate: return .init(speedMultiplier: 0.83, temperature: 0.86, topK: 14, topP: 0.88, repetitionPenalty: 1.28, pauseMs: 260, gainDb: -1.8)
+        case .tease:    return .init(speedMultiplier: 1.04, temperature: 0.88, topK: 18, topP: 0.92, repetitionPenalty: 1.35, pauseMs: 110, gainDb: 0.0)
+        case .happy:    return .init(speedMultiplier: 1.05, temperature: 0.86, topK: 16, topP: 0.92, repetitionPenalty: 1.35, pauseMs: 110, gainDb: 0.5)
+        case .angry:    return .init(speedMultiplier: 0.96, temperature: 0.78, topK: 14, topP: 0.88, repetitionPenalty: 1.38, pauseMs: 140, gainDb: 0.8)
+        case .sad:      return .init(speedMultiplier: 0.86, temperature: 0.72, topK: 12, topP: 0.85, repetitionPenalty: 1.34, pauseMs: 240, gainDb: -1.0)
+        }
+    }
+
+    static func profile(for emotion: SpeechEmotion, intensity: SpeechActingIntensity = .delicate) -> SpeechProsodyProfile {
+        let base = baseProfile(for: emotion)
+        if intensity == .delicate || emotion == .neutral { return base }
+        let s = intensity.scale
+        let speed = max(0.78, min(1.15, 1.00 + (base.speedMultiplier - 1.00) * s))
+        let temp = max(0.65, min(1.00, 0.80 + (base.temperature - 0.80) * s))
+        let topK = max(8, min(24, Int(round(15.0 + Float(base.topK - 15) * s))))
+        let topP = max(0.80, min(0.96, 0.90 + (base.topP - 0.90) * s))
+        let rep = max(1.15, min(1.50, 1.35 + (base.repetitionPenalty - 1.35) * s))
+        let pause = max(80, min(360, Int(round(120.0 + Float(base.pauseMs - 120) * s))))
+        let gain = max(-3.0, min(1.5, base.gainDb * s))
+        return .init(speedMultiplier: speed, temperature: temp, topK: topK, topP: topP, repetitionPenalty: rep, pauseMs: pause, gainDb: gain)
+    }
 }
 
 enum AssistantAction: Equatable, Sendable {
@@ -36,8 +177,8 @@ enum SpokenDialogue {
         var text=input, found:SpeechEmotion = .neutral, actions:[AssistantAction]=[]
         if let regex=emotionRegex {
             let range=NSRange(text.startIndex...,in:text)
-            if let first=regex.firstMatch(in:text,range:range),let cap=Range(first.range(at:1),in:text),let parsed=SpeechEmotion(rawValue:text[cap].lowercased()) {
-                found=parsed
+            if let first=regex.firstMatch(in:text,range:range),let cap=Range(first.range(at:1),in:text) {
+                found=SpeechEmotion.parse(String(text[cap]))
             }
             text=regex.stringByReplacingMatches(in:text,range:range,withTemplate:"")
         }
@@ -183,7 +324,7 @@ enum SpokenDialogue {
     }
     private static func prepare(_ input:String,stageEmphasis:Bool=true)->String {
         var value=extractEmotion(input).cleanText
-        var patterns=[#"```[\s\S]*?```"#,#"(?is)<(think|analysis|reasoning)>[\s\S]*?(?:</\1>|$)"#,#"https?://\S+"#]
+        var patterns=[#"```[\s\S]*?```"#,#"(?is)<(think|analysis|reasoning|state)\b[^>]*>[\s\S]*?(?:</\1>|$)"#,#"(?s)\[状态\][\s\S]*?(?:\[/状态\]|$)"#,#"(?s)【状态】[\s\S]*?(?:【/状态】|$)"#,#"https?://\S+"#]
         if stageEmphasis {patterns.append(#"(?s)(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"#)}
         for pattern in patterns {
             value=value.replacingOccurrences(of:pattern,with:"",options:.regularExpression)
@@ -267,4 +408,199 @@ enum SpokenDialogue {
         return hasWords(value) ? value:""
     }
     private static func hasWords(_ text:String)->Bool {text.rangeOfCharacter(from:.letters.union(.decimalDigits)) != nil}
+
+    private static let emotionKeywords:[(SpeechEmotion,[String])] = [
+        (.intimate, ["轻喘","喘息","喘气","发颤","颤音","颤抖","湿热","软糯","呻吟","吐息","热气","气息微乱","气息不稳","沙哑","耳畔","贴近耳边","轻吻","亲吻","息遣い","喘ぎ","震え","あえぎ","息が荒","熱っぽい"]),
+        (.shy, ["羞涩","脸红","害羞","支吾","窘迫","红着脸","微红","羞赧","不好意思","别过脸","扭捏","吞吞吐吐","照れ","恥ずかし","赤面","頬を染","もじもじ"]),
+        (.angry, ["冷哼","嗔怒","威严","生气","冷声","厉声","哼了一声","恼怒","怒气","怒意","斥责","咬牙","不悦","皱眉","厳しい","怒る","怒っ","睨む","ムッ","苛立"]),
+        (.sad, ["委屈","哽咽","叹气","叹息","悲伤","难过","眼泪","泪光","眼眶","抽泣","低落","失落","哀伤","黯然","悲しい","涙","泣く","泣き","ため息","寂しい","しょんぼり","切ない"]),
+        (.tease, ["轻笑","逗弄","勾唇","调侃","坏笑","戏谑","打趣","狡黠","眨眼","挑眉","偷笑","笑眯眯","ふふ","くす","からかう","悪戯","いたずら","ニヤリ","にやり","揶揄"]),
+        (.happy, ["开心","欣喜","笑逐颜开","高兴","欢快","喜悦","雀跃","明媚","灿烂","微笑","展颜","眉眼弯弯","兴奋","愉快","嬉しい","うれし","楽し","笑顔","微笑む","にっこり","わくわく"]),
+        (.soft, ["轻声","柔声","低声","耳语","低语","呢喃","轻语","细语","轻柔","温柔","柔和","悄声","小声","喃喃","ささやく","囁く","囁き","優しく","そっと","静かに","柔らかく"])
+    ]
+    private static let shortZhChars = Set("嗯啊唔呜哈哼嘶哦呃哟唉哎呀哇嘿喂呐嘛噢咦吁嘘呵呼")
+    private static let shortJaTokens:Set<String> = ["ん","んっ","んー","んっー","あっ","あ","ああ","あー","ふぅ","ふう","ふっ","くっ","はぁ","はあ","はっ","えっ","え","ええ","うん","うっ","うぅ","おっ","やっ"]
+    private static let shortJaChars = Set("んあいうえおふはくえっッーぅぁぃぇぉほや")
+
+    static func detectEmotionFromCue(_ cue:String) -> SpeechEmotion? {
+        let lower = cue.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        for (emo, words) in emotionKeywords {
+            if words.contains(where: { lower.contains($0) }) { return emo }
+        }
+        return nil
+    }
+
+    static func effectiveWordText(_ text:String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }))
+    }
+
+    static func isShortInterjection(_ text:String) -> Bool {
+        let cleaned = effectiveWordText(text)
+        guard !cleaned.isEmpty, cleaned.count <= 3 else { return false }
+        if shortJaTokens.contains(cleaned) { return true }
+        if cleaned.allSatisfy({ shortZhChars.contains($0) }) { return true }
+        let hasKana = cleaned.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) }
+        return hasKana && cleaned.allSatisfy({ shortJaChars.contains($0) })
+    }
+
+    static func detectLanguage(_ text:String, fallback:String = "zh") -> String {
+        let hasKana = text.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) }
+        return hasKana ? "ja" : (fallback == "ja" ? "ja" : "zh")
+    }
+
+    static func mergeShortInterjections(_ segments:[SpeechSegment]) -> [SpeechSegment] {
+        var out:[SpeechSegment] = []
+        var pending:SpeechSegment? = nil
+        for seg in segments {
+            if isShortInterjection(seg.text) {
+                if let prev = pending {
+                    pending = SpeechSegment(text: prev.text + seg.text, lang: prev.lang, emotion: prev.emotion, pauseMs: prev.pauseMs)
+                } else {
+                    pending = seg
+                }
+                continue
+            }
+            if let pend = pending {
+                let emo = seg.emotion != .neutral ? seg.emotion : pend.emotion
+                let pause = SpeechProsodyProfile.profile(for: emo).pauseMs
+                out.append(SpeechSegment(text: pend.text + seg.text, lang: seg.lang.isEmpty ? pend.lang : seg.lang, emotion: emo, pauseMs: pause))
+                pending = nil
+            } else {
+                out.append(seg)
+            }
+        }
+        if let pend = pending {
+            if let last = out.popLast() {
+                let emo = last.emotion != .neutral ? last.emotion : pend.emotion
+                let pause = SpeechProsodyProfile.profile(for: emo).pauseMs
+                out.append(SpeechSegment(text: last.text + pend.text, lang: last.lang, emotion: emo, pauseMs: pause))
+            } else {
+                out.append(pend)
+            }
+        }
+        return out
+    }
+
+    private static func splitLongPiece(_ piece:String) -> [String] {
+        if piece.count <= 48 { return [piece] }
+        var out:[String] = [], rest = piece
+        while rest.count > 48 {
+            let chars = Array(rest)
+            var cut = -1
+            let upper = min(48, chars.count - 1)
+            if upper >= 28 {
+                for i in stride(from: upper, through: 28, by: -1) {
+                    if "，、,；;".contains(chars[i]) {
+                        let head = String(chars[0...i]).trimmingCharacters(in:.whitespacesAndNewlines)
+                        if !isShortInterjection(head) { cut = i + 1; break }
+                    }
+                }
+            }
+            if cut < 0 {
+                let extEnd = min(chars.count, 60)
+                if 48 < extEnd {
+                    for i in 48..<extEnd where "，、,；;。！？!?".contains(chars[i]) { cut = i + 1; break }
+                }
+            }
+            if cut < 0 { cut = min(44, chars.count) }
+            let head = String(chars[0..<cut]).trimmingCharacters(in:.whitespacesAndNewlines)
+            if !head.isEmpty { out.append(head) }
+            rest = String(chars[cut...]).trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        if !rest.isEmpty { out.append(rest) }
+        return out
+    }
+
+    private static func splitPreservingBreath(_ text:String) -> [String] {
+        var rawParts:[String] = [], buf = ""
+        let trimChars = CharacterSet(charactersIn: "“”「」『』\"' \t\r\n")
+        for ch in text {
+            buf.append(ch)
+            if "。！？!?\n".contains(ch) {
+                let cleaned = finish(buf).trimmingCharacters(in: trimChars)
+                if !cleaned.isEmpty { rawParts.append(cleaned) }
+                buf = ""
+            }
+        }
+        let tail = finish(buf).trimmingCharacters(in: trimChars)
+        if !tail.isEmpty { rawParts.append(tail) }
+        return rawParts.flatMap(splitLongPiece).filter { !effectiveWordText($0).isEmpty }
+    }
+
+    private struct StageToken { let isStage: Bool; let text: String }
+    private static func tokenizeStages(_ text:String) -> [StageToken] {
+        let closing:[Character:Character] = ["（":"）","(":")","【":"】","[":"]"]
+        var tokens:[StageToken] = [], buf = "", idx = text.startIndex
+        func flush() { if !buf.isEmpty { tokens.append(StageToken(isStage: false, text: buf)); buf = "" } }
+        while idx < text.endIndex {
+            let c = text[idx]
+            if let end = closing[c] {
+                var stack = [end], scan = text.index(after: idx)
+                let begin = scan
+                while scan < text.endIndex {
+                    let item = text[scan]
+                    if let close = closing[item] { stack.append(close); if stack.count > 32 { break } }
+                    else if let top = stack.last, matchesClosing(item, top) { stack.removeLast(); if stack.isEmpty { break } }
+                    scan = text.index(after: scan)
+                }
+                if scan < text.endIndex && stack.isEmpty {
+                    flush()
+                    tokens.append(StageToken(isStage: true, text: String(text[begin..<scan]).trimmingCharacters(in:.whitespacesAndNewlines)))
+                    idx = text.index(after: scan)
+                    continue
+                }
+                flush(); break
+            }
+            if c == "*" {
+                let nextIdx = text.index(after: idx)
+                let prevIsStar = idx > text.startIndex && text[text.index(before: idx)] == "*"
+                let nextIsStar = nextIdx < text.endIndex && text[nextIdx] == "*"
+                if !prevIsStar && !nextIsStar, let closeIdx = text[nextIdx...].firstIndex(of: "*") {
+                    let afterClose = text.index(after: closeIdx)
+                    let closeIsDouble = afterClose < text.endIndex && text[afterClose] == "*"
+                    let inner = String(text[nextIdx..<closeIdx])
+                    if !closeIsDouble && !inner.isEmpty && inner.count <= 200 && !inner.contains("\n\n") {
+                        flush()
+                        tokens.append(StageToken(isStage: true, text: inner.trimmingCharacters(in:.whitespacesAndNewlines)))
+                        idx = afterClose
+                        continue
+                    }
+                }
+            }
+            buf.append(c)
+            idx = text.index(after: idx)
+        }
+        flush()
+        return tokens
+    }
+
+    static func directSegments(_ input:String, language:String = "zh", emotionOverride:SpeechEmotion? = nil, filter:SpeechSymbolFilter = SpeechSymbolFilter(), strictCall:Bool = false) -> [SpeechSegment] {
+        let extracted = extractEmotion(input)
+        let pre = prepare(extracted.cleanText, stageEmphasis: false)
+        let tokens = tokenizeStages(pre)
+        var rawSegments:[SpeechSegment] = []
+        var pendingCue:SpeechEmotion? = nil
+        let forced = (emotionOverride != nil && emotionOverride != .neutral) ? emotionOverride : nil
+        for i in 0..<tokens.count {
+            let tok = tokens[i]
+            if tok.isStage {
+                if let cue = detectEmotionFromCue(tok.text) { pendingCue = cue }
+                continue
+            }
+            let spoken = dialogue(tok.text, filter: filter, strictCall: strictCall)
+            let inlineCue = detectEmotionFromCue(tok.text)
+            let hasSpeechAfterNext = (i + 2 < tokens.count) && tokens[(i + 2)...].contains(where: { !$0.isStage && !effectiveWordText($0.text).isEmpty })
+            let trailingCue = (i + 1 < tokens.count && tokens[i + 1].isStage && !hasSpeechAfterNext) ? detectEmotionFromCue(tokens[i + 1].text) : nil
+            let emo = forced ?? pendingCue ?? inlineCue ?? trailingCue ?? (extracted.emotion != .neutral ? extracted.emotion : .neutral)
+            if !effectiveWordText(spoken).isEmpty {
+                let pause = SpeechProsodyProfile.profile(for: emo).pauseMs
+                for piece in splitPreservingBreath(spoken) {
+                    rawSegments.append(SpeechSegment(text: piece, lang: detectLanguage(piece, fallback: language), emotion: emo, pauseMs: pause))
+                }
+                pendingCue = nil
+            }
+        }
+        return mergeShortInterjections(rawSegments)
+    }
 }

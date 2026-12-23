@@ -8,6 +8,10 @@ import {
 } from './settings.js';
 import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { loadMcpConfig, shouldEnableMcpForConversation } from './mcp_client.js';
+import { resolveRpgContext, upsertRpgCampaign, upsertRpgSlot } from './rpg_store.js';
+import { bindReplyLengthControl, guardProSwitchOrRun, hideProColdSwitchBar, renderReplyLengthControl } from './ui_pro_guard.js';
+
+export { hideProColdSwitchBar };
 
 const $ = id => (typeof document === 'undefined' ? null : document.getElementById(id));
 
@@ -28,6 +32,7 @@ export function renderComposerControls({ conv = null, store = null, busy = false
   const isPriv = conv?.type === 'private';
   const isGroup = conv?.type === 'group';
   const isAssist = conv?.mode === 'assistant';
+  const isRpg = conv?.mode === 'rpg';
 
   const effort = normalizeEffortForProvider(provider, settings.reasoningEffort || 'disabled');
   const tb = $('pill-thinking');
@@ -40,9 +45,18 @@ export function renderComposerControls({ conv = null, store = null, busy = false
   const slot = d0.slots.find(s => s.id === d0.activeSlot && String(s.content || '').trim());
   const db = $('pill-depth0');
   if (db) {
-    db.textContent = isAssist ? '特写: 办公跳过' : (slot ? `特写: ${slot.name}` : '特写: 关');
-    db.classList.toggle('is-active', !isAssist && Boolean(slot));
-    db.classList.toggle('is-muted', isAssist);
+    if (isRpg) {
+      const { campaign, slot: rSlot } = resolveRpgContext(conv);
+      const lensOn = rSlot?.lensEnabled === true || (rSlot?.lensEnabled !== false && campaign?.lensSlot?.enabled === true);
+      const hasAuto = Boolean(campaign?.lensSlot?.autoTriggerField && campaign?.lensSlot?.content);
+      db.textContent = lensOn ? '特写: 剧本开' : (rSlot?.lensEnabled === false ? '特写: 剧本关' : (hasAuto ? '特写: 剧本自动' : '特写: 剧本关'));
+      db.classList.toggle('is-active', lensOn);
+      db.classList.toggle('is-muted', !lensOn && !hasAuto);
+    } else {
+      db.textContent = isAssist ? '特写: 办公跳过' : (slot ? `特写: ${slot.name}` : '特写: 关');
+      db.classList.toggle('is-active', !isAssist && Boolean(slot));
+      db.classList.toggle('is-muted', isAssist);
+    }
   }
 
   const proOn = isProOnceArmed();
@@ -59,8 +73,10 @@ export function renderComposerControls({ conv = null, store = null, busy = false
   const mb = $('pill-mode');
   if (mb) {
     mb.hidden = isGroup;
-    mb.textContent = isAssist ? '办公模式' : '伴侣模式';
-    mb.classList.toggle('is-active', isAssist);
+    mb.disabled = isRpg;
+    mb.textContent = isRpg ? '剧本模式(锁定)' : (isAssist ? '办公模式' : '伴侣模式');
+    mb.classList.toggle('is-active', isAssist || isRpg);
+    mb.classList.toggle('is-muted', isRpg);
   }
 
   const mcpCfg = loadMcpConfig();
@@ -81,9 +97,23 @@ export function renderComposerControls({ conv = null, store = null, busy = false
     cb.classList.toggle('is-muted', !canContinue);
   }
 
+  const rpgChoiceBtn = $('pill-rpg-choices');
+  if (rpgChoiceBtn) {
+    rpgChoiceBtn.hidden = !isRpg;
+    if (isRpg) {
+      const { campaign } = resolveRpgContext(conv);
+      const on = campaign?.choicesEnabled !== false;
+      rpgChoiceBtn.textContent = on ? '灵感: 开' : '灵感: 关';
+      rpgChoiceBtn.classList.toggle('is-active', on);
+      rpgChoiceBtn.classList.toggle('is-muted', !on);
+    }
+  }
+
+  const lengthCfg = renderReplyLengthControl(conv);
+
   const ctrlBtn = $('pill-controls');
   if (ctrlBtn) {
-    const activeCount = (proOn ? 1 : 0) + (isAssist && isPriv ? 1 : 0) + (mcpOn ? 1 : 0);
+    const activeCount = (proOn ? 1 : 0) + (isAssist && isPriv ? 1 : 0) + (mcpOn ? 1 : 0) + (lengthCfg.id !== 'default' ? 1 : 0);
     ctrlBtn.textContent = activeCount > 0 ? `🎛️ 调控 · ${activeCount}` : '🎛️ 调控';
     ctrlBtn.classList.toggle('is-active', activeCount > 0);
   }
@@ -109,7 +139,18 @@ export function bindComposerControls({
   const depth0Btn = $('pill-depth0');
   if (depth0Btn) {
     depth0Btn.onclick = () => {
-      if (getActiveConv?.()?.mode === 'assistant') return showToast?.('当前为纯净办公模式，已自动跳过 Depth 0 预设');
+      const conv = getActiveConv?.();
+      if (conv?.mode === 'assistant') return showToast?.('当前为纯净办公模式，已自动跳过 Depth 0 预设');
+      if (conv?.mode === 'rpg') {
+        const { campaign, slot: rSlot } = resolveRpgContext(conv);
+        if (!rSlot || !campaign?.lensSlot?.content?.trim()) return showToast?.('请先在剧本工作台填写「RPG 专属镜头特写槽」内容');
+        const nextVal = rSlot.lensEnabled === true ? false : (rSlot.lensEnabled === false ? null : true);
+        upsertRpgSlot({ ...rSlot, lensEnabled: nextVal });
+        flushNativeSettings();
+        showToast?.(nextVal === true ? '已手动开启本剧本镜头特写' : (nextVal === false ? '已静音本剧本镜头特写' : '已切回剧本阈值自动触发镜头'));
+        onToolbarRefresh?.();
+        return;
+      }
       const r = cycleDepth0Slot();
       if (r.notice) showToast?.(r.notice);
       onToolbarRefresh?.();
@@ -136,24 +177,24 @@ export function bindComposerControls({
   const proBtn = $('pill-pro');
   if (proBtn) {
     proBtn.onclick = () => {
-      if (isProOnceArmed()) { setProOnceArmed(false); onToolbarRefresh?.(); return; }
-      if (!isProOverrideConfigured(getProOverrideConfig(), getSettings())) {
-        setControlsPopoverOpen(false);
-        showToast?.('请先在设置 → 模型区配置「单轮高配（Pro）覆盖模型」');
-        onOpenSettings?.();
-        return;
-      }
-      setProOnceArmed(true);
-      onToolbarRefresh?.();
-      showToast?.('已开启本轮 Pro 临时覆盖，发送下一条后自动复位');
+      if (isProOnceArmed()) { setProOnceArmed(false); hideProColdSwitchBar(); onToolbarRefresh?.(); return; }
+      guardProSwitchOrRun({
+        conv: getActiveConv?.(), store: getStore?.(), confirmLabel: '确定切 Pro', showToast,
+        onMissingConfig: () => { setControlsPopoverOpen(false); onOpenSettings?.(); },
+        onWarnShown: () => setControlsPopoverOpen(false),
+        onProceed: () => { setProOnceArmed(true); onToolbarRefresh?.(); showToast?.('已开启本轮 Pro 临时覆盖，发送下一条后自动复位'); }
+      });
     };
   }
+
+  bindReplyLengthControl({ getActiveConv, onToolbarRefresh, showToast });
 
   const modeBtn = $('pill-mode');
   if (modeBtn) {
     modeBtn.onclick = () => {
       const conv = getActiveConv?.(), store = getStore?.();
       if (!conv || !store || conv.type !== 'private') return;
+      if (conv.mode === 'rpg') { showToast?.('RPG 剧本会话已锁定模式，不可原地切回伴侣或办公'); return; }
       const nextMode = conv.mode === 'assistant' ? 'companion' : 'assistant';
       setStore?.(saveAppStore({ ...store, conversations: store.conversations.map(c => (c.id === conv.id ? { ...c, mode: nextMode } : c)) }));
       showToast?.(nextMode === 'assistant' ? '已切换至纯净办公模式' : '已切换至伴侣模式');
@@ -185,6 +226,21 @@ export function bindComposerControls({
     contBtn.onclick = () => {
       setControlsPopoverOpen(false);
       onContinue?.('');
+    };
+  }
+
+  const rpgChoiceBtn = $('pill-rpg-choices');
+  if (rpgChoiceBtn) {
+    rpgChoiceBtn.onclick = () => {
+      const conv = getActiveConv?.();
+      if (conv?.mode !== 'rpg') return;
+      const { campaign } = resolveRpgContext(conv);
+      if (!campaign) return;
+      const nextOn = campaign.choicesEnabled === false;
+      upsertRpgCampaign({ ...campaign, choicesEnabled: nextOn }, undefined, { markStale: true, syncFts: false });
+      flushNativeSettings();
+      showToast?.(nextOn ? '已开启 RPG 灵感胶囊' : '已隐藏 RPG 灵感胶囊');
+      onFullRefresh?.();
     };
   }
 }

@@ -42,6 +42,9 @@ export function collectSettingsSummary({ storage = globalThis.localStorage } = {
     temperature: s.temperature, stream: s.stream !== false, historyLimit: adv.historyLimit,
     autoSummaryEnabled: adv.autoSummaryEnabled, autoSummaryMsgThreshold: adv.autoSummaryMsgThreshold,
     autoSummaryTokenThreshold: adv.autoSummaryTokenThreshold, autoSummaryKeepRecent: adv.autoSummaryKeepRecent,
+    autoSummaryLazyEnabled: adv.autoSummaryLazyEnabled !== false, softTokenThreshold: adv.softTokenThreshold,
+    hardTokenThreshold: adv.hardTokenThreshold, lazyIdleMinutes: adv.lazyIdleMinutes,
+    backgroundLightModelEnabled: adv.backgroundLightModelEnabled !== false, tailSaverEnabled: adv.tailSaverEnabled === true,
     depth0Slot: d0.activeSlot || 0, mcpEnabled: Boolean(mcp.enabled), mcpServers: (mcp.servers || []).filter(x => x.enabled).length
   };
 }

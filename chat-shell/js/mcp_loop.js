@@ -118,15 +118,17 @@ function mergeLocalTools(remote, localTools = null, isAssistant = false) {
 
 export async function runLlmWithMcpTools({
   settings, provider, messages, reasoningEffort = '', depth0Config = null, isAssistant = false, proApplied = false,
-  conversation = null, mcpConfig = null, localTools = null, signal = null, onDelta = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
+  maxTokens = 0, conversation = null, mcpConfig = null, localTools = null, signal = null, onDelta = null, fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   const remoteToolset = await resolveActiveMcpToolset({ conversation, mcpConfig, fetchImpl, signal, storage });
   const toolset = mergeLocalTools(remoteToolset, localTools, isAssistant);
+  const maxTok = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0 ? Math.round(Number(maxTokens)) : 0;
   const baseBody = {
     temperature: settings.temperature,
     frequency_penalty: settings.frequencyPenalty,
     presence_penalty: settings.presencePenalty,
     stream: settings.stream !== false,
+    ...(maxTok > 0 ? { max_tokens: maxTok } : {}),
     __qibanProOverride: proApplied
   };
 

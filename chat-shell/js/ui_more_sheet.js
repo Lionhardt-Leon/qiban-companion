@@ -18,6 +18,32 @@ export function buildMoreGroups({
   poolChannels = 1
 } = {}) {
   const isGroup = conv?.type === 'group';
+  const isRpg = conv?.mode === 'rpg';
+  if (isRpg) {
+    return [
+      {
+        id: 'rpg',
+        title: '剧本与世界',
+        items: [
+          { key: 'rpgStudio', icon: 'sliders', label: '剧本工作台' },
+          { key: 'rpgStatus', icon: 'card', label: '状态与行囊' },
+          { key: 'rpgWorld', icon: 'book', label: '世界志与人物志' },
+          { key: 'rpgArchiveAct', icon: 'sparkles', label: '归档本幕' }
+        ]
+      },
+      {
+        id: 'tools',
+        title: '会话与蓝图',
+        items: [
+          { key: 'summary', icon: 'compress', label: '手动压缩摘要', dot: hasSummary },
+          { key: 'rpgExport', icon: 'cloud', label: '导出蓝图' },
+          { key: 'regex', icon: 'regex', label: '正则规则' },
+          { key: 'mcp', icon: 'plug', label: 'MCP 工具', dot: mcpActive },
+          { key: 'inspector', icon: 'radar', label: '发包与透视' }
+        ]
+      }
+    ];
+  }
   if (isGroup) {
     return [
       {
@@ -76,6 +102,7 @@ export function buildMoreGroups({
       items: [
         { key: 'newThread', icon: 'plus', label: '开启新对话' },
         { key: 'threads', icon: 'history', label: '多会话/分支' },
+        ...(conv?.mode !== 'assistant' ? [{ key: 'startParallelRpg', icon: 'sparkles', label: '开启平行 RPG 剧本' }] : []),
         { key: 'summary', icon: 'compress', label: '手动压缩摘要', dot: hasSummary },
         { key: 'regex', icon: 'regex', label: '正则规则' },
         { key: 'stickers', icon: 'smile', label: '表情包管理' },
@@ -96,9 +123,9 @@ export function openMoreSheet(modal, {
   actions = {}
 } = {}) {
   if (!modal) return;
-  const isGroup = conv?.type === 'group';
-  const name = isGroup ? (conv?.title || '圆桌群聊') : (character?.name || conv?.title || '当前角色');
-  const title = isGroup ? `群聊与工具 · ${name}` : `角色与灵魂 · ${name}`;
+  const isGroup = conv?.type === 'group', isRpg = conv?.mode === 'rpg';
+  const name = isGroup ? (conv?.title || '圆桌群聊') : (isRpg ? (conv?.title || 'RPG 剧本') : (character?.name || conv?.title || '当前角色'));
+  const title = isGroup ? `群聊与工具 · ${name}` : (isRpg ? `剧本与世界 · ${name}` : `角色与灵魂 · ${name}`);
   const groups = buildMoreGroups({ conv, hasSummary, mcpActive, unreadDiaries, poolChannels });
 
   modal.innerHTML = `<div class="sheet-panel more-sheet" role="dialog" aria-label="角色与灵魂">
@@ -140,7 +167,8 @@ export function createMoreDrawerOpener({
   moreModal, kbModal, getStore, getActiveConv, getCharacter, onStore, showToast,
   openKb, openGal, openThreads, onNewThread, openSummary, openRegex, openStickers,
   openMcp, openInspector, openWebDav, openSettings, openGroupCall, openGroupPool,
-  openGroupTts, openGroupSheet, openContactSheet
+  openGroupTts, openGroupSheet, openContactSheet, openRpgStudio, openRpgStatus,
+  openRpgWorld, onRpgArchiveAct, onRpgExport, onStartParallelRpg
 }) {
   const openArchive = () => openMemoryArchiveModal(kbModal, {
     getStore, getActiveConv, getCharacter, onStore, onBack: () => openKb('memory'), showToast
@@ -162,7 +190,7 @@ export function createMoreDrawerOpener({
     openMoreSheet(moreModal, {
       conv: c, character: ch, hasSummary: Boolean(c?.qibanContextSummary?.trim()),
       mcpActive: Boolean(c?.type === 'private' && shouldEnableMcpForConversation(c, loadMcpConfig())),
-      unreadDiaries: c?.type === 'private' && pid ? countUnreadDiaries(pid) : 0,
+      unreadDiaries: c?.type === 'private' && c?.mode === 'companion' && pid ? countUnreadDiaries(pid) : 0,
       poolChannels: getGroupPoolChannelCount(),
       actions: {
         gal: () => void openGal(),
@@ -174,6 +202,8 @@ export function createMoreDrawerOpener({
         stickers: openStickers, mcp: openMcp, inspector: openInspector, webdav: openWebDav, settings: openSettings,
         groupVoice: () => openGroupCall('voice'), groupVideo: () => openGroupCall('video'),
         groupPool: openGroupPool, groupTts: openGroupTts,
+        rpgStudio: openRpgStudio, rpgStatus: openRpgStatus, rpgWorld: openRpgWorld,
+        rpgArchiveAct: onRpgArchiveAct, rpgExport: onRpgExport, startParallelRpg: onStartParallelRpg,
         editContact: () => { if (c?.type === 'group') openGroupSheet(c); else openContactSheet(ch); }
       }
     });

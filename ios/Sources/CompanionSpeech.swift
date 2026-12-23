@@ -3,12 +3,13 @@ import AVFoundation
 import UIKit
 
 enum SpeechWAV {
-    static func encode(_ samples:[Float],rate:Int=32000,leadSilenceMs:Int=0)->Data {
+    static func encode(_ samples:[Float],rate:Int=32000,leadSilenceMs:Int=0,trailSilenceMs:Int=0)->Data {
         // Optional silent lead-in + 3ms anti-click fade-in so iOS AudioSession / Bluetooth
         // hardware wake-up NEVER clips or swallows the first syllable ("中午好" -> "午好")!
         let leadCount = max(0, rate * leadSilenceMs / 1000)
+        let trailCount = max(0, rate * trailSilenceMs / 1000)
         let fadeCount = leadSilenceMs > 0 ? min(samples.count, max(1, rate * 3 / 1000)) : 0
-        var pcm = [Int16](repeating: 0, count: leadCount + samples.count)
+        var pcm = [Int16](repeating: 0, count: leadCount + samples.count + trailCount)
         for i in 0..<samples.count {
             let raw = samples[i].isFinite ? samples[i] : 0
             let gain: Float = (fadeCount > 0 && i < fadeCount) ? Float(i) / Float(fadeCount) : 1.0
@@ -115,7 +116,12 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             _ = try? self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
         }
     }
-    func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
+    func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
+        let pause = SpeechProsodyProfile.profile(for: emotion, intensity: actingIntensity).pauseMs
+        let segs = parts.map { SpeechSegment(text: $0, lang: voice.language, emotion: emotion, pauseMs: pause) }
+        renderSegments(root:root,voice:voice,segments:segs,speed:speed,actingIntensity:actingIntensity,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert,cancellation:cancellation,gate:gate,chunk:chunk,finish:finish)
+    }
+    func renderSegments(root:URL,voice:VoiceManifest.Voice,segments:[SpeechSegment],speed:Float,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
         let tokenID=registerCancellation(cancellation)
         poolGroup.enter()
         queue.async {
@@ -129,10 +135,12 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 // Reuse the resident LRU pool (+ SharedBertSessionCache) so switching speakers
                 // in group chat has 0 ms model reload instead of destroying & rebuilding ONNX sessions!
                 let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                for (partIndex,text) in parts.enumerated() {
+                for (partIndex,seg) in segments.enumerated() {
                     try gate.acquire()
                     try cancellation.check()
-                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,emotion:emotion,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
+                    let leadMs = partIndex == 0 ? 80 : 12
+                    let trailMs = partIndex < segments.count - 1 ? max(0, min(1500, seg.pauseMs) - 12) : 0
+                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(seg.text,speed:speed,emotion:seg.emotion,actingIntensity:actingIntensity,cancellation:cancellation),rate:32000,leadSilenceMs:leadMs,trailSilenceMs:trailMs)}
                     try cancellation.check();chunk(audio,(partIndex==0 ? String(format:"首段可播耗时 %.2fs\n",ProcessInfo.processInfo.systemUptime-renderStarted):"")+engine.diagnostics)
                 }
                 VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:"complete");finish(nil)
@@ -187,7 +195,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             cancellation.cancel()
         }
     }
-    func renderHqSentence(root:URL,voice:VoiceManifest.Voice,text:String,speed:Float,emotion:SpeechEmotion = .neutral,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,isFirst:Bool) async throws -> (Data,String) {
+    func renderHqSentence(root:URL,voice:VoiceManifest.Voice,text:String,speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,isFirst:Bool) async throws -> (Data,String) {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let tokenID=self.registerCancellation(cancellation)
@@ -202,7 +210,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                         try cancellation.check()
                         let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
                         try cancellation.check()
-                        let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,emotion:emotion,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
+                        let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,emotion:emotion,actingIntensity:actingIntensity,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
                         try cancellation.check()
                         let metrics=(isFirst ? String(format:"流式首句可播耗时 %.2fs\n",ProcessInfo.processInfo.systemUptime-started):"")+engine.diagnostics
                         continuation.resume(returning:(audio,metrics))
@@ -238,7 +246,12 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             }
         }
     }
-    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
+    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
+        let pause = SpeechProsodyProfile.profile(for: emotion, intensity: actingIntensity).pauseMs
+        let segs = parts.map { SpeechSegment(text: $0, lang: voice.language, emotion: emotion, pauseMs: pause) }
+        return try await renderSegmentsBuffer(root:root,voice:voice,segments:segs,speed:speed,actingIntensity:actingIntensity,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert,cancellation:cancellation)
+    }
+    func renderSegmentsBuffer(root:URL,voice:VoiceManifest.Voice,segments:[SpeechSegment],speed:Float,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             let tokenID=self.registerCancellation(cancellation)
             self.poolGroup.enter()
@@ -252,10 +265,14 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                     try cancellation.check()
                     let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
                     var all:[Float]=[]
-                    for text in parts {
+                    for (idx,seg) in segments.enumerated() {
                         try cancellation.check()
-                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,emotion:emotion,cancellation:cancellation) }
-                        all.append(contentsOf:seg)
+                        let pcm=try autoreleasepool { try engine.synthesize(seg.text,speed:speed,emotion:seg.emotion,actingIntensity:actingIntensity,cancellation:cancellation) }
+                        all.append(contentsOf:pcm)
+                        if idx < segments.count - 1 {
+                            let gapSamples = max(0, min(1500, seg.pauseMs)) * 32
+                            if gapSamples > 0 { all.append(contentsOf: repeatElement(Float(0), count: gapSamples)) }
+                        }
                     }
                     try cancellation.check()
                     continuation.resume(returning:SpeechWAV.encode(all,rate:32000,leadSilenceMs:80))
@@ -288,6 +305,15 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 vLock.unlock()
                 self.hqConcurrencyGate.signal()
             }
+        }
+    }
+    func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
+        let cleanID = VoiceEmotionRefStore.normalizeVoiceID(voiceID)
+        poolLock.lock()
+        let matching = hqPool.values.filter { VoiceEmotionRefStore.normalizeVoiceID($0.voice.id) == cleanID }
+        poolLock.unlock()
+        for engine in matching {
+            engine.invalidateEmotionRefCache(emotion: emotion)
         }
     }
     func unload() async {
@@ -329,6 +355,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     @Published var error:String?
     let library:VoicePackageLibrary
     let fastLibrary:FastVoicePackageLibrary
+    let emotionRefStore=VoiceEmotionRefStore()
     private let worker=SpeechEngineWorker()
     private var cancellation:SpeechCancellation?
     private var player:AVAudioPlayer?
@@ -423,6 +450,26 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         pendingCompletion?(false)
     }
     func unload() async {stop();await worker.unload()}
+    func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
+        worker.invalidateEmotionRefs(voiceID:voiceID,emotion:emotion)
+    }
+    func modelRoot(for voice:VoiceManifest.Voice) -> URL {
+        library.rootForVoice(voice.id).appendingPathComponent(voice.directory,isDirectory:true)
+    }
+    func previewEmotionRef(voice:VoiceManifest.Voice,emotion:SpeechEmotion,preferences:SpeechPreferences) {
+        var previewPrefs = preferences
+        previewPrefs.enabled = true
+        previewPrefs.voiceID = voice.id
+        previewPrefs.language = voice.language
+        previewPrefs.engineMode = VoiceEngineMode.highQuality.rawValue
+        let text = emotion.previewText(language: voice.language)
+        let sample = voice.language == "ja"
+            ? Message(role: "assistant", content: text, spokenJapanese: text, spokenChinese: text)
+            : Message(role: "assistant", content: text, spokenChinese: text)
+        let pause = SpeechProsodyProfile.profile(for: emotion, intensity: previewPrefs.effectiveActingIntensity).pauseMs
+        let segs = [SpeechSegment(text: text, lang: voice.language, emotion: emotion, pauseMs: pause)]
+        speak(sample, preferences: previewPrefs, remote: nil, inCall: false, emotion: emotion, segments: segs)
+    }
     static func stripVoicePrefixes(_ raw:String) -> String {
         var s = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         while s.hasPrefix("hq:") || s.hasPrefix("qwen3:") || s.hasPrefix("fast:") {
@@ -453,12 +500,26 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             worker.prewarmPool(fastRoot:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),fastVoices:fList,hqEntries:hList,computeMode:preferences.acceleration,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled)
         }
     }
-    func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences,emotion:SpeechEmotion = .neutral) async throws -> Data {
+    func synthesizeOfflineWav(text:String,voiceID:String,speed:Float,language:String,preferences:SpeechPreferences,emotion:SpeechEmotion = .neutral,segments:[SpeechSegment]? = nil) async throws -> Data {
         guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
-        let parsedEmo=SpokenDialogue.extractEmotion(text)
-        let activeEmotion = emotion != .neutral ? emotion : parsedEmo.emotion
-        let parts=SpeechPreferences.sentences(parsedEmo.cleanText)
-        guard !parts.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
+        let intensity = preferences.effectiveActingIntensity
+        let resolvedSegments:[SpeechSegment]
+        if let provided = segments, !provided.isEmpty {
+            resolvedSegments = provided
+        } else {
+            let parsedEmo=SpokenDialogue.extractEmotion(text)
+            let activeEmotion = emotion != .neutral ? emotion : parsedEmo.emotion
+            let directed = SpokenDialogue.directSegments(text, language: language, emotionOverride: activeEmotion != .neutral ? activeEmotion : nil, filter: preferences.effectiveFilter)
+            if !directed.isEmpty {
+                resolvedSegments = directed
+            } else {
+                let parts=SpeechPreferences.sentences(parsedEmo.cleanText)
+                let pause = SpeechProsodyProfile.profile(for: activeEmotion, intensity: intensity).pauseMs
+                resolvedSegments = parts.map { SpeechSegment(text: $0, lang: language, emotion: activeEmotion, pauseMs: pause) }
+            }
+        }
+        guard !resolvedSegments.isEmpty else {throw CompanionError.message("没有可朗读的台词。")}
+        let parts = resolvedSegments.map(\.text)
         let clampedSpeed=max(0.7,min(1.3,speed.isFinite ? speed : 1.0))
         let effectiveRaw=(voiceID.isEmpty || voiceID=="auto") ? preferences.voiceID : voiceID
         let cleanID=Self.stripVoicePrefixes(effectiveRaw)
@@ -468,14 +529,14 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         let preferHQ = effectiveRaw.hasPrefix("hq:") || (!effectiveRaw.hasPrefix("fast:") && (preferences.effectiveEngineMode == .highQuality || voices.contains(where:{$0.id==cleanID})))
         return try await withTaskCancellationHandler {
             if preferHQ, let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
-                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,emotion:activeEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+                return try await worker.renderSegmentsBuffer(root:library.rootForVoice(voice.id),voice:voice,segments:resolvedSegments,speed:clampedSpeed,actingIntensity:intensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
             }
             let preferFast=effectiveRaw.hasPrefix("fast:") || (!effectiveRaw.hasPrefix("hq:") && preferences.effectiveEngineMode != .highQuality)
             if preferFast, let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first(where:{$0.language==language}) ?? fastVoices.first {
                 return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,cancellation:token)
             }
             if let voice = voices.first(where:{$0.id==cleanID}) ?? voices.first(where:{$0.language==language}) ?? voices.first {
-                return try await worker.renderBuffer(root:library.rootForVoice(voice.id),voice:voice,parts:parts,speed:clampedSpeed,emotion:activeEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
+                return try await worker.renderSegmentsBuffer(root:library.rootForVoice(voice.id),voice:voice,segments:resolvedSegments,speed:clampedSpeed,actingIntensity:intensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token)
             }
             if let fastVoice = fastVoices.first(where:{$0.id==cleanID}) ?? fastVoices.first {
                 return try await worker.renderFastBuffer(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:parts,speed:clampedSpeed,computeMode:safeComputeMode,cancellation:token)
@@ -523,16 +584,39 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             [.bluetoothHFP,.bluetoothA2DP,.bluetoothLE,.headphones,.usbAudio,.carAudio].contains($0.portType)
         }
     }
-    func speak(_ message:Message,preferences:SpeechPreferences,remote:ServiceEndpoint?=nil,inCall:Bool=false,speakerphone:Bool=true,bluetoothOnly:Bool=false,emotion:SpeechEmotion = .neutral,completion:((Bool)->Void)?=nil) {
+    func speak(_ message:Message,preferences:SpeechPreferences,remote:ServiceEndpoint?=nil,inCall:Bool=false,speakerphone:Bool=true,bluetoothOnly:Bool=false,emotion:SpeechEmotion = .neutral,segments:[SpeechSegment]? = nil,completion:((Bool)->Void)?=nil) {
         stop();speakingMessageID=message.id;error=nil
         guard preferences.isEnabled else {completion?(true);return}
         do {
             guard !importing else {throw CompanionError.message("正在导入语音包，请稍候。")}
-            try preferences.validate();let text=try preferences.text(for:message,inCall:inCall)
-            guard !text.isEmpty else {completion?(true);return};guard text.count<=6000 else{throw CompanionError.message("朗读文本过长，请分段朗读；聊天内容已保留。") }
-            let effectiveEmotion = emotion != .neutral ? emotion : SpokenDialogue.extractEmotion(message.content).emotion
-            let sentenceList = SpeechPreferences.sentences(text)
-            totalSentencesCount = max(1, sentenceList.count)
+            try preferences.validate()
+            let intensity = preferences.effectiveActingIntensity
+            let resolvedSegments:[SpeechSegment]
+            let text:String
+            if let provided = segments, !provided.isEmpty {
+                resolvedSegments = provided
+                text = provided.map(\.text).joined(separator: " ")
+            } else {
+                text = try preferences.text(for:message,inCall:inCall)
+                guard !text.isEmpty else {completion?(true);return}
+                let effectiveEmotion = emotion != .neutral ? emotion : SpokenDialogue.extractEmotion(message.content).emotion
+                if !inCall, preferences.language != "ja", message.resolvedSpokenChinese == nil {
+                    let directed = SpokenDialogue.directSegments(message.displayContent, language: preferences.language, emotionOverride: effectiveEmotion != .neutral ? effectiveEmotion : nil, filter: preferences.effectiveFilter, strictCall: inCall)
+                    if !directed.isEmpty {
+                        resolvedSegments = directed
+                    } else {
+                        let pause = SpeechProsodyProfile.profile(for: effectiveEmotion, intensity: intensity).pauseMs
+                        resolvedSegments = SpeechPreferences.sentences(text).map { SpeechSegment(text: $0, lang: preferences.language, emotion: effectiveEmotion, pauseMs: pause) }
+                    }
+                } else {
+                    let pause = SpeechProsodyProfile.profile(for: effectiveEmotion, intensity: intensity).pauseMs
+                    resolvedSegments = SpeechPreferences.sentences(text).map { SpeechSegment(text: $0, lang: preferences.language, emotion: effectiveEmotion, pauseMs: pause) }
+                }
+            }
+            guard !resolvedSegments.isEmpty else {completion?(true);return}
+            guard text.count<=6000 else{throw CompanionError.message("朗读文本过长，请分段朗读；聊天内容已保留。") }
+            let sentenceList = resolvedSegments.map(\.text)
+            totalSentencesCount = max(1, resolvedSegments.count)
             let audio=AVAudioSession.sharedInstance()
             if inCall {
                 let opts:AVAudioSession.CategoryOptions = (speakerphone && !bluetoothOnly) ? [.defaultToSpeaker,.allowBluetooth,.allowBluetoothA2DP] : [.allowBluetooth,.allowBluetoothA2DP]
@@ -596,7 +680,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             let cleanVoiceID=Self.stripVoicePrefixes(preferences.voiceID)
             guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")}
             let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="正在本机合成 \(voice.title)…"
-            worker.render(root:library.rootForVoice(voice.id),voice:voice,parts:sentenceList,speed:preferences.speed,emotion:effectiveEmotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
+            worker.renderSegments(root:library.rootForVoice(voice.id),voice:voice,segments:resolvedSegments,speed:preferences.speed,actingIntensity:intensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
                 DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()}
             },finish:{[weak self] failure in
                 DispatchQueue.main.async {
@@ -704,7 +788,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                                 let (wav,metrics)=try await self.worker.renderFastSentence(root:self.fastLibrary.current,sharedResourcesRoot:self.library.sharedResourcesRoot(),voice:fv,text:part,speed:preferences.speed,computeMode:safeComputeMode,cancellation:token,isFirst:partIndex==0)
                                 self.diagnostics=metrics;data=wav
                             } else if let hv = hqVoice {
-                                let (wav,metrics)=try await self.worker.renderHqSentence(root:self.library.rootForVoice(hv.id),voice:hv,text:part,speed:preferences.speed,emotion:emotion,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,isFirst:partIndex==0)
+                                let (wav,metrics)=try await self.worker.renderHqSentence(root:self.library.rootForVoice(hv.id),voice:hv,text:part,speed:preferences.speed,emotion:emotion,actingIntensity:preferences.effectiveActingIntensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,isFirst:partIndex==0)
                                 self.diagnostics=metrics;data=wav
                             } else {
                                 continue

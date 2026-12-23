@@ -2,7 +2,7 @@
 
 import { searchUnifiedMemory } from '../adapter/kv-cache.js';
 import { appendMessage, createId, loadAppStore, now, saveAppStore } from './storage.js';
-import { flushNativeSettings, getSettings } from './settings.js';
+import { flushNativeSettings, getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { recordDiagEvent } from './diag_logger.js';
 import { loadSoulPrefs, loadSoulVault, personaIdOf, saveSoulVault } from './soul_store.js';
@@ -78,8 +78,8 @@ export function evaluateDiaryTrigger({ pid = '', storage = globalThis.localStora
 }
 
 export async function generateBondDiary({
-  character = null, pid = '', chatSettings = null, fetchImpl = globalThis.fetch,
-  storage = globalThis.localStorage, searchUnified = searchUnifiedMemory, date = new Date(), flush = flushNativeSettings
+  character = null, pid = '', chatSettings = null, advancedSettings = null, lightModel = '', useLightModel = true,
+  fetchImpl = globalThis.fetch, storage = globalThis.localStorage, searchUnified = searchUnifiedMemory, date = new Date(), flush = flushNativeSettings
 } = {}) {
   const key = String(pid || personaIdOf(character) || '').trim().slice(0, 100);
   if (!key || inFlightDiary.has(key)) return { ok: false, reason: !key ? 'missing-pid' : 'in-flight' };
@@ -99,11 +99,11 @@ export async function generateBondDiary({
     const hint = String(character?.description || character?.prompt || '').trim().slice(0, 260);
     const rollText = picked.map((r, i) => `${i + 1}. [${r.date || fmtDate(r.createdAt)}] ${r.title || ''}：${r.summary || ''}${r.moments?.length ? `（瞬间：${r.moments.join('；')}）` : ''}`).join('\n');
     const userMsg = `角色名：${character?.name || '伙伴'}${hint ? `\n角色底色参考：${hint}` : ''}\n日期与周期：${fmtDate(dObj)}（${weekKey}）\n\n【主线记忆总目录】\n${dirText || '（暂无总目录）'}\n\n【本周主线卷宗】\n${rollText || '（暂无本周卷宗）'}\n\n【近期生活打卡（life_logs）】\n${lifeLogsText || '（暂无生活打卡记录，请仅依据上方主线记忆与卷宗来写，严禁虚构生活记录）'}`;
+    const resolved = resolveBackgroundLightProvider(chatSettings || getSettings(storage), { lightModel, useLightModel, advancedSettings, storage });
     const raw = await requestLlmCompletion({
-      settings: chatSettings || getSettings(storage),
+      settings: resolved.settings, provider: resolved.provider, reasoningEffort: 'disabled', fetchImpl,
       messages: [{ role: 'system', content: DIARY_SYSTEM_PROMPT }, { role: 'user', content: userMsg }],
-      reasoningEffort: 'disabled', fetchImpl,
-      body: { stream: false, temperature: 0.7, max_tokens: 700, __qibanDepth0: false, __qibanDiagKind: 'diary' }
+      body: { stream: false, temperature: 0.7, max_tokens: 700, __qibanDepth0: false, __qibanDiagKind: 'diary', __qibanBackground: true }
     });
     const text = truncateDiaryAtSentence(String(raw || '').replace(/<(?:think|reasoning)>[\s\S]*?<\/(?:think|reasoning)>/gi, '').trim().replace(/^```[a-zA-Z0-9_-]*\s*/i, '').replace(/\s*```$/, '').trim(), MAX_DIARY_CHARS);
     if (!text) return { ok: false, reason: 'empty' };
@@ -111,8 +111,8 @@ export async function generateBondDiary({
     const diary = { id: createId('dry'), pid: key, weekKey, date: fmtDate(dObj), text, rolloutIds: picked.map(r => r.id).filter(Boolean), hasLifeLogs: Boolean(lifeLogsText), unread: true, createdAt: dObj.getTime() };
     latest.diaries[key] = [...prevList, diary].slice(-MAX_DIARIES_PER_PERSONA);
     saveSoulVault(latest, storage); flush?.();
-    recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `羁绊手信 ${weekKey} (${text.length}字)` });
-    return { ok: true, diary, weekKey, hasLifeLogs: diary.hasLifeLogs };
+    recordDiagEvent({ kind: 'summary', ok: true, model: resolved.model || '', totalMs: Date.now() - startedAt, detail: `羁绊手信 ${weekKey} (${text.length}字${resolved.switched ? ' · 轻量模型' : ''})` });
+    return { ok: true, diary, weekKey, hasLifeLogs: diary.hasLifeLogs, modelUsed: resolved.model, lightModelSwitched: resolved.switched };
   } catch (err) {
     recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
     return { ok: false, reason: 'error', error: String(err?.message || err) };

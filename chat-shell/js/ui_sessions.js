@@ -41,9 +41,10 @@ export function renderConversationList(listEl, { store, searchQuery = '', convCh
     btn.type = 'button'; btn.className = `conv-item ${conv.id === store.activeConversationId ? 'is-active' : ''}`; btn.setAttribute('role', 'listitem');
     const av = document.createElement('div'); av.className = 'avatar'; setAvatar(av, ch?.avatar || conv.avatar, ch?.name || conv.title);
     const body = document.createElement('div'); body.className = 'conv-item-body';
-    const badge = conv.type === 'group' ? '群聊' : (conv.mode === 'assistant' ? '办公' : (isParallelThread(conv) ? '番外' : '伴侣'));
+    const badge = conv.type === 'group' ? '群聊' : (conv.mode === 'assistant' ? '办公' : (conv.mode === 'rpg' ? '剧本' : (isParallelThread(conv) ? '番外' : '伴侣')));
     const sub = conv.qibanThreadTitle && conv.qibanThreadTitle !== '新对话' ? ` · ${conv.qibanThreadTitle}` : '';
-    body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml((ch?.name || conv.title || '未命名') + sub)}</span><span class="conv-item-badge">${badge}</span></div><div class="conv-item-preview">${escapeHtml(preview.slice(0, 48))}</div>`;
+    const displayName = conv.mode === 'rpg' ? (conv.title || '剧本') : (ch?.name || conv.title || '未命名');
+    body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml(displayName + sub)}</span><span class="conv-item-badge">${badge}</span></div><div class="conv-item-preview">${escapeHtml(preview.slice(0, 48))}</div>`;
     btn.append(av, body);
     btn.onclick = () => onSelect?.(conv.id);
     listEl.appendChild(btn);

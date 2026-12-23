@@ -1,10 +1,23 @@
 /* Pure message & thread actions: Swipe multi-version, Fork branch, Delete thread, Continue helpers. */
 
-import { applyRegenerated, clearSpeech, deleteMessage, editMessage, regenerationPlan } from '../adapter/message-ops.js';
-import { createThread, listThreads, renameThread, threadTitle } from '../adapter/session-ops.js';
+import { clearRecallCooldown, rollbackRecallCooldown } from '../adapter/kv-cache.js';
+import { applyRegenerated, clearSpeech, deleteMessage as deleteMessageOp, editMessage, regenerationPlan } from '../adapter/message-ops.js';
+import { createThread as createThreadOp, listThreads, renameThread, threadTitle } from '../adapter/session-ops.js';
 import { createId, getConversationMessages, now, updateMessage } from './storage.js';
 
-export { deleteMessage, listThreads, renameThread, threadTitle, createThread };
+export { listThreads, renameThread, threadTitle };
+
+export function deleteMessage(store, conversationID, messageID) {
+  const next = deleteMessageOp(store, conversationID, messageID);
+  rollbackRecallCooldown(conversationID, getConversationMessages(next, conversationID));
+  return next;
+}
+
+export function createThread(store, conversation, opts) {
+  const next = createThreadOp(store, conversation, opts);
+  clearRecallCooldown(next.activeConversationId);
+  return next;
+}
 
 export const CONTINUE_INSTRUCTION = '请紧接你上一条回复的末尾自然续写，不要重复已经说过的内容，保持原有的语气、人称与上下文连贯。';
 
@@ -22,7 +35,10 @@ function normalizeSwipeEntry(entry = {}, fallbackTs = now()) {
     model: String(entry.model ?? ''),
     createdAt: Number(entry.createdAt) || fallbackTs
   };
+  if (entry.proOverride === true) out.proOverride = true;
   if (Object.prototype.hasOwnProperty.call(entry, 'statePatch')) out.statePatch = entry.statePatch;
+  if (Object.prototype.hasOwnProperty.call(entry, 'rpgPatch')) out.rpgPatch = entry.rpgPatch;
+  if (Object.prototype.hasOwnProperty.call(entry, 'rpgChoices')) out.rpgChoices = Array.isArray(entry.rpgChoices) ? entry.rpgChoices : [];
   return out;
 }
 
@@ -46,12 +62,17 @@ export function getMessageSwipes(message) {
   };
 }
 
-export function appendSwipeVersion(message, { text = '', reasoning = '', model = '', createdAt = now(), statePatch } = {}) {
+export function appendSwipeVersion(message, { text = '', reasoning = '', model = '', proOverride = false, createdAt = now(), statePatch, rpgPatch, rpgChoices } = {}) {
   const { swipes } = getMessageSwipes(message);
   const hasPatch = Boolean(statePatch && typeof statePatch === 'object' && Object.keys(statePatch).length);
+  const hasRpgPatch = Boolean(rpgPatch && typeof rpgPatch === 'object' && Object.keys(rpgPatch).length);
+  const hasRpgChoices = Array.isArray(rpgChoices) && rpgChoices.length > 0;
   const entry = {
     text: String(text || ''), reasoning: String(reasoning || ''), model: String(model || ''), createdAt: Number(createdAt) || now(),
-    ...(statePatch !== undefined ? { statePatch: hasPatch ? statePatch : null } : {})
+    ...(proOverride ? { proOverride: true } : {}),
+    ...(statePatch !== undefined ? { statePatch: hasPatch ? statePatch : null } : {}),
+    ...(rpgPatch !== undefined ? { rpgPatch: hasRpgPatch ? rpgPatch : null } : {}),
+    ...(rpgChoices !== undefined ? { rpgChoices: hasRpgChoices ? rpgChoices : [] } : {})
   };
   const nextSwipes = [...swipes, entry];
   const nextIndex = nextSwipes.length - 1;
@@ -64,8 +85,13 @@ export function appendSwipeVersion(message, { text = '', reasoning = '', model =
     modelReplySucceeded: true,
     qibanRegenerating: false
   };
+  if (entry.proOverride) meta.proOverride = true; else delete meta.proOverride;
   if (hasPatch) meta.qibanStatePatch = statePatch;
   else if (statePatch !== undefined) delete meta.qibanStatePatch;
+  if (hasRpgPatch) meta.qibanRpgPatch = rpgPatch;
+  else if (rpgPatch !== undefined) delete meta.qibanRpgPatch;
+  if (hasRpgChoices) meta.qibanRpgChoices = rpgChoices;
+  else if (rpgChoices !== undefined) delete meta.qibanRpgChoices;
   return { ...message, text: entry.text, status: 'sent', meta };
 }
 
@@ -80,8 +106,13 @@ export function switchMessageSwipe(store, conversationID, messageID, indexOrDelt
   return updateMessage(store, conversationID, messageID, m => {
     const meta = { ...stripStaleSpeech(m.meta), swipes, swipeIndex: targetIdx, reasoning: chosen.reasoning || '' };
     if (chosen.model) meta.model = chosen.model; else delete meta.model;
+    if (chosen.proOverride) meta.proOverride = true; else delete meta.proOverride;
     if (chosen.statePatch && typeof chosen.statePatch === 'object' && Object.keys(chosen.statePatch).length) meta.qibanStatePatch = chosen.statePatch;
     else if (swipes.some(s => Object.prototype.hasOwnProperty.call(s, 'statePatch'))) delete meta.qibanStatePatch;
+    if (chosen.rpgPatch && typeof chosen.rpgPatch === 'object' && Object.keys(chosen.rpgPatch).length) meta.qibanRpgPatch = chosen.rpgPatch;
+    else if (swipes.some(s => Object.prototype.hasOwnProperty.call(s, 'rpgPatch'))) delete meta.qibanRpgPatch;
+    if (Array.isArray(chosen.rpgChoices) && chosen.rpgChoices.length) meta.qibanRpgChoices = chosen.rpgChoices;
+    else if (swipes.some(s => Object.prototype.hasOwnProperty.call(s, 'rpgChoices'))) delete meta.qibanRpgChoices;
     return { ...clearSpeech(m), text: chosen.text, status: 'sent', meta };
   });
 }
@@ -120,8 +151,8 @@ export function prepareRegenerateSwipe(store, conversationID, messageID, charact
   return { plan, typingId, backupSwipes, backupIndex, nextStore };
 }
 
-export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '', statePatch, memEpoch } = {}) {
-  const next = updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, createdAt: now(), statePatch }));
+export function commitRegenerateSwipe(store, conversationID, typingId, { text = '', reasoning = '', model = '', proOverride = false, statePatch, rpgPatch, rpgChoices, memEpoch } = {}) {
+  const next = updateMessage(store, conversationID, typingId, m => appendSwipeVersion(m, { text: text || '（空回复）', reasoning, model, proOverride, createdAt: now(), statePatch, rpgPatch, rpgChoices }));
   if (!memEpoch || typeof memEpoch !== 'object') return next;
   return {
     ...next,
@@ -166,6 +197,7 @@ export function forkConversationAt(store, conversationID, messageID, opts = {}) 
     }
     return cloned;
   });
+  clearRecallCooldown(newId);
   return {
     ...branched,
     conversations: branched.conversations.map(c => {
@@ -188,6 +220,7 @@ export function deleteThread(store, conversationID) {
   const nextMessages = { ...(store.messages || {}) };
   delete nextMessages[conversationID];
   const fallback = siblings.find(t => t.id !== conversationID)?.id || nextConvs[0]?.id || '';
+  clearRecallCooldown(conversationID);
   return {
     ...store,
     conversations: nextConvs,
@@ -202,7 +235,7 @@ export function buildContinueMessages(messages = [], instruction = CONTINUE_INST
   return copy;
 }
 
-export function mergeContinuedReply(message, extraText = '', extraReasoning = '', extraStatePatch = null) {
+export function mergeContinuedReply(message, extraText = '', extraReasoning = '', extraStatePatch = null, extraRpgPatch = null, extraRpgChoices = null) {
   const baseText = String(message?.text || '');
   const added = String(extraText || '');
   const mergedText = added ? (baseText + added) : baseText;
@@ -210,12 +243,17 @@ export function mergeContinuedReply(message, extraText = '', extraReasoning = ''
   const addedReasoning = String(extraReasoning || '');
   const mergedReasoning = addedReasoning ? (baseReasoning ? `${baseReasoning}\n\n${addedReasoning}` : addedReasoning) : baseReasoning;
   const hasExtraPatch = Boolean(extraStatePatch && typeof extraStatePatch === 'object' && Object.keys(extraStatePatch).length);
+  const hasExtraRpg = Boolean(extraRpgPatch && typeof extraRpgPatch === 'object' && Object.keys(extraRpgPatch).length);
+  const hasExtraChoices = Array.isArray(extraRpgChoices) && extraRpgChoices.length > 0;
   const { swipes, swipeIndex } = getMessageSwipes(message);
   const prevPatch = swipes[swipeIndex]?.statePatch || message?.meta?.qibanStatePatch || null;
   const mergedPatch = hasExtraPatch ? { ...(prevPatch || {}), ...extraStatePatch } : prevPatch;
+  const prevRpg = swipes[swipeIndex]?.rpgPatch || message?.meta?.qibanRpgPatch || null;
+  const mergedRpg = hasExtraRpg ? { ...(prevRpg || {}), ...extraRpgPatch } : prevRpg;
+  const mergedChoices = hasExtraChoices ? extraRpgChoices : (swipes[swipeIndex]?.rpgChoices || message?.meta?.qibanRpgChoices || null);
   const nextSwipes = swipes.length
-    ? swipes.map((s, i) => (i === swipeIndex ? { ...s, text: mergedText, reasoning: mergedReasoning, ...(mergedPatch ? { statePatch: mergedPatch } : {}) } : s))
-    : [{ text: mergedText, reasoning: mergedReasoning, model: String(message?.meta?.model || ''), createdAt: Number(message?.createdAt) || now(), ...(mergedPatch ? { statePatch: mergedPatch } : {}) }];
+    ? swipes.map((s, i) => (i === swipeIndex ? { ...s, text: mergedText, reasoning: mergedReasoning, ...(mergedPatch ? { statePatch: mergedPatch } : {}), ...(mergedRpg ? { rpgPatch: mergedRpg } : {}), ...(mergedChoices?.length ? { rpgChoices: mergedChoices } : {}) } : s))
+    : [{ text: mergedText, reasoning: mergedReasoning, model: String(message?.meta?.model || ''), createdAt: Number(message?.createdAt) || now(), ...(mergedPatch ? { statePatch: mergedPatch } : {}), ...(mergedRpg ? { rpgPatch: mergedRpg } : {}), ...(mergedChoices?.length ? { rpgChoices: mergedChoices } : {}) }];
   const nextIdx = swipes.length ? swipeIndex : 0;
   return {
     ...message,
@@ -227,6 +265,8 @@ export function mergeContinuedReply(message, extraText = '', extraReasoning = ''
       swipeIndex: nextIdx,
       reasoning: mergedReasoning,
       ...(mergedPatch ? { qibanStatePatch: mergedPatch } : {}),
+      ...(mergedRpg ? { qibanRpgPatch: mergedRpg } : {}),
+      ...(mergedChoices?.length ? { qibanRpgChoices: mergedChoices } : {}),
       modelReplySucceeded: true,
       qibanRegenerating: false
     }

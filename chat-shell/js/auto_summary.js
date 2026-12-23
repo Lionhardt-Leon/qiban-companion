@@ -2,8 +2,12 @@
 
 import { getConversationMessages, loadAppStore } from './storage.js';
 import {
+  AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS,
+  DEFAULT_AUTO_SUMMARY_HARD_TOKEN_THRESHOLD,
   DEFAULT_AUTO_SUMMARY_KEEP_RECENT,
+  DEFAULT_AUTO_SUMMARY_LAZY_IDLE_MINUTES,
   DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD,
+  DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD,
   DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD,
   flushNativeSettings,
   getAdvancedSettings
@@ -14,15 +18,20 @@ import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollou
 import { maybeRunMemoryFusion } from './memory_fusion.js';
 import { maybeRunBondDiary } from './bond_diary.js';
 import { isSoulConversation, personaIdOf } from './soul_store.js';
+import { resolveRpgContext } from './rpg_store.js';
+import { onRpgConversationCompressed } from './rpg_prompt.js';
+
+export { AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS };
+export const LAZY_HOT_CACHE_MINUTES = 15;
 
 const inFlightByConv = new Set();
 
-async function runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage }) {
+async function runSoulMaintenance({ conv, character, inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage }) {
   if (inCall || !isSoulConversation(conv)) return null;
   const pid = personaIdOf(character) || String(conv.memberIds?.[0] || '');
   if (!pid) return null;
-  const fusion = await maybeRunMemoryFusion({ pid, character, inCall, chatSettings, fetchImpl, storage }).catch(() => null);
-  const diary = await maybeRunBondDiary({ pid, character, inCall, chatSettings, fetchImpl, storage }).catch(() => null);
+  const fusion = await maybeRunMemoryFusion({ pid, character, inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage }).catch(() => null);
+  const diary = await maybeRunBondDiary({ pid, character, inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage }).catch(() => null);
   return { fusion, diary };
 }
 
@@ -60,15 +69,32 @@ export function evaluateAutoSummaryTrigger({
   messages = [],
   advancedSettings = null,
   inCall = false,
+  nowMs = Date.now(),
+  phase = 'auto',
   storage = globalThis.localStorage
 } = {}) {
-  const adv = advancedSettings || getAdvancedSettings(storage);
-  const enabled = adv.autoSummaryEnabled !== false;
-  const msgThreshold = Math.max(24, Math.min(200, Math.round(Number(adv.autoSummaryMsgThreshold) || DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)));
-  const tokenThreshold = Math.max(4_000, Math.min(120_000, Math.round(Number(adv.autoSummaryTokenThreshold) || DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)));
-  const keepRecent = Math.max(6, Math.min(60, Math.round(Number(adv.autoSummaryKeepRecent) || DEFAULT_AUTO_SUMMARY_KEEP_RECENT)));
+  const storedAdv = getAdvancedSettings(storage);
+  const adv = advancedSettings ? { ...storedAdv, ...advancedSettings } : storedAdv;
+  const rpgCfg = conversation?.mode === 'rpg' ? resolveRpgContext(conversation, storage).campaign?.summaryConfig : null;
+  const enabled = rpgCfg ? rpgCfg.enabled !== false : adv.autoSummaryEnabled !== false;
+  const msgThreshold = Math.max(16, Math.min(200, Math.round(Number(rpgCfg?.msgThreshold ?? adv.autoSummaryMsgThreshold) || DEFAULT_AUTO_SUMMARY_MSG_THRESHOLD)));
+  const tokenThreshold = Math.max(4_000, Math.min(120_000, Math.round(Number(rpgCfg?.tokenThreshold ?? adv.autoSummaryTokenThreshold) || DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD)));
+  const keepRecent = Math.max(4, Math.min(60, Math.round(Number(rpgCfg?.keepRecent ?? adv.autoSummaryKeepRecent) || DEFAULT_AUTO_SUMMARY_KEEP_RECENT)));
+  const lazyEnabled = rpgCfg && typeof rpgCfg.lazyEnabled === 'boolean' ? rpgCfg.lazyEnabled : adv.autoSummaryLazyEnabled !== false;
+  const softRaw = rpgCfg ? (rpgCfg.softTokenThreshold ?? rpgCfg.tokenThreshold) : adv.softTokenThreshold;
+  const softTokenThreshold = Math.max(4_000, Math.min(110_000, Math.round(Number(softRaw) || DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD)));
+  const hardRaw = rpgCfg ? (rpgCfg.hardTokenThreshold ?? adv.hardTokenThreshold) : adv.hardTokenThreshold;
+  const hardTokenThreshold = Math.max(softTokenThreshold, Math.min(120_000, Math.round(Number(hardRaw) || DEFAULT_AUTO_SUMMARY_HARD_TOKEN_THRESHOLD)));
+  const lazyIdleMinutes = Math.max(5, Math.min(240, Math.round(Number(rpgCfg?.lazyIdleMinutes ?? adv.lazyIdleMinutes) || DEFAULT_AUTO_SUMMARY_LAZY_IDLE_MINUTES)));
+  const hotCacheMinutes = Math.min(LAZY_HOT_CACHE_MINUTES, lazyIdleMinutes);
 
-  const base = { shouldTrigger: false, reason: 'below-threshold', uncompressedCount: 0, estimatedTokens: 0, keepRecent, msgThreshold, tokenThreshold };
+  const minCompressible = AUTO_SUMMARY_MIN_COMPRESSIBLE_MSGS;
+  const base = {
+    shouldTrigger: false, reason: 'below-threshold', triggerKind: 'none', deferred: false, isColdIdleReturn: false,
+    uncompressedCount: 0, compressibleCount: 0, estimatedTokens: 0, idleMinutes: 0, hotCache: false,
+    keepRecent, msgThreshold, tokenThreshold, minCompressible,
+    lazyEnabled, softTokenThreshold, hardTokenThreshold, lazyIdleMinutes
+  };
   if (inCall) return { ...base, reason: 'in-call' };
   if (!conversation || conversation.type !== 'private') return { ...base, reason: 'not-private' };
   if (!enabled) return { ...base, reason: 'disabled' };
@@ -79,18 +105,58 @@ export function evaluateAutoSummaryTrigger({
   const anchorIdx = summary && upToId ? valid.findIndex(m => m.id === upToId) : -1;
   const uncompressed = anchorIdx >= 0 ? valid.slice(anchorIdx + 1) : valid;
   const uncompressedCount = uncompressed.length;
+  const compressibleCount = Math.max(0, uncompressedCount - keepRecent);
   const estimatedTokens = uncompressed.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
 
-  if (uncompressedCount <= keepRecent) {
-    return { ...base, uncompressedCount, estimatedTokens, reason: 'window-too-small' };
+  let lastMessageAt = 0;
+  for (let i = valid.length - 1; i >= 0; i--) {
+    const ts = Number(valid[i]?.createdAt) || 0;
+    if (ts > 0) { lastMessageAt = ts; break; }
+  }
+  const refNow = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+  const idleMs = lastMessageAt > 0 ? Math.max(0, refNow - lastMessageAt) : 0;
+  const idleMinutes = Math.round((idleMs / 60_000) * 10) / 10;
+  const hotCache = lastMessageAt > 0 && idleMs < hotCacheMinutes * 60_000;
+  const isColdIdle = lastMessageAt > 0 && idleMs >= lazyIdleMinutes * 60_000;
+  const stats = { ...base, uncompressedCount, compressibleCount, estimatedTokens, idleMinutes, hotCache };
+
+  if (uncompressedCount <= keepRecent) return { ...stats, reason: 'window-too-small' };
+
+  if (!lazyEnabled) {
+    if (phase === 'pre-send') return { ...stats, reason: 'lazy-disabled' };
+    if (uncompressedCount >= msgThreshold) {
+      if (compressibleCount < minCompressible) return { ...stats, reason: 'min-delta-cooldown' };
+      return { ...stats, shouldTrigger: true, reason: 'message-threshold', triggerKind: 'message-threshold' };
+    }
+    if (estimatedTokens >= tokenThreshold) {
+      if (compressibleCount < minCompressible) return { ...stats, reason: 'min-delta-cooldown' };
+      return { ...stats, shouldTrigger: true, reason: 'token-threshold', triggerKind: 'token-threshold' };
+    }
+    return stats;
+  }
+
+  if (estimatedTokens >= hardTokenThreshold) {
+    if (compressibleCount < minCompressible) return { ...stats, reason: 'min-delta-cooldown' };
+    return { ...stats, shouldTrigger: true, reason: 'hard-token-threshold', triggerKind: 'hard-cap' };
+  }
+  if (estimatedTokens >= softTokenThreshold) {
+    if (compressibleCount < minCompressible) return { ...stats, reason: 'min-delta-cooldown' };
+    if (isColdIdle) {
+      return { ...stats, shouldTrigger: true, reason: phase === 'pre-send' ? 'lazy-idle-return' : 'token-threshold', triggerKind: 'lazy-idle', isColdIdleReturn: true };
+    }
+    return { ...stats, deferred: true, reason: hotCache ? 'lazy-hot-cache-defer' : 'lazy-idle-wait', triggerKind: 'deferred' };
   }
   if (uncompressedCount >= msgThreshold) {
-    return { ...base, shouldTrigger: true, reason: 'message-threshold', uncompressedCount, estimatedTokens };
+    if (compressibleCount < minCompressible) return { ...stats, reason: 'min-delta-cooldown' };
+    if (isColdIdle) {
+      return { ...stats, shouldTrigger: true, reason: 'message-threshold', triggerKind: phase === 'pre-send' ? 'lazy-idle' : 'message-threshold', isColdIdleReturn: true };
+    }
+    return { ...stats, deferred: true, reason: hotCache ? 'lazy-hot-cache-defer' : 'lazy-idle-wait', triggerKind: 'deferred' };
   }
-  if (estimatedTokens >= tokenThreshold) {
-    return { ...base, shouldTrigger: true, reason: 'token-threshold', uncompressedCount, estimatedTokens };
+  if (estimatedTokens >= tokenThreshold && compressibleCount < minCompressible) {
+    return { ...stats, reason: 'min-delta-cooldown' };
   }
-  return { ...base, uncompressedCount, estimatedTokens };
+  return stats;
 }
 
 export async function maybeRunAutoSummary({
@@ -100,6 +166,12 @@ export async function maybeRunAutoSummary({
   inCall = false,
   advancedSettings = null,
   chatSettings = null,
+  lightModel = '',
+  useLightModel = true,
+  nowMs = Date.now(),
+  phase = 'auto',
+  signal = null,
+  onBeforeCompress = null,
   onCompressed = null,
   fetchImpl = globalThis.fetch,
   storage = globalThis.localStorage
@@ -111,16 +183,20 @@ export async function maybeRunAutoSummary({
     messages: conv ? getConversationMessages(curStore, conv.id) : [],
     advancedSettings,
     inCall,
+    nowMs,
+    phase,
     storage
   });
   if (!evalRes.shouldTrigger) {
+    if (phase === 'pre-send') return { triggered: false, reason: evalRes.reason, evaluation: evalRes };
     let rollRes = null, maint = null;
-    if (!inCall && conv?.type === 'private') {
+    if (!inCall && conv?.type === 'private' && conv.mode !== 'rpg') {
       rollRes = await maybeRunMemoryRollout({
-        store: curStore, conversationId: conv.id, character, reason: 'idle', inCall, chatSettings, fetchImpl, storage
+        store: curStore, conversationId: conv.id, character, reason: 'idle', inCall,
+        chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage
       }).catch(() => null);
       if (rollRes?.ran || rollRes?.cursorAdvanced) flushNativeSettings();
-      maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+      maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage });
     }
     return {
       triggered: false, reason: evalRes.reason, evaluation: evalRes,
@@ -134,24 +210,38 @@ export async function maybeRunAutoSummary({
   inFlightByConv.add(conv.id);
   const startedAt = Date.now();
   try {
+    onBeforeCompress?.(evalRes);
     const res = await compressConversationHistory({
       store: curStore,
       conversationId: conv.id,
       keepRecent: evalRes.keepRecent,
       character,
       chatSettings,
+      advancedSettings,
+      lightModel,
+      useLightModel,
+      signal,
       fetchImpl,
       storage
     });
     let finalStore = res.store;
-    const rollRes = await maybeRunMemoryRollout({
-      store: finalStore, conversationId: conv.id, character, reason: 'compressed', upToId: res.upToId,
-      inCall, chatSettings, fetchImpl, storage
-    }).catch(() => null);
-    if (rollRes?.store && (rollRes.ran || rollRes.cursorAdvanced)) finalStore = rollRes.store;
-    if (!rollRes?.ran) finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
-    flushNativeSettings();
-    const maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, fetchImpl, storage });
+    let rollRes = null, maint = null;
+    if (conv.mode === 'rpg') {
+      onRpgConversationCompressed({ conversationId: conv.id, summary: res.summary, storage });
+      flushNativeSettings();
+    } else if (phase === 'pre-send') {
+      finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
+      flushNativeSettings();
+    } else {
+      rollRes = await maybeRunMemoryRollout({
+        store: finalStore, conversationId: conv.id, character, reason: 'compressed', upToId: res.upToId,
+        inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage
+      }).catch(() => null);
+      if (rollRes?.store && (rollRes.ran || rollRes.cursorAdvanced)) finalStore = rollRes.store;
+      if (!rollRes?.ran) finalStore = refreshConversationEpoch(finalStore, conv.id, character, 'compressed', storage).store;
+      flushNativeSettings();
+      maint = await runSoulMaintenance({ conv, character, inCall, chatSettings, advancedSettings, lightModel, useLightModel, fetchImpl, storage });
+    }
     const out = {
       ...res, store: finalStore,
       ...(rollRes?.rollout ? { rollout: rollRes.rollout } : {}),
@@ -159,13 +249,18 @@ export async function maybeRunAutoSummary({
       ...(maint?.diary?.ran ? { diary: maint.diary.diary } : {})
     };
     onCompressed?.(out);
-    recordDiagEvent({ kind: 'summary', ok: true, totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason})` });
+    recordDiagEvent({ kind: 'summary', ok: true, model: res.modelUsed || '', totalMs: Date.now() - startedAt, detail: `自动压缩 ${res.compressedCount} 条，保留 ${res.keptCount} 条 (${evalRes.reason}${res.lightModelSwitched ? ' · 轻量模型' : ''})` });
     return { triggered: true, reason: evalRes.reason, evaluation: evalRes, ...out };
   } catch (err) {
     recordDiagEvent({ kind: 'summary', ok: false, totalMs: Date.now() - startedAt, error: String(err?.message || err) });
+    if (phase === 'pre-send' && err?.name === 'AbortError') throw err;
     // Silent failure: never disturb the user or mutate any original history bubbles.
     return { triggered: false, failed: true, reason: 'error', evaluation: evalRes };
   } finally {
     inFlightByConv.delete(conv.id);
   }
+}
+
+export function maybeRunPreSendLazySummary(opts = {}) {
+  return maybeRunAutoSummary({ ...opts, phase: 'pre-send', useLightModel: opts.useLightModel ?? true });
 }

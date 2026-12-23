@@ -7,18 +7,24 @@ import {
   getCharacterStickerPack,
   getWebPackForCharacter,
   ingestStickerFiles,
+  isStickerPendingTag,
   removeWebSticker,
   resolveStickerImageUrl,
   saveWebPackForCharacter,
   updateStickerMeta
 } from './sticker_service.js';
+import { QUICK_EMOTION_CHIPS, handleQuickChipClick, renderQuickChipPanel } from './ui_sticker_chips.js';
+import { bindStickerVisionSettings, renderStickerVisionSettings } from './ui_sticker_vision.js';
 
 export function openStickersModal(modal, { getCharacter, onSendSticker, showToast } = {}) {
   if (!modal) return;
-  let editingId = '', busyText = '', abortToken = null, importAbortCtrl = null, observer = null;
+  let editingId = '', quickTagId = '', busyText = '', abortToken = null, importAbortCtrl = null, observer = null;
+  let visionPanelOpen = false, visionFlush = null;
+  const quickChips = new Set();
 
   const detachObserver = () => { observer?.disconnect(); observer = null; };
   const close = () => {
+    visionFlush?.(); visionFlush = null;
     if (abortToken) { abortToken.aborted = true; abortToken = null; }
     if (importAbortCtrl) { importAbortCtrl.abort(); importAbortCtrl = null; }
     detachObserver();
@@ -26,14 +32,17 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
   };
 
   const render = () => {
+    visionFlush?.(); visionFlush = null;
     detachObserver();
     const ch = getCharacter?.();
     if (!ch) { close(); showToast?.('请先选择一个私聊角色'); return; }
     const pack = getCharacterStickerPack(ch);
     const webPack = getWebPackForCharacter(ch).pack;
-    const analyzedCount = pack.stickers.filter(s => s.analyzed).length;
-    const pendingCount = pack.stickers.length - analyzedCount;
+    const analyzedCount = pack.stickers.filter(s => s.analyzed && !isStickerPendingTag(s)).length;
+    const pendingCount = pack.stickers.filter(s => isStickerPendingTag(s)).length;
     const editSticker = editingId ? pack.stickers.find(s => s.id === editingId) : null;
+    const quickSticker = quickTagId ? pack.stickers.find(s => s.id === quickTagId) : null;
+    const quickPanelHtml = quickSticker ? renderQuickChipPanel(quickSticker, quickChips) : '';
 
     const editFormHtml = editSticker ? `<form id="stk-edit-form" class="card-section">
       <h3>编辑表情档案（${escapeHtml(editSticker.id)}）</h3>
@@ -50,13 +59,16 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
     const gridHtml = pack.stickers.length
       ? `<div id="stk-grid" class="sticker-grid">${pack.stickers.map(s => {
           const id = escapeHtml(s.id);
-          return `<div class="sticker-card ${s.analyzed ? 'is-analyzed' : ''}">
+          const pending = isStickerPendingTag(s);
+          return `<div class="sticker-card ${pending ? 'is-pending' : (s.analyzed ? 'is-analyzed' : '')}">
+            ${pending ? `<button type="button" class="sticker-pending-badge" data-stk-quick="${id}" title="待补标，点击一键情绪快标">待补标</button>` : ''}
             <button type="button" class="sticker-thumb-btn" data-stk-send="${id}" title="点击发送该表情">
               <img class="sticker-thumb" data-stk-img="${id}" alt="${escapeHtml(s.label)}" loading="lazy" decoding="async">
             </button>
             <div class="sticker-label" title="${escapeHtml([s.label, s.details].filter(Boolean).join(' · '))}">${escapeHtml(s.label)}</div>
             <div class="row-inline sticker-acts">
-              <button type="button" class="msg-action-btn" data-stk-edit="${id}">${s.analyzed ? '档案' : '编辑'}</button>
+              <button type="button" class="msg-action-btn" data-stk-quick="${id}">快标</button>
+              <button type="button" class="msg-action-btn" data-stk-edit="${id}">${s.analyzed && !pending ? '档案' : '编辑'}</button>
               ${s.origin === 'web' ? `<button type="button" class="msg-action-btn btn-danger" data-stk-del="${id}">删</button>` : '<span class="conv-item-badge">App</span>'}
             </div>
           </div>`;
@@ -80,10 +92,17 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
           ${(webPack.stickers || []).length ? `<button type="button" class="btn btn-danger" data-stk-clear ${importAbortCtrl ? 'disabled' : ''}>清空已导入</button>` : ''}
         </div>
         ${busyText ? `<div class="status-banner-row"><div id="stk-status" class="status-banner" style="flex:1">${escapeHtml(busyText)}</div>${importAbortCtrl ? '<button type="button" class="btn btn-danger" data-stk-cancel-import>取消导入</button>' : ''}</div>` : '<div id="stk-status" class="status-banner" hidden></div>'}
+        ${renderStickerVisionSettings({ open: visionPanelOpen })}
+        ${quickPanelHtml}
         ${editFormHtml}
         ${gridHtml}
       </div>
     </div>`;
+
+    visionFlush = bindStickerVisionSettings(modal, {
+      onToggleOpen: isOpen => { visionPanelOpen = isOpen; },
+      showToast
+    });
 
     if (editSticker) {
       modal.querySelector('#sf-details').value = editSticker.details || '';
@@ -151,6 +170,26 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
   modal.onclick = async e => {
     const ch = getCharacter?.();
     if (e.target === modal || e.target.closest?.('[data-close]')) { close(); return; }
+    if (quickTagId && ch) {
+      const qTarget = getCharacterStickerPack(ch).stickers.find(s => s.id === quickTagId);
+      if (handleQuickChipClick(e, {
+        modal, sticker: qTarget, selectedSet: quickChips, character: ch, showToast,
+        onSaved: () => { quickTagId = ''; quickChips.clear(); render(); },
+        onClose: () => { quickTagId = ''; quickChips.clear(); render(); }
+      })) return;
+    }
+    const quickBtn = e.target.closest?.('[data-stk-quick]');
+    if (quickBtn && ch) {
+      const targetId = quickBtn.dataset.stkQuick;
+      quickChips.clear();
+      if (quickTagId === targetId) { quickTagId = ''; }
+      else {
+        quickTagId = targetId; editingId = '';
+        const target = getCharacterStickerPack(ch).stickers.find(s => s.id === targetId);
+        for (const t of target?.tags || []) if (QUICK_EMOTION_CHIPS.includes(t)) quickChips.add(t);
+      }
+      render(); return;
+    }
     if (e.target.closest?.('[data-stk-import]')) { modal.querySelector('#stk-file')?.click(); return; }
     if (e.target.closest?.('[data-stk-cancel-import]')) {
       if (importAbortCtrl) { importAbortCtrl.abort(); busyText = '正在中止导入并保存已入库表情…'; const s = modal.querySelector('#stk-status'); if (s) { s.hidden = false; s.textContent = busyText; } }
@@ -164,7 +203,7 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
       return;
     }
     const editBtn = e.target.closest?.('[data-stk-edit]');
-    if (editBtn) { editingId = editBtn.dataset.stkEdit; render(); return; }
+    if (editBtn) { editingId = editBtn.dataset.stkEdit; quickTagId = ''; quickChips.clear(); render(); return; }
     const delBtn = e.target.closest?.('[data-stk-del]');
     if (delBtn && ch) { await removeWebSticker(ch, delBtn.dataset.stkDel); render(); return; }
     if (e.target.closest?.('[data-stk-clear]') && ch) {
@@ -172,26 +211,32 @@ export function openStickersModal(modal, { getCharacter, onSendSticker, showToas
       await clearWebStickers(ch); showToast?.('已清空导入表情包'); render(); return;
     }
     if (e.target.closest?.('[data-stk-vision]') && ch) {
+      visionFlush?.();
       if (abortToken) { abortToken.aborted = true; abortToken = null; busyText = ''; render(); return; }
       const all = getCharacterStickerPack(ch).stickers;
-      const pending = all.filter(s => !s.analyzed);
+      const pending = all.filter(s => isStickerPendingTag(s));
       const targets = pending.length ? pending : all;
       const token = { aborted: false }; abortToken = token;
-      let done = 0, failed = 0, firstErr = '';
+      let done = 0, pendingRefused = 0, failed = 0, firstErr = '';
       busyText = `AI 正在识图（0/${targets.length}）…`; render();
       for (const s of targets) {
         if (token.aborted) break;
-        busyText = `AI 正在识别「${s.label}」（${done + 1}/${targets.length}）…`;
+        busyText = `AI 正在识别「${s.label}」（${done + pendingRefused + 1}/${targets.length}）…`;
         const st = modal.querySelector('#stk-status'); if (st) { st.hidden = false; st.textContent = busyText; }
         try {
           const meta = await analyzeStickerWithVision(s, ch);
           if (token.aborted) break;
-          updateStickerMeta(ch, s, meta); done++;
+          updateStickerMeta(ch, s, meta);
+          if (meta.tagStatus === 'pending') pendingRefused++; else done++;
         } catch (err) { failed++; if (!firstErr) firstErr = err?.message || '识图失败'; }
       }
       if (abortToken === token) abortToken = null;
       busyText = '';
-      showToast?.(done ? `AI 识图完成：成功 ${done} 张${failed ? `，失败 ${failed} 张` : ''}` : (firstErr || '识图未完成'));
+      const msgParts = [];
+      if (done) msgParts.push(`成功 ${done} 张`);
+      if (pendingRefused) msgParts.push(`待补标 ${pendingRefused} 张`);
+      if (failed) msgParts.push(`失败 ${failed} 张`);
+      showToast?.(msgParts.length ? `AI 识图完成：${msgParts.join('，')}` : (firstErr || '识图未完成'));
       render();
     }
   };

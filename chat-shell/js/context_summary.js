@@ -1,9 +1,11 @@
 /* One-click conversation context summary compression & KV-Cache-friendly anchor slicing (non-destructive). */
 
-import { sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
+import { clearRecallCooldown, sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
 import { getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
-import { getSettings } from './settings.js';
+import { getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { requestLlmCompletion } from './llm_request.js';
+import { DEFAULT_RPG_SUMMARY_TEMPLATE } from './rpg_schema.js';
+import { resolveRpgContext } from './rpg_store.js';
 
 export const DEFAULT_SUMMARY_KEEP_RECENT = 8;
 export const SUMMARY_MAX_CHARS = 24_000;
@@ -94,8 +96,8 @@ function formatMessageForSummary(msg, charName = '助手') {
   return body ? `${who}：${body}` : '';
 }
 
-export function buildSummaryCompressionMessages({ conversation = null, character = null, messages = [], previousSummary = '' } = {}) {
-  const isAssistant = conversation?.mode === 'assistant';
+export function buildSummaryCompressionMessages({ conversation = null, character = null, messages = [], previousSummary = '', storage = globalThis.localStorage } = {}) {
+  const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg';
   const charName = character?.name || conversation?.title || '助手';
   const lines = [];
   let totalChars = 0;
@@ -110,9 +112,12 @@ export function buildSummaryCompressionMessages({ conversation = null, character
     lines.push(line);
     totalChars += line.length + 2;
   }
+  const rpgTpl = isRpg ? String(resolveRpgContext(conversation, storage).campaign?.summaryConfig?.template || '').trim() : '';
   const sys = isAssistant
     ? '你是严谨的办公上下文压缩助手。请将较早的办公对话与文档/PDF 附件提炼为结构化中文摘要锚点（800 字以内），重点保留：1) 文档要点与关键数据事实；2) 技术结论、架构方案与代码约束；3) 明确决策与未完成待办事项。只输出摘要正文，不要寒暄或解释。'
-    : '你是细腻的伴侣剧情上下文压缩助手。请将较早对话与附件内容提炼为结构化中文摘要锚点（800 字以内），重点保留：1) 关键关系进展与情绪变化；2) 双方称呼习惯与相处细节；3) 当前物理场景与时间线；4) 重要约定、偏好与未完事项。忠实原文、禁止编造，只输出摘要正文。';
+    : (isRpg
+      ? (rpgTpl || DEFAULT_RPG_SUMMARY_TEMPLATE)
+      : '你是细腻的伴侣剧情上下文压缩助手。请将较早对话与附件内容提炼为结构化中文摘要锚点（800 字以内），重点保留：1) 关键关系进展与情绪变化；2) 双方称呼习惯与相处细节；3) 当前物理场景与时间线；4) 重要约定、偏好与未完事项。忠实原文、禁止编造，只输出摘要正文。');
   const prevBlock = previousSummary?.trim() ? `【已有更早摘要（请融合更新，勿丢失关键信息）】\n${previousSummary.trim()}\n\n` : '';
   return [
     { role: 'system', content: sys },
@@ -143,6 +148,7 @@ export function saveConversationSummary(store, conversationId, { summary = '', u
     }),
     updatedAt: now()
   };
+  clearRecallCooldown(conversationId);
   return saveAppStore(next, storage);
 }
 
@@ -156,6 +162,9 @@ export async function compressConversationHistory({
   keepRecent = DEFAULT_SUMMARY_KEEP_RECENT,
   character = null,
   chatSettings = null,
+  advancedSettings = null,
+  lightModel = '',
+  useLightModel = true,
   signal = null,
   fetchImpl = globalThis.fetch,
   storage = globalThis.localStorage
@@ -181,11 +190,14 @@ export async function compressConversationHistory({
     conversation: conv,
     character,
     messages: incrementalSlice,
-    previousSummary: prevIdx >= 0 ? prevSummary : ''
+    previousSummary: prevIdx >= 0 ? prevSummary : '',
+    storage
   });
-  const settings = chatSettings || getSettings(storage);
+  const baseSettings = chatSettings || getSettings(storage);
+  const resolved = resolveBackgroundLightProvider(baseSettings, { lightModel, useLightModel, advancedSettings, storage });
   const rawSummary = await requestLlmCompletion({
-    settings,
+    settings: resolved.settings,
+    provider: resolved.provider,
     messages: promptMessages,
     reasoningEffort: 'disabled',
     signal,
@@ -202,6 +214,8 @@ export async function compressConversationHistory({
     summary,
     upToId: newAnchor.id,
     compressedCount: toCompressAll.length,
-    keptCount: valid.length - toCompressAll.length
+    keptCount: valid.length - toCompressAll.length,
+    modelUsed: resolved.model,
+    lightModelSwitched: resolved.switched
   };
 }

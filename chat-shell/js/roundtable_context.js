@@ -10,6 +10,7 @@ import { buildStructuredPromptBlock, loadStructuredItems } from '../adapter/kb-m
 import { requestLlmCompletion } from './llm_request.js';
 import { formatUserContentForModel } from './chat_engine.js';
 import { PLAYER_ID, stripLifeLogsSection } from './roundtable_parser.js';
+import { resolveReplyLengthConfig } from './composer_guardrails.js';
 
 const JSON_CONTRACT = [
   '【群聊圆桌输出协议】请仅输出一个合法 JSON 对象（不要输出额外说明）：',
@@ -97,7 +98,8 @@ export async function buildGroupMessages({
   const coordNote = buildCoordinationDirective({
     speaker, waveSpeakers: event.waveSpeakers || [], waveIndex: Number(event.waveIndex) || 0, alreadyRepliedInWave: waveCompleted
   });
-  const finalUser = attachDynamicTail(baseUserContent, [unifiedGroupMem, dynamicKb, callNote, coordNote]);
+  const lengthCfg = resolveReplyLengthConfig(conversation, { storage });
+  const finalUser = attachDynamicTail(baseUserContent, [unifiedGroupMem, dynamicKb, callNote, coordNote, lengthCfg.tailInstruction]);
   return [{ role: 'system', content: system }, ...recent, { role: 'user', content: finalUser }];
 }
 

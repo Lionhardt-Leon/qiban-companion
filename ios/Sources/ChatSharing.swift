@@ -71,7 +71,7 @@ extension LocalStore {
         let global="【App系统提示词】\n"+library.systemPrompt+"\n【用户人设】\n称呼："+library.userName+"\n"+library.userDescription
         let status="\n【本App当前界面】现在是文字通讯模式，模型场景暂停；没有执行新的骨骼或触碰动作。不要把文字描写当作身体已执行。用户随时可以回到模型陪伴页面。"
         let preferences=archive.settings.speech ?? SpeechPreferences()
-        return ["contacts":library.cards.map{chatContactSnapshot($0)},"speechFormat":SpokenDialogue.textInstruction,"globalPrompt":global+status,"bodyNotice":status,
+        return ["contacts":library.cards.map{chatContactSnapshot($0)},"speechFormat":SpokenDialogue.textInstruction,"systemPrompt":library.systemPrompt,"globalPrompt":global+status,"bodyNotice":status,
                 "userName":library.userName.isEmpty ? "你":library.userName,"language":preferences.language,"autoPlay":preferences.autoPlay,"speechEnabled":preferences.isEnabled,
                 "model":archive.settings.model,"temperature":archive.settings.temperature,
                 "configured":!archive.settings.endpoint.isEmpty && !archive.settings.model.isEmpty,
@@ -163,6 +163,20 @@ extension LocalStore {
         try commit(next)
         let messageIDs=Dictionary(uniqueKeysWithValues:change.messages.map{($0.id,(UUID(uuidString:$0.id) ?? ChatIdentifiers.uuid("message:"+change.id+":"+$0.id)).uuidString)})
         return ["linked":true,"qibanId":id.uuidString,"sessionID":sessionID,"messageIDs":messageIDs]
+    }
+    func chatGlobalPromptSnapshot() throws -> [String:Any] {
+        try prepareChatSharing();let library=archive.settings.personas!
+        let global="【App系统提示词】\n"+library.systemPrompt+"\n【用户人设】\n称呼："+library.userName+"\n"+library.userDescription
+        let status="\n【本App当前界面】现在是文字通讯模式，模型场景暂停；没有执行新的骨骼或触碰动作。不要把文字描写当作身体已执行。用户随时可以回到模型陪伴页面。"
+        return ["systemPrompt":library.systemPrompt,"globalPrompt":global+status]
+    }
+    func updateGlobalSystemPrompt(_ text:String) throws -> [String:Any] {
+        guard !busy else{throw CompanionError.message("请先等待本体回复完成。")}
+        guard text.count<=PersonaLimits.fieldCharacters else{throw CompanionError.message("全局系统提示词超过100万字上限。")}
+        try prepareChatSharing();var next=archive;var library=next.settings.personas!
+        library.systemPrompt=text;try library.validate()
+        next.settings.personas=library;next.schemaVersion=max(next.schemaVersion,2);try commit(next)
+        var snap=try chatGlobalPromptSnapshot();snap["ok"]=true;return snap
     }
     func saveChatPersonas(_ library:PersonaLibrary) throws {
         guard !busy else{throw CompanionError.message("请先等待本体回复完成。")};try library.validate()

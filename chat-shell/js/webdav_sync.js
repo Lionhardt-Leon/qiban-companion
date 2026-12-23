@@ -7,6 +7,7 @@ import { KB_STORAGE_KEY, MEM_STORAGE_KEY } from './kb_memory_service.js';
 import { REGEX_STORAGE_KEY } from './regex_engine.js';
 import { STICKER_STORAGE_KEY } from './sticker_service.js';
 import { SOUL_SYNC_KEYS } from './soul_store.js';
+import { RPG_STORE_KEY, mergeRpgStoreSnapshots } from './rpg_store.js';
 
 export const WEBDAV_CONFIG_KEY = 'fritia_archive_sync';
 export const WEBDAV_SNAPSHOT_FORMAT = 'qiban-webdav-sync';
@@ -14,29 +15,14 @@ export const WEBDAV_SNAPSHOT_VERSION = 1;
 export const DEFAULT_WEBDAV_FILE = 'qiban-chat-sync.json';
 
 export const WEBDAV_ALLOWED_KEYS = Object.freeze([
-  STORAGE_KEY,
-  KB_STORAGE_KEY,
-  MEM_STORAGE_KEY,
-  REGEX_STORAGE_KEY,
-  THEME_KEY,
-  'fritia_qiban_depth0_v1',
-  STICKER_STORAGE_KEY,
-  'fritia_qiban_group_tts_v1',
-  ADVANCED_SETTINGS_KEY,
-  ...SOUL_SYNC_KEYS
+  STORAGE_KEY, KB_STORAGE_KEY, MEM_STORAGE_KEY, REGEX_STORAGE_KEY, THEME_KEY,
+  'fritia_qiban_depth0_v1', STICKER_STORAGE_KEY, 'fritia_qiban_group_tts_v1',
+  'fritia_qiban_reply_length_v1', ADVANCED_SETTINGS_KEY, ...SOUL_SYNC_KEYS, RPG_STORE_KEY
 ]);
 
 export const WEBDAV_FORBIDDEN_KEYS = Object.freeze([
-  'fritia_settings',
-  'fritia-settings',
-  'fritia_mcp_tool_config',
-  'fritia_mcp_config',
-  'fritia_tool_config',
-  'fritia_archive_sync',
-  'fritia_archive_config',
-  'fritia_qiban_group_pool_v1',
-  'fritia_qiban_native_archive',
-  'fritia_qiban_pro_override_v1'
+  'fritia_settings', 'fritia-settings', 'fritia_mcp_tool_config', 'fritia_mcp_config', 'fritia_tool_config',
+  'fritia_archive_sync', 'fritia_archive_config', 'fritia_qiban_group_pool_v1', 'fritia_qiban_native_archive', 'fritia_qiban_pro_override_v1'
 ]);
 
 const LOOPBACK_RE = /^(?:localhost|::1|0\.0\.0\.0|::|127\..+|169\.254\..+|.+\.localhost)$/i;
@@ -261,6 +247,10 @@ export function applyWebDavSnapshot(snapshot, { mode = 'merge', storage = global
       saveAppStore(nextStore, storage);
       restoredKeys.push(key);
       continue;
+    }
+    if (safeMode === 'merge' && key === RPG_STORE_KEY && incoming && typeof incoming === 'object') {
+      let localRpg = {}; try { localRpg = JSON.parse(storage?.getItem?.(key) || '{}'); } catch {}
+      storage?.setItem?.(key, JSON.stringify(mergeRpgStoreSnapshots(localRpg, incoming))); restoredKeys.push(key); continue;
     }
     if (safeMode === 'merge' && [KB_STORAGE_KEY, MEM_STORAGE_KEY, REGEX_STORAGE_KEY].includes(key) && Array.isArray(incoming)) {
       let local = [];

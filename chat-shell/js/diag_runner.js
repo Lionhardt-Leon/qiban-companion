@@ -1,6 +1,7 @@
 /* Pure zero-DOM diagnostics benchmark runner: storage, native bridge, local TTS, mobile camera & API cache probes. */
 
 import { resolveChatVoiceForCharacter } from '../adapter/group-tts.js';
+import { resetLocalMemoryCircuitBreaker } from '../adapter/kv-cache.js';
 import { STORAGE_KEY, loadAppStore } from './storage.js';
 import { getDefaultChatProvider, getSettings, inferProtocol } from './settings.js';
 import { countMediaItems } from './media_store.js';
@@ -82,7 +83,8 @@ export async function runStorageAudit({ storage = globalThis.localStorage, count
 
 export async function runBridgeAudit({
   native = globalThis.window?.QibanNative, profile = globalThis.window?.QibanProfile,
-  fetchImpl = globalThis.fetch, locationObj = globalThis.location, storage = globalThis.localStorage
+  fetchImpl = globalThis.fetch, locationObj = globalThis.location, storage = globalThis.localStorage,
+  conversation = null
 } = {}) {
   const t0 = perfNow();
   const caps = {
@@ -98,18 +100,38 @@ export async function runBridgeAudit({
     try { await native.flush(); flushMs = round1(perfNow() - tf); }
     catch (err) { flushOk = false; flushMs = round1(perfNow() - tf); flushError = redactDiagText(err?.message || String(err)); }
   }
-  let memoryProbe = { state: 'degraded', status: null, rttMs: null, label: '非 HTTP 源跳过回环探测（平台优雅降级）' };
+  const activeConv = conversation || native?.currentConversation?.() || null;
+  const rpgCid = activeConv?.mode === 'rpg' ? String(activeConv.qibanRpgCampaignId || '').trim() : '';
+  const probeScope = rpgCid ? `rpg:${rpgCid}` : 'private';
+  let memoryProbe = { state: 'degraded', status: null, rttMs: null, scope: probeScope, label: '非 HTTP 源跳过回环探测（平台优雅降级）' };
   if (typeof fetchImpl === 'function' && (!locationObj || /^https?:$/.test(locationObj.protocol || ''))) {
-    const tm = perfNow(), ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : 0;
+    const probeOnce = async () => {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : 0;
+      try {
+        return await fetchImpl('api/memory/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'ping', persona_id: '', scope: probeScope, limit: 1 }), signal: ctrl?.signal });
+      } finally { if (timer) clearTimeout(timer); }
+    };
+    const tm = perfNow();
     try {
-      const resp = await fetchImpl('api/memory/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'ping', persona_id: '', scope: 'private', limit: 1 }), signal: ctrl?.signal });
+      let resp;
+      try { resp = await probeOnce(); }
+      catch (firstErr) {
+        if (caps.available && caps.call && !globalThis.window?.QibanAndroid) {
+          const revived = await native.call('ensureLoopback').catch(() => null);
+          if (revived?.listening) resp = await probeOnce(); else throw firstErr;
+        } else throw firstErr;
+      }
       const rttMs = round1(perfNow() - tm);
-      memoryProbe = resp.ok ? { state: 'ok', status: resp.status, rttMs, label: `回环统一记忆正常 (${rttMs}ms)` }
-        : (resp.status === 404 ? { state: 'degraded', status: 404, rttMs, label: `平台优雅降级（HTTP 404，${rttMs}ms）` }
-          : { state: 'degraded', status: resp.status, rttMs, label: `回环响应 HTTP ${resp.status}（${rttMs}ms，优雅降级）` });
-    } catch { memoryProbe = { state: 'degraded', status: null, rttMs: round1(perfNow() - tm), label: '回环接口不可达（平台优雅降级）' }; }
-    finally { if (timer) clearTimeout(timer); }
+      if (resp.ok) {
+        resetLocalMemoryCircuitBreaker();
+        memoryProbe = { state: 'ok', status: resp.status, rttMs, scope: probeScope, label: `回环统一记忆正常${rpgCid ? ` [${probeScope}]` : ''} (${rttMs}ms)` };
+      } else {
+        memoryProbe = resp.status === 404
+          ? { state: 'degraded', status: 404, rttMs, scope: probeScope, label: `平台优雅降级（HTTP 404，${rttMs}ms）` }
+          : { state: 'degraded', status: resp.status, rttMs, scope: probeScope, label: `回环响应 HTTP ${resp.status}（${rttMs}ms，优雅降级）` };
+      }
+    } catch { memoryProbe = { state: 'degraded', status: null, rttMs: round1(perfNow() - tm), scope: probeScope, label: '回环接口不可达（平台优雅降级）' }; }
   }
   const ttsCfg = loadGroupTtsConfig(storage), callState = getGroupCallState();
   const audioStatus = { outputMode: ttsCfg.audioOutputMode, ...callState.audioRoute, ttsEnabled: caps.ttsEnabled, appSpeechEnabled: caps.appSpeechEnabled };

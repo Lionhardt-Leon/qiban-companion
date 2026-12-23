@@ -312,31 +312,266 @@ export function normalizeTags(raw) {
   return out;
 }
 
-export function parseVisionMetadata(rawText, fallbackLabel = '') {
+const VISION_REFUSAL_RE = /(?:无法描述|无法识别|无法生成|无法处理|无法提供|无法完成|不能提供|不能描述|不能处理|抱歉|对不起|很遗憾|违规|敏感(?:内容|画面|图像|信息)?|不便(?:描述|展示|提供|处理)?|不符合(?:规范|政策|安全)|安全政策|色情|低俗|露骨|成人内容|nsfw|\bsorry\b|\bapologize\b|\bcannot\b|\bcan't\b|\bunable\s+to\b|\binappropriate\b|\bpolicy\b|\bguidelines?\b|\bexplicit\b|\bviolat(?:e|es|ion)\b|\brefus(?:e|al)\b)/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GARBAGE_FILE_RE = /^(?:(?:img|gem[_-]?photo|dsc|dcim|pxl|mvimg|screenshot|wx[_-]?camera|mmexport|retouch|photo|image|sticker|pic|file|tmp|temp|untitled)[\s._\-]*[\da-f_\-]*|[\da-f]{12,}|[\d\s._\-()]+|表情\d+|w\d+|s\d+)$/i;
+
+export function isVisionRefusalText(rawText = '') {
+  const s = String(rawText || '').trim();
+  if (!s) return true;
+  return VISION_REFUSAL_RE.test(s);
+}
+
+export function extractMeaningfulFilenameLabel(filename = '') {
+  const base = (String(filename || '').split(/[\\/]/).pop() || '').replace(/\.[^.]+$/, '').trim();
+  if (!base || UUID_RE.test(base) || GARBAGE_FILE_RE.test(base)) return '';
+  let cleaned = base
+    .replace(/^(?:img|gem[_-]?photo|dsc|dcim|pxl|mvimg|screenshot|wx[_-]?camera|mmexport|retouch)[\s._\-]+/i, '')
+    .replace(/^\d+[\s._\-]+/, '')
+    .replace(/[\s._\-]+\d{6,}$/, '')
+    .replace(/\(\d+\)$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || UUID_RE.test(cleaned) || GARBAGE_FILE_RE.test(cleaned) || isVisionRefusalText(cleaned)) return '';
+  const hasCjk = /[\u4e00-\u9fff]/.test(cleaned);
+  const hasWord = /[a-zA-Z]{2,}/.test(cleaned);
+  if (!hasCjk && !hasWord) return '';
+  return cleaned.slice(0, 30);
+}
+
+export function isStickerPendingTag(sticker) {
+  if (!sticker || typeof sticker !== 'object') return true;
+  if (sticker.tagStatus === 'pending') return true;
+  const label = String(sticker.label || '').trim();
+  if (!label || isVisionRefusalText(label) || (sticker.details && isVisionRefusalText(sticker.details))) return true;
+  if (!sticker.analyzed && !(sticker.tags || []).length && !String(sticker.details || '').trim()) return true;
+  return false;
+}
+
+const STICKER_HEADER_RULES = [
+  ['label', /^(?:核心名称\s*[/／|｜]\s*标签|核心名称|核心标签|名称\s*[/／|｜]\s*标签|表情名称|名称|标签)/i],
+  ['tags', /^(?:关键词\s*[（(][^）)\r\n]{0,16}[）)]|关键词|标签词|情绪词)/i],
+  ['details', /^(?:画面内容与细节|画面内容|画面细节|内容与细节|画面描述|细节描述)/i],
+  ['background', /^(?:背景氛围|背景与氛围|场景氛围|氛围背景|背景|氛围)/i],
+  ['usage', /^(?:适用语境|适用场景|使用语境|使用场景|触发语境|触发场景|语境|场景)/i]
+];
+const STICKER_INLINE_HEADER_RE = /(?:^|[\s\r\n，,；;｜|]+)(?:[-*•·>]\s*|\d+[.)、]\s*)*(?:[*_`#]+\s*)*[【\[]?(?:核心名称\s*[/／|｜]\s*标签|核心名称|核心标签|名称\s*[/／|｜]\s*标签|表情名称|关键词\s*[（(][^）)\r\n]{0,16}[）)]|关键词|标签词|画面内容与细节|画面内容|画面细节|内容与细节|画面描述|细节描述|背景氛围|背景与氛围|场景氛围|适用语境|适用场景|使用语境|使用场景|触发语境|触发场景)[】\]]?(?:\s*[*_`]+)*\s*[:：]\s*/gi;
+const STICKER_PLACEHOLDER_RE = /^(?:无|暂无|未填写|待补标|待补充|空|none|null|n\/a|-+|—+)$/i;
+const STICKER_INTERNAL_BLOCKS_RE = /<(?:state|rpg_state|rpg_choices)\b[^>]*>[\s\S]*?(?:<\/(?:state|rpg_state|rpg_choices)>|$)/gi;
+const STICKER_INTERNAL_TAGS_RE = /(?:\[|【)\s*(?:act|gal|sticker)\s*[:：][^\]】\r\n]{0,120}(?:\]|】)/gi;
+const LEGACY_DETAILS_FALLBACK_MAX_CHARS = 96;
+
+function matchStickerHeaderLine(rawLine = '') {
+  const s = String(rawLine || '').trim()
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/^[-*•·|｜>\u2022\u25aa]+\s*/, '')
+    .replace(/^(?:\d+[.)、]|[（(]\d+[）)])\s*/, '')
+    .replace(/^[*_`]+|[*_`]+$/g, '')
+    .trim();
+  if (!s) return null;
+  if ((s.startsWith('【') && s.includes('】')) || (s.startsWith('[') && s.includes(']'))) {
+    const close = s.startsWith('【') ? s.indexOf('】') : s.indexOf(']');
+    const head = s.slice(1, close).replace(/[*_`]+/g, '').trim();
+    const rest = s.slice(close + 1).replace(/^\s*[*_`]*\s*[:：]?\s*/, '').trim();
+    for (const [field, re] of STICKER_HEADER_RULES) {
+      const m = head.match(re);
+      if (m && m[0].length === head.length) return { field, value: rest };
+    }
+    return null;
+  }
+  for (const [field, re] of STICKER_HEADER_RULES) {
+    const m = s.match(re);
+    if (!m) continue;
+    const after = s.slice(m[0].length).replace(/^\s*[*_`]+/, '');
+    if (!after.trim() || /^\s*[:：]\s*$/.test(after)) return { field, value: '' };
+    const colon = after.match(/^\s*[:：]\s*(.+)$/);
+    if (colon) return { field, value: colon[1].trim() };
+  }
+  return null;
+}
+
+const isStickerHeaderLiteral = raw => Boolean(String(raw || '').trim() && matchStickerHeaderLine(raw));
+
+function stripStickerHeaderPrefix(raw = '') {
+  let cur = String(raw || '').trim();
+  for (let i = 0; i < 3 && cur; i++) {
+    const hit = matchStickerHeaderLine(cur);
+    if (!hit) break;
+    cur = hit.value.trim();
+  }
+  return cur.replace(/^[:：\-—\s]+/, '').trim();
+}
+
+function cleanStickerTagsList(raw) {
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : []);
+  const expanded = [];
+  for (const item of list) {
+    const cleaned = stripStickerHeaderPrefix(item);
+    if (!cleaned || STICKER_PLACEHOLDER_RE.test(cleaned)) continue;
+    expanded.push(...cleaned.split(/[,，、;；/|\n]+/));
+  }
+  return normalizeTags(expanded).filter(t => !isStickerHeaderLiteral(t) && !isVisionRefusalText(t));
+}
+
+function cleanStickerDetailsText(raw = '') {
+  const kept = [];
+  for (const rawLine of String(raw || '').split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    const hit = matchStickerHeaderLine(line);
+    if (hit) line = hit.value.trim();
+    line = line.replace(STICKER_INLINE_HEADER_RE, '；').replace(/\s+/g, ' ').replace(/^[；;：:\s]+|[；;：\s]+$/g, '').trim();
+    if (!line || STICKER_PLACEHOLDER_RE.test(line) || isVisionRefusalText(line)) continue;
+    kept.push(line);
+  }
+  return kept.join('；').replace(/([。！？；，、])；/g, '$1').replace(/；{2,}/g, '；').trim();
+}
+
+const clipStickerText = (text = '', maxChars = 96) => {
+  const s = String(text || '').trim();
+  return !s || s.length <= maxChars ? s : `${s.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+};
+
+function parseChineseFiveFieldText(rawText = '') {
+  const normalized = String(rawText || '').replace(/[|｜](?=\s*(?:[-*•·>\d.)、\s*_`#【\[]*(?:核心名称|关键词|画面内容|画面细节|背景氛围|适用语境|适用场景)))/g, '\n');
+  const buckets = { label: [], tags: [], details: [], background: [], usage: [] };
+  let active = '', matchedHeaders = 0;
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const hit = matchStickerHeaderLine(trimmed);
+    if (hit) {
+      matchedHeaders++;
+      active = hit.field;
+      if (hit.value) buckets[active].push(hit.value);
+      continue;
+    }
+    if (active) buckets[active].push(trimmed);
+  }
+  if (!matchedHeaders) return null;
+  const joinClean = arr => arr.map(stripStickerHeaderPrefix).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  return {
+    label: joinClean(buckets.label),
+    tagsRaw: buckets.tags.map(stripStickerHeaderPrefix).filter(Boolean).join(','),
+    details: joinClean(buckets.details),
+    background: joinClean(buckets.background),
+    usage: joinClean(buckets.usage)
+  };
+}
+
+function buildPendingFallback(fallbackLabel = '', filename = '') {
+  const fnLabel = extractMeaningfulFilenameLabel(filename) || extractMeaningfulFilenameLabel(fallbackLabel);
+  const prevClean = stripStickerHeaderPrefix(fallbackLabel);
+  const safePrev = prevClean && !isVisionRefusalText(prevClean) ? prevClean.slice(0, 40) : '';
+  return {
+    label: fnLabel || safePrev,
+    tags: fnLabel ? normalizeTags([fnLabel]) : [],
+    details: '',
+    background: '',
+    usage: '',
+    analyzed: false,
+    tagStatus: 'pending',
+    refused: true,
+    fallbackUsed: Boolean(fnLabel)
+  };
+}
+
+export function parseVisionMetadata(rawText, fallbackLabel = '', { filename = '' } = {}) {
   const text = String(rawText || '').trim();
-  let candidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  if (isVisionRefusalText(text)) return buildPendingFallback(fallbackLabel, filename);
+  const candidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  if (isVisionRefusalText(candidate)) return buildPendingFallback(fallbackLabel, filename);
+
+  const safeFallback = stripStickerHeaderPrefix(fallbackLabel).slice(0, 40);
   const start = candidate.indexOf('{');
   const end = candidate.lastIndexOf('}');
   if (start >= 0 && end > start) {
     try {
       const obj = JSON.parse(candidate.slice(start, end + 1));
-      if (obj && typeof obj === 'object') {
-        const label = String(obj.label || '').trim().slice(0, 40) || fallbackLabel;
-        const tags = normalizeTags(obj.tags);
-        const details = String(obj.details || obj.description || '').trim().slice(0, 300);
-        const background = String(obj.background || '').trim().slice(0, 160);
-        const usage = String(obj.usage || '').trim().slice(0, 160);
-        return { label, tags, details, background, usage, analyzed: true };
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const rawL = stripStickerHeaderPrefix(obj.label ?? obj.name ?? obj['核心名称'] ?? obj['标签'] ?? '');
+        const rawD = stripStickerHeaderPrefix(obj.details ?? obj.description ?? obj['画面内容与细节'] ?? obj['画面细节'] ?? '');
+        const rawB = stripStickerHeaderPrefix(obj.background ?? obj['背景氛围'] ?? '');
+        const rawU = stripStickerHeaderPrefix(obj.usage ?? obj.scene ?? obj['适用语境'] ?? obj['适用场景'] ?? '');
+        const tags = cleanStickerTagsList(obj.tags ?? obj.keywords ?? obj['关键词'] ?? []);
+        const probe = [rawL, rawD, rawB, rawU, ...tags].filter(Boolean).join(' ');
+        if (!probe.trim() || isVisionRefusalText(probe)) return buildPendingFallback(fallbackLabel, filename);
+        const label = (rawL || tags[0] || safeFallback).slice(0, 40);
+        return {
+          label,
+          tags: tags.length ? tags : normalizeTags(label ? [label] : []),
+          details: rawD.slice(0, 300),
+          background: rawB.slice(0, 160),
+          usage: rawU.slice(0, 160),
+          analyzed: true,
+          tagStatus: 'done',
+          refused: false
+        };
       }
     } catch {}
   }
+
+  const firstLine = candidate.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+  if (/[|｜]/.test(firstLine)) {
+    const segs = firstLine.split(/[|｜]/).map(s => s.trim()).filter(Boolean);
+    let mood = '', expr = '', usage = '';
+    for (const seg of segs) {
+      const m = seg.match(/^(情绪|神态|表情|适用场景|场景|语境)\s*[:：]\s*(.+)$/);
+      if (!m) continue;
+      const k = m[1], v = m[2].trim();
+      if (!v || isVisionRefusalText(v)) continue;
+      if (k === '情绪') mood = v;
+      else if (k === '神态' || k === '表情') expr = v;
+      else usage = v;
+    }
+    if (mood || expr || usage) {
+      const label = (mood || expr || safeFallback || '表情').slice(0, 40);
+      const tags = normalizeTags([mood, ...expr.split(/[、，,\s/／]+/), ...usage.split(/[、，,\s/／]+/)].filter(Boolean));
+      const summary = [mood ? `情绪：${mood}` : '', expr ? `神态：${expr}` : '', usage ? `适用场景：${usage}` : ''].filter(Boolean).join('｜').slice(0, 60);
+      return {
+        label,
+        tags: tags.length ? tags : normalizeTags([label]),
+        details: summary,
+        background: '',
+        usage: usage.slice(0, 160),
+        analyzed: true,
+        tagStatus: 'done',
+        refused: false
+      };
+    }
+  }
+
+  const sec = parseChineseFiveFieldText(candidate);
+  if (sec) {
+    const tags = cleanStickerTagsList(sec.tagsRaw);
+    const probe = [sec.label, sec.details, sec.background, sec.usage, ...tags].filter(Boolean).join(' ');
+    if (!probe.trim() || isVisionRefusalText(probe)) return buildPendingFallback(fallbackLabel, filename);
+    const label = (sec.label || tags[0] || safeFallback || '表情').slice(0, 40);
+    return {
+      label,
+      tags: tags.length ? tags : normalizeTags(label ? [label] : []),
+      details: sec.details.slice(0, 300),
+      background: sec.background.slice(0, 160),
+      usage: sec.usage.slice(0, 160),
+      analyzed: true,
+      tagStatus: 'done',
+      refused: false
+    };
+  }
+
+  const compact = stripStickerHeaderPrefix(firstLine.replace(/^["'「『【]+|["'」』】]+$/g, '').trim());
+  if (!compact || isVisionRefusalText(compact)) return buildPendingFallback(fallbackLabel, filename);
+  const label = (compact || safeFallback).slice(0, 30);
   return {
-    label: fallbackLabel,
-    tags: fallbackLabel ? [fallbackLabel] : [],
-    details: text.slice(0, 300),
+    label,
+    tags: normalizeTags(label ? [label] : []),
+    details: cleanStickerDetailsText(candidate).slice(0, 300),
     background: '',
     usage: '',
-    analyzed: Boolean(text)
+    analyzed: true,
+    tagStatus: 'done',
+    refused: false
   };
 }
 
@@ -396,11 +631,12 @@ export function resolveCharacterStickerPack(character, webStore = {}, nativeCont
         mime: String(item.mime || 'image/png'),
         size: Number(item.size) || 0,
         url: String(item.url),
-        tags: normalizeTags(override.tags?.length ? override.tags : item.tags),
-        details: String(override.details ?? item.details ?? '').slice(0, 300),
+        tags: normalizeTags(override.tags?.length ? override.tags : (item.tags?.length ? item.tags : item.keywords)),
+        details: String(override.details ?? override.description ?? item.details ?? item.description ?? '').slice(0, 300),
         background: String(override.background ?? item.background ?? '').slice(0, 160),
         usage: String(override.usage ?? item.usage ?? '').slice(0, 160),
         analyzed: Boolean(override.analyzed ?? item.analyzed),
+        ...(override.tagStatus || item.tagStatus ? { tagStatus: String(override.tagStatus || item.tagStatus) } : {}),
         width: Number(item.width) || 256,
         height: Number(item.height) || 256,
         origin: 'native',
@@ -424,11 +660,12 @@ export function resolveCharacterStickerPack(character, webStore = {}, nativeCont
         ...(item.dataRef ? { dataRef: String(item.dataRef) } : {}),
         ...(item.url ? { url: String(item.url) } : {}),
         ...(item.dataUrl ? { dataUrl: String(item.dataUrl) } : {}),
-        tags: normalizeTags(item.tags),
-        details: String(item.details || '').slice(0, 300),
+        tags: normalizeTags(item.tags?.length ? item.tags : item.keywords),
+        details: String(item.details || item.description || '').slice(0, 300),
         background: String(item.background || '').slice(0, 160),
         usage: String(item.usage || '').slice(0, 160),
         analyzed: Boolean(item.analyzed),
+        ...(item.tagStatus ? { tagStatus: String(item.tagStatus) } : {}),
         width: Number(item.width) || 256,
         height: Number(item.height) || 256,
         origin: 'web'
@@ -495,13 +732,85 @@ export function selectCandidateStickers(stickers = [], queryText = '', limit = 8
   return result;
 }
 
-export function formatStickerKnowledgeLine(item) {
-  const parts = [`- ${item.id} | 名称：${item.label}`];
-  if (item.tags?.length) parts.push(`关键词：${item.tags.join('、')}`);
-  if (item.details) parts.push(`画面内容与细节：${item.details}`);
-  if (item.background) parts.push(`背景氛围：${item.background}`);
-  if (item.usage) parts.push(`适用场景：${item.usage}`);
-  return parts.join(' | ');
+export function formatStickerKnowledgeLine(item = {}) {
+  const id = String(item?.id || '').trim();
+  const rawLabel = String(item?.label || '').trim();
+  const rawUsage = String(item?.usage || '').trim();
+  const rawDetails = String(item?.details || item?.description || '').trim();
+  const rawTagsList = Array.isArray(item?.tags) ? item.tags
+    : (Array.isArray(item?.keywords) ? item.keywords : (typeof item?.tags === 'string' ? [item.tags] : (typeof item?.keywords === 'string' ? [item.keywords] : [])));
+
+  const labelHitHeader = isStickerHeaderLiteral(rawLabel);
+  const usageHitHeader = isStickerHeaderLiteral(rawUsage);
+  const tagsHitHeader = rawTagsList.some(t => isStickerHeaderLiteral(t));
+
+  let cleanLabel = stripStickerHeaderPrefix(rawLabel);
+  if (STICKER_PLACEHOLDER_RE.test(cleanLabel) || isVisionRefusalText(cleanLabel)) cleanLabel = '';
+  let cleanUsage = stripStickerHeaderPrefix(rawUsage);
+  if (STICKER_PLACEHOLDER_RE.test(cleanUsage) || isVisionRefusalText(cleanUsage)) cleanUsage = '';
+  const cleanTags = cleanStickerTagsList(rawTagsList);
+
+  const isLegacyOrIncomplete = !cleanUsage || usageHitHeader || !cleanLabel || labelHitHeader || !cleanTags.length || tagsHitHeader;
+  const fallbackLabel = cleanLabel || extractMeaningfulFilenameLabel(item?.name || '');
+
+  if (!isLegacyOrIncomplete) {
+    const compactTags = cleanTags.slice(0, 3).join('/');
+    return [id, clipStickerText(cleanLabel, 14), clipStickerText(cleanUsage, 28), clipStickerText(compactTags, 16)].join('|');
+  }
+
+  const cleanedDetails = cleanStickerDetailsText(rawDetails);
+  const parts = [id];
+  if (fallbackLabel) parts.push(clipStickerText(fallbackLabel, 14));
+  if (cleanUsage) parts.push(clipStickerText(cleanUsage, 36));
+  if (cleanTags.length) parts.push(`词:${clipStickerText(cleanTags.slice(0, 5).join('/'), 24)}`);
+  if (cleanedDetails) parts.push(`细节:${clipStickerText(cleanedDetails, LEGACY_DETAILS_FALLBACK_MAX_CHARS)}`);
+  return parts.join('|');
+}
+
+const stripInternalBlocks = text => String(text || '')
+  .replace(STICKER_INTERNAL_BLOCKS_RE, '')
+  .replace(STICKER_INTERNAL_TAGS_RE, '')
+  .replace(/\n{3,}/g, '\n\n')
+  .trim();
+
+function cleanStickerPreviewLabel(raw = '') {
+  const cleaned = String(raw || '')
+    .split(/\r?\n/)
+    .map(line => stripStickerHeaderPrefix(line).replace(STICKER_INLINE_HEADER_RE, ' ').trim())
+    .filter(s => s && !STICKER_PLACEHOLDER_RE.test(s) && !isVisionRefusalText(s))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned && !STICKER_PLACEHOLDER_RE.test(cleaned) && !isVisionRefusalText(cleaned) ? cleaned : '';
+}
+
+function formatStickerCapabilityPreviewItem(item = {}) {
+  const cleanLabel = cleanStickerPreviewLabel(item?.label || '');
+  const cleanTags = cleanStickerTagsList(item?.tags?.length ? item.tags : (item?.keywords || []));
+  let displayLabel = cleanLabel || extractMeaningfulFilenameLabel(item?.name || '');
+  if (!displayLabel) {
+    const cleanedDetails = cleanStickerDetailsText(item?.details || item?.description || '');
+    const firstDetailSeg = cleanedDetails
+      .split(/[；;。！？!?\r\n]+/)
+      .map(s => s.trim())
+      .find(Boolean) || '';
+    if (firstDetailSeg) displayLabel = clipStickerText(firstDetailSeg, 16);
+  }
+  if (!displayLabel) {
+    const cleanUsage = cleanStickerPreviewLabel(item?.usage || '');
+    const firstUsageSeg = cleanUsage
+      .split(/[；;。！？!?\r\n]+/)
+      .map(s => s.trim())
+      .find(Boolean) || '';
+    if (firstUsageSeg) displayLabel = clipStickerText(firstUsageSeg, 16);
+  }
+  if (!displayLabel && cleanTags.length) displayLabel = cleanTags[0];
+  if (!displayLabel) return '';
+  const shownTags = cleanTags.slice(0, 3);
+  if (!shownTags.length || (shownTags.length === 1 && shownTags[0].toLowerCase() === displayLabel.toLowerCase())) {
+    return displayLabel;
+  }
+  return `${displayLabel}(${shownTags.join('/')})`;
 }
 
 /**
@@ -513,12 +822,16 @@ export function buildStickerCapabilityPrompt(character, webStore = {}, nativeCon
   if (!pack.enabled || !pack.stickers.length) return '';
   const preview = pack.stickers
     .slice(0, 30)
-    .map(item => (item.tags?.length ? `${item.label}(${item.tags.slice(0, 3).join('/')})` : item.label))
+    .map(formatStickerCapabilityPreviewItem)
+    .filter(Boolean)
     .join('、');
   const more = pack.stickers.length > 30 ? ` 等共 ${pack.stickers.length} 张` : `（共 ${pack.stickers.length} 张）`;
+  const summaryLine = preview
+    ? `你（${character?.name || '当前角色'}）拥有自己的专属表情包／配图库，涵盖：${preview}${more}。`
+    : `你（${character?.name || '当前角色'}）拥有自己的专属表情包／配图库（共 ${pack.stickers.length} 张）。`;
   return [
     '【角色专属表情包／配图能力说明】',
-    `你（${character?.name || '当前角色'}）拥有自己的专属表情包／配图库，涵盖：${preview}${more}。`,
+    summaryLine,
     '你发完本条文字回复后，系统会由你自行判断并紧接着补发一张最合适的专属表情包／配图作为单独的下一条消息。',
     '因此：当用户想看你表情包里有的内容（例如提到某个标签、穿搭、表情、场景或风格）时，请按人设自然答应或回应，绝不要说“我发不了图片／我没有表情包”；本条只需输出自然的对话文字即可，无需在文字里写技术标签。'
   ].join('\n');
@@ -526,46 +839,50 @@ export function buildStickerCapabilityPrompt(character, webStore = {}, nativeCon
 
 /**
  * Step-2 autonomous follow-up sticker decision prompt.
- * Runs right after the text message is committed so stickers are sent as a separate follow-up bubble.
+ * Deterministic catalog in static system prefix (Flash KV-Cache friendly) + slim 1-2 turn dynamic user context.
  */
 export function buildStickerDecisionMessages({
   character,
   stickers = [],
   recentMessages = [],
   userText = '',
-  assistantText = ''
+  assistantText = '',
+  limit = 80
 }) {
-  const queryContext = [userText, assistantText, ...recentMessages.slice(-4).map(m => m.text || '')].join('\n');
-  const candidates = selectCandidateStickers(stickers, queryContext, 80);
+  const cap = Math.max(1, Math.floor(Number(limit) || 80));
+  const candidates = Array.isArray(stickers) ? stickers.slice(0, cap) : [];
   const catalog = candidates.map(formatStickerKnowledgeLine).join('\n');
-  const personaSnippet = String(character?.prompt || '').trim().slice(0, 600);
+  const personaSnippet = String(character?.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const cleanUser = clipStickerText(stripInternalBlocks(userText), 220);
+  const cleanAssistant = clipStickerText(stripInternalBlocks(assistantText), 260);
 
-  const recentLines = recentMessages.slice(-6).map(item => {
+  const priorFiltered = (Array.isArray(recentMessages) ? recentMessages : []).slice(-4).map(item => {
     const who = item.role === 'user' ? '用户' : (item.speakerName || character?.name || '角色');
     const hint = formatHistoryStickerHint(item);
-    return `${who}：${hint.text || '（无文字）'}`;
-  });
+    const body = clipStickerText(stripInternalBlocks(hint.text || ''), 100);
+    return { role: item.role, text: body, line: body ? `${who}：${body}` : '' };
+  }).filter(x => x.line);
+
+  while (priorFiltered.length && cleanAssistant && priorFiltered.at(-1).role === 'assistant' && priorFiltered.at(-1).text === clipStickerText(cleanAssistant, 100)) {
+    priorFiltered.pop();
+  }
+  while (priorFiltered.length && cleanUser && priorFiltered.at(-1).role === 'user' && priorFiltered.at(-1).text === clipStickerText(cleanUser, 100)) {
+    priorFiltered.pop();
+  }
+  const compactRecent = priorFiltered.slice(-2).map(x => x.line);
 
   const system = [
-    `你是聊天软件中的「角色表情包自主发送决策器」，当前服务于角色「${character?.name || '当前角色'}」。`,
-    '刚才角色已经向用户发出了一条文字消息。现在请你站在该角色的视角，根据对话内容和下方完整的表情包内容档案（包含名称、关键词、画面细节、背景氛围、适用场景），自主决定是否紧接着补发**至多 1 张**表情包作为下一条消息。',
-    '',
-    '判断原则（请严格遵守）：',
-    '1. 【明确命中必发】如果用户的发言或角色刚发的文字中，明确提到、想看、要求或强烈暗示了某张表情包的名称、关键词、服装材质、动作、神态或背景（例如用户说“想看蕾丝”“看看你的白丝”“发个吃惊的表情”等，而档案里有对应名称或细节的图），必须选择最匹配的那一张，返回 {"send":true,"stickerId":"对应ID"}。',
-    '2. 【自然语境自主判断】如果用户没有直接点名，但当前对话情绪明显（如开心、害羞、撒娇、吃惊、吐槽、生气、晚安、委屈等）且档案中有高度契合的表情包，可以自主决定补发一张增强互动感。',
-    '3. 【不要刷屏】如果只是平淡的日常问答、信息解释，或者聊天记录显示上一条刚刚发过表情包且用户没有继续要图，请返回 {"send":false}，不要每轮都发。',
-    '4. 只能选择下方列表中真实存在的 ID，严禁编造。',
-    '5. 只输出一行合法 JSON，不要任何解释或 Markdown：{"send":true,"stickerId":"ID"} 或 {"send":false}。'
-  ].join('\n');
+    `你是「${character?.name || '当前角色'}」的表情包追发决策器。规则：1.【明确命中必发】对话提到或暗示某张图名称/关键词/语境/细节时必选最匹配 ID；2.【自然语境】情绪明显且契合时可补发；3.【不刷屏】平淡问答或刚发过图且未再要图时返回 {"send":false}；4. 仅选目录真实 ID，只输出一行 JSON：{"send":true,"stickerId":"ID"} 或 {"send":false}。`,
+    personaSnippet ? `【人设】${personaSnippet}` : '',
+    `【候选目录(ID|名称|语境|关键词，${candidates.length}/${stickers.length})】\n${catalog}`
+  ].filter(Boolean).join('\n\n');
 
   const user = [
-    personaSnippet ? `【角色简要人设】\n${personaSnippet}` : '',
-    `【该角色专属表情包内容档案（共展示 ${candidates.length}/${stickers.length} 张）】\n${catalog}`,
-    recentLines.length ? `【最近几条聊天记录】\n${recentLines.join('\n')}` : '',
-    `【用户最新发言】\n${userText || '（无文字）'}`,
-    `【角色刚刚发出的文字回复】\n${assistantText || '（无文字）'}`,
-    '请决定现在是否紧接着补发一张表情包，并只输出 JSON：'
-  ].filter(Boolean).join('\n\n');
+    compactRecent.length ? `【近期】\n${compactRecent.join('\n')}` : '',
+    `【用户】${cleanUser || '（无文字）'}`,
+    `【回复】${cleanAssistant || '（无文字）'}`,
+    '仅输出一行JSON：'
+  ].filter(Boolean).join('\n');
 
   return [
     { role: 'system', content: system },

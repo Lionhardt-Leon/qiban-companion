@@ -5,6 +5,7 @@ import { escapeHtml } from './markdown.js';
 import { getConversationSummaryInfo } from './context_summary.js';
 import { buildActionBarEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
 import { maskStreamingState } from './state_card.js';
+import { maskStreamingRpgBlocks } from './rpg_state.js';
 import { renderStreamingRpHtml } from './rp_typography.js';
 
 export const MESSAGE_PAGE_SIZE = 50;
@@ -40,10 +41,10 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
     return;
   }
 
-  const isAssistant = conv.mode === 'assistant';
+  const isAssistant = conv.mode === 'assistant', isRpg = conv.mode === 'rpg';
   const msgs = getConversationMessages(store, conv.id);
   const sumInfo = conv.type === 'private' ? getConversationSummaryInfo(conv, msgs) : null;
-  const scenarioSig = !isAssistant && character?.scenario?.trim() ? character.scenario.trim().slice(0, 120) : '';
+  const scenarioSig = !isAssistant && !isRpg && character?.scenario?.trim() ? character.scenario.trim().slice(0, 120) : '';
   const summarySig = sumInfo?.hasSummary ? `${sumInfo.compressedCount}:${sumInfo.updatedAt}` : '';
   const prev = box._renderMeta;
   if (prev && prev.convId !== conv.id) visibleLimitByConv.delete(prev.convId);
@@ -112,8 +113,8 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
     box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, startIdx: 0, totalCount: 0, ids: [], sigs: [] };
     const membersText = conv.type === 'group'
       ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群通话与群设置。`
-      : (isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : '发送第一条消息开始对话。');
-    box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(character?.name || conv.title)}</h2><p>${escapeHtml(membersText)}</p></div>`;
+      : (isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : (isRpg ? 'RPG 剧本模式：独立世界账本与状态追踪已就绪，输入行动或对白开启冒险。' : '发送第一条消息开始对话。'));
+    box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(isRpg ? conv.title : (character?.name || conv.title))}</h2><p>${escapeHtml(membersText)}</p></div>`;
     return;
   }
   if (startIdx > 0) {
@@ -180,8 +181,9 @@ function flushLiveDeltas() {
       if (pill) pill.textContent = `思考中…（已思考 ${delta.reasoningLen} 字）`;
     }
     if (delta.text) {
-      const isAssist = listEl?._lastCtx?.conv?.mode === 'assistant';
-      const masked = isAssist ? String(delta.text) : maskStreamingState(delta.text);
+      const convMode = listEl?._lastCtx?.conv?.mode;
+      const isAssist = convMode === 'assistant';
+      const masked = isAssist ? String(delta.text) : (convMode === 'rpg' ? maskStreamingRpgBlocks(delta.text) : maskStreamingState(delta.text));
       const clean = masked.replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
       const nextText = clean || masked;
       if (content._lastLiveRaw !== nextText) {

@@ -162,8 +162,18 @@ body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg
 .kb-card.is-off { opacity: 0.56; }
 .kb-body { margin: 2px 0; white-space: pre-wrap; color: var(--text-primary); font-size: 13px; }
 .sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
-.sticker-card { display: flex; flex-direction: column; gap: 5px; padding: 7px; border-radius: 12px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
+.sticker-card { position: relative; display: flex; flex-direction: column; gap: 5px; padding: 7px; border-radius: 12px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
 .sticker-card.is-analyzed { border-color: color-mix(in srgb, var(--accent) 48%, var(--border-hairline)); }
+.sticker-card.is-pending { border-color: color-mix(in srgb, var(--warning) 52%, var(--border-hairline)); }
+.sticker-pending-badge { position: absolute; top: 5px; right: 5px; z-index: 2; border: none; padding: 2px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; background: var(--warning); color: #1c1917; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
+.sticker-chip-panel { gap: 8px; }
+.sticker-vision-settings { gap: 8px; }
+.sticker-vision-summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 13px; font-weight: 700; color: var(--text-primary); user-select: none; }
+.sticker-vision-summary::-webkit-details-marker { display: none; }
+.sticker-vision-body { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-hairline); }
+.sticker-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.sticker-chip { border: 1px solid var(--border-hairline); background: var(--bg-surface); color: var(--text-primary); border-radius: 999px; padding: 4px 11px; font-size: 12px; font-weight: 600; }
+.sticker-chip.is-active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .sticker-thumb-btn { border: none; padding: 0; background: var(--bg-surface); border-radius: 9px; aspect-ratio: 1; overflow: hidden; display: grid; place-items: center; }
 .sticker-thumb { width: 100%; height: 100%; object-fit: contain; display: block; }
 .sticker-label { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }

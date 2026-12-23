@@ -100,6 +100,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s == "global" || s == "private" { return s }
         if s.hasPrefix("group:"), s.count > 6, s.count <= 120 { return s }
+        if s.hasPrefix("rpg:"), s.count > 4, s.count <= 120 { return s }
         return "private"
     }
 
@@ -207,8 +208,12 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let tokens = Self.tokenize(cleanContent)
         guard !tokens.isEmpty else { return }
         let normScope = Self.normalizeScope(scope)
-        let normPersona = normScope == "global" ? "global" : Self.normalizePersonaID(personaID)
-        let normSource = String(source.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        let isRpg = normScope.hasPrefix("rpg:")
+        let finalID = isRpg
+            ? (cleanID.hasPrefix("\(normScope):") ? cleanID : String("\(normScope):\(cleanID)".prefix(160)))
+            : cleanID
+        let normPersona = isRpg ? "" : (normScope == "global" ? "global" : Self.normalizePersonaID(personaID))
+        let normSource = isRpg ? "rpg" : String(source.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
         let normImp = importance.isFinite ? max(0.1, min(5.0, importance)) : 1.0
         let ts = createdAt > 0 ? createdAt : Int64(Date().timeIntervalSince1970)
         lock.lock(); defer { lock.unlock() }
@@ -225,11 +230,11 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
               sqlite3_prepare_v2(db, q3, -1, &s3, nil) == SQLITE_OK else {
             _ = execLocked("ROLLBACK;"); return
         }
-        Self.bindText(s1, 1, cleanID); Self.bindText(s1, 2, normPersona); Self.bindText(s1, 3, normScope)
+        Self.bindText(s1, 1, finalID); Self.bindText(s1, 2, normPersona); Self.bindText(s1, 3, normScope)
         Self.bindText(s1, 4, normSource.isEmpty ? "memory" : normSource); Self.bindText(s1, 5, cleanContent)
         sqlite3_bind_double(s1, 6, normImp); sqlite3_bind_int64(s1, 7, ts)
-        Self.bindText(s2, 1, cleanID)
-        Self.bindText(s3, 1, cleanID); Self.bindText(s3, 2, tokens.joined(separator: " "))
+        Self.bindText(s2, 1, finalID)
+        Self.bindText(s3, 1, finalID); Self.bindText(s3, 2, tokens.joined(separator: " "))
         if sqlite3_step(s1) == SQLITE_DONE, sqlite3_step(s2) == SQLITE_DONE, sqlite3_step(s3) == SQLITE_DONE {
             _ = execLocked("COMMIT;")
         } else {
@@ -259,6 +264,32 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    func deleteScope(_ rawScope: String) -> Int {
+        let s = rawScope.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasPrefix("rpg:"), s.count > 4, s.count <= 120 else { return 0 }
+        lock.lock(); defer { lock.unlock() }
+        openIfNeededLocked()
+        guard let db else { return 0 }
+        _ = execLocked("BEGIN IMMEDIATE;")
+        var d1: OpaquePointer?, d2: OpaquePointer?
+        defer { sqlite3_finalize(d1); sqlite3_finalize(d2) }
+        guard sqlite3_prepare_v2(db, "DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_items WHERE scope = ?);", -1, &d1, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, "DELETE FROM memory_items WHERE scope = ?;", -1, &d2, nil) == SQLITE_OK else {
+            _ = execLocked("ROLLBACK;"); return 0
+        }
+        Self.bindText(d1, 1, s)
+        Self.bindText(d2, 1, s)
+        if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
+            let deleted = Int(sqlite3_changes(db))
+            _ = execLocked("COMMIT;")
+            return deleted
+        } else {
+            _ = execLocked("ROLLBACK;")
+            return 0
+        }
+    }
+
     /// Replace structured chat memories (`source = 'chat'` except `chat:rol_*` rollouts) atomically.
     /// Strictly preserves `chat:rol_*`, `call:*`, `diary:*`, `memory`, and `sess:*` rows.
     func replaceChatStructured(items: [MemoryRecord]) {
@@ -275,6 +306,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             let toks = Self.tokenize(cleanContent)
             guard !toks.isEmpty else { continue }
             let normScope = Self.normalizeScope(rec.scope)
+            guard !normScope.hasPrefix("rpg:") else { continue }
             let normPersona = normScope == "global" ? "global" : Self.normalizePersonaID(rec.personaID)
             let normImp = rec.importance.isFinite ? max(0.1, min(5.0, rec.importance)) : 1.0
             let ts = rec.createdAt > 0 ? rec.createdAt : fallbackTS
@@ -378,9 +410,15 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let normScope = Self.normalizeScope(scope), normPersona = Self.normalizePersonaID(personaID)
         let cap = max(1, min(10, limit))
         let isGroup = normScope.hasPrefix("group:")
-        let sql = isGroup
-            ? "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND (m.scope='global' OR m.scope=?2) ORDER BY bm25(memory_fts) LIMIT 40;"
-            : "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND ((m.scope='global' AND (m.persona_id='global' OR m.persona_id='' OR m.persona_id=?2)) OR (m.scope='private' AND m.persona_id=?2)) ORDER BY bm25(memory_fts) LIMIT 40;"
+        let isRpg = normScope.hasPrefix("rpg:")
+        let sql: String
+        if isRpg {
+            sql = "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND m.scope=?2 ORDER BY bm25(memory_fts) LIMIT 40;"
+        } else if isGroup {
+            sql = "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND (m.scope='global' OR m.scope=?2) ORDER BY bm25(memory_fts) LIMIT 40;"
+        } else {
+            sql = "SELECT m.id,m.persona_id,m.scope,m.source,m.content,m.importance,m.created_at,bm25(memory_fts),memory_fts.tokens FROM memory_fts JOIN memory_items m ON m.id=memory_fts.id WHERE memory_fts MATCH ?1 AND ((m.scope='global' AND (m.persona_id='global' OR m.persona_id='' OR m.persona_id=?2)) OR (m.scope='private' AND m.persona_id=?2)) ORDER BY bm25(memory_fts) LIMIT 40;"
+        }
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
         guard let db else { return [] }
@@ -389,7 +427,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
         Self.bindText(stmt, 1, matchExpr)
-        Self.bindText(stmt, 2, isGroup ? normScope : normPersona)
+        Self.bindText(stmt, 2, (isGroup || isRpg) ? normScope : normPersona)
         var scored: [(MemoryRecord, Double)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rec = MemoryRecord(
@@ -448,19 +486,58 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let ownerBySession = Dictionary((archive.conversationSessions ?? []).map { ($0.id, $0.personaKey) }, uniquingKeysWith: { _, latest in latest })
         for (sid, conv) in archive.sessionHistories ?? [:] { indexConv(conv.memories, conv.diary, personaID: ownerBySession[sid] ?? activePersona, prefix: "sess:\(sid):") }
         let state = chatState ?? (try? ChatModuleLibrary().state()) ?? [:]
-        guard let rawMem = state["fritia_qiban_structured_memory_v1"],
-              let list = (try? JSONSerialization.jsonObject(with: Data(rawMem.utf8))) as? [[String: Any]] else { return }
-        for item in list where (item["enabled"] as? Bool) != false {
-            guard let id = item["id"] as? String, let content = item["content"] as? String else { continue }
-            let rawScope = (item["scope"] as? String ?? "global").trimmingCharacters(in: .whitespacesAndNewlines)
-            let isGlobal = rawScope.isEmpty || rawScope == "global" || rawScope == "all"
-            let scope = isGlobal ? "global" : (rawScope.hasPrefix("group:") ? rawScope : "private")
-            let personaID = isGlobal ? "global" : (rawScope.hasPrefix("group:") ? "" : Self.normalizePersonaID(rawScope))
-            let weight = (item["weight"] as? NSNumber)?.doubleValue ?? 60.0
-            let createdMs = (item["createdAt"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 * 1000.0)
-            let title = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = title.isEmpty || content.hasPrefix(title) ? content : "\(title)：\(content)"
-            upsert(id: "chat:\(id)", personaID: personaID, scope: scope, source: "chat", content: text, importance: max(0.2, min(2.0, weight / 50.0)), createdAt: Int64(createdMs / 1000.0))
+        if let rawMem = state["fritia_qiban_structured_memory_v1"],
+           let list = (try? JSONSerialization.jsonObject(with: Data(rawMem.utf8))) as? [[String: Any]] {
+            for item in list where (item["enabled"] as? Bool) != false {
+                guard let id = item["id"] as? String, let content = item["content"] as? String else { continue }
+                let rawScope = (item["scope"] as? String ?? "global").trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawScope.hasPrefix("rpg:") { continue }
+                let isGlobal = rawScope.isEmpty || rawScope == "global" || rawScope == "all"
+                let scope = isGlobal ? "global" : (rawScope.hasPrefix("group:") ? rawScope : "private")
+                let personaID = isGlobal ? "global" : (rawScope.hasPrefix("group:") ? "" : Self.normalizePersonaID(rawScope))
+                let weight = (item["weight"] as? NSNumber)?.doubleValue ?? 60.0
+                let createdMs = (item["createdAt"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 * 1000.0)
+                let title = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = title.isEmpty || content.hasPrefix(title) ? content : "\(title)：\(content)"
+                upsert(id: "chat:\(id)", personaID: personaID, scope: scope, source: "chat", content: text, importance: max(0.2, min(2.0, weight / 50.0)), createdAt: Int64(createdMs / 1000.0))
+            }
+        }
+        if let rawRpg = state["fritia_qiban_rpg_store_v1"],
+           let rpgObj = (try? JSONSerialization.jsonObject(with: Data(rawRpg.utf8))) as? [String: Any],
+           let campaigns = rpgObj["campaigns"] as? [String: [String: Any]] {
+            let nowTS = Int64(Date().timeIntervalSince1970)
+            for (campID, camp) in campaigns where !campID.isEmpty {
+                let scope = "rpg:\(campID)"
+                if let kbs = camp["kbEntries"] as? [[String: Any]] {
+                    for kb in kbs where (kb["enabled"] as? Bool) != false {
+                        guard let kbID = kb["id"] as? String, let content = kb["content"] as? String, !content.isEmpty else { continue }
+                        let title = (kb["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let text = title.isEmpty || content.hasPrefix(title) ? content : "\(title)：\(content)"
+                        let weight = (kb["weight"] as? NSNumber)?.doubleValue ?? 75.0
+                        let updatedMs = (kb["updatedAt"] as? NSNumber)?.doubleValue ?? (Double(nowTS) * 1000.0)
+                        upsert(id: "\(scope):kb_\(kbID)", personaID: "", scope: scope, source: "rpg", content: text, importance: max(0.2, min(2.0, weight / 50.0)), createdAt: Int64(updatedMs / 1000.0))
+                    }
+                }
+                if let wm = camp["worldMemory"] as? [String: Any] {
+                    for (k, label) in [("chronicle", "世界编年史"), ("npcs", "NPC人物志"), ("milestones", "关键里程碑与刻痕")] {
+                        let body = (wm[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !body.isEmpty else { continue }
+                        upsert(id: "\(scope):wm_camp_\(k)", personaID: "", scope: scope, source: "rpg", content: "\(label)：\(body)", importance: 1.5, createdAt: nowTS)
+                    }
+                }
+            }
+            if let slots = rpgObj["slots"] as? [String: [String: Any]] {
+                for (slotID, slot) in slots {
+                    guard let campID = slot["campaignId"] as? String, !campID.isEmpty, campaigns[campID] != nil,
+                          let wm = slot["worldMemory"] as? [String: Any] else { continue }
+                    let scope = "rpg:\(campID)"
+                    for (k, label) in [("chronicle", "世界编年史"), ("npcs", "NPC人物志"), ("milestones", "关键里程碑与刻痕")] {
+                        let body = (wm[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !body.isEmpty else { continue }
+                        upsert(id: "\(scope):wm_\(slotID)_\(k)", personaID: "", scope: scope, source: "rpg", content: "\(label)：\(body)", importance: 1.6, createdAt: nowTS)
+                    }
+                }
+            }
         }
     }
 }

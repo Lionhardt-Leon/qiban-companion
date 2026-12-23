@@ -5,6 +5,16 @@ import { getMessageSwipes } from './message_actions.js';
 import { renderSafeDisplayHtml } from './regex_engine.js';
 import { formatAttachmentChipLabel } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
+import { TTS_TONE_OPTIONS } from '../adapter/tts-director.js';
+import { parseDiceCheckTag } from './rpg_dice.js';
+
+export function renderUserMessageHtml(text = '') {
+  const parsed = parseDiceCheckTag(text);
+  if (!parsed) return `<p>${escapeHtml(text || '').replace(/\n/g, '<br>')}</p>`;
+  const badge = `<div class="rpg-check-badge is-${escapeHtml(parsed.tone)}"><span>🎲 ${escapeHtml(parsed.subject)}</span><span class="rpg-check-roll">1d100=${parsed.roll ?? '?'}</span><span class="rpg-check-tier">${escapeHtml(parsed.tierLabel)}</span></div>`;
+  const body = parsed.body ? `<p>${escapeHtml(parsed.body).replace(/\n/g, '<br>')}</p>` : '';
+  return `${badge}${body}`;
+}
 
 export function msgSignature(m, isLastAssistant) {
   return JSON.stringify([
@@ -30,7 +40,7 @@ export function buildToolCallsEl(toolCalls = []) {
 }
 
 export function buildActionBarEl(msg, isLastAssistant, isGroup = false) {
-  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成']];
+  const items = isGroup ? [['copy', '复制'], ['edit', '编辑']] : [['copy', '复制'], ['edit', '编辑'], ['regen', '重生成'], ['pro-override', '⚡Pro 重生']];
   if (msg.role === 'assistant') items.push(['speak', '朗读']);
   if (!isGroup && isLastAssistant) items.push(['continue', '续写']);
   if (!isGroup) items.push(['fork', '开分支']);
@@ -45,6 +55,27 @@ export function buildActionBarEl(msg, isLastAssistant, isGroup = false) {
     btn.dataset.mid = msg.id;
     btn.textContent = label;
     bar.appendChild(btn);
+    if (k === 'speak') {
+      const det = document.createElement('details');
+      det.className = 'msg-tone-picker';
+      det.addEventListener('click', e => { if (!e.target.closest?.('[data-act]')) e.stopPropagation(); });
+      const sum = document.createElement('summary');
+      sum.className = 'msg-action-btn msg-tone-summary';
+      sum.textContent = '语气重念 ▾';
+      const menu = document.createElement('div');
+      menu.className = 'msg-tone-menu';
+      for (const opt of TTS_TONE_OPTIONS) {
+        const tb = document.createElement('button');
+        tb.type = 'button';
+        tb.className = 'msg-tone-btn';
+        tb.dataset.act = `speak:${opt.id}`;
+        tb.dataset.mid = msg.id;
+        tb.textContent = opt.label;
+        menu.appendChild(tb);
+      }
+      det.append(sum, menu);
+      bar.appendChild(det);
+    }
   }
   return bar;
 }
@@ -105,7 +136,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
     ? '<span class="qiban-thinking-live">正在思考…</span>'
     : (m.role === 'assistant'
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
-      : `<p>${escapeHtml(m.text || '').replace(/\n/g, '<br>')}</p>`);
+      : renderUserMessageHtml(m.text || ''));
   bubble.appendChild(content);
 
   const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');

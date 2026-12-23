@@ -11,11 +11,14 @@
   <link rel="stylesheet" href="styles/office.css">
   <link rel="stylesheet" href="styles/polish.css">
   <link rel="stylesheet" href="css/companion_soul.css">
+  <link rel="stylesheet" href="css/rpg_mode.css">
+  <link rel="stylesheet" href="css/rpg_themes.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
   <div id="app-bg-scrim" aria-hidden="true"></div>
   <div id="app">
+    <div id="rpg-atmosphere" class="rpg-atmosphere" aria-hidden="true" hidden></div>
     <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
     <aside id="sidebar" class="sidebar" aria-label="会话列表">
       <div class="sidebar-head">
@@ -31,6 +34,7 @@
       <div id="sidebar-tabs" class="sidebar-tabs" role="tablist" aria-label="列表切换">
         <button type="button" id="tab-chats" class="seg-tab is-active" role="tab" aria-selected="true">会话</button>
         <button type="button" id="tab-contacts" class="seg-tab" role="tab" aria-selected="false">通讯录</button>
+        <button type="button" id="tab-rpg" class="seg-tab" role="tab" aria-selected="false">剧本</button>
       </div>
       <div id="conv-list" class="conv-list" role="list"></div>
     </aside>
@@ -51,6 +55,7 @@
         </div>
       </header>
       <div id="soul-state-bar" class="soul-state-bar" hidden></div>
+      <div id="rpg-hud-bar" class="rpg-hud-bar" hidden></div>
       <section id="message-list" class="message-list" aria-live="polite"></section>
       <footer class="composer-wrap">
         <div id="composer-controls-popover" class="composer-ctrl-popover" hidden role="menu" aria-label="会话调控">
@@ -60,8 +65,19 @@
             <button type="button" id="pill-mode" class="tool-pill" title="切换伴侣或纯净办公模式">伴侣模式</button>
             <button type="button" id="pill-mcp" class="tool-pill" title="切换本会话远程 MCP 工具">MCP: 关</button>
             <button type="button" id="pill-continue" class="tool-pill" title="续写最后一条 AI 回复" disabled>续写</button>
+            <button type="button" id="pill-rpg-choices" class="tool-pill" title="开关 RPG 灵感胶囊" hidden>灵感: 开</button>
+          </div>
+          <div class="composer-ctrl-sec">
+            <div class="composer-ctrl-subhead"><span>回复篇幅</span><span id="reply-len-hint">默认不限</span></div>
+            <div id="reply-len-seg" class="reply-len-seg" role="radiogroup" aria-label="回复篇幅">
+              <button type="button" class="reply-len-btn is-active" data-reply-len="default" role="radio" aria-checked="true">默认</button>
+              <button type="button" class="reply-len-btn" data-reply-len="concise" role="radio" aria-checked="false">简洁<small>~350字</small></button>
+              <button type="button" class="reply-len-btn" data-reply-len="standard" role="radio" aria-checked="false">标准<small>~600字</small></button>
+              <button type="button" class="reply-len-btn" data-reply-len="detailed" role="radio" aria-checked="false">细写<small>~1000字</small></button>
+            </div>
           </div>
         </div>
+        <div id="pro-guard-bar" class="pro-guard-bar" hidden role="alertdialog" aria-label="冷切 Pro 提醒"></div>
         <div class="composer-toolbar">
           <button type="button" id="pill-thinking" class="tool-pill" title="切换思考强度">思考: 关</button>
           <button type="button" id="pill-depth0" class="tool-pill" title="切换 Depth 0 阅后即焚预设">特写: 关</button>
@@ -69,10 +85,14 @@
         </div>
         <div id="mention-popover" class="mention-popover" hidden role="listbox" aria-label="选择要 @ 的群成员"></div>
         <div id="attach-preview" class="attach-preview" hidden></div>
+        <div id="rpg-choices-bar" class="rpg-choices-bar" hidden></div>
+        <div id="rpg-dice-pending" class="rpg-dice-pending" hidden></div>
+        <div id="rpg-dice-popover" class="rpg-dice-popover" hidden role="dialog" aria-label="1d100 真随机检定"></div>
         <form id="composer-form" class="composer-row">
           <input id="file-picker" type="file" accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv" multiple hidden>
           <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件" aria-label="添加附件"></button>
           <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包" aria-label="角色表情包"></button>
+          <button type="button" id="btn-rpg-dice" class="icon-btn rpg-dice-btn" title="RPG 真随机 1d100 检定" aria-label="RPG 真随机 1d100 检定" hidden>🎲</button>
           <textarea id="composer-input" rows="1" placeholder="输入消息…"></textarea>
           <button type="submit" id="btn-send" class="send-btn" aria-label="发送"></button>
         </form>
@@ -81,6 +101,7 @@
   </div>
   <div id="more-modal" class="sheet-backdrop" hidden></div>
   <div id="settings-modal" class="sheet-backdrop" hidden></div>
+  <div id="prompts-modal" class="sheet-backdrop" hidden></div>
   <div id="contact-modal" class="sheet-backdrop" hidden></div>
   <div id="threads-modal" class="sheet-backdrop" hidden></div>
   <div id="inspector-modal" class="sheet-backdrop" hidden></div>
@@ -94,6 +115,7 @@
   <div id="webdav-modal" class="sheet-backdrop" hidden></div>
   <div id="summary-modal" class="sheet-backdrop" hidden></div>
   <div id="diag-modal" class="sheet-backdrop" hidden></div>
+  <div id="rpg-modal" class="sheet-backdrop" hidden></div>
   <div id="gal-overlay" class="gal-overlay" hidden></div>
   <div id="group-call-overlay" class="qgc-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>

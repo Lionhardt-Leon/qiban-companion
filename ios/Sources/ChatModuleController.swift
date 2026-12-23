@@ -34,8 +34,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var requests:[String:Task<Void,Never>]=[:]
     private var observation:AnyCancellable?
     private var settingsObservation:AnyCancellable?
+    private var globalPromptObservation:AnyCancellable?
     private var mouthObservation:AnyCancellable?
     private var routeObserver:NSObjectProtocol?
+    private var foregroundObserver:NSObjectProtocol?
+    private var activeObserver:NSObjectProtocol?
     private var sessionID=UUID()
     private var refreshID:UUID?
     private var contentProcessTerminated=false
@@ -48,7 +51,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var mouthEmitInFlight=false
     private var pendingMouthLevel:Float?
     private let persistQueue=DispatchQueue(label:"qiban.chat.persist")
-    private var speechQueue:[(Message,String,String?)]=[]
+    private struct QueuedSpeech {
+        let message:Message; let id:String; let voiceID:String?
+        let emotion:SpeechEmotion; let segments:[SpeechSegment]?; let actingIntensity:SpeechActingIntensity?
+    }
+    private var speechQueue:[QueuedSpeech]=[]
     private var currentSpeechID=""
     private var speechRevision=UUID()
     private var japaneseCache:[String:String]=[:]
@@ -106,8 +113,21 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     try? await self.emit(["type":"audioRoute","connected":connected,"routeName":name])
                 }
             }
+            foregroundObserver=NotificationCenter.default.addObserver(forName:UIApplication.willEnterForegroundNotification,object:nil,queue:.main){[weak self] _ in
+                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+            }
+            activeObserver=NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
+                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+            }
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
+            }
+            globalPromptObservation=store.$archive.map{$0.settings.personas?.systemPrompt ?? ""}.removeDuplicates().dropFirst().sink{[weak self] _ in
+                Task{@MainActor [weak self] in
+                    guard let self=self,self.ready,let snap=try? self.store.chatGlobalPromptSnapshot() else{return}
+                    var payload=snap;payload["type"]="globalPromptSync"
+                    try? await self.emit(payload)
+                }
             }
             view.load(URLRequest(url:server.pageURL));ready=true;status="正在连接人设与本地会话…"
         } catch {
@@ -138,7 +158,16 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             }
         }
     }
-    func suspend(_ value:Bool) {suspended=value;if value{cancelRequests();stopSpeech()}}
+    @discardableResult
+    func ensureLoopbackServerAlive() async -> Bool {
+        guard let server = server else { return false }
+        return await server.ensureRunning()
+    }
+    func suspend(_ value:Bool) {
+        suspended=value
+        if value { cancelRequests(); stopSpeech() }
+        else { Task { _ = await self.ensureLoopbackServerAlive() } }
+    }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
     func stopSpeech(){speechRevision=UUID();speechQueue=[];currentSpeechID="";speech.stop();Task{try? await emit(["type":"stopWebSpeech"])}}
     func setSpeechEnabled(_ enabled:Bool){do{try store.setSpeechEnabled(enabled);speechEnabled=enabled;if !enabled{stopSpeech()}}catch{self.error=error.localizedDescription}}
@@ -181,7 +210,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let accentId = UserDefaults.standard.string(forKey: QibanThemeTokens.accentDefaultsKey) ?? QibanThemeTokens.defaultAccentId(for: mode)
         let customHex = UserDefaults.standard.string(forKey: QibanThemeTokens.customAccentDefaultsKey) ?? ""
         applyThemeToWebView(mode: mode, accentId: accentId, customAccent: customHex)
-        Task { try? await emit(["type": "reconcileLayout"]) }
+        Task {
+            _ = await self.ensureLoopbackServerAlive()
+            if self.ready, let snap = try? self.store.chatGlobalPromptSnapshot() {
+                var payload = snap; payload["type"] = "globalPromptSync"
+                try? await self.emit(payload)
+            }
+            try? await self.emit(["type": "reconcileLayout"])
+        }
     }
     func applyThemeToWebView(mode: String, accentId: String, customAccent: String = "") {
         let normalized = QibanThemeTokens.normalize(mode)
@@ -196,8 +232,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func dispose() {
         GameOrientation.setGame(false)
-        sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;mouthObservation=nil
+        sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;globalPromptObservation=nil;mouthObservation=nil
         if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
+        if let obs=foregroundObserver{NotificationCenter.default.removeObserver(obs);foregroundObserver=nil}
+        if let obs=activeObserver{NotificationCenter.default.removeObserver(obs);activeObserver=nil}
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
         webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
@@ -317,6 +355,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return ["enabled":speechEnabled,"muted":!speechEnabled]
         case "getGlobalTtsState":
             return ["enabled":speechEnabled,"muted":!speechEnabled]
+        case "getGlobalPrompt":
+            return try store.chatGlobalPromptSnapshot()
+        case "setGlobalPrompt":
+            let text=(body["text"] as? String) ?? (body["systemPrompt"] as? String) ?? (body["globalPrompt"] as? String) ?? ""
+            return try store.updateGlobalSystemPrompt(text)
+        case "ensureLoopback":
+            let listening = await ensureLoopbackServerAlive()
+            return ["ok": listening, "listening": listening]
         case "returnToHome","returnToCompanion":
             close();return ["ok":true]
         case "openCallTheme":
@@ -367,6 +413,20 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let userText = body["userText"] as? String ?? ""
             DailyInteractionTracker.shared.recordChatTurn(cardID: cardID, characterName: charName, isCommunications: true, userText: userText)
             return ["recorded": true]
+        case "playTaptic":
+            let rawCue = (body["cue"] as? String ?? "tick").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let slotIndex = (body["slotIndex"] as? Int) ?? (body["slotIndex"] as? NSNumber)?.intValue ?? 2
+            let cue: TapticCue
+            switch rawCue {
+            case "reveal": cue = .reveal
+            case "homeanchor", "home_anchor": cue = .homeAnchor
+            case "confirm": cue = .confirm
+            case "cancel": cue = .cancel
+            case "boundary": cue = .boundary
+            default: cue = .tick(slotIndex: max(1, min(6, slotIndex)))
+            }
+            TapticAudioEngine.shared.play(cue)
+            return ["ok": true]
         case "openURL":
             guard let raw=body["url"] as? String,let url=URL(string:raw),["https","http"].contains(url.scheme ?? "") else{throw CompanionError.message("外部链接无效。")}
             await UIApplication.shared.open(url);return ["opened":true]
@@ -459,6 +519,19 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
         if !chunk.isEmpty {try await send(chunk)}
     }
+    nonisolated static func resolveManagedPayload(_ rawObject:[String:Any],defaultModel:String,defaultTemperature:Double) -> [String:Any] {
+        var object = rawObject
+        let requestedModel = (object["model"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        if requestedModel.isEmpty || requestedModel == "qiban-chat" || requestedModel == "qiban-vision" {
+            object["model"] = defaultModel
+        } else {
+            object["model"] = requestedModel
+        }
+        if object["temperature"] == nil || object["temperature"] is NSNull {
+            object["temperature"] = defaultTemperature
+        }
+        return object
+    }
     private func managedRequest(_ original:URLRequest,session:URLSession) async throws -> URLRequest {
         var object=(try JSONSerialization.jsonObject(with:original.httpBody ?? Data())) as? [String:Any] ?? [:]
         let settings=store.archive.settings
@@ -471,7 +544,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let overrideKey=(original.value(forHTTPHeaderField:"X-Qiban-Api-Key") ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let mainKey=overrideKey.isEmpty ? (try store.mainKey()) : overrideKey
         request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization")
-        object["model"]=settings.model
+        object = Self.resolveManagedPayload(object, defaultModel: settings.model, defaultTemperature: settings.temperature)
         if let profile=settings.services?.vision,profile.enabled,var turns=object["messages"] as? [[String:Any]] {
             var images:[CameraFrame]=[],question=""
             let lastUser=turns.lastIndex{$0["role"] as? String=="user"}
@@ -642,16 +715,40 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
         return prefs
     }
+    private func parseSegments(_ raw:Any?,defaultEmotion:SpeechEmotion,defaultLang:String) -> [SpeechSegment]? {
+        guard let list = raw as? [[String:Any]], !list.isEmpty else { return nil }
+        var out:[SpeechSegment] = [], totalChars = 0
+        for item in list.prefix(120) {
+            let text = (item["text"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+            guard SpeechPreferences.hasSpeech(text) else { continue }
+            totalChars += text.count
+            guard totalChars <= 6000 else { break }
+            let emoRaw = item["emotion"] as? String
+            let emo = (emoRaw != nil && !emoRaw!.isEmpty) ? SpeechEmotion.parse(emoRaw) : defaultEmotion
+            let lang = (item["lang"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultLang
+            let defaultPause = SpeechProsodyProfile.profile(for: emo).pauseMs
+            let rawPause = (item["pauseMs"] as? NSNumber)?.intValue ?? defaultPause
+            let pauseMs = max(0, min(1500, rawPause))
+            out.append(SpeechSegment(text: text, lang: lang, emotion: emo, pauseMs: pauseMs))
+        }
+        return out.isEmpty ? nil : out
+    }
     private func speak(_ body:[String:Any]) async throws -> [String:Any] {
         guard !suspended else{throw CompanionError.message("App 已挂起，已停止朗读。")}
         let ticket=speechRevision
         let automatic=body["automatic"] as? Bool ?? false
         let voiceIDOverride=(body["voiceID"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
-        let preferences=resolvedPreferences(voiceIDOverride:voiceIDOverride)
+        let actingOverride=SpeechActingIntensity.parse(body["actingIntensity"] as? String)
+        var preferences=resolvedPreferences(voiceIDOverride:voiceIDOverride)
+        if let actingOverride { preferences.actingIntensity = actingOverride.rawValue }
         guard preferences.isEnabled else{return ["skipped":true]}
         if automatic && !preferences.autoPlay{return ["skipped":true]}
         let text=body["text"] as? String ?? "";guard text.count<=100_000 else{throw CompanionError.message("朗读正文过长。")}
-        let clean=try dialogueText(body);guard !clean.isEmpty else{return ["skipped":true,"spokenChinese":""]}
+        let emotionOverride = SpeechEmotion.parse(body["emotion"] as? String)
+        let incomingSegments = parseSegments(body["segments"], defaultEmotion: emotionOverride, defaultLang: preferences.language)
+        var clean = try dialogueText(body)
+        if clean.isEmpty, let incomingSegments { clean = incomingSegments.map(\.text).joined(separator: " ") }
+        guard !clean.isEmpty else{return ["skipped":true,"spokenChinese":""]}
         var japanese=body["spokenJapanese"] as? String
         if preferences.language=="ja",SpeechPreferences.clean(japanese ?? "").isEmpty {
             if let cached=japaneseCache[clean] {japanese=cached}
@@ -668,21 +765,36 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 if japaneseCache.count>100 {japaneseCache.removeAll()};japaneseCache[clean]=japanese
             }
         }
+        let effectiveSegments:[SpeechSegment]?
+        if let incomingSegments {
+            if preferences.language == "ja" && !incomingSegments.contains(where: { $0.lang == "ja" }) {
+                let domEmo = emotionOverride != .neutral ? emotionOverride : (incomingSegments.first(where: { $0.emotion != .neutral })?.emotion ?? .neutral)
+                let jaText = SpeechPreferences.clean(japanese ?? "", filter: preferences.effectiveFilter)
+                let pause = SpeechProsodyProfile.profile(for: domEmo, intensity: preferences.effectiveActingIntensity).pauseMs
+                effectiveSegments = SpeechPreferences.sentences(jaText).map { SpeechSegment(text: $0, lang: "ja", emotion: domEmo, pauseMs: pause) }
+            } else {
+                effectiveSegments = incomingSegments
+            }
+        } else {
+            effectiveSegments = nil
+        }
         let id=body["id"] as? String ?? UUID().uuidString
         try Task.checkCancellation();guard ticket==speechRevision else{throw CancellationError()}
         let message=Message(id:ChatIdentifiers.uuid("speech:"+id),role:"assistant",content:text,spokenJapanese:japanese,spokenChinese:clean)
-        if automatic,speech.busy {guard speechQueue.count<8 else{return ["skipped":true]};speechQueue.append((message,id,voiceIDOverride))}
-        else {if !automatic{stopSpeech()};play(message,id:id,voiceIDOverride:voiceIDOverride)}
+        let item=QueuedSpeech(message:message,id:id,voiceID:voiceIDOverride,emotion:emotionOverride,segments:effectiveSegments,actingIntensity:actingOverride)
+        if automatic,speech.busy {guard speechQueue.count<8 else{return ["skipped":true]};speechQueue.append(item)}
+        else {if !automatic{stopSpeech()};play(item)}
         return ["started":true,"spokenJapanese":japanese ?? "","spokenChinese":clean]
     }
-    private func play(_ message:Message,id:String,voiceIDOverride:String?=nil) {
-        currentSpeechID=id
-        let prefs=resolvedPreferences(voiceIDOverride:voiceIDOverride)
-        let raw=voiceIDOverride ?? ""
+    private func play(_ item:QueuedSpeech) {
+        currentSpeechID=item.id
+        var prefs=resolvedPreferences(voiceIDOverride:item.voiceID)
+        if let acting=item.actingIntensity { prefs.actingIntensity = acting.rawValue }
+        let raw=item.voiceID ?? ""
         let forceLocal=raw.hasPrefix("hq:") || raw.hasPrefix("qwen3:") || raw.hasPrefix("fast:")
-        speech.speak(message,preferences:prefs,remote:forceLocal ? nil : store.archive.settings.services?.tts){[weak self] finished in
+        speech.speak(item.message,preferences:prefs,remote:forceLocal ? nil : store.archive.settings.services?.tts,emotion:item.emotion,segments:item.segments){[weak self] finished in
             guard finished,let self=self,!self.suspended,!self.speechQueue.isEmpty else{return}
-            let next=self.speechQueue.removeFirst();self.play(next.0,id:next.1,voiceIDOverride:next.2)
+            let next=self.speechQueue.removeFirst();self.play(next)
         }
     }
     private func listVoices() -> [String:Any] {
@@ -700,13 +812,19 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     private func synthesizeVoice(_ body:[String:Any]) async throws -> [String:Any] {
         guard !suspended else{throw CompanionError.message("App 已挂起。")}
-        let prefs=store.archive.settings.speech ?? SpeechPreferences()
-        let text=try dialogueText(body)
+        var prefs=store.archive.settings.speech ?? SpeechPreferences()
+        if let actingOverride = SpeechActingIntensity.parse(body["actingIntensity"] as? String) {
+            prefs.actingIntensity = actingOverride.rawValue
+        }
+        let lang=(body["language"] as? String).flatMap{$0.isEmpty ? nil:$0} ?? prefs.language
+        let emotionOverride = SpeechEmotion.parse(body["emotion"] as? String)
+        let parsedSegments = parseSegments(body["segments"], defaultEmotion: emotionOverride, defaultLang: lang)
+        var text = try dialogueText(body)
+        if text.isEmpty, let parsedSegments { text = parsedSegments.map(\.text).joined(separator: " ") }
         guard !text.isEmpty else{return ["skipped":true]}
         let voiceID=(body["voiceID"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let rawSpeed=Float(body["speed"] as? Double ?? Double(prefs.speed))
         let speed=max(0.7,min(1.3,rawSpeed.isFinite ? rawSpeed : 1.0))
-        let lang=(body["language"] as? String).flatMap{$0.isEmpty ? nil:$0} ?? prefs.language
         let forceLocal=voiceID.hasPrefix("qwen3:") || voiceID.hasPrefix("fast:") || voiceID.hasPrefix("hq:")
         if !forceLocal, let remote=store.archive.settings.services?.tts, remote.enabled {
             var overrideProfile=remote
@@ -717,7 +835,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let wav=try await ServiceClient.speech(overrideProfile,key:key,text:String(text.prefix(500)),speed:speed,session:httpSession)
             return ["audioBase64":wav.base64EncodedString(),"mime":"audio/wav","source":"remote"]
         }
-        let wav=try await speech.synthesizeOfflineWav(text:String(text.prefix(600)),voiceID:voiceID,speed:speed,language:lang,preferences:prefs)
+        let wav=try await speech.synthesizeOfflineWav(text:String(text.prefix(600)),voiceID:voiceID,speed:speed,language:lang,preferences:prefs,emotion:emotionOverride,segments:parsedSegments)
         return ["audioBase64":wav.base64EncodedString(),"mime":"audio/wav","source":"offline"]
     }
     private func configureAudioRoute(_ body:[String:Any]) -> [String:Any] {
@@ -891,6 +1009,16 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     memoryIndex.delete(id: clean)
                     deleted += 1
                 }
+                return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "deleted": deleted])) ?? Data(#"{"ok":true}"#.utf8))
+            case "api/memory/delete_scope":
+                guard let obj, let rawScope = obj["scope"] as? String else {
+                    return ("400 Bad Request", Data(#"{"error":"missing scope"}"#.utf8))
+                }
+                let scope = rawScope.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard scope.hasPrefix("rpg:"), scope.count > 4, scope.count <= 120 else {
+                    return ("400 Bad Request", Data(#"{"error":"only rpg:* scope may be deleted"}"#.utf8))
+                }
+                let deleted = memoryIndex.deleteScope(scope)
                 return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "deleted": deleted])) ?? Data(#"{"ok":true}"#.utf8))
             case "api/memory/search":
                 guard let obj else { return ("400 Bad Request", Data(#"{"error":"invalid json"}"#.utf8)) }
