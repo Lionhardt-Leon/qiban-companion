@@ -153,9 +153,16 @@ final class SpeechMemoryPoolTests: XCTestCase {
             }
         )
 
+        @MainActor func waitUntil(timeout: TimeInterval = 1.5, _ condition: () -> Bool) async {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
         // 1. Idle timeout triggers automatic unload once synthesis ends.
         lifecycle.noteSynthesisState(active: false)
-        try? await Task.sleep(nanoseconds: 240_000_000)
+        await waitUntil { unloadReasons == [.idleTimeout] && !resident }
         XCTAssertEqual(unloadReasons, [.idleTimeout])
         XCTAssertFalse(resident)
 
@@ -169,7 +176,7 @@ final class SpeechMemoryPoolTests: XCTestCase {
 
         // Manual release during call preserves call playback (cancelActive == false) but still unloads pool.
         center.post(name: AppleHardwareBudget.releaseMemoryNotification, object: nil)
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        await waitUntil { unloadReasons.last == .manualRelease }
         XCTAssertEqual(stopNonCallCount, 0)
         XCTAssertEqual(unloadReasons.last, .manualRelease)
         XCTAssertEqual(unloadCancelFlags.last, false)
@@ -188,7 +195,7 @@ final class SpeechMemoryPoolTests: XCTestCase {
         playbackBusy = false
         synthActive = false
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        await waitUntil { unloadReasons.last == .backgroundReclaim && !resident }
         XCTAssertEqual(unloadReasons.last, .backgroundReclaim)
         XCTAssertFalse(resident)
         withExtendedLifetime(lifecycle) {}

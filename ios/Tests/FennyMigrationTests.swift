@@ -60,6 +60,17 @@ final class FennyMigrationTests:XCTestCase {
         XCTAssertEqual(stage.savedCharacters,["Enya","Fenny"])
         stage.pause();stage.webViewWebContentProcessDidTerminate(view);XCTAssertFalse(stage.ready);XCTAssertNil(stage.error)
         stage.resume();try await ready();XCTAssertEqual(stage.companionMode,"interaction");XCTAssertEqual(stage.companionOutfit,"underwear")
-        stage.webViewWebContentProcessDidTerminate(view);XCTAssertNotNil(stage.error);XCTAssertFalse(stage.ready)
+        // Foreground termination enters automatic backoff recovery first (no immediate error),
+        // then surfaces an explicit error once the 3-attempt recovery budget is exhausted.
+        stage.webViewWebContentProcessDidTerminate(view)
+        XCTAssertFalse(stage.ready)
+        XCTAssertNil(stage.error)
+        XCTAssertFalse(stage.recoveryState.exhausted)
+        for _ in 0..<4 where stage.error == nil {
+            stage.webViewWebContentProcessDidTerminate(view)
+        }
+        XCTAssertTrue(stage.recoveryState.exhausted)
+        XCTAssertNotNil(stage.error)
+        XCTAssertFalse(stage.ready)
     }
 }

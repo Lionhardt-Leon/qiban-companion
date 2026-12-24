@@ -219,15 +219,26 @@ final class CoreDiagnosticsAndWalTests: XCTestCase {
         defer { index.close() }
 
         let now: Int64 = 1_800_000_000
-        let padding = String(repeating: "星尘观测日志与回忆碎片记录", count: 24)
-        for i in 0..<120 {
+        let filler = String(repeating: "日常归档备份流水文本数据片段", count: 24)
+        for i in 0..<115 {
             index.upsert(
-                id: "wal_item_\(i)",
+                id: "wal_bg_\(i)",
                 personaID: "enya",
                 scope: "private",
                 source: "memory",
-                content: "第\(i)条海边烟花咖啡约定：\(padding)",
-                importance: 1.2,
+                content: "背景条目\(i)号观测记录：\(filler)",
+                importance: 1.0,
+                createdAt: now - Int64((i + 10) * 60)
+            )
+        }
+        for i in 0..<5 {
+            index.upsert(
+                id: "wal_target_\(i)",
+                personaID: "enya",
+                scope: "private",
+                source: "memory",
+                content: "第\(i)条海边烟花星港约定：今晚十点在观景台重逢",
+                importance: 1.4,
                 createdAt: now - Int64(i * 60)
             )
         }
@@ -245,9 +256,9 @@ final class CoreDiagnosticsAndWalTests: XCTestCase {
         XCTAssertGreaterThan(afterSizes.dbBytes, 0)
         XCTAssertEqual(index.count(), 120)
 
-        let hits = index.search(query: "海边烟花咖啡约定", personaID: "enya", scope: "private", limit: 5, now: now)
+        let hits = index.search(query: "海边烟花星港约定", personaID: "enya", scope: "private", limit: 5, now: now)
         XCTAssertEqual(hits.count, 5)
-        XCTAssertTrue(hits.allSatisfy { $0.content.contains("海边烟花咖啡约定") })
+        XCTAssertTrue(hits.allSatisfy { $0.content.contains("海边烟花星港约定") })
     }
 
     func testUnifiedMemoryIndexReleaseNotificationTruncatesWalInBackground() throws {
@@ -263,14 +274,26 @@ final class CoreDiagnosticsAndWalTests: XCTestCase {
         defer { index.close() }
 
         let now: Int64 = 1_800_000_000
-        for i in 0..<40 {
+        let bgBody = String(repeating: "常规巡检归档记录", count: 32)
+        for i in 0..<37 {
             index.upsert(
-                id: "notif_\(i)",
+                id: "notif_bg_\(i)",
                 personaID: "fenny",
                 scope: "private",
                 source: "diary",
-                content: "第\(i)条桂花拿铁午后备忘录" + String(repeating: "记录", count: 60),
+                content: "背景备忘\(i)号：\(bgBody)",
                 importance: 1.0,
+                createdAt: now - Int64((i + 5) * 30)
+            )
+        }
+        for i in 0..<3 {
+            index.upsert(
+                id: "notif_target_\(i)",
+                personaID: "fenny",
+                scope: "private",
+                source: "diary",
+                content: "第\(i)条桂花拿铁午后约定：记得加双份浓缩",
+                importance: 1.3,
                 createdAt: now - Int64(i * 30)
             )
         }
@@ -289,5 +312,6 @@ final class CoreDiagnosticsAndWalTests: XCTestCase {
 
         let hits = index.search(query: "桂花拿铁", personaID: "fenny", scope: "private", limit: 3, now: now)
         XCTAssertEqual(hits.count, 3)
+        XCTAssertTrue(hits.allSatisfy { $0.content.contains("桂花拿铁") })
     }
 }
