@@ -8,6 +8,12 @@ import org.json.*;
 
 /** The iOS archive schema, including per-persona independent message/memory/diary sessions. */
 final class ArchiveStore {
+    interface TimingSink { void record(String key, double ms); }
+    static volatile TimingSink timingSink;
+    private static void recordTiming(String key, double ms) {
+        TimingSink sink = timingSink;
+        if (sink != null) sink.record(key, ms);
+    }
     final File directory;
     private File file;
     private JSONObject archive;
@@ -22,7 +28,7 @@ final class ArchiveStore {
         boolean exists=file.isFile();
         long loadStart=System.nanoTime();
         archive=exists?FilesSupport.json(file,FilesSupport.ARCHIVE_LIMIT):initial();
-        if(exists)CoreDiagnostics.recordTiming("archiveLoadMs",(System.nanoTime()-loadStart)/1_000_000.0);
+        if(exists)recordTiming("archiveLoadMs",(System.nanoTime()-loadStart)/1_000_000.0);
         prepare(archive);
         validate(archive);
         boolean repaired=repairLegacyContact(archive);
@@ -69,7 +75,7 @@ final class ArchiveStore {
     }
     synchronized JSONObject snapshot()throws Exception{return FilesSupport.copy(archive);}
     synchronized JSONObject settings()throws Exception{return FilesSupport.copy(archive.getJSONObject("settings"));}
-    synchronized void save(JSONObject next)throws Exception {long t0=System.nanoTime();prepare(next);String owner=next.getString("personaSessionKey"),id=next.getJSONObject("activeSessionIDs").getString(owner);JSONObject meta=find(next.getJSONArray("conversationSessions"),id);if(meta!=null)meta.put("mood",next.getJSONObject("moods").getJSONObject(owner));validate(next);String serialized=next.toString();FilesSupport.requireBytes(serialized, FilesSupport.ARCHIVE_LIMIT);JSONObject detached=new JSONObject(serialized);FilesSupport.atomic(file,serialized);archive=detached;CoreDiagnostics.recordTiming("archiveCommitMs",(System.nanoTime()-t0)/1_000_000.0);}
+    synchronized void save(JSONObject next)throws Exception {long t0=System.nanoTime();prepare(next);String owner=next.getString("personaSessionKey"),id=next.getJSONObject("activeSessionIDs").getString(owner);JSONObject meta=find(next.getJSONArray("conversationSessions"),id);if(meta!=null)meta.put("mood",next.getJSONObject("moods").getJSONObject(owner));validate(next);String serialized=next.toString();FilesSupport.requireBytes(serialized, FilesSupport.ARCHIVE_LIMIT);JSONObject detached=new JSONObject(serialized);FilesSupport.atomic(file,serialized);archive=detached;recordTiming("archiveCommitMs",(System.nanoTime()-t0)/1_000_000.0);}
     synchronized JSONObject commitSummary(String owner, String session, String messages,
                                           String previousMemory, String memory, JSONObject diary) throws Exception {
         if (!owner.equals(archive.getString("personaSessionKey"))

@@ -67,6 +67,7 @@ final class CoreDiagnostics {
         for (String surface : List.of("snowbreak", "portrait", "chat", "game")) {
             TERMINATIONS.put(surface, new TerminationStat());
         }
+        ArchiveStore.timingSink = CoreDiagnostics::recordTiming;
     }
 
     private static final class TimingStat {

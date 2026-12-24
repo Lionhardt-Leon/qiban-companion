@@ -241,4 +241,47 @@ public class CoreDiagnosticsTest {
         assertEquals(1, mt.getInt("hitchOver200Ms"));
         assertEquals(260.4, mt.getDouble("maxHitchMs"), 0.05);
     }
+
+    @Test public void archiveStoreTimingSinkRecordsLoadAndCommitAndHandlesNullSafely() throws Exception {
+        File root = folder.newFolder();
+        // Touch CoreDiagnostics first to verify static fallback wiring is active.
+        JSONObject baseline = CoreDiagnostics.mainThreadProbe();
+        assertNotNull(ArchiveStore.timingSink);
+        int commitCountBeforeNull = baseline.getInt("archiveCommitCount");
+
+        try {
+            // 1. Null sink must be a safe no-op for create, save, and reload.
+            ArchiveStore.timingSink = null;
+            ArchiveStore created = new ArchiveStore(root);
+            created.save(created.snapshot());
+            ArchiveStore reloadedWithNull = new ArchiveStore(root);
+            reloadedWithNull.save(reloadedWithNull.snapshot());
+            assertEquals(commitCountBeforeNull, CoreDiagnostics.mainThreadProbe().getInt("archiveCommitCount"));
+
+            // 2. Custom TimingSink receives both archiveLoadMs and archiveCommitMs keys.
+            Map<String, Double> captured = new HashMap<>();
+            ArchiveStore.timingSink = captured::put;
+            ArchiveStore reloadedWithSpy = new ArchiveStore(root);
+            reloadedWithSpy.save(reloadedWithSpy.snapshot());
+            assertTrue(captured.containsKey("archiveLoadMs"));
+            assertTrue(captured.containsKey("archiveCommitMs"));
+            assertTrue(captured.get("archiveLoadMs") >= 0.0);
+            assertTrue(captured.get("archiveCommitMs") >= 0.0);
+
+            // 3. CoreDiagnostics::recordTiming records archiveLoadMs and archiveCommitMs into mainThreadProbe().
+            int commitCountBeforeBind = CoreDiagnostics.mainThreadProbe().getInt("archiveCommitCount");
+            ArchiveStore.timingSink = CoreDiagnostics::recordTiming;
+            ArchiveStore reloaded = new ArchiveStore(root);
+            reloaded.save(reloaded.snapshot());
+
+            JSONObject mt = CoreDiagnostics.mainThreadProbe();
+            assertFalse(mt.isNull("archiveLoadMs"));
+            assertFalse(mt.isNull("archiveCommitMs"));
+            assertTrue(mt.getDouble("archiveLoadMs") >= 0.0);
+            assertTrue(mt.getDouble("archiveCommitMs") >= 0.0);
+            assertEquals(commitCountBeforeBind + 1, mt.getInt("archiveCommitCount"));
+        } finally {
+            ArchiveStore.timingSink = CoreDiagnostics::recordTiming;
+        }
+    }
 }
