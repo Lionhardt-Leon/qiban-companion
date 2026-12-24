@@ -18,14 +18,6 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     func webView(_ webView:WKWebView,stop task:WKURLSchemeTask){}
 }
 
-@MainActor private final class PortraitMessageHandler: NSObject, WKScriptMessageHandler {
-    weak var stage: PortraitStage?
-    init(_ stage: PortraitStage) { self.stage = stage }
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        stage?.userContentController(controller,didReceive:message)
-    }
-}
-
 @MainActor final class PortraitStage:NSObject,ObservableObject,WKScriptMessageHandler,WKNavigationDelegate {
     let library=PortraitLibrary()
     @Published var models:[PortraitSelection]=[]
@@ -40,8 +32,12 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     private var loadRequest: (selectionID: String, token: String)?
     private var paused=true
     private var rafSleepTask: Task<Void, Never>?
+    private let recovery = WebContentRecoveryController()
+    private var lastThermal = StageThermalLevel.nominal.rawValue
+    private var lastMaxFPS = 30
     var isMounted: Bool { view != nil }
     var isPaused: Bool { paused }
+    var recoveryState: WebContentRecoveryState { recovery.state }
     func samplePerformance() async -> [String: Any]? {
         guard let view, hostReady else { return nil }
         return (try? await view.evaluateJavaScript("window.QibanPortrait?.performance ? window.QibanPortrait.performance() : null")) as? [String: Any]
@@ -74,6 +70,9 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
                     self.models = list
                     if !list.contains(where: { $0.id == self.selectedID }) { self.selectedID = list.first?.id ?? "" }
                     self.error = nil
+                    if self.view != nil, self.hostReady, self.loadRequest == nil {
+                        self.load()
+                    }
                 }
             } catch {
                 await MainActor.run { self?.error = error.localizedDescription }
@@ -89,18 +88,79 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
             error = nil
         } catch { self.error = error.localizedDescription }
     }
-    func makeView()->WKWebView {
-        if let view=view{return view}
-        let config=WKWebViewConfiguration();config.setURLSchemeHandler(PortraitScheme(),forURLScheme:"companion-portrait");config.userContentController.add(PortraitMessageHandler(self),name:"qibanStage")
-        let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.isOpaque=false;view.backgroundColor = .clear;view.scrollView.isScrollEnabled=false;view.scrollView.contentInsetAdjustmentBehavior = .never
-        self.view=view;view.load(URLRequest(url:URL(string:"companion-portrait://local/index.html")!));return view
+    func makeView() -> WKWebView {
+        if let view = view { return view }
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(PortraitScheme(), forURLScheme: "companion-portrait")
+        config.userContentController.add(WeakScriptMessageProxy(self), name: "qibanStage")
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = self
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.isScrollEnabled = false
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        self.view = view
+        hostReady = false
+        recovery.reset()
+        view.load(URLRequest(url: URL(string: "companion-portrait://local/index.html")!))
+        return view
     }
+
+    func teardown() {
+        rafSleepTask?.cancel()
+        rafSleepTask = nil
+        paused = true
+        recovery.reset()
+        guard let activeView = view else {
+            hostReady = false
+            resetLoad()
+            return
+        }
+        detach(activeView)
+    }
+
+    func detach(_ targetView: WKWebView) {
+        let isCurrent = (view === targetView)
+        if isCurrent {
+            rafSleepTask?.cancel()
+            rafSleepTask = nil
+            paused = true
+            recovery.reset()
+            view = nil
+            hostReady = false
+            resetLoad()
+        }
+        guard isCurrent || targetView.navigationDelegate != nil else { return }
+        targetView.evaluateJavaScript(
+            "window.QibanPortrait?.receive({type:'pause',value:true});window.QibanPortrait?.receive({type:'dispose'});",
+            completionHandler: nil
+        )
+        targetView.stopLoading()
+        targetView.navigationDelegate = nil
+        targetView.configuration.userContentController.removeScriptMessageHandler(forName: "qibanStage")
+    }
+
+    func applyThermalBudget(thermal: String, maxFPS: Int) {
+        lastThermal = thermal
+        lastMaxFPS = max(15, min(30, maxFPS))
+        guard hostReady, let view else { return }
+        let safeThermal = thermal.replacingOccurrences(of: "'", with: "")
+        let js = "if(window.QibanPortrait){if(window.QibanPortrait.player){window.QibanPortrait.player.maxFPS=\(lastMaxFPS);}window.QibanPortrait.thermal='\(safeThermal)';}"
+        view.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func select(_ id: String) {
         guard models.contains(where: { $0.id == id }) else { return }
         selectedID = id
         UserDefaults.standard.set(id, forKey: "portraitSelection")
         interactionRevision += 1
         resetLoad()
+        error = nil
+        recovery.reset()
+        if let activeView = view, !hostReady {
+            activeView.reload()
+            return
+        }
         load()
     }
 
@@ -166,12 +226,15 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
         case "hostReady":
             resetLoad()
             hostReady = true
+            applyThermalBudget(thermal: lastThermal, maxFPS: lastMaxFPS)
             load()
         case "ready":
             guard let request = loadRequest, request.selectionID == selected?.id,
                   body["id"] as? String == request.selectionID,
                   body["loadToken"] as? String == request.token else { return }
             ready = true
+            error = nil
+            recovery.markReady()
             send(["type":"pause","value":paused])
         case "blankTap":
             if !paused { blankTapCount += 1 }
@@ -179,12 +242,29 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
         }
     }
 
+    private func triggerRecovery(terminated: Bool) {
+        recovery.recover(
+            terminated: terminated,
+            isForegroundVisible: !paused,
+            onReload: { [weak self] _, _ in
+                guard let self, !self.paused, let activeView = self.view else { return }
+                self.hostReady = false
+                self.resetLoad()
+                self.error = nil
+                activeView.reload()
+            },
+            onExhausted: { [weak self] _ in
+                self?.error = "2D 立绘渲染连续中断，请关闭其他高内存应用后重新载入。"
+            }
+        )
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard view === webView else { return }
         CoreDiagnostics.shared.recordWebViewTerminated("portrait")
         hostReady = false
         resetLoad()
-        webView.reload()
+        triggerRecovery(terminated: true)
     }
     func play(_ name:String){guard actions.contains(name) else{return};interactionRevision+=1;activeAction=name;send(["type":"expression","name":name,"once":true])}
     static let emotionIntents:[SpeechEmotion:[String]] = [
@@ -210,6 +290,7 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     func pause(){
         guard !paused else { return }
         paused = true
+        recovery.markHidden()
         if view != nil && hostReady {
             send(["type":"pause","value":true])
             rafSleepTask?.cancel()
@@ -224,7 +305,19 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
             }
         }
     }
-    func resume(){rafSleepTask?.cancel();rafSleepTask=nil;paused=false;if view != nil{load();send(["type":"pause","value":false])}}
+    func resume() {
+        rafSleepTask?.cancel()
+        rafSleepTask = nil
+        paused = false
+        if recovery.needsReloadOnForeground {
+            triggerRecovery(terminated: false)
+            return
+        }
+        if view != nil {
+            load()
+            send(["type": "pause", "value": false])
+        }
+    }
     func portrait() async throws -> CameraFrame {
         guard let view, let request = loadRequest, ready, request.selectionID == selected?.id else {
             throw CompanionError.message("2D 角色还未就绪。")
@@ -240,7 +333,40 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
         return try CameraFrame(jpeg: bytes, source: .selfPortrait)
     }
 }
-struct PortraitCharacterView:UIViewRepresentable {let stage:PortraitStage;func makeUIView(context:Context)->WKWebView{stage.makeView()};func updateUIView(_ view:WKWebView,context:Context){}}
+struct PortraitCharacterView: UIViewRepresentable {
+    let stage: PortraitStage
+
+    final class Coordinator {
+        weak var stage: PortraitStage?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        context.coordinator.stage = stage
+        return stage.makeView()
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.stage = stage
+    }
+
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        if let stage = coordinator.stage {
+            stage.detach(view)
+        } else {
+            view.evaluateJavaScript(
+                "window.QibanPortrait?.receive({type:'pause',value:true});window.QibanPortrait?.receive({type:'dispose'});",
+                completionHandler: nil
+            )
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "qibanStage")
+        }
+    }
+}
 
 @MainActor struct PortraitImportView:View {
     @ObservedObject var stage:PortraitStage

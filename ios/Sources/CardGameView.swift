@@ -19,6 +19,9 @@ import WebKit
     private var networkTasks:[UUID:Task<Void,Never>]=[:]
     private var suspended=false
     private var closing=false
+    private var closed=false
+    private var contentProcessTerminated=false
+    private var closeTask: Task<Void, Never>?
     private let redirects=CardGameNoRedirect()
     private let discovery=PhoneCardRoomBrowser()
     private var joinedRoute:(id:String,token:String,endpoint:NWEndpoint)?
@@ -26,36 +29,148 @@ import WebKit
     private var importTicket=UUID()
     init(store:LocalStore){self.store=store;super.init()}
     func start() async {
-        guard !Task.isCancelled,webView==nil,server==nil else{return}
+        guard !Task.isCancelled, webView == nil, server == nil else { return }
         let ticket = lifecycle
+        closed = false
+        closing = false
+        contentProcessTerminated = false
+        returnRequested = false
         do {
-            guard let root=Bundle.main.url(forResource:"tycoon",withExtension:nil) else{throw CompanionError.message("本版缺少牌桌程序。")}
-            guard FileManager.default.fileExists(atPath:root.appendingPathComponent("index.html").path) else{throw CompanionError.message("牌桌首页没有正确打包，请安装完整更新包。")}
-            let server=ChatModuleServer(root:root,port:Self.port,artRoot:library.artRoot);self.server=server;try await server.start();try Task.checkCancellation()
-            guard lifecycle==ticket else{server.stop();return}
-            let (html,response)=try await URLSession.shared.data(from:server.pageURL);try Task.checkCancellation()
-            guard lifecycle==ticket else{server.stop();return}
-            guard (response as? HTTPURLResponse)?.statusCode==200,String(decoding:html,as:UTF8.self).contains("app.mjs") else{throw CompanionError.message("本机牌桌页面载入失败，可点“重新打开”。")}
-            let content=WKUserContentController();content.addScriptMessageHandler(self,contentWorld:.page,name:"qibanGame")
-            let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
-            config.mediaTypesRequiringUserActionForPlayback=[]
-            let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.isOpaque=false;view.backgroundColor = .black
-            webView=view;view.load(URLRequest(url:server.pageURL));objectWillChange.send()
+            guard let root = Bundle.main.url(forResource: "tycoon", withExtension: nil) else {
+                throw CompanionError.message("本版缺少牌桌程序。")
+            }
+            guard FileManager.default.fileExists(atPath: root.appendingPathComponent("index.html").path) else {
+                throw CompanionError.message("牌桌首页没有正确打包，请安装完整更新包。")
+            }
+            let server = ChatModuleServer(root: root, port: Self.port, artRoot: library.artRoot)
+            self.server = server
+            do {
+                try await server.start()
+            } catch {
+                try Task.checkCancellation()
+                guard lifecycle == ticket else {
+                    server.stop()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                try Task.checkCancellation()
+                guard lifecycle == ticket else {
+                    server.stop()
+                    return
+                }
+                try await server.start()
+            }
+            try Task.checkCancellation()
+            guard lifecycle == ticket else {
+                server.stop()
+                return
+            }
+            let (html, response) = try await URLSession.shared.data(from: server.pageURL)
+            try Task.checkCancellation()
+            guard lifecycle == ticket else {
+                server.stop()
+                return
+            }
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  String(decoding: html, as: UTF8.self).contains("app.mjs") else {
+                throw CompanionError.message("本机牌桌页面载入失败，可点“重新打开”。")
+            }
+            let content = WKUserContentController()
+            content.addScriptMessageHandler(WeakScriptMessageReplyProxy(self), contentWorld: .page, name: "qibanGame")
+            let config = WKWebViewConfiguration()
+            config.userContentController = content
+            config.websiteDataStore = .default()
+            config.mediaTypesRequiringUserActionForPlayback = []
+            let view = WKWebView(frame: .zero, configuration: config)
+            view.navigationDelegate=self
+            view.isOpaque = false
+            view.backgroundColor = .black
+            webView = view
+            view.load(URLRequest(url: server.pageURL))
+            objectWillChange.send()
         } catch {
-            guard lifecycle == ticket else {return}
-            server?.stop();server=nil;if !Task.isCancelled {self.error=error.localizedDescription}
+            guard lifecycle == ticket else { return }
+            server?.stop()
+            server = nil
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
-    func dispose(){lifecycle=UUID();importTicket=UUID();joinedRoute=nil;discovery.stop();networkTasks.values.forEach{$0.cancel()};networkTasks.removeAll();webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanGame",contentWorld:.page);webView?.stopLoading();webView=nil;server?.stop();server=nil;ready=false}
-    func retry(){dispose();error=nil;let ticket=lifecycle;Task{guard lifecycle==ticket else{return};await start()}}
-    func close(_ finished:@escaping()->Void){
-        guard !closing else{return};closing=true
-        Task {defer{closing=false};do{
-            if let view=webView{_ = try await view.callAsyncJavaScript("if(window.QibanCards) await window.QibanCards.flush();",arguments:[:],in:nil,contentWorld:.page)}
-            dispose();finished()
-        }catch{self.error="存档未写入，请稍后再返回："+error.localizedDescription}}
+
+    func dispose() {
+        lifecycle = UUID()
+        importTicket = UUID()
+        closeTask?.cancel()
+        closeTask = nil
+        joinedRoute = nil
+        discovery.stop()
+        networkTasks.values.forEach { $0.cancel() }
+        networkTasks.removeAll()
+        if let view = webView {
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "qibanGame", contentWorld: .page)
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.uiDelegate = nil
+        }
+        webView = nil
+        server?.stop()
+        server = nil
+        ready = false
+        contentProcessTerminated = false
+        returnRequested = false
+        closing = false
     }
-    func suspend(_ flag:Bool){suspended=flag;if flag{networkTasks.values.forEach{$0.cancel()};networkTasks.removeAll()};webView?.evaluateJavaScript(flag ? "window.QibanCards?.suspend()":"window.QibanCards?.resume()")}
+
+    func retry() {
+        closed = false
+        dispose()
+        error = nil
+        let ticket = lifecycle
+        Task {
+            guard lifecycle == ticket else { return }
+            await start()
+        }
+    }
+
+    func close(_ finished: @MainActor @escaping () -> Void) {
+        guard !closing, !closed else { return }
+        closing = true
+        let view = webView
+        let shouldFlush = view != nil && ready && !contentProcessTerminated && !returnRequested
+        closeTask = Task { @MainActor [weak self] in
+            if shouldFlush, let view {
+                await WebViewAsyncTimeout.run(seconds: 1.2) {
+                    _ = try? await view.callAsyncJavaScript(
+                        "if(window.QibanCards) await window.QibanCards.flush();",
+                        arguments: [:],
+                        in: nil,
+                        contentWorld: .page
+                    )
+                }
+            }
+            guard let self else {
+                finished()
+                return
+            }
+            guard !self.closed else {
+                self.closing = false
+                return
+            }
+            self.closed = true
+            self.closeTask = nil
+            self.dispose()
+            finished()
+        }
+    }
+
+    func suspend(_ flag: Bool) {
+        suspended = flag
+        if flag {
+            networkTasks.values.forEach { $0.cancel() }
+            networkTasks.removeAll()
+        }
+        guard !contentProcessTerminated else { return }
+        webView?.evaluateJavaScript(flag ? "window.QibanCards?.suspend()" : "window.QibanCards?.resume()", completionHandler: nil)
+    }
     func install(_ url:URL){
         guard !importingBusy else{return};importingBusy=true;importProgress=0;notice=nil;error=nil
         let ticket=UUID();importTicket=ticket
@@ -143,7 +258,15 @@ import WebKit
         guard let url=navigationAction.request.url,let server=server,url.host=="127.0.0.1",url.port==Int(Self.port),url.path.hasPrefix("/"+server.token+"/"),navigationAction.targetFrame?.isMainFrame==true else{decisionHandler(.cancel);return};decisionHandler(.allow)
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error){if (error as NSError).code != NSURLErrorCancelled{self.error=error.localizedDescription}}
-    func webViewWebContentProcessDidTerminate(_ webView:WKWebView){guard self.webView===webView else{return};CoreDiagnostics.shared.recordWebViewTerminated("game");ready=false;self.error="牌桌页面被系统回收，可点“重新打开”。"}
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard self.webView === webView else { return }
+        CoreDiagnostics.shared.recordWebViewTerminated("game")
+        ready = false
+        contentProcessTerminated = true
+        networkTasks.values.forEach { $0.cancel() }
+        networkTasks.removeAll()
+        self.error = "牌桌页面被系统回收，可点“重新打开”。"
+    }
 }
 private final class CardGameNoRedirect:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
@@ -151,8 +274,11 @@ private final class CardGameNoRedirect:NSObject,URLSessionTaskDelegate,@unchecke
 @MainActor struct CardGameView:View {
     @StateObject private var controller:CardGameController
     @Environment(\.scenePhase) private var scenePhase
-    let onClose:()->Void
-    init(store:LocalStore,onClose:@escaping()->Void){_controller=StateObject(wrappedValue:CardGameController(store:store));self.onClose=onClose}
+    let onClose: @MainActor () -> Void
+    init(store: LocalStore, onClose: @MainActor @escaping () -> Void) {
+        _controller = StateObject(wrappedValue: CardGameController(store: store))
+        self.onClose = onClose
+    }
     var body:some View {
         ZStack(alignment:.bottom){
             if let view=controller.webView{CardGameSurface(view:view).ignoresSafeArea()}else{VStack(spacing:16){ProgressView("正在摆好原版牌桌…");if controller.error != nil{Button("重新打开"){controller.retry()}};Button("返回陪伴"){finish()}}.frame(maxWidth:.infinity,maxHeight:.infinity)}

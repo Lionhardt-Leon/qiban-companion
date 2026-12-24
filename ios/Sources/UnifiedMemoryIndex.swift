@@ -25,19 +25,41 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private let lock = NSLock()
     private var db: OpaquePointer?
+    var walCheckpointer: UnifiedMemoryWalCheckpointer?
     let databaseURL: URL
 
-    init(url: URL? = nil) {
+    init(url: URL? = nil, notificationCenter: NotificationCenter = .default, walPassiveThresholdBytes: Int = UnifiedMemoryWalCheckpointer.defaultPassiveThresholdBytes) {
         let resolved = url ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace, isDirectory: true)
             .appendingPathComponent("UnifiedMemoryIndex", isDirectory: true)
             .appendingPathComponent("memory.sqlite3")
         self.databaseURL = resolved
         openIfNeededLocked()
+        self.walCheckpointer = makeWalCheckpointer(notificationCenter: notificationCenter, passiveThresholdBytes: walPassiveThresholdBytes)
     }
 
     deinit {
-        if let db { sqlite3_close(db) }
+        close()
+    }
+
+    func detachDatabaseHandle() -> OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        let closing = db
+        db = nil
+        return closing
+    }
+
+    func withExistingLockedDB<T>(_ body: (OpaquePointer) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return nil }
+        return body(db)
+    }
+
+    private func commitAndMaintainLocked() {
+        _ = execLocked("COMMIT;")
+        walCheckpointer?.schedulePassiveIfNeeded(walBytes: storageBytes().walBytes)
     }
 
     private func openIfNeededLocked() {
@@ -243,7 +265,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         Self.bindText(s2, 1, finalID)
         Self.bindText(s3, 1, finalID); Self.bindText(s3, 2, tokens.joined(separator: " "))
         if sqlite3_step(s1) == SQLITE_DONE, sqlite3_step(s2) == SQLITE_DONE, sqlite3_step(s3) == SQLITE_DONE {
-            _ = execLocked("COMMIT;")
+            commitAndMaintainLocked()
         } else {
             _ = execLocked("ROLLBACK;")
         }
@@ -265,7 +287,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         Self.bindText(d1, 1, cleanID)
         Self.bindText(d2, 1, cleanID)
         if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
-            _ = execLocked("COMMIT;")
+            commitAndMaintainLocked()
         } else {
             _ = execLocked("ROLLBACK;")
         }
@@ -289,7 +311,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         Self.bindText(d2, 1, s)
         if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
             let deleted = Int(sqlite3_changes(db))
-            _ = execLocked("COMMIT;")
+            commitAndMaintainLocked()
             return deleted
         } else {
             _ = execLocked("ROLLBACK;")
@@ -332,7 +354,8 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             _ = execLocked("ROLLBACK;"); return
         }
         if prepared.isEmpty {
-            _ = execLocked("COMMIT;"); return
+            commitAndMaintainLocked()
+            return
         }
         var s1: OpaquePointer?, s2: OpaquePointer?, s3: OpaquePointer?
         defer { sqlite3_finalize(s1); sqlite3_finalize(s2); sqlite3_finalize(s3) }
@@ -357,7 +380,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
                 _ = execLocked("ROLLBACK;"); return
             }
         }
-        _ = execLocked("COMMIT;")
+        commitAndMaintainLocked()
     }
 
     func upsertLines(_ text: String, personaID: String, scope: String = "private", source: String = "memory", importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
@@ -392,6 +415,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             Self.bindText(stmt, 1, String(id.prefix(120))); Self.bindText(stmt, 2, pid); Self.bindText(stmt, 3, cat); Self.bindText(stmt, 4, body)
             sqlite3_bind_int64(stmt, 5, ts); _ = sqlite3_step(stmt)
         }
+        walCheckpointer?.schedulePassiveIfNeeded(walBytes: storageBytes().walBytes)
     }
 
     func recentLifeLogs(personaID: String, days: Int = 7, limit: Int = 3, now: Int64 = Int64(Date().timeIntervalSince1970)) -> [LifeLogRecord] {

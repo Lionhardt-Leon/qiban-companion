@@ -136,6 +136,12 @@ final class SharedBertSessionCache: @unchecked Sendable {
             active = existing
             reused = true
         } else {
+            let old = session
+            session = nil
+            cacheKey = nil
+            autoreleasepool {
+                old?.clearSessionCache()
+            }
             let created = try AcceleratedVoiceSession(env: env, model: model, module: "bert", mode: mode, cache: cacheDir)
             if allowResident {
                 session = created
@@ -156,9 +162,13 @@ final class SharedBertSessionCache: @unchecked Sendable {
 
     func clear() {
         lock.lock()
-        defer { lock.unlock() }
+        let old = session
         session = nil
         cacheKey = nil
+        lock.unlock()
+        autoreleasepool {
+            old?.clearSessionCache()
+        }
     }
 }
 
@@ -231,8 +241,19 @@ final class OfflineVoiceEngine {
     }
     func clearSessionCache() {
         sessionLock.lock()
+        let oldSessions = Array(cachedSessions.values)
         cachedSessions.removeAll()
+        refFeatureCache.removeAll()
         sessionLock.unlock()
+        autoreleasepool {
+            for cached in oldSessions {
+                cached.clearSessionCache()
+            }
+        }
+    }
+
+    deinit {
+        clearSessionCache()
     }
     func prewarm() {
         guard residentCache else {return}

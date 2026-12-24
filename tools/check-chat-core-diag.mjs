@@ -202,16 +202,27 @@ check('2D PortraitPlayer.performance() and 3D SnowbreakHost probes expose all re
     const fakeCanvas = { addEventListener() {}, removeEventListener() {}, clientWidth: 400, clientHeight: 600, width: 400, height: 600 };
     const player = new PortraitPlayer(fakeCanvas);
     const p0 = player.performance();
-    assert.deepEqual(Object.keys(p0).sort(), ['fps', 'frames', 'isContextLost', 'lastTriangles', 'paused', 'renderer']);
+    assert.deepEqual(Object.keys(p0).sort(), [
+      'drawCalls', 'drawingBufferHeight', 'drawingBufferWidth', 'fps', 'frameDelta',
+      'frames', 'isContextLost', 'lastTriangles', 'paused', 'pixelRatio', 'renderer', 'textures'
+    ]);
     assert.equal(p0.fps, 0);
     assert.equal(p0.frames, 0);
+    assert.equal(p0.frameDelta, 0);
     assert.equal(p0.lastTriangles, 0);
+    assert.equal(p0.drawCalls, 0);
+    assert.equal(p0.textures, 0);
+    assert.equal(typeof p0.pixelRatio, 'number');
+    assert.ok(Number.isFinite(p0.pixelRatio) && p0.pixelRatio > 0 && p0.pixelRatio <= 2.0);
+    assert.equal(p0.drawingBufferWidth, 400);
+    assert.equal(p0.drawingBufferHeight, 600);
     assert.equal(p0.renderer, 'none');
     assert.equal(p0.isContextLost, false);
     assert.equal(p0.paused, false);
     player.pause(true);
     assert.equal(player.performance().paused, true);
     assert.equal(player.performance().fps, 0);
+    assert.equal(player.performance().frameDelta, 0);
   } finally {
     globalThis.ResizeObserver = prevRO;
   }

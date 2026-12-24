@@ -5,6 +5,15 @@
     window.addEventListener('message',async e=>{
       if(e.origin!==location.origin||e.source!==parent||!e.data?.qibanStageCommand)return;
       const value=e.data.qibanStageCommand;
+      if(value.type==='stage2dBudget'){
+        if(window.QibanPortrait?.player&&Number.isFinite(value.maxFPS)){
+          window.QibanPortrait.player.maxFPS=Math.max(15,Math.min(30,value.maxFPS));
+        }
+        if(window.QibanPortrait&&typeof value.thermal==='string'){
+          window.QibanPortrait.thermal=value.thermal;
+        }
+        return;
+      }
       if(value.type==='arFrame'){window.SnowbreakHost?.arFrame?.(value.proj,value.mv,value.exposure,value.warmth);return;}
       if(value.type==='androidPortrait'){
         try{window.SnowbreakHost?.receive({type:'resume'});await new Promise(resolve=>requestAnimationFrame(resolve));const dataURL=window.SnowbreakHost?.portrait();parent.postMessage({qibanPortrait:{ticket:value.ticket,dataURL}},location.origin);}

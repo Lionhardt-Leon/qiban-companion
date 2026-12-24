@@ -42,8 +42,33 @@ struct CoreRafSleepCheck: Sendable {
     let framesBefore: Int?
     let framesAfter: Int?
     let frameDelta: Int?
+    let probeFrameDelta: Int?
     let asleep: Bool?
     let checkedAt: String
+
+    init(
+        surface: String,
+        verified: Bool,
+        paused: Bool,
+        windowMs: Int,
+        framesBefore: Int?,
+        framesAfter: Int?,
+        frameDelta: Int?,
+        probeFrameDelta: Int? = nil,
+        asleep: Bool?,
+        checkedAt: String
+    ) {
+        self.surface = surface
+        self.verified = verified
+        self.paused = paused
+        self.windowMs = windowMs
+        self.framesBefore = framesBefore
+        self.framesAfter = framesAfter
+        self.frameDelta = frameDelta
+        self.probeFrameDelta = probeFrameDelta
+        self.asleep = asleep
+        self.checkedAt = checkedAt
+    }
 
     func toDictionary() -> [String: Any] {
         var out: [String: Any] = [
@@ -56,6 +81,7 @@ struct CoreRafSleepCheck: Sendable {
         if let framesBefore { out["framesBefore"] = framesBefore }
         if let framesAfter { out["framesAfter"] = framesAfter }
         if let frameDelta { out["frameDelta"] = frameDelta }
+        if let probeFrameDelta { out["probeFrameDelta"] = probeFrameDelta }
         if let asleep { out["asleep"] = asleep }
         return out
     }
@@ -427,14 +453,19 @@ final class CoreDiagnostics: @unchecked Sendable {
         }
         let idxSizes = memoryIndex.storageBytes()
         let idxCount = memoryIndex.count()
-        let idxDict: [String: Any] = [
+        let walRatio = idxSizes.dbBytes > 0 ? round2(Double(idxSizes.walBytes) / Double(idxSizes.dbBytes)) : 0.0
+        var idxDict: [String: Any] = [
             "supported": true,
             "dbBytes": idxSizes.dbBytes,
             "walBytes": idxSizes.walBytes,
             "shmBytes": idxSizes.shmBytes,
             "totalBytes": idxSizes.dbBytes + idxSizes.walBytes + idxSizes.shmBytes,
+            "walToDbRatio": walRatio,
             "entryCount": idxCount
         ]
+        if let ckpt = memoryIndex.lastCheckpointSummary() {
+            idxDict["lastCheckpoint"] = ckpt
+        }
         let legacyDict: [String: Any] = [
             "totalBytes": legacyTotal,
             "keys": legacyByKey
@@ -493,9 +524,11 @@ final class CoreDiagnostics: @unchecked Sendable {
             Self.collectStorageAndHygiene(archiveURL: archiveURL)
         }.value
 
-        // Stage telemetry (3D Snowbreak + 2D Spine + SceneKit + rAF sleep verification)
-        let snowPerf = await snowbreak?.samplePerformance()
-        let portraitPerf = await portrait?.samplePerformance()
+        // Stage telemetry (3D Snowbreak + 2D Spine + Chat GAL 2D + SceneKit + rAF sleep verification).
+        // Each mounted surface is sampled ONCE before the 500ms sleep window so Slice 2 frameDelta is never clobbered.
+        var snowPerf = await snowbreak?.samplePerformance()
+        var portraitPerf = await portrait?.samplePerformance()
+        let galPerf = await CoreDiagnosticsFormatting.sampleGalStagePerformance(chatController: chatController)
         let sceneKitSnap = nativeStage?.sceneKitSnapshot() ?? [
             "mounted": false, "active": false,
             "contentScaleFactor": Double(UIScreen.main.scale),
@@ -504,45 +537,29 @@ final class CoreDiagnostics: @unchecked Sendable {
 
         if runSleepVerify {
             if let snowbreak, snowbreak.isMounted, snowbreak.isPaused {
-                let rawBefore = (snowPerf?["performance"] as? [String: Any])?["frames"]
-                let before = (rawBefore as? Int) ?? (rawBefore as? NSNumber)?.intValue
+                let beforePerf = snowPerf?["performance"] as? [String: Any]
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if snowbreak.isPaused {
                     let afterSnap = await snowbreak.samplePerformance()
-                    let rawAfter = (afterSnap?["performance"] as? [String: Any])?["frames"]
-                    let after = (rawAfter as? Int) ?? (rawAfter as? NSNumber)?.intValue
-                    let delta = (before != nil && after != nil) ? max(0, after! - before!) : nil
-                    recordRafSleepCheck(CoreRafSleepCheck(
+                    if let afterSnap { snowPerf = afterSnap }
+                    recordRafSleepCheck(CoreDiagnosticsFormatting.buildRafSleepCheck(
                         surface: "snowbreak",
-                        verified: delta != nil,
-                        paused: true,
                         windowMs: 500,
-                        framesBefore: before,
-                        framesAfter: after,
-                        frameDelta: delta,
-                        asleep: delta.map { $0 == 0 },
-                        checkedAt: Self.isoTimestamp()
+                        beforePerf: beforePerf,
+                        afterPerf: afterSnap?["performance"] as? [String: Any]
                     ))
                 }
             } else if let portrait, portrait.isMounted, portrait.isPaused {
-                let rawBefore = portraitPerf?["frames"]
-                let before = (rawBefore as? Int) ?? (rawBefore as? NSNumber)?.intValue
+                let beforePerf = portraitPerf
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if portrait.isPaused {
                     let afterSnap = await portrait.samplePerformance()
-                    let rawAfter = afterSnap?["frames"]
-                    let after = (rawAfter as? Int) ?? (rawAfter as? NSNumber)?.intValue
-                    let delta = (before != nil && after != nil) ? max(0, after! - before!) : nil
-                    recordRafSleepCheck(CoreRafSleepCheck(
+                    if let afterSnap { portraitPerf = afterSnap }
+                    recordRafSleepCheck(CoreDiagnosticsFormatting.buildRafSleepCheck(
                         surface: "portrait",
-                        verified: delta != nil,
-                        paused: true,
                         windowMs: 500,
-                        framesBefore: before,
-                        framesAfter: after,
-                        frameDelta: delta,
-                        asleep: delta.map { $0 == 0 },
-                        checkedAt: Self.isoTimestamp()
+                        beforePerf: beforePerf,
+                        afterPerf: afterSnap
                     ))
                 }
             }
@@ -558,7 +575,8 @@ final class CoreDiagnostics: @unchecked Sendable {
             "activeEngine": activeEngine,
             "sceneKit": sceneKitSnap,
             "snowbreak": snowPerf ?? ["mounted": snowbreak?.isMounted ?? false],
-            "portrait2d": portraitPerf ?? ["mounted": portrait?.isMounted ?? false]
+            "portrait2d": portraitPerf ?? ["mounted": portrait?.isMounted ?? false],
+            "galStage": galPerf ?? ["mounted": chatController?.isMounted ?? false, "active": false]
         ]
         if let sleepCheck {
             stageDict["rafSleepCheck"] = sleepCheck.toDictionary()
@@ -594,27 +612,60 @@ final class CoreDiagnostics: @unchecked Sendable {
             "recentSyntheses": synthSnap
         ]
 
-        // WebViews & ChatModuleServer telemetry
-        func surfaceRow(_ name: String, mounted: Bool, visible: Bool, ready: Bool, paused: Bool) -> [String: Any] {
-            let t = terms[name] ?? TerminationStat()
-            return [
-                "mounted": mounted,
-                "visible": visible,
-                "ready": ready,
-                "paused": paused,
-                "terminatedCount": t.count,
-                "lastTerminatedAt": t.lastAt as Any? ?? NSNull()
-            ]
-        }
+        // WebViews, recovery state, archive cache & ChatModuleServer telemetry
+        let snowArchiveCached = snowbreak?.hasCachedArchive ?? false
+        let portraitMounted = portrait?.isMounted ?? false
+        let snowTerm = terms["snowbreak"] ?? TerminationStat()
+        let portraitTerm = terms["portrait"] ?? TerminationStat()
+        let chatTerm = terms["chat"] ?? TerminationStat()
+        let gameTerm = terms["game"] ?? TerminationStat()
         let webviews: [String: Any] = [
-            "snowbreak": surfaceRow("snowbreak", mounted: snowbreak?.isMounted ?? false, visible: activeEngine == "snowbreak" && !chatVisible && !gameVisible, ready: snowbreak?.ready ?? false, paused: snowbreak?.isPaused ?? true),
-            "portrait": surfaceRow("portrait", mounted: portrait?.isMounted ?? false, visible: activeEngine == "portrait" && !chatVisible && !gameVisible, ready: portrait?.ready ?? false, paused: portrait?.isPaused ?? true),
-            "chat": surfaceRow("chat", mounted: chatController?.isMounted ?? false, visible: chatVisible, ready: chatController?.ready ?? false, paused: chatController?.isSuspended ?? !chatVisible),
-            "game": surfaceRow("game", mounted: gameVisible, visible: gameVisible, ready: gameVisible, paused: !gameVisible),
+            "snowbreak": CoreDiagnosticsFormatting.buildWebViewSurfaceRow(
+                mounted: snowbreak?.isMounted ?? false,
+                visible: activeEngine == "snowbreak" && !chatVisible && !gameVisible,
+                ready: snowbreak?.ready ?? false,
+                paused: snowbreak?.isPaused ?? true,
+                terminatedCount: snowTerm.count,
+                lastTerminatedAt: snowTerm.lastAt,
+                recovery: snowbreak?.recoveryState,
+                hasCachedArchive: snowArchiveCached
+            ),
+            "portrait": CoreDiagnosticsFormatting.buildWebViewSurfaceRow(
+                mounted: portraitMounted,
+                visible: activeEngine == "portrait" && !chatVisible && !gameVisible,
+                ready: portrait?.ready ?? false,
+                paused: portrait?.isPaused ?? true,
+                terminatedCount: portraitTerm.count,
+                lastTerminatedAt: portraitTerm.lastAt,
+                recovery: portrait?.recoveryState
+            ),
+            "chat": CoreDiagnosticsFormatting.buildWebViewSurfaceRow(
+                mounted: chatController?.isMounted ?? false,
+                visible: chatVisible,
+                ready: chatController?.ready ?? false,
+                paused: chatController?.isSuspended ?? !chatVisible,
+                terminatedCount: chatTerm.count,
+                lastTerminatedAt: chatTerm.lastAt,
+                recovery: chatController?.recoveryState
+            ),
+            "game": CoreDiagnosticsFormatting.buildWebViewSurfaceRow(
+                mounted: gameVisible,
+                visible: gameVisible,
+                ready: gameVisible,
+                paused: !gameVisible,
+                terminatedCount: gameTerm.count,
+                lastTerminatedAt: gameTerm.lastAt,
+                recovery: nil
+            ),
+            "snowbreakArchiveCached": snowArchiveCached,
+            "portraitLazyMounted": portraitMounted,
             "chatServer": chatController?.serverDiagnostics ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
         ]
 
-        // Unified thermal & hardware budget
+        // Unified 4-level thermal + <= 6 GiB hardware budget (read-only StageThermalPolicy decision)
+        let preferredMode = AppleHardwareBudget.currentMode
+        let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let thermalDecision = StageThermalPolicy.currentDecision(preferredMode: preferredMode)
         let onnxBudgetDict: [String: Any] = [
             "computeMode": speechPrefs.acceleration.rawValue,
             "threadCount": speechPrefs.acceleration.threadCount,
@@ -622,16 +673,13 @@ final class CoreDiagnostics: @unchecked Sendable {
             "maxFastResident": pool.fastLimit,
             "residentCache": speechPrefs.isResidentCacheEnabled
         ]
-        let thermalBudget: [String: Any] = [
-            "thermalState": AppleHardwareBudget.thermal,
-            "thermalLabel": AppleHardwareBudget.thermalLabel,
-            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
-            "renderMode": AppleHardwareBudget.currentMode.rawValue,
-            "webRenderMode": AppleHardwareBudget.currentMode.webMode,
-            "targetFPS": AppleHardwareBudget.frameRate,
-            "stage3dBudget": (snowPerf?["textureBudget"] as? [String: Any]) ?? [:],
-            "onnxBudget": onnxBudgetDict
-        ]
+        let thermalBudget = CoreDiagnosticsFormatting.buildThermalBudgetSnapshot(
+            decision: thermalDecision,
+            preferredMode: preferredMode,
+            lowPowerMode: lowPowerMode,
+            stage3dBudget: (snowPerf?["textureBudget"] as? [String: Any]) ?? [:],
+            onnxBudget: onnxBudgetDict
+        )
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.49.0"
         let buildNum = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
@@ -690,125 +738,7 @@ final class CoreDiagnostics: @unchecked Sendable {
     // MARK: - Markdown Exporter (aligned with qiban-diag/1)
 
     static func renderMarkdown(snapshot rawSnapshot: [String: Any]) -> String {
-        let s = (redactValue(rawSnapshot) as? [String: Any]) ?? rawSnapshot
-        let mem = s["memory"] as? [String: Any] ?? [:]
-        let stg = s["stage"] as? [String: Any] ?? [:]
-        let mt = s["mainThread"] as? [String: Any] ?? [:]
-        let sto = s["storage"] as? [String: Any] ?? [:]
-        let tts = s["ttsOnnx"] as? [String: Any] ?? [:]
-        let wv = s["webviews"] as? [String: Any] ?? [:]
-        let th = s["thermalBudget"] as? [String: Any] ?? [:]
-        let hyg = s["hygiene"] as? [String: Any] ?? [:]
-
-        func str(_ v: Any?, fallback: String = "—") -> String {
-            guard let v, !(v is NSNull) else { return fallback }
-            if let b = v as? Bool { return b ? "true" : "false" }
-            if let n = v as? NSNumber { return n.stringValue }
-            let text = String(describing: v).replacingOccurrences(of: "|", with: "\\|").replacingOccurrences(of: "\n", with: " ")
-            return text.isEmpty ? fallback : text
-        }
-        func fmtBytes(_ v: Any?) -> String {
-            guard let n = (v as? NSNumber)?.doubleValue else { return "—" }
-            if n >= 1_048_576 { return String(format: "%.2f MB", n / 1_048_576) }
-            return String(format: "%.1f KB", n / 1024)
-        }
-
-        let availMemText: String = {
-            if let n = mem["availableMemoryMB"] as? NSNumber, !(mem["availableMemoryMB"] is Bool) {
-                return "**\(n.stringValue) MB**"
-            }
-            return "**不可用（模拟器/无 Jetsam 限额）**"
-        }()
-        var lines: [String] = [
-            "# 栖伴核心本体原生自检报告（Core Native Diagnostics）",
-            "",
-            "- **Schema**: `\(str(s["schema"], fallback: Self.schema))`",
-            "- **生成时间**: `\(str(s["generatedAt"]))`",
-            "- **平台与设备**: `\(str(s["platform"]))` · `\(str(s["device"]))` · 版本 `\(str(s["appVersion"]))`",
-            "- **隐私脱敏**: 严格执行零 API 密钥、零 Vault 哨兵、零聊天正文与零 Base64 载荷脱敏。",
-            "",
-            "## 1. 内存占用（memory）",
-            "- `phys_footprint`: **\(str(mem["physFootprintMB"])) MB** · `os_proc_available_memory`: \(availMemText) · 总物理内存: **\(str(mem["physicalMemoryMB"])) MB**",
-            "- 余量占比: `\(str(mem["headroomRatio"]))`" + (mem["lastReleaseAt"] != nil ? " · 最近释放缓存: \(str(mem["lastReleaseBeforeMB"])) MB → \(str(mem["lastReleaseAfterMB"])) MB (Δ \(str(mem["lastReleaseDeltaMB"])) MB)" : ""),
-            "",
-            "## 2. 舞台与渲染（stage）",
-            "- 当前引擎: `\(str(stg["activeEngine"]))`"
-        ]
-        if let sc = stg["sceneKit"] as? [String: Any] {
-            lines.append("- SceneKit: mounted=\(str(sc["mounted"])) · active=\(str(sc["active"])) · contentScaleFactor=\(str(sc["contentScaleFactor"])) · preferredFPS=\(str(sc["preferredFramesPerSecond"]))")
-        }
-        if let sb = stg["snowbreak"] as? [String: Any] {
-            let perf = sb["performance"] as? [String: Any] ?? [:]
-            let tex = sb["textureBudget"] as? [String: Any] ?? [:]
-            lines.append("- 3D Snowbreak: fps=\(str(perf["fps"]))/\(str(perf["targetFPS"])) · frames=\(str(perf["frames"])) · drawCalls=\(str(perf["drawCalls"])) · tris=\(str(perf["triangles"])) · 贴图估算=\(str(tex["estimatedMiB"]))/\(str(tex["budgetMiB"])) MiB")
-        }
-        if let p2d = stg["portrait2d"] as? [String: Any] {
-            lines.append("- 2D Spine: fps=\(str(p2d["fps"])) · frames=\(str(p2d["frames"])) · lastTriangles=\(str(p2d["lastTriangles"])) · renderer=\(str(p2d["renderer"])) · isContextLost=\(str(p2d["isContextLost"]))")
-        }
-        if let raf = stg["rafSleepCheck"] as? [String: Any] {
-            lines.append("- 后台/切页 rAF 休眠验证（\(str(raf["windowMs"], fallback: "500"))ms）: surface=`\(str(raf["surface"]))` · verified=\(str(raf["verified"])) · paused=\(str(raf["paused"])) · frameDelta=\(str(raf["frameDelta"])) · asleep=\(str(raf["asleep"]))")
-        }
-
-        lines += [
-            "",
-            "## 3. 主线程与关键路径耗时（mainThread）",
-            "- 卡顿计数: `>50ms`=\(str(mt["hitchOver50Ms"])) · `>200ms`=\(str(mt["hitchOver200Ms"])) · 最大单帧=\(str(mt["maxHitchMs"]))ms",
-            "- 关键路径: `coldStartMs`=\(str(mt["coldStartMs"])) · `archiveLoadMs`=\(str(mt["archiveLoadMs"])) · `archiveCommitMs`=\(str(mt["archiveCommitMs"])) (max \(str(mt["archiveCommitMaxMs"]))) · `chatBootstrapMs`=\(str(mt["chatBootstrapMs"])) · `schemeZipInflateMaxMs`=\(str(mt["schemeZipInflateMaxMs"]))",
-            "",
-            "## 4. 存储体量与死重审计（storage）",
-            "- 主存档 `\(str(sto["archiveFile"]))`: \(fmtBytes(sto["archiveBytes"]))",
-            "- 通讯状态目录 (`ChatModule/state`): \(fmtBytes(sto["chatStateTotalBytes"]))（共 \(str(sto["chatStateKeyCount"])) 键）"
-        ]
-        if let idx = sto["unifiedMemoryIndex"] as? [String: Any] {
-            lines.append("- UnifiedMemoryIndex: DB=\(fmtBytes(idx["dbBytes"])) · WAL=\(fmtBytes(idx["walBytes"])) · 条目数=\(str(idx["entryCount"]))")
-        }
-        if let dead = sto["legacyDeadWeight"] as? [String: Any] {
-            lines.append("- 遗留死重键总占用: \(fmtBytes(dead["totalBytes"])) · 明细: `\(str(dead["keys"]))`")
-        }
-        if let top = sto["topChatStateKeys"] as? [[String: Any]], !top.isEmpty {
-            lines += ["", "| Top-5 fritia_* 键 | 体积 | Vault保护 | 遗留死重 |", "| --- | --- | --- | --- |"]
-            for row in top {
-                lines.append("| `\(str(row["key"]))` | \(fmtBytes(row["bytes"])) | \(str(row["vaultProtected"])) | \(str(row["legacyDeadWeight"])) |")
-            }
-        }
-
-        let hqPool = tts["hqPool"] as? [String: Any] ?? [:]
-        let fastPool = tts["fastPool"] as? [String: Any] ?? [:]
-        let crumb = tts["breadcrumb"] as? [String: Any] ?? [:]
-        lines += [
-            "",
-            "## 5. 离线语音与 ONNX 池（ttsOnnx）",
-            "- SharedBertSessionCache 常驻: `\(str(tts["sharedBertResident"]))` · hqPool: `\(str(hqPool["resident"]))/\(str(hqPool["limit"]))` · fastPool: `\(str(fastPool["resident"]))/\(str(fastPool["limit"]))`",
-            "- VoiceBreadcrumb: voice=`\(str(crumb["voice"]))` · stage=`\(str(crumb["stage"]))` · state=`\(str(crumb["state"]))` · warning=`\(str(crumb["incompleteWarning"]))`"
-        ]
-        if let recents = tts["recentSyntheses"] as? [[String: Any]], !recents.isEmpty {
-            lines += ["", "| 时间 | 引擎 | 音色 | 后端 | 回退 | 耗时ms | 音频s | RTF |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-            for r in recents.suffix(10) {
-                lines.append("| \(str(r["ts"])) | \(str(r["engine"])) | \(str(r["voiceID"])) | \(str(r["backend"])) | \(str(r["fallback"])) | \(str(r["elapsedMs"])) | \(str(r["audioSec"])) | \(str(r["rtf"])) |")
-            }
-        } else {
-            lines.append("- 最近合成记录: 暂无")
-        }
-
-        lines += ["", "## 6. WebView 与回环服务状态（webviews）", "| 表面 | mounted | visible | ready | paused | terminatedCount | lastTerminatedAt |", "| --- | --- | --- | --- | --- | --- | --- |"]
-        for name in ["snowbreak", "portrait", "chat", "game"] {
-            let row = wv[name] as? [String: Any] ?? [:]
-            lines.append("| `\(name)` | \(str(row["mounted"])) | \(str(row["visible"])) | \(str(row["ready"])) | \(str(row["paused"])) | \(str(row["terminatedCount"])) | \(str(row["lastTerminatedAt"])) |")
-        }
-        if let srv = wv["chatServer"] as? [String: Any] {
-            lines.append("- ChatModuleServer: `isListening`=\(str(srv["isListening"])) · `restartAttempt`=\(str(srv["restartAttempt"])) · port=\(str(srv["port"]))")
-        }
-
-        lines += [
-            "",
-            "## 7. 热态与预算调度（thermalBudget）",
-            "- 热态: `\(str(th["thermalState"]))`（\(str(th["thermalLabel"]))） · 低电量模式: `\(str(th["lowPowerMode"]))` · 渲染档位: `\(str(th["renderMode"]))` · 目标帧率: `\(str(th["targetFPS"]))`",
-            "",
-            "## 8. 安全卫生与 Vault 校验（hygiene）",
-            "- 状态: **\(str(hyg["status"]).uppercased())** · group_tts 纳管: `\(str(hyg["groupTtsProtected"]))` · group_pool 纳管: `\(str(hyg["groupPoolProtected"]))`",
-            "- 明文密钥泄漏检测: detected=`\(str(hyg["plaintextLeakDetected"]))` · leakedKeys=`\(str(hyg["plaintextLeakKeys"]))` · 遗留垃圾键: \(fmtBytes(hyg["legacyJunkBytes"]))"
-        ]
-        return redactText(lines.joined(separator: "\n"))
+        CoreDiagnosticsFormatting.renderMarkdown(snapshot: rawSnapshot)
     }
 }
 
@@ -893,7 +823,7 @@ struct CoreDiagnosticsSettingsSection: View {
                 NotificationCenter.default.post(name: AppleHardwareBudget.releaseMemoryNotification, object: nil, userInfo: ["reload": false])
                 cacheNotice = "正在回收缓存并刷新内存读数…"
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                     let afterMB = AppleHardwareBudget.memoryFootprintMB
                     CoreDiagnostics.shared.recordMemoryRelease(beforeMB: beforeMB, afterMB: afterMB)
                     refreshMemoryReadings()

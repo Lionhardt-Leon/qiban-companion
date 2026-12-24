@@ -13,7 +13,8 @@ struct CompanionHome: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var stage = CompanionStage()
     @StateObject private var snowbreak = SnowbreakStage()
-    @StateObject private var portrait = PortraitStage()
+    @StateObject private var portrait = PortraitStage(deferInitialLoad: true)
+    @StateObject private var thermalMemoryGuard = StageThermalMemoryGuard()
     @StateObject private var senses = CompanionSenses()
     @StateObject private var camera = RearCamera()
     @StateObject private var ar = SnowbreakARController()
@@ -184,7 +185,7 @@ struct CompanionHome: View {
             portrait.resume()
         } else {
             store.activateCompanion(modelKey)
-            portrait.pause()
+            portrait.teardown()
             if isSnowbreak { stage.stop(); snowbreak.resume(); ar.resumeSessionIfActive(); greetIfReady() }
             else {
                 if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
@@ -571,7 +572,19 @@ struct CompanionHome: View {
 
     private func withStageReadyObservers<V: View>(_ content: V) -> some View {
         content
-        .onChange(of:engine) { _, _ in clearTouches();pendingMotionRevision = nil;nativeEditing = false;resumeStage();syncCoreDiagSurfaces() }
+        .onChange(of: engine) { _, _ in
+            clearTouches()
+            pendingMotionRevision = nil
+            nativeEditing = false
+            resumeStage()
+            syncCoreDiagSurfaces()
+            thermalMemoryGuard.attach(
+                snowbreak: snowbreak,
+                portrait: portrait,
+                nativeStage: stage,
+                activeEngine: engine
+            )
+        }
         .onChange(of:nativePresentation) { _, value in stage.setPresentation(value);value.save() }
         .onChange(of:showBackground) { _, value in snowbreak.sceneVisible(value) }
         .onChange(of: arPlacementMode) { _, placing in
@@ -588,13 +601,11 @@ struct CompanionHome: View {
 
     private func withLifecycleObservers<V: View>(_ content: V) -> some View {
         content
-        .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
-        .onReceive(NotificationCenter.default.publisher(for:Notification.Name.NSProcessInfoPowerStateDidChange)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
-        .onReceive(NotificationCenter.default.publisher(for:AppleHardwareBudget.modeChangedNotification)){_ in stage.applyHardwareBudget()}
         .task {
             CoreDiagnostics.shared.installMainThreadMonitor()
             CoreDiagnostics.shared.markColdStartReady()
             syncCoreDiagSurfaces()
+            thermalMemoryGuard.attach(snowbreak: snowbreak, portrait: portrait, nativeStage: stage, activeEngine: engine)
             GameOrientation.applySaved()
             let cm = callManager
             let sp = speech
@@ -1430,6 +1441,7 @@ struct CompanionHome: View {
         .tint(palette.accent)
         .task {
             snowbreak.refreshLibrarySnapshotAsync()
+            portrait.refreshAsync()
             cachedHasNativeCharacter = await Task.detached(priority: .utility) { CharacterLibrary().hasCurrent }.value
         }
     }

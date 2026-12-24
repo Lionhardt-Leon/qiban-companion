@@ -267,6 +267,14 @@ final class FastVoiceEngine {
         )
     }
 
+    func clearSessionCache() {
+        session.clearSessionCache()
+    }
+
+    deinit {
+        session.clearSessionCache()
+    }
+
     private static func loadMeloLexicon(directory: URL, vocabSize: Int64) throws -> ([String: ([Int64], [Int64]?)], [Character: Int64]) {
         let tokURL = directory.appendingPathComponent("tokens.txt")
         guard (try tokURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 256 * 1024 else {

@@ -1,11 +1,14 @@
 import {planTextureBudget} from './texture-budget.js';
-import {createRenderBudget} from '../../render-budget.js';
+import {MAX_STAGE3D_DPR,clampStagePixelRatio,createRenderBudget,normalizeRenderMode} from '../../render-budget.js';
+import {disposeStageInstance} from '../../stage3d-dispose.js';
+import {applyBudgetToStagePipeline,bindStageVisibility,buildStage3DPerformance,createLoopController,createStageProbeTracker} from '../../stage3d-runtime.js';
 import {createSceneInteractions} from './scene-interactions.js';
 import {createSenses} from './senses.js';
 import {createEmbodiedActions} from '../../embodied-actions.js';
 import {quietIdleTrack,stableSeatedTrack} from '../../idle-stability.js';
 import {characterMaterial,installCharacterLights} from '../../character-materials.js';
 import {createSnowbreakPostFX} from './post-fx.js';
+import {createChibiController} from './chibi-controller.js';
 import {createLearnedMotions} from '../../learned-motions.js';
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
@@ -17,27 +20,37 @@ import {createLocalScene} from './scene.js';
 import {validateTouchBindings} from './touch-reactions.js';
 import {createMorphCurves} from './morph-curves.js';
 import {cueMorphTargetNamesPlugin} from './gltf-morph-names.js';
-export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true,universalMotions=null,performanceMode=null}={}){
+export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true,universalMotions=null,performanceMode=null,disablePostFx=false}={}){
   const checkCurrent=()=>{if(!isCurrent())throw new DOMException("Character selection superseded","AbortError");};checkCurrent();
   const orientation=runtime.getAsset("viewOrientation")?.data;
   if(orientation&&(orientation.schema!=="snowbreak-view-orientation/1"||!Number.isFinite(orientation.yawDegrees)||Math.abs(orientation.yawDegrees)>180))throw new Error("Invalid view orientation");
   let baseYaw=-Math.PI/2+THREE.MathUtils.degToRad(orientation?.yawDegrees||0);
-  const renderer=new THREE.WebGLRenderer({canvas,alpha:true,antialias:true,powerPreference:'high-performance'});
+  const readStorage=k=>{try{return localStorage.getItem(k);}catch{return null;}};
+  const initialMode=normalizeRenderMode(performanceMode||readStorage('snowRenderMode')||'adaptive');
+  const renderer=new THREE.WebGLRenderer({canvas,alpha:true,antialias:Boolean(disablePostFx),powerPreference:'high-performance'});
+  renderer.setPixelRatio(clampStagePixelRatio(globalThis.devicePixelRatio||1));
   const scene=new THREE.Scene(),group=new THREE.Group(),characterGroup=new THREE.Group(),camera=new THREE.PerspectiveCamera(32,1,.15,100);group.rotation.y=baseYaw;scene.add(group);group.add(characterGroup);
   const lighting=installCharacterLights(scene,renderer);
   const postFx=createSnowbreakPostFX(renderer);
-  const readStorage=k=>{try{return localStorage.getItem(k);}catch{return null;}};
-  const budget=createRenderBudget();budget.configure({mode:performanceMode||readStorage('snowRenderMode')||'adaptive'});
-  postFx.setEnabled(budget.snapshot().mode!=='battery');
+  const budget=createRenderBudget();
+  applyBudgetToStagePipeline(budget,{mode:initialMode},{lighting,postFx,disablePostFx});
   let budgetRatio=0,totalFrames=0;
-  function setRenderBudget(value){budget.configure(value);const snap=budget.snapshot();lighting.setBudget(snap);postFx.setEnabled(snap.mode!=='battery');budgetRatio=0;fit();return performanceState();}
+  const probe=createStageProbeTracker();
+  function setRenderBudget(value){
+    applyBudgetToStagePipeline(budget,value,{lighting,postFx,disablePostFx});
+    budgetRatio=0;
+    fit();
+    return performanceState();
+  }
   function releaseCache(){if(disposed)return;renderer.renderLists?.dispose?.();}
-  function performanceState(){return {...budget.snapshot(),postFx:postFx.snapshot(),backend:'WebGL2 / GPU skinning',frames:totalFrames,paused:canvas.dataset.snowbreakPaused==='true',drawingBuffer:[canvas.width,canvas.height],pixelRatio:renderer.getPixelRatio(),drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,gpuResources:{textures:renderer.info.memory.textures,geometries:renderer.info.memory.geometries},gpuTimingAvailable:false};}
-  let textureBudget=null;let senses,sceneInteractions;let root,faceRoot,localScene,surfaceOverlay,framingBounds=null,sceneEnvelope=null,framingEvidence=null,activeFramingHash=null,disposed=false,onFrame=null,sampleTime=0;const bindings=[],geometries=new Set(),materials=new Set(),textures=new Set(),maps=new Map(),normalMaps=new Map(),ormMaps=new Map(),extraMaps=new Map(),states=new Map();
+  function performanceState(){
+    const effectivePaused=loop?loop.isEffectivePaused():(canvas.dataset.snowbreakPaused==='true'||Boolean(typeof document!=='undefined'&&document.hidden));
+    return buildStage3DPerformance({renderer,canvas,budgetSnap:budget.snapshot(),postFxSnap:postFx.snapshot(),frames:totalFrames,probe,isPaused:effectivePaused,backend:'WebGL2 / GPU skinning',gpuTimingAvailable:false});
+  }
+  let textureBudget=null,loop=null,unbindVisibility=null;let senses,sceneInteractions;let root,faceRoot,localScene,surfaceOverlay,framingBounds=null,sceneEnvelope=null,framingEvidence=null,activeFramingHash=null,disposed=false,onFrame=null,sampleTime=0;const bindings=[],skeletons=[],geometries=new Set(),materials=new Set(),textures=new Set(),maps=new Map(),normalMaps=new Map(),ormMaps=new Map(),extraMaps=new Map(),states=new Map();
   const bodyBoneSet=new Set(),framingByClip=new Map();const rootLock=runtime.getAsset('rootMotionPolicy')?.data;
   let lastSkeletonUpdates=0,surfaceSequence=0,resizeCount=0,fitCount=0;let viewport=null,cachedBounds=null;
   let arActive=false,arRoomHidden=true,arSavedRoom=null,arSavedScene=null,arSavedLighting=null,arSmoothExp=1.06,arSmoothWarmth=0.5,arBaseOffsetY=0;
-  let proportionMode='normal',chibiBlend=0,chibiTarget=0,chibiSaved=[];
   const shadowCatcherGeo=new THREE.PlaneGeometry(8,8);shadowCatcherGeo.rotateX(-Math.PI/2);
   const shadowCatcherMat=new THREE.ShadowMaterial({opacity:0.34,depthWrite:false});
   const shadowCatcher=new THREE.Mesh(shadowCatcherGeo,shadowCatcherMat);shadowCatcher.receiveShadow=true;shadowCatcher.visible=false;shadowCatcher.renderOrder=-1;
@@ -81,8 +94,27 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
     m.renderOrder=state.renderOrder||0;m.material=characterMaterial(name,map,normalMaps.get(name),state,ormMaps.get(name)||null,extraMaps.get(name)||null);materials.add(m.material);m.castShadow=m.isSkinnedMesh&&!state.transparent;m.receiveShadow=m.material.userData.profile==='cloth-or-room';});}
   function firstPose(part,clip){if(!clip)return;const tracks=new Map(clip.tracks.map(t=>[t.bone,t]));part.traverse(b=>{if(!b.isBone)return;const k=tracks.get(b.name)?.keys?.[0];if(!k||k.length!==10||!k.every(Number.isFinite))throw new Error('骨骼初始姿态缺失');b.position.fromArray(k);b.quaternion.fromArray(k,3);b.scale.fromArray(k,7);});}
   function bindClip(part,clip,target=bindings,upperOnly=false){if(!clip)return;const tracks=new Map(clip.tracks.map(t=>[t.bone,t]));if(tracks.size!==clip.tracks.length)throw new Error('Duplicate animation bones');part.traverse(b=>{if(!b.isBone||(part===root&&!bodyBoneSet.has(b))||(upperOnly&&!/^Bip001-(Spine[0-9]*|Neck|Head|[LR]-(Clavicle|UpperArm|Forearm|Hand|Finger[0-9]*))$/.test(b.name)))return;const track=tracks.get(b.name);if(upperOnly&&!track)return;if(!track||track.keys.length!==clip.frames||track.keys.some(k=>k.length!==10||!k.every(Number.isFinite)||Math.abs(k.slice(3,7).reduce((s,v)=>s+v*v,0)-1)>.05))throw new Error('Invalid bone animation');target.push({bone:b,track,clip});});}
-  function dispose(){if(disposed)return;disposed=true;removeEventListener('resize',fit);renderer.setAnimationLoop(null);surfaceOverlay?.dispose();senses?.dispose();sceneInteractions?.dispose();postFx.dispose();lighting.dispose();for(const x of geometries)x.dispose();for(const x of materials)x.dispose();for(const x of textures){x.dispose();const image=x.image;if(image?.close)image.close();else if(image?.tagName==='CANVAS'){image.width=image.height=0;}else if(image?.tagName==='IMG')image.src='';x.image=null;}maps.clear();normalMaps.clear();ormMaps.clear();extraMaps.clear();states.clear();textures.clear();materials.clear();geometries.clear();bindings.length=0;root?.removeFromParent();localScene?.root?.removeFromParent();renderer.renderLists?.dispose?.();renderer.dispose();}
-  function fit(){if(disposed||!root)return;fitCount++;const w=canvas.clientWidth||innerWidth,h=canvas.clientHeight||innerHeight,ratio=budget.ratio(w,h,devicePixelRatio||1);
+  function dispose(){
+    if(disposed)return;
+    disposed=true;
+    removeEventListener('resize',fit);
+    unbindVisibility?.();
+    unbindVisibility=null;
+    loop?.setPaused(true);
+    disposeStageInstance({
+      renderer,
+      roots:[scene,root,faceRoot,localScene?.root],
+      subsystems:[surfaceOverlay,senses,sceneInteractions,postFx,lighting,localScene],
+      collections:[maps,normalMaps,ormMaps,extraMaps,states,textures,materials,geometries],
+      arrays:[bindings,skeletons],
+      detachNodes:[root,faceRoot],
+      extraGeometries:geometries,
+      extraMaterials:materials,
+      extraTextures:textures,
+      extraSkeletons:skeletons
+    });
+  }
+  function fit(){if(disposed||!root)return;fitCount++;const w=canvas.clientWidth||innerWidth,h=canvas.clientHeight||innerHeight,dpr=clampStagePixelRatio(globalThis.devicePixelRatio||1),ratio=Math.min(MAX_STAGE3D_DPR,budget.ratio(w,h,dpr));
     if(!viewport||viewport.w!==w||viewport.h!==h||viewport.ratio!==ratio){renderer.setPixelRatio(ratio);renderer.setSize(w,h,false);viewport={w,h,ratio};resizeCount++;}
     group.updateMatrixWorld(true);
     if(!framingBounds&&!cachedBounds){root.traverse(m=>{if(m.isSkinnedMesh){m.skeleton.update();m.computeBoundingBox();}});cachedBounds=new THREE.Box3().setFromObject(root).applyMatrix4(group.matrixWorld.clone().invert());}
@@ -163,7 +195,7 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
     }
     localScene=await createLocalScene(runtime,group,prepareMeshes);checkCurrent();renderer.localClippingEnabled=!!localScene.hasCutaway;
     const morphCurves=createMorphCurves(runtime.getAsset('morphCurves')?.data,runtime,faceRoot||root);
-    const skeletons=[];root.traverse(m=>{if(m.isSkinnedMesh&&!skeletons.includes(m.skeleton))skeletons.push(m.skeleton);if(m.isSkinnedMesh)m.frustumCulled=false;});
+    root.traverse(m=>{if(m.isSkinnedMesh&&!skeletons.includes(m.skeleton))skeletons.push(m.skeleton);if(m.isSkinnedMesh)m.frustumCulled=false;});
     const duration=clip?(clip.frames-1)/clip.fps:0,q0=new THREE.Quaternion(),q1=new THREE.Quaternion();
     let standbyDuration=0,standbyLabel='D待机',startAsStandby=false,poseMode='sample',standbyBindings=[];
     const transition=runtime.getAsset('stateTransition')?.data;
@@ -207,52 +239,10 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
     surfaceOverlay=createSurfaceOverlay(root,scene,camera);
     const embodiment=createEmbodiedActions(root,yaw=>{bodyYaw=yaw;orient();},()=>frame.yaw+modelFrame.yaw);
     const pickSurface=createSurfacePicker(root,camera,canvas,localScene.root);sceneInteractions=createSceneInteractions(root,camera,canvas,pickSurface,runtime.getAsset('sceneInteractions')?.data,localScene.contactSurface,runtime.current.characterId);senses=createSenses(root,camera,canvas);
-    const chibiBoneSpecs=[
-      ['Bip001-Pelvis',0.66],
-      ['Bip001-L-Thigh',0.80],['Bip001-R-Thigh',0.80],
-      ['Bip001-L-Foot',1.24],['Bip001-R-Foot',1.24],
-      ['Bip001-L-UpperArm',0.84],['Bip001-R-UpperArm',0.84],
-      ['Bip001-L-Hand',1.22],['Bip001-R-Hand',1.22],
-      ['Bip001-Neck',0.86],
-      ['Bip001-Head',2.22]
-    ].map(([name,factor])=>({bone:root.getObjectByName(name),factor})).filter(x=>x.bone);
-    const chibiFootL=root.getObjectByName('Bip001-L-Foot'),chibiFootR=root.getObjectByName('Bip001-R-Foot');
-    const chibiRootSavedPos=new THREE.Vector3();let chibiRootApplied=false,chibiLastNow=performance.now();
-    function restoreChibi(){
-      for(const s of chibiSaved)s.bone.scale.copy(s.base);
-      chibiSaved=[];
-      if(chibiRootApplied){root.position.copy(chibiRootSavedPos);chibiRootApplied=false;}
-    }
-    function applyChibi(){
-      const now=performance.now(),dt=Math.min(0.25,Math.max(0.001,(now-chibiLastNow)/1000));chibiLastNow=now;
-      chibiBlend+=(chibiTarget-chibiBlend)*(1-Math.exp(-dt*10));
-      if(Math.abs(chibiBlend-chibiTarget)<0.002)chibiBlend=chibiTarget;
-      if(chibiBlend<=0.001||!chibiBoneSpecs.length)return;
-      const w=chibiBlend*chibiBlend*(3-2*chibiBlend);
-      group.updateMatrixWorld(true);
-      const beforeFootY=(chibiFootL&&chibiFootR)?Math.min(chibiFootL.getWorldPosition(new THREE.Vector3()).y,chibiFootR.getWorldPosition(new THREE.Vector3()).y):null;
-      chibiRootSavedPos.copy(root.position);chibiRootApplied=true;
-      for(const {bone,factor} of chibiBoneSpecs){
-        const base=bone.scale.clone();
-        chibiSaved.push({bone,base});
-        bone.scale.multiplyScalar(THREE.MathUtils.lerp(1,factor,w));
-      }
-      group.updateMatrixWorld(true);
-      if(beforeFootY!==null){
-        const afterFootY=Math.min(chibiFootL.getWorldPosition(new THREE.Vector3()).y,chibiFootR.getWorldPosition(new THREE.Vector3()).y);
-        const drop=beforeFootY-afterFootY;
-        // Keep feet planted cleanly on the ground in AR & standing modes, while staying centered in normal view.
-        root.position.y+=drop*(arActive?1.0:0.88);
-      }
-      group.updateMatrixWorld(true);
-      const skelSeen=new Set();
-      root.traverse(m=>{if(m.isSkinnedMesh&&!skelSeen.has(m.skeleton)){m.skeleton.update();skelSeen.add(m.skeleton);}});
-    }
-    function setProportionMode(mode){
-      proportionMode=mode==='chibi'?'chibi':'normal';
-      chibiTarget=proportionMode==='chibi'?1:0;
-      return {mode:proportionMode,blend:chibiBlend};
-    }
+    const chibi=createChibiController(root,group,{isArActive:()=>arActive});
+    const restoreChibi=()=>chibi.restore();
+    const applyChibi=()=>chibi.apply();
+    const setProportionMode=mode=>chibi.setMode(mode);
     function computeArGroundOffset(){
       restoreChibi();
       const prevPos=characterGroup.position.clone();
@@ -355,13 +345,35 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
         }
       }
     }
-    const arState=()=>({active:arActive,roomHidden:arRoomHidden,shadowCatcher:shadowCatcher.visible,groundOffsetY:arBaseOffsetY,proportionMode,chibiBlend});
-    const renderLoop=()=>{if(disposed||canvas.dataset.snowbreakPaused==='true'||document.hidden){budget.resetClock();return;}if(!budget.begin())return;const ratio=budget.ratio(canvas.clientWidth||innerWidth,canvas.clientHeight||innerHeight,devicePixelRatio||1);if(Math.abs(ratio-budgetRatio)>.02){budgetRatio=ratio;fit();}restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);totalFrames++;};
-    function pauseLoop(){if(disposed)return;budget.resetClock();renderer.setAnimationLoop(null);}
-    function kickLoop(){if(disposed)return;budget.resetClock();renderer.setAnimationLoop(null);renderer.setAnimationLoop(renderLoop);}
-    const onWake=()=>{if(!disposed&&!document.hidden&&canvas.dataset.snowbreakPaused!=='true')kickLoop();};
-    document.addEventListener('visibilitychange',onWake);addEventListener('focus',onWake);addEventListener('pageshow',onWake);
-    fit();await renderer.compileAsync(scene,camera);checkCurrent();addEventListener('resize',fit);renderer.setAnimationLoop(renderLoop);
+    const arState=()=>{
+      const prop=chibi.state();
+      return {active:arActive,roomHidden:arRoomHidden,shadowCatcher:shadowCatcher.visible,groundOffsetY:arBaseOffsetY,proportionMode:prop.mode,chibiBlend:prop.blend};
+    };
+    const renderLoop=()=>{if(disposed||loop.isEffectivePaused()){loop.sync();return;}if(!budget.begin())return;const dpr=clampStagePixelRatio(globalThis.devicePixelRatio||1),ratio=Math.min(MAX_STAGE3D_DPR,budget.ratio(canvas.clientWidth||innerWidth,canvas.clientHeight||innerHeight,dpr));if(Math.abs(ratio-budgetRatio)>.02){budgetRatio=ratio;fit();}restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);totalFrames++;};
+    loop=createLoopController({
+      initialPaused:canvas.dataset.snowbreakPaused==='true',
+      isDisposed:()=>disposed,
+      onStart:()=>{budget.resetClock();renderer.setAnimationLoop(renderLoop);},
+      onStop:()=>{budget.resetClock();renderer.setAnimationLoop(null);},
+      onPauseTransition:()=>{probe.rebase(totalFrames);}
+    });
+    function setPaused(flag){
+      if(disposed)return;
+      canvas.dataset.snowbreakPaused=flag?'true':'false';
+      loop.setPaused(Boolean(flag));
+    }
+    function pauseLoop(){
+      setPaused(true);
+    }
+    function kickLoop(){
+      setPaused(false);
+    }
+    unbindVisibility=bindStageVisibility(loop);
+    fit();
+    await renderer.compileAsync(scene,camera);
+    checkCurrent();
+    addEventListener('resize',fit);
+    loop.sync();
     const materialState=()=>{const result=[];root.traverse(m=>{if(m.isMesh)result.push({name:m.userData.snowbreakMaterialName,textured:!!m.userData.previewMap,normalMapped:!!m.material.normalMap,diffuseSize:m.material.map?[m.material.map.image.width,m.material.map.image.height]:null,normalSize:m.material.normalMap?[m.material.normalMap.image.width,m.material.normalMap.image.height]:null,anisotropy:m.material.map?.anisotropy||0,profile:m.material.userData.profile,alphaTest:m.material.alphaTest});});return result;};
     const setTexturePreview=enabled=>root.traverse(m=>{if(m.isMesh){m.material.map=enabled?m.userData.previewMap:null;m.material.color.set(m.material.map?0xffffff:0xcac7c3);m.material.needsUpdate=true;}});
     const faceCandidateState=()=>({available:!!faceRoot,visible:!!faceRoot?.visible,originalAssemblyVerified:false});
@@ -372,7 +384,7 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
     let learned=safeLearned(universalMotions);
     function setUniversalMotions(extra){learned=safeLearned(extra);return learned.available();}
     function attachmentState(){const out=[];root.updateWorldMatrix(true,true);root.traverse(node=>{if(!node.userData.sourceAttachment)return;node.traverse(mesh=>{if(!mesh.isSkinnedMesh)return;mesh.skeleton.update();const sum=new THREE.Vector3(),n=mesh.geometry.attributes.position.count;for(let i=0;i<n;i++)sum.add(mesh.getVertexPosition(i,new THREE.Vector3()).applyMatrix4(mesh.matrixWorld));out.push({kind:node.userData.sourceAttachment,vertices:n,center:sum.divideScalar(n).toArray(),sharedBones:mesh.skeleton.bones.every(b=>root.getObjectByName(b.name)===b)});});});return out;}
-    const disposeAll=()=>{document.removeEventListener('visibilitychange',onWake);removeEventListener('focus',onWake);removeEventListener('pageshow',onWake);dispose();};
-    return {pauseLoop,kickLoop,setARMode,setARFrame,arState,setProportionMode,proportionState:()=>({mode:proportionMode,blend:chibiBlend}),textureBudgetState:()=>textureBudget?.snapshot(),attachmentState,performanceState,setRenderBudget,releaseCache,setUniversalMotions,projectedBone:name=>{const p=root.getObjectByName(name)?.getWorldPosition(new THREE.Vector3()).project(camera),r=canvas.getBoundingClientRect();return p?[r.left+(p.x+1)*r.width/2,r.top+(1-p.y)*r.height/2]:null;},modelDragScale:()=>{const pivot=root.getObjectByName('Bip001-Pelvis')||root.getObjectByName('Bone_pelvis')||root.getObjectByName('Bone_root')||root;const distance=Math.max(.05,pivot.getWorldPosition(new THREE.Vector3()).sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3()))),height=2*distance*Math.tan(THREE.MathUtils.degToRad(camera.fov/2))/camera.zoom;return {x:height*camera.aspect/frame.stretchX,y:height/frame.stretchY};},furnitureContacts:names=>Object.fromEntries(names.map(n=>{const bone=root.getObjectByName(n);return [n,bone?localScene.contactSurface?.(bone.getWorldPosition(new THREE.Vector3())):null]})),setModelFrame,modelFrameState:()=>({...modelFrame}),placementState:()=>({model:characterGroup.matrixWorld.toArray(),room:localScene.root?.matrixWorld.toArray(),camera:camera.matrixWorld.toArray()}),embodiment,sceneInteractions,sensesState:senses.snapshot,setGaze:senses.gaze,senseTouch:senses.touch,resetSenses:senses.reset,postureState:()=>Object.fromEntries(['Bip001-Pelvis','Bip001-Head','Bip001-L-Thigh','Bip001-L-Calf','Bip001-L-Foot','Bip001-R-Thigh','Bip001-R-Calf','Bip001-R-Foot'].map(n=>[n,root.getObjectByName(n)?.getWorldPosition(new THREE.Vector3()).toArray()])),presentationDefault:runtime.getAsset('presentationDefault')?.data,lightingState:lighting.snapshot,setLighting:lighting.set,boneWorldPoints:names=>Object.fromEntries(names.slice(0,32).map(name=>[name,root.getObjectByName(name)?.getWorldPosition(new THREE.Vector3()).toArray()])),bonePoseState:()=>{const out=[];root.traverse(b=>{if(b.isBone)out.push({name:b.name,position:b.position.toArray(),quaternion:b.quaternion.toArray(),scale:b.scale.toArray()});});return out;},cameraState:()=>({position:camera.position.toArray(),projection:camera.projectionMatrix.toArray()}),learnedOptions:()=>learned.available(),applyLearnedMotion:(...args)=>learned.apply(...args),learnedDiagnostics:()=>learned.snapshot(),presentationDiagnostics:()=>({resizeCount,fitCount}),touchBindings:()=>touchBindings.map(b=>({...b,gestures:[...b.gestures]})),setRoomVisible:localScene.setRoomVisible,setSceneCutaway:localScene.setCutaway,sceneState:localScene.snapshot,setSceneVisible:localScene.setVisible,morphState:morphCurves.snapshot,framingEnvelopeState:()=>({precomputed:!!framingBounds,evaluatedFrames:framingEvidence?.evaluatedFrames||0,perClip:framingByClip.size,activeSource:activeFramingHash}),resourceState:()=>({sourceTextures:textures.size,drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,geometries:renderer.info.memory.geometries,textures:renderer.info.memory.textures}),setSurfaceLabels:surfaceOverlay.set,surfaceOverlayState:surfaceOverlay.snapshot,armPreview,leftArmPreview,dispose:disposeAll,pickSurface,drawSnapshot,faceViewer,setFrame,frameState:()=>({...frame}),displayOnly:true,originalShaderVerified:false,originalInteractionVerified:false,materialState,setTexturePreview,faceCandidateState,showFaceCandidate,selectSample,sampleOptions:()=>[...samples].map(([id,s])=>({id,label:s.label,duration:s.duration,sourceShowElementId:s.sourceShowElementId,persistentState:s.persistentState,endPolicy:s.endPolicy,afterScene:s.afterScene})),get duration(){return selectedDuration},seek,standbyDuration,standbyLabel,startAsStandby,seekStandby:s=>{if(sceneEnvelope){sceneEnvelope=null;fit();}const sourceYaw=localScene.setAnchor?.(catalog?.defaultId);if(sourceYaw!==null&&sourceYaw!==undefined){baseYaw=-Math.PI/2+THREE.MathUtils.degToRad(sourceYaw);autoYaw=0;orient();}if(standbyDuration>0)seek(s%standbyDuration,standbyBindings,standbyDuration);},setFrameHandler:fn=>onFrame=fn,sampleState:()=>({lastSkeletonUpdates,sampleId:selectedId,time:sampleTime,poseMode,standbyDuration,nativeInitializationVerified:false,viewYaw:group.rotation.y,autoYaw,bodyBones:bindings.filter(x=>x.clip===clip).length,faceBones:bindings.filter(x=>x.clip!==clip).length,hand:root.getObjectByName('Bip001-R-Hand')?.getWorldPosition(new THREE.Vector3()).toArray()})};
+    const disposeAll=()=>{dispose();};
+    return {setPaused,pauseLoop,kickLoop,setARMode,setARFrame,arState,setProportionMode,proportionState:()=>chibi.state(),textureBudgetState:()=>textureBudget?.snapshot(),attachmentState,performanceState,setRenderBudget,releaseCache,setUniversalMotions,projectedBone:name=>{const p=root.getObjectByName(name)?.getWorldPosition(new THREE.Vector3()).project(camera),r=canvas.getBoundingClientRect();return p?[r.left+(p.x+1)*r.width/2,r.top+(1-p.y)*r.height/2]:null;},modelDragScale:()=>{const pivot=root.getObjectByName('Bip001-Pelvis')||root.getObjectByName('Bone_pelvis')||root.getObjectByName('Bone_root')||root;const distance=Math.max(.05,pivot.getWorldPosition(new THREE.Vector3()).sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3()))),height=2*distance*Math.tan(THREE.MathUtils.degToRad(camera.fov/2))/camera.zoom;return {x:height*camera.aspect/frame.stretchX,y:height/frame.stretchY};},furnitureContacts:names=>Object.fromEntries(names.map(n=>{const bone=root.getObjectByName(n);return [n,bone?localScene.contactSurface?.(bone.getWorldPosition(new THREE.Vector3())):null]})),setModelFrame,modelFrameState:()=>({...modelFrame}),placementState:()=>({model:characterGroup.matrixWorld.toArray(),room:localScene.root?.matrixWorld.toArray(),camera:camera.matrixWorld.toArray()}),embodiment,sceneInteractions,sensesState:senses.snapshot,setGaze:senses.gaze,senseTouch:senses.touch,resetSenses:senses.reset,postureState:()=>Object.fromEntries(['Bip001-Pelvis','Bip001-Head','Bip001-L-Thigh','Bip001-L-Calf','Bip001-L-Foot','Bip001-R-Thigh','Bip001-R-Calf','Bip001-R-Foot'].map(n=>[n,root.getObjectByName(n)?.getWorldPosition(new THREE.Vector3()).toArray()])),presentationDefault:runtime.getAsset('presentationDefault')?.data,lightingState:lighting.snapshot,setLighting:lighting.set,boneWorldPoints:names=>Object.fromEntries(names.slice(0,32).map(name=>[name,root.getObjectByName(name)?.getWorldPosition(new THREE.Vector3()).toArray()])),bonePoseState:()=>{const out=[];root.traverse(b=>{if(b.isBone)out.push({name:b.name,position:b.position.toArray(),quaternion:b.quaternion.toArray(),scale:b.scale.toArray()});});return out;},cameraState:()=>({position:camera.position.toArray(),projection:camera.projectionMatrix.toArray()}),learnedOptions:()=>learned.available(),applyLearnedMotion:(...args)=>learned.apply(...args),learnedDiagnostics:()=>learned.snapshot(),presentationDiagnostics:()=>({resizeCount,fitCount}),touchBindings:()=>touchBindings.map(b=>({...b,gestures:[...b.gestures]})),setRoomVisible:localScene.setRoomVisible,setSceneCutaway:localScene.setCutaway,sceneState:localScene.snapshot,setSceneVisible:localScene.setVisible,morphState:morphCurves.snapshot,framingEnvelopeState:()=>({precomputed:!!framingBounds,evaluatedFrames:framingEvidence?.evaluatedFrames||0,perClip:framingByClip.size,activeSource:activeFramingHash}),resourceState:()=>({sourceTextures:textures.size,drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,geometries:renderer.info.memory.geometries,textures:renderer.info.memory.textures}),setSurfaceLabels:surfaceOverlay.set,surfaceOverlayState:surfaceOverlay.snapshot,armPreview,leftArmPreview,dispose:disposeAll,pickSurface,drawSnapshot,faceViewer,setFrame,frameState:()=>({...frame}),displayOnly:true,originalShaderVerified:false,originalInteractionVerified:false,materialState,setTexturePreview,faceCandidateState,showFaceCandidate,selectSample,sampleOptions:()=>[...samples].map(([id,s])=>({id,label:s.label,duration:s.duration,sourceShowElementId:s.sourceShowElementId,persistentState:s.persistentState,endPolicy:s.endPolicy,afterScene:s.afterScene})),get duration(){return selectedDuration},seek,standbyDuration,standbyLabel,startAsStandby,seekStandby:s=>{if(sceneEnvelope){sceneEnvelope=null;fit();}const sourceYaw=localScene.setAnchor?.(catalog?.defaultId);if(sourceYaw!==null&&sourceYaw!==undefined){baseYaw=-Math.PI/2+THREE.MathUtils.degToRad(sourceYaw);autoYaw=0;orient();}if(standbyDuration>0)seek(s%standbyDuration,standbyBindings,standbyDuration);},setFrameHandler:fn=>onFrame=fn,sampleState:()=>({lastSkeletonUpdates,sampleId:selectedId,time:sampleTime,poseMode,standbyDuration,nativeInitializationVerified:false,viewYaw:group.rotation.y,autoYaw,bodyBones:bindings.filter(x=>x.clip===clip).length,faceBones:bindings.filter(x=>x.clip!==clip).length,hand:root.getObjectByName('Bip001-R-Hand')?.getWorldPosition(new THREE.Vector3()).toArray()})};
   }catch(e){dispose();throw e;}
 }

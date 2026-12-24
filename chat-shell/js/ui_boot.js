@@ -6,7 +6,15 @@ import { pairedAccentForMode } from './theme_tokens.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
 import { reconcileUnifiedChatMemory } from './kb_memory_service.js';
 import { handleAudioRouteEvent } from './group_call_service.js';
-import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState, pauseGalPlayer } from './ui_gal.js';
+import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState } from './ui_gal.js';
+import {
+  getGalLifecycleSnapshot,
+  getGalStagePerformance,
+  setChatHostVisible,
+  setGalDocumentHidden,
+  setGalExplicitPaused,
+  setGalPageHidden
+} from './gal_lifecycle.js';
 import { syncHeaderTtsMute } from './ui_header.js';
 import { applyTheme } from './ui_settings.js';
 import { mountStateCard } from './ui_state_card.js';
@@ -20,8 +28,63 @@ onSettingsUpdated(detail => {
 });
 
 // 2. Bind browser/native lifecycle events centrally in UI host layer and delegate to pure handlers & Gal stage.
-document.addEventListener('qiban-suspend', handleSuspend);
-window.addEventListener('qiban-suspend', handleSuspend);
+function applyChatVisible(visible) {
+  const next = Boolean(visible);
+  setChatHostVisible(next);
+  if (!next) {
+    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+  }
+  return getGalLifecycleSnapshot();
+}
+
+function onHostSuspend() {
+  setChatHostVisible(false);
+  handleSuspend();
+}
+
+function onHostResume() {
+  setChatHostVisible(!document.hidden);
+}
+
+setGalDocumentHidden(Boolean(document.hidden));
+window.QibanGalStage = {
+  setChatVisible: visible => applyChatVisible(visible),
+  suspend: () => applyChatVisible(false),
+  resume: () => applyChatVisible(true),
+  setPaused: paused => {
+    setGalExplicitPaused(Boolean(paused));
+    return getGalLifecycleSnapshot();
+  },
+  state: () => getGalLifecycleSnapshot(),
+  performance: () => getGalStagePerformance()
+};
+
+function attachGalBridgeEntries() {
+  const api = window.QibanNative;
+  if (!api) return;
+  api.galPerformance = () => getGalStagePerformance();
+  if (typeof api.setChatVisible !== 'function') {
+    api.setChatVisible = visible => applyChatVisible(visible);
+  }
+  if (typeof api.suspendSurface !== 'function') {
+    api.suspendSurface = () => {
+      onHostSuspend();
+      return getGalLifecycleSnapshot();
+    };
+  }
+  if (typeof api.resumeSurface !== 'function') {
+    api.resumeSurface = () => applyChatVisible(true);
+  }
+}
+attachGalBridgeEntries();
+
+document.addEventListener('qiban-suspend', onHostSuspend);
+window.addEventListener('qiban-suspend', onHostSuspend);
+document.addEventListener('qiban-resume', onHostResume);
+window.addEventListener('qiban-resume', onHostResume);
+document.addEventListener('qiban-chat-visibility', ev => {
+  applyChatVisible(Boolean(ev.detail?.visible));
+});
 document.addEventListener('qiban-call-turn', ev => handleCallTurnDetail(ev.detail || {}));
 document.addEventListener('qiban-speech-level', ev => handleGalSpeechLevel(ev.detail?.value));
 document.addEventListener('qiban-speech-state', ev => handleGalSpeechState(ev.detail || {}));
@@ -46,19 +109,33 @@ document.addEventListener('qiban-global-prompt-sync', ev => {
   if (typeof detail.systemPrompt === 'string') saveCompanionGlobalPrompt(detail.systemPrompt);
 });
 document.addEventListener('qiban-reconcile-layout', () => {
+  setChatHostVisible(!document.hidden);
   const vvh = Math.round(window.visualViewport?.height || window.innerHeight);
   if (vvh > 0) document.documentElement.style.setProperty('--vvh', `${vvh}px`);
   const list = document.getElementById('message-list');
   if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 120) list.scrollTop = list.scrollHeight;
 });
 document.addEventListener('visibilitychange', () => {
-  pauseGalPlayer(document.hidden);
-  if (document.hidden) void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
+  const hidden = Boolean(document.hidden);
+  setGalDocumentHidden(hidden);
+  if (hidden) {
+    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
+  }
   if (document.visibilityState === 'visible') handleBecameVisible();
+});
+window.addEventListener('pagehide', () => {
+  setGalPageHidden(true);
+  void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+});
+window.addEventListener('pageshow', () => {
+  setGalPageHidden(false);
+  setGalDocumentHidden(Boolean(document.hidden));
 });
 
 try {
   if (window.QibanNative?.initialize) await window.QibanNative.initialize();
+  attachGalBridgeEntries();
   const { initApp } = await import('./ui.js');
   await initApp();
   void reconcileUnifiedChatMemory();

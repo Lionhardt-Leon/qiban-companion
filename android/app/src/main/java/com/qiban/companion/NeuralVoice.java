@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.*;
 
 /** Same G2P, WordPiece alignment, STFT and staged GPT-SoVITS tensors as the iOS engine. */
-final class NeuralVoice {
+final class NeuralVoice implements AutoCloseable {
     private static final int STFT_NFFT = 2048, STFT_HOP = 640, STFT_HALF = 1024, STFT_PAD = 704;
     private static final float[] HANN_2048 = new float[STFT_NFFT];
     private static final int[] BIT_REV_2048 = new int[STFT_NFFT];
@@ -83,13 +83,31 @@ final class NeuralVoice {
     private static final Object G2P_LOCK=new Object(),SHARED_BERT_LOCK=new Object();
     private static String lastG2PResources="",lastG2PConfig="",sharedBertKey="";
     private static OrtSession sharedBertSession=null;
-    static boolean isSharedBertResident(){synchronized(SHARED_BERT_LOCK){return sharedBertSession!=null;}}
-    static void invalidateSharedSessions(){
-        synchronized(G2P_LOCK){lastG2PResources="";lastG2PConfig="";}
-        synchronized(SHARED_BERT_LOCK){
-            if(sharedBertSession!=null){try{sharedBertSession.close();}catch(Exception ignored){}sharedBertSession=null;}
-            sharedBertKey="";
+    static boolean isSharedBertResident() {
+        synchronized (SHARED_BERT_LOCK) {
+            return sharedBertSession != null;
         }
+    }
+
+    static void releaseSharedBert() {
+        synchronized (SHARED_BERT_LOCK) {
+            if (sharedBertSession != null) {
+                try {
+                    sharedBertSession.close();
+                } catch (Exception ignored) {
+                }
+                sharedBertSession = null;
+            }
+            sharedBertKey = "";
+        }
+    }
+
+    static void invalidateSharedSessions() {
+        synchronized (G2P_LOCK) {
+            lastG2PResources = "";
+            lastG2PConfig = "";
+        }
+        releaseSharedBert();
     }
     private void ensureG2PInitializedLocked()throws IOException {
         String res=new File(root,"resources").getAbsolutePath();
@@ -103,6 +121,7 @@ final class NeuralVoice {
     private final RefFeature defaultRef;
     private final VoiceEmotionRefStore emotionRefStore;
     private final Map<String,RefFeature> refFeatureCache=new ConcurrentHashMap<>();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final JSONObject vocabulary;
     private final boolean accelerated;private final int threads;
     private volatile String lastRunBackend="CPU";private volatile boolean lastRunFallback=false;
@@ -121,6 +140,44 @@ final class NeuralVoice {
         vocabulary=language.equals("zh")?FilesSupport.json(new File(root,"shared/tokenizer.json"),4*1024*1024).getJSONObject("model").getJSONObject("vocab"):null;
     }
     String getVoiceID(){return voiceID;}
+
+    static String sharedBertCacheKey(File bertFile, boolean accelerated, int threads) {
+        return bertFile.getAbsolutePath() + "|" + bertFile.lastModified() + "|" + accelerated + "|" + threads;
+    }
+
+    /**
+     * Idempotent close helper: executes at most once, clears cached references, and safely closes
+     * any owned AutoCloseable handles. (Per-stage gpt_encoder/gpt_step/sovits OrtSessions are scoped
+     * via try-with-resources inside stage(); sharedBertSession is closed via releaseSharedBert().)
+     */
+    static boolean closeResourcesOnce(AtomicBoolean closedFlag, Map<?, ?> cache, AutoCloseable... ownedHandles) {
+        if (!closedFlag.compareAndSet(false, true)) {
+            return false;
+        }
+        if (cache != null) {
+            cache.clear();
+        }
+        if (ownedHandles != null) {
+            for (AutoCloseable handle : ownedHandles) {
+                if (handle != null) {
+                    try {
+                        handle.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    boolean isClosed() {
+        return closed.get();
+    }
+
+    @Override
+    public void close() {
+        closeResourcesOnce(closed, refFeatureCache);
+    }
     void invalidateEmotionRefCache(String emotion){
         if(emotion==null||emotion.isEmpty()){
             for(String emo:VoiceEmotionRefStore.NON_NEUTRAL_EMOTIONS)refFeatureCache.remove(refCacheKey(voiceID,emo));
@@ -139,7 +196,7 @@ final class NeuralVoice {
         check(cancelled);
         File file=name.equals("bert")?new File(root,"shared/bert.onnx"):new File(model,name.equals("encoder")?"gpt_encoder.onnx":name.equals("step")?"gpt_step.onnx":"sovits.onnx");
         if(name.equals("bert")){
-            String key=file.getAbsolutePath()+"|"+file.lastModified()+"|"+accelerated+"|"+threads;
+            String key=sharedBertCacheKey(file,accelerated,threads);
             synchronized(SHARED_BERT_LOCK){
                 if(sharedBertSession==null||!key.equals(sharedBertKey)){
                     if(sharedBertSession!=null){try{sharedBertSession.close();}catch(Exception ignored){}sharedBertSession=null;}
@@ -235,12 +292,13 @@ final class NeuralVoice {
         return new TextPhones(phones,targetFeatures);
     }
     private RefFeature refFeature(String emotion,AtomicBoolean cancelled){
+        if(closed.get())return defaultRef;
         String emo=SpokenDialogue.normalizeEmotion(emotion);
         String key=refCacheKey(voiceID,emo);
         RefFeature hit=refFeatureCache.get(key);
         if(hit!=null)return hit;
         RefFeature built=buildRefFeature(emo,cancelled);
-        refFeatureCache.put(key,built);
+        if(!closed.get())refFeatureCache.put(key,built);
         return built;
     }
     private RefFeature buildRefFeature(String emo,AtomicBoolean cancelled){
@@ -269,6 +327,7 @@ final class NeuralVoice {
         return synthesize(text,speed,"neutral","delicate",cancelled);
     }
     float[] synthesize(String text,float speed,String emotion,String actingIntensity,AtomicBoolean cancelled)throws Exception {
+        if(closed.get())throw new InterruptedException("语音引擎已释放。");
         long t0=System.nanoTime();lastRunBackend="CPU("+threads+"T)";lastRunFallback=false;
         check(cancelled);
         SpokenDialogue.Prosody prosody=SpokenDialogue.prosodyFor(emotion,actingIntensity);

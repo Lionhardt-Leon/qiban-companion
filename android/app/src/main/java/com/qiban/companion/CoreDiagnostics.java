@@ -510,6 +510,8 @@ final class CoreDiagnostics {
         String selectedModel = activity.selectedModelPref();
         boolean isPortrait = selectedModel != null && selectedModel.startsWith("portrait:");
         String activeEngine = isPortrait ? "portrait" : (selectedModel != null && PackLibrary.SUPPORTED_CHARACTERS.contains(selectedModel) ? "snowbreak" : "generic");
+        JSONObject liveLifecycle = CoreDiagnosticsRuntimeSnapshot.probeHomeStageLifecycle(activity);
+        JSONObject liveGalPerf = CoreDiagnosticsRuntimeSnapshot.probeChatGalPerformance(activity);
 
         JSONObject stage = new JSONObject();
         try {
@@ -522,6 +524,16 @@ final class CoreDiagnostics {
                     }
                 }
             }
+            if (liveLifecycle != null) {
+                stage.put("stageLifecycle", liveLifecycle);
+            }
+            if (liveGalPerf != null) {
+                stage.put("galStage", liveGalPerf);
+            } else if (!stage.has("galStage")) {
+                stage.put("galStage", new JSONObject()
+                        .put("mounted", activity.isSurfaceMounted("chat"))
+                        .put("active", false));
+            }
             if (!stage.has("rafSleepCheck")) {
                 stage.put("rafSleepCheck", new JSONObject()
                         .put("surface", activeEngine)
@@ -532,8 +544,9 @@ final class CoreDiagnostics {
         } catch (JSONException ignored) {}
 
         JSONObject ttsOnnx = new JSONObject();
+        JSONObject pool = new JSONObject();
         try {
-            JSONObject pool = activity.speech != null ? activity.speech.poolSnapshot() : new JSONObject();
+            pool = activity.speech != null ? activity.speech.poolSnapshot() : new JSONObject();
             String computeMode = "automatic";
             try {
                 if (activity.store != null) computeMode = activity.store.settings().getJSONObject("speech").optString("computeMode", "automatic");
@@ -554,28 +567,67 @@ final class CoreDiagnostics {
             String activeSurface = activity.activeSurface();
             boolean suspended = activity.isSuspendedState();
             boolean homeMounted = activity.isSurfaceMounted("home");
-            webviews.put("snowbreak", surfaceRow("snowbreak", homeMounted && !isPortrait, "home".equals(activeSurface) && !isPortrait && !suspended, homeMounted && !isPortrait, suspended || !"home".equals(activeSurface)));
-            webviews.put("portrait", surfaceRow("portrait", homeMounted && isPortrait, "home".equals(activeSurface) && isPortrait && !suspended, homeMounted && isPortrait, suspended || !"home".equals(activeSurface)));
-            webviews.put("chat", surfaceRow("chat", activity.isSurfaceMounted("chat"), "chat".equals(activeSurface) && !suspended, activity.isSurfaceMounted("chat"), suspended || !"chat".equals(activeSurface)));
-            webviews.put("game", surfaceRow("game", activity.isSurfaceMounted("game"), "game".equals(activeSurface) && !suspended, activity.isSurfaceMounted("game"), suspended || !"game".equals(activeSurface)));
+            boolean chatMounted = activity.isSurfaceMounted("chat");
+            boolean gameMounted = activity.isSurfaceMounted("game");
+            boolean homeArchiveCached = activity.isHomeArchiveCached();
+            JSONObject effectiveLifecycle = liveLifecycle != null ? liveLifecycle : stage.optJSONObject("stageLifecycle");
+            CoreDiagnosticsRuntimeSnapshot.MountFlags mountFlags =
+                    CoreDiagnosticsRuntimeSnapshot.resolveMountFlags(homeMounted, isPortrait, effectiveLifecycle);
+            Map<String, WebViewRecoveryPolicy> policies =
+                    CoreDiagnosticsRuntimeSnapshot.recoveryPoliciesFromActivity(activity);
+            WebViewRecoveryPolicy homePolicy = policies.get("home");
+
+            JSONObject sbRow = surfaceRow(
+                    "snowbreak",
+                    mountFlags.snowbreakMounted,
+                    "home".equals(activeSurface) && mountFlags.snowbreakMounted && !suspended,
+                    mountFlags.snowbreakMounted,
+                    suspended || !"home".equals(activeSurface) || !mountFlags.snowbreakMounted
+            );
+            sbRow.put("hasCachedArchive", homeArchiveCached);
+            CoreDiagnosticsRuntimeSnapshot.applyRecoveryToSurfaceRow(sbRow, isPortrait ? null : homePolicy, false);
+
+            JSONObject ptRow = surfaceRow(
+                    "portrait",
+                    mountFlags.portraitMounted,
+                    "home".equals(activeSurface) && mountFlags.portraitMounted && !suspended,
+                    mountFlags.portraitMounted,
+                    suspended || !"home".equals(activeSurface) || !mountFlags.portraitMounted
+            );
+            CoreDiagnosticsRuntimeSnapshot.applyRecoveryToSurfaceRow(ptRow, isPortrait ? homePolicy : null, false);
+
+            JSONObject chatRow = surfaceRow(
+                    "chat",
+                    chatMounted,
+                    "chat".equals(activeSurface) && !suspended,
+                    chatMounted,
+                    suspended || !"chat".equals(activeSurface)
+            );
+            CoreDiagnosticsRuntimeSnapshot.applyRecoveryToSurfaceRow(chatRow, policies.get("chat"), true);
+
+            JSONObject gameRow = surfaceRow(
+                    "game",
+                    gameMounted,
+                    "game".equals(activeSurface) && !suspended,
+                    gameMounted,
+                    suspended || !"game".equals(activeSurface)
+            );
+            CoreDiagnosticsRuntimeSnapshot.applyRecoveryToSurfaceRow(gameRow, policies.get("game"), true);
+
+            webviews.put("snowbreak", sbRow);
+            webviews.put("portrait", ptRow);
+            webviews.put("chat", chatRow);
+            webviews.put("game", gameRow);
+            webviews.put("homeArchiveCached", homeArchiveCached);
+            webviews.put("stageLifecycleSource", mountFlags.fromLifecycle ? "QibanStageLifecycle" : "fallback");
+            webviews.put("recovery", CoreDiagnosticsRuntimeSnapshot.buildRecoverySummary(policies));
             webviews.put("chatServer", new JSONObject().put("supported", false).put("mode", "LocalOrigin-WebViewAsset"));
         } catch (JSONException ignored) {}
 
-        JSONObject thermalBudget = new JSONObject();
-        try {
-            PowerManager pm = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
-            String thermal = unifiedThermalState(pm);
-            boolean lowPower = pm != null && pm.isPowerSaveMode();
-            String renderMode = activity.renderQualityPref();
-            int maxTex = "performance".equals(renderMode) ? 4096 : ("powersave".equals(renderMode) ? 1024 : 2048);
-            thermalBudget.put("thermalState", thermal);
-            thermalBudget.put("lowPowerMode", lowPower);
-            thermalBudget.put("renderMode", renderMode);
-            thermalBudget.put("maxTextureSize", maxTex);
-            thermalBudget.put("onnxBudget", new JSONObject()
-                    .put("poolLimit", 3)
-                    .put("threads", Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2))));
-        } catch (JSONException ignored) {}
+        JSONObject thermalBudget = CoreDiagnosticsRuntimeSnapshot.buildThermalBudgetFromActivity(
+                activity,
+                pool.optInt("limit", SpeechPlayer.LOCAL_POOL_LIMIT)
+        );
 
         JSONObject raw = new JSONObject();
         try {
@@ -621,130 +673,6 @@ final class CoreDiagnostics {
     // MARK: - Markdown Exporter (aligned with qiban-diag/1)
 
     static String renderMarkdown(JSONObject rawSnapshot) {
-        JSONObject s = rawSnapshot == null ? new JSONObject() : (JSONObject) redactJson(rawSnapshot, 0);
-        JSONObject mem = s.optJSONObject("memory"); if (mem == null) mem = new JSONObject();
-        JSONObject stg = s.optJSONObject("stage"); if (stg == null) stg = new JSONObject();
-        JSONObject mt = s.optJSONObject("mainThread"); if (mt == null) mt = new JSONObject();
-        JSONObject sto = s.optJSONObject("storage"); if (sto == null) sto = new JSONObject();
-        JSONObject tts = s.optJSONObject("ttsOnnx"); if (tts == null) tts = new JSONObject();
-        JSONObject wv = s.optJSONObject("webviews"); if (wv == null) wv = new JSONObject();
-        JSONObject th = s.optJSONObject("thermalBudget"); if (th == null) th = new JSONObject();
-        JSONObject hyg = s.optJSONObject("hygiene"); if (hyg == null) hyg = new JSONObject();
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("# 栖伴核心本体原生自检报告（Core Native Diagnostics）\n\n");
-        sb.append("- **Schema**: `").append(cell(s.optString("schema", SCHEMA))).append("`\n");
-        sb.append("- **生成时间**: `").append(cell(s.optString("generatedAt", "—"))).append("`\n");
-        sb.append("- **平台与设备**: `").append(cell(s.optString("platform", "android"))).append("` · `")
-                .append(cell(s.optString("device", "—"))).append("` · 版本 `").append(cell(s.optString("appVersion", "—"))).append("`\n");
-        sb.append("- **隐私脱敏**: 严格执行零 API 密钥、零 Vault 哨兵、零聊天正文与零 Base64 载荷脱敏。\n\n");
-
-        sb.append("## 1. 内存占用（memory）\n");
-        sb.append("- 系统可用 / 总内存: **").append(cell(mem.opt("availMemMB"))).append(" MB** / **").append(cell(mem.opt("totalMemMB"))).append(" MB** · `lowMemory`=`").append(cell(mem.opt("lowMemory"))).append("`\n");
-        sb.append("- Native Heap 已分配: **").append(cell(mem.opt("nativeHeapAllocatedMB"))).append(" MB** · JVM Heap: **").append(cell(mem.opt("jvmUsedMB"))).append(" MB** / ").append(cell(mem.opt("jvmMaxMB"))).append(" MB\n");
-        if (mem.has("lastReleaseAt")) {
-            sb.append("- 最近释放缓存: ").append(cell(mem.opt("lastReleaseBeforeMB"))).append(" MB → ").append(cell(mem.opt("lastReleaseAfterMB"))).append(" MB (Δ ").append(cell(mem.opt("lastReleaseDeltaMB"))).append(" MB)\n");
-        }
-
-        sb.append("\n## 2. 舞台与渲染（stage）\n");
-        sb.append("- 当前引擎: `").append(cell(stg.optString("activeEngine", "—"))).append("`\n");
-        JSONObject sb3d = stg.optJSONObject("snowbreak");
-        if (sb3d != null) {
-            JSONObject perf = sb3d.optJSONObject("performance"); if (perf == null) perf = new JSONObject();
-            JSONObject tex = sb3d.optJSONObject("textureBudget"); if (tex == null) tex = new JSONObject();
-            sb.append("- 3D Snowbreak: fps=").append(cell(perf.opt("fps"))).append("/").append(cell(perf.opt("targetFPS")))
-                    .append(" · frames=").append(cell(perf.opt("frames"))).append(" · drawCalls=").append(cell(perf.opt("drawCalls")))
-                    .append(" · tris=").append(cell(perf.opt("triangles"))).append(" · 贴图估算=").append(cell(tex.opt("estimatedMiB"))).append("/").append(cell(tex.opt("budgetMiB"))).append(" MiB\n");
-        }
-        JSONObject p2d = stg.optJSONObject("portrait2d");
-        if (p2d != null) {
-            sb.append("- 2D Spine: fps=").append(cell(p2d.opt("fps"))).append(" · frames=").append(cell(p2d.opt("frames")))
-                    .append(" · lastTriangles=").append(cell(p2d.opt("lastTriangles"))).append(" · renderer=").append(cell(p2d.opt("renderer")))
-                    .append(" · isContextLost=").append(cell(p2d.opt("isContextLost"))).append("\n");
-        }
-        JSONObject raf = stg.optJSONObject("rafSleepCheck");
-        if (raf != null) {
-            sb.append("- 后台/切页 rAF 休眠验证（").append(cell(raf.opt("windowMs"))).append("ms）: surface=`").append(cell(raf.opt("surface")))
-                    .append("` · verified=").append(cell(raf.opt("verified"))).append(" · paused=").append(cell(raf.opt("paused")))
-                    .append(" · frameDelta=").append(cell(raf.opt("frameDelta"))).append(" · asleep=").append(cell(raf.opt("asleep"))).append("\n");
-        }
-
-        sb.append("\n## 3. 主线程与关键路径耗时（mainThread）\n");
-        sb.append("- 卡顿计数: `>50ms`=").append(cell(mt.opt("hitchOver50Ms"))).append(" · `>200ms`=").append(cell(mt.opt("hitchOver200Ms"))).append(" · 最大单帧=").append(cell(mt.opt("maxHitchMs"))).append("ms\n");
-        sb.append("- 关键路径: `coldStartMs`=").append(cell(mt.opt("coldStartMs"))).append(" · `archiveLoadMs`=").append(cell(mt.opt("archiveLoadMs")))
-                .append(" · `archiveCommitMs`=").append(cell(mt.opt("archiveCommitMs"))).append(" (max ").append(cell(mt.opt("archiveCommitMaxMs"))).append(")")
-                .append(" · `chatBootstrapMs`=").append(cell(mt.opt("chatBootstrapMs"))).append(" · `schemeZipInflateMaxMs`=").append(cell(mt.opt("schemeZipInflateMaxMs"))).append("\n");
-
-        sb.append("\n## 4. 存储体量与死重审计（storage）\n");
-        sb.append("- 主存档 `").append(cell(sto.optString("archiveFile", "archive.json"))).append("`: ").append(fmtBytes(sto.optLong("archiveBytes", 0))).append("\n");
-        sb.append("- 通讯状态目录 (`chat-state`): ").append(fmtBytes(sto.optLong("chatStateTotalBytes", 0))).append("（共 ").append(sto.optInt("chatStateKeyCount", 0)).append(" 键）\n");
-        JSONObject dead = sto.optJSONObject("legacyDeadWeight");
-        if (dead != null) {
-            sb.append("- 遗留死重键总占用: ").append(fmtBytes(dead.optLong("totalBytes", 0))).append(" · 明细: `").append(cell(dead.opt("keys"))).append("`\n");
-        }
-        JSONArray top = sto.optJSONArray("topChatStateKeys");
-        if (top != null && top.length() > 0) {
-            sb.append("\n| Top-5 fritia_* 键 | 体积 | Vault保护 | 遗留死重 |\n| --- | --- | --- | --- |\n");
-            for (int i = 0; i < top.length(); i++) {
-                JSONObject r = top.optJSONObject(i); if (r == null) continue;
-                sb.append("| `").append(cell(r.optString("key"))).append("` | ").append(fmtBytes(r.optLong("bytes", 0)))
-                        .append(" | ").append(r.optBoolean("vaultProtected")).append(" | ").append(r.optBoolean("legacyDeadWeight")).append(" |\n");
-            }
-        }
-
-        sb.append("\n## 5. 离线语音与 ONNX 池（ttsOnnx）\n");
-        JSONObject pool = tts.optJSONObject("localVoicePool"); if (pool == null) pool = new JSONObject();
-        JSONObject crumb = tts.optJSONObject("breadcrumb"); if (crumb == null) crumb = new JSONObject();
-        sb.append("- `sharedBertSession` 常驻: `").append(cell(tts.opt("sharedBertResident"))).append("` · `localVoicePool`: `")
-                .append(cell(pool.opt("resident"))).append("/").append(cell(pool.opt("limit"))).append("`\n");
-        sb.append("- VoiceBreadcrumb: voice=`").append(cell(crumb.opt("voice"))).append("` · stage=`").append(cell(crumb.opt("stage"))).append("` · state=`").append(cell(crumb.opt("state"))).append("`\n");
-        JSONArray recents = tts.optJSONArray("recentSyntheses");
-        if (recents != null && recents.length() > 0) {
-            sb.append("\n| 时间 | 引擎 | 音色 | 后端 | 回退 | 耗时ms | 音频s | RTF |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n");
-            int start = Math.max(0, recents.length() - 10);
-            for (int i = start; i < recents.length(); i++) {
-                JSONObject r = recents.optJSONObject(i); if (r == null) continue;
-                sb.append("| ").append(cell(r.opt("ts"))).append(" | ").append(cell(r.opt("engine"))).append(" | ")
-                        .append(cell(r.opt("voiceID"))).append(" | ").append(cell(r.opt("backend"))).append(" | ")
-                        .append(cell(r.opt("fallback"))).append(" | ").append(cell(r.opt("elapsedMs"))).append(" | ")
-                        .append(cell(r.opt("audioSec"))).append(" | ").append(cell(r.opt("rtf"))).append(" |\n");
-            }
-        } else {
-            sb.append("- 最近合成记录: 暂无\n");
-        }
-
-        sb.append("\n## 6. WebView 状态（webviews）\n");
-        sb.append("| 表面 | mounted | visible | ready | paused | terminatedCount | lastTerminatedAt |\n| --- | --- | --- | --- | --- | --- | --- |\n");
-        for (String name : List.of("snowbreak", "portrait", "chat", "game")) {
-            JSONObject r = wv.optJSONObject(name); if (r == null) r = new JSONObject();
-            sb.append("| `").append(name).append("` | ").append(cell(r.opt("mounted"))).append(" | ").append(cell(r.opt("visible")))
-                    .append(" | ").append(cell(r.opt("ready"))).append(" | ").append(cell(r.opt("paused"))).append(" | ")
-                    .append(cell(r.opt("terminatedCount"))).append(" | ").append(cell(r.opt("lastTerminatedAt"))).append(" |\n");
-        }
-
-        sb.append("\n## 7. 热态与预算调度（thermalBudget）\n");
-        sb.append("- 热态: `").append(cell(th.opt("thermalState"))).append("` · 省电模式: `").append(cell(th.opt("lowPowerMode")))
-                .append("` · 渲染档位: `").append(cell(th.opt("renderMode"))).append("` · 最大贴图: `").append(cell(th.opt("maxTextureSize"))).append("px`\n");
-
-        sb.append("\n## 8. 安全卫生与 Vault 校验（hygiene）\n");
-        sb.append("- 状态: **").append(cell(hyg.optString("status", "unknown")).toUpperCase(Locale.ROOT))
-                .append("** · group_tts 纳管: `").append(cell(hyg.opt("groupTtsProtected")))
-                .append("` · group_pool 纳管: `").append(cell(hyg.opt("groupPoolProtected"))).append("`\n");
-        sb.append("- 明文密钥泄漏检测: detected=`").append(cell(hyg.opt("plaintextLeakDetected")))
-                .append("` · leakedKeys=`").append(cell(hyg.opt("plaintextLeakKeys")))
-                .append("` · 遗留垃圾键: ").append(fmtBytes(hyg.optLong("legacyJunkBytes", 0))).append("\n");
-
-        return redactText(sb.toString());
-    }
-
-    private static String cell(Object v) {
-        if (v == null || v == JSONObject.NULL) return "—";
-        String s = redactText(String.valueOf(v)).replace("|", "\\|").replace("\n", " ").trim();
-        return s.isEmpty() ? "—" : s;
-    }
-
-    private static String fmtBytes(long bytes) {
-        if (bytes >= 1_048_576L) return String.format(Locale.US, "%.2f MB", bytes / 1_048_576.0);
-        return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        return CoreDiagnosticsMarkdown.renderMarkdown(rawSnapshot);
     }
 }

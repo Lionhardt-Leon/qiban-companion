@@ -9,7 +9,7 @@ export function sceneTransform(value){
 
 export async function createLocalScene(runtime,parent,prepare){
   const config=runtime.getAsset('localScene')?.data;
-  if(!config)return {root:null,setVisible(){},setRoomVisible(){},setCutaway(){},updateView(){},snapshot:()=>({available:false,originalSceneVerified:false})};
+  if(!config)return {root:null,setVisible(){},setRoomVisible(){},setCutaway(){},updateView(){},dispose(){},snapshot:()=>({available:false,originalSceneVerified:false})};
   if(!['snowbreak-local-scene/1','snowbreak-local-scene/2'].includes(config.schema)||config.characterId!==runtime.current.characterId||config.originalSceneVerified!==false||!/^[a-f0-9]{64}$/.test(config.sourceMapSha256)||!Array.isArray(config.objects)||!config.objects.length||config.objects.length>16)throw new Error('Invalid local scene');
   const inverse=sceneTransform(config.characterWorld).invert(),root=new THREE.Group(),room=new THREE.Group(),ids=new Set(),items=[],cutawayMaterials=[],furnitureMeshes=[];
   const anchors=new Map();let activeAnchor=null;
@@ -57,5 +57,13 @@ export async function createLocalScene(runtime,parent,prepare){
     }
     return height===null?null:{clearance:point.y-height,normal:up.clone().transformDirection(root.matrixWorld),height};
   }
-  return {root,contactSurface,setAnchor,hasCutaway:cutawayMaterials.length>0,updateView,setRoomVisible:value=>{room.visible=!!value;},setCutaway,setVisible:value=>{root.visible=!!value;},snapshot:()=>({available:true,visible:root.visible,activeAnchor,roomAvailable:room.children.length>0,roomVisible:room.visible,cutawayAvailable:cutawayMaterials.length>0,cutaway,clipPlane:[...cutPlane.normal.toArray(),cutPlane.constant],objects:items.map(({holder,world,...x})=>({...x,matrix:[...x.matrix]})),originalSceneVerified:false})};
+  function dispose(){
+    root.removeFromParent();
+    cutawayMaterials.length=0;
+    furnitureMeshes.length=0;
+    items.length=0;
+    heights.clear();
+    anchors.clear();
+  }
+  return {root,contactSurface,setAnchor,hasCutaway:cutawayMaterials.length>0,updateView,dispose,setRoomVisible:value=>{room.visible=!!value;},setCutaway,setVisible:value=>{root.visible=!!value;},snapshot:()=>({available:true,visible:root.visible,activeAnchor,roomAvailable:room.children.length>0,roomVisible:room.visible,cutawayAvailable:cutawayMaterials.length>0,cutaway,clipPlane:[...cutPlane.normal.toArray(),cutPlane.constant],objects:items.map(({holder,world,...x})=>({...x,matrix:[...x.matrix]})),originalSceneVerified:false})};
 }

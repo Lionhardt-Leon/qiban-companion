@@ -140,9 +140,22 @@
     $('#notice').style.display = 'block';
     timer = setTimeout(() => $('#notice').style.display = 'none', 6500);
   }
+  function stageFrame() {
+    return window.QibanStageLifecycle ? window.QibanStageLifecycle.getFrame() : $('#model');
+  }
+  function isStagePaused() {
+    if (window.QibanStageLifecycle) {
+      return window.QibanStageLifecycle.isStagePaused({
+        stageSuspended,
+        panelOpen: Boolean($('#panel')?.open),
+        currentPane
+      });
+    }
+    return Boolean(stageSuspended || document.hidden);
+  }
   function stage(value) {
     if(selected.startsWith('portrait:')){if(value.type==='resume')value={type:'pause',value:false};else if(value.type==='pause')value={type:'pause',value:true};else if(value.type==='action'||value.type==='play'||value.type==='sample')value={type:'expression',name:value.id,once:true};else if(value.type==='stop')value={type:'mood',value:'neutral'};}
-    const win = $('#model').contentWindow;
+    const win = stageFrame()?.contentWindow;
     if (win) win.postMessage({
       qibanStageCommand: value
     }, location.origin);
@@ -345,28 +358,24 @@
       nonce
     });
     $('#empty').hidden = true;
-    const frame = $('#model');
-    const previous = frame.contentWindow;
-    // Stop the old local stage before navigating to the next heavy asset.
-    try {
-      if (previous?.QibanPortrait) previous.QibanPortrait.player.dispose();
-      else if (previous?.SnowbreakHost) {
-        previous.SnowbreakHost.receive({type:'pause'});
-        previous.SnowbreakHost.receive({type:'dispose'});
-      }
-    } catch (error) {
-      // WebView's own navigation error document can have an opaque origin.
-      if (error.name !== 'SecurityError') throw error;
+    if (window.QibanStageLifecycle) {
+      window.QibanStageLifecycle.mount(file);
+    } else if ($('#model')) {
+      $('#model').src = file.startsWith('portrait:')
+        ? '/presentation/index.html'
+        : '/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
     }
-    frame.src = file.startsWith('portrait:')?'/presentation/index.html':'/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
   }
   function loadStage() {
-    if(selected.startsWith('portrait:')){const model=state.portraits?.models?.find(m=>'portrait:'+m.id===selected);if(model)stage({type:'load',model,base:new URL(model.base,location.href).href});else notice('请重新导入官方2D素材包。');return;}
-    stage({
-      type: 'load',
-      url: '/package/' + selected,
-      nonce
-    });
+    const paused = isStagePaused();
+    if (selected.startsWith('portrait:')) {
+      window.QibanStageLifecycle?.applyStoredPortraitBudget?.();
+      const model = state.portraits?.models?.find(m => 'portrait:' + m.id === selected);
+      if (model) stage({ type: 'load', model, base: new URL(model.base, location.href).href, paused });
+      else notice('请重新导入官方2D素材包。');
+      return;
+    }
+    stage({ type: 'load', url: '/package/' + selected, nonce, paused });
     stage({type:'voice',enabled:state.preferences?.snowbreakVoice!==false});
     stage({
       type: 'voiceLanguage',
@@ -395,7 +404,14 @@
     if(!$('#panel').open)$('#panel').showModal();$('#panel').scrollTop=0;
   }
   function close(resumeStage=true){visionTicket++;sleepCheckTicket++;restoreModel();call('homePage',{open:false}).catch(()=>{});if($('#confirmation').open)$('#confirmation').close();$('#panel').close();currentPane='';personaDraft=null;if(resumeStage) stage({type:'resume'});call('editing',{value:false}).catch(()=>{});}
-  function restoreModel(){const model=$('#model');if(model.parentElement!==document.body){document.body.prepend(model);model.removeAttribute('style');}}
+  function restoreModel() {
+    if (window.QibanStageLifecycle) {
+      window.QibanStageLifecycle.restoreToBody();
+    } else if ($('#model') && $('#model').parentElement !== document.body) {
+      document.body.prepend($('#model'));
+      $('#model').removeAttribute('style');
+    }
+  }
   function nav(id,title,symbol,summary='',disabled=false){return `<button type="button" ${disabled?'disabled':`data-do="${id}"`} class="nav-row${disabled?' disabled':''}">${icon(symbol)}<span class="row-copy">${escape(title)}${summary?`<small>${escape(summary)}</small>`:''}</span>${disabled?'':icon('chevron.right','chevron')}</button>`;}
   function heading(title){return `<h3 class="section-title">${escape(title)}</h3>`;}
   function slider(id,label,value,min,max,step=.01){return `<label>${escape(label)}<span class="slider-value" data-value="${id}">${Number(value).toFixed(step===.1?1:2)}</span><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${Number(value)}"></label>`;}
@@ -456,7 +472,7 @@
   async function probeStageSnapshot({verifySleep=false,expectedTicket=null,requirePaused=false}={}){
     const snap={};
     try{
-      const win=$('#model')?.contentWindow;
+      const win = stageFrame()?.contentWindow;
       if(!win)return snap;
       const is2d=selected.startsWith('portrait:');
       if(win.SnowbreakHost&&!is2d){
@@ -565,7 +581,7 @@
       await loadModel(file);
     });
   }
-  function appearance(){panel('角色预览',`<div class="character-preview">${icon('person.crop.rectangle.stack')}</div><p class="muted" style="text-align:center">${ready?escape(modelName()):'角色资源迁移预览'}</p><p style="text-align:center">导入角色 .snowbreak、官方 Q 版小人、.qmotion 通用动作包或网格 JSON。支持拖动旋转、双指缩放。</p>${state.models.length?`<div class="section group">${state.models.map(m=>`<button data-model="${escape(m.id)}" class="nav-row"><span class="row-copy">${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</span>${m.id===state.selectedModel?icon('checkmark.circle.fill'):icon('chevron.right')}</button>`).join('')}</div>`:''}${readyData?.frameCount?`<div class="inline">${button('idle-toggle','暂停待机')}${button('idle-rewind','回到开头')}<span class="muted" id="preview-frame">1/${readyData.frameCount}</span></div>`:''}${readyData?.morphs?`<div class="section">${check('expression-blink','自动眨眼',true)}${slider('expression-eyes','闭眼',0,0,1)}${slider('expression-mouth','张嘴',0,0,1)}${slider('expression-smile','微笑',0,0,1)}${button('expression-reset','重置表情')}</div>`:''}<div class="grid">${button('import','选择角色 / 动作包','primary')}${button('assets','App 文件夹','bordered')}</div><p class="muted" style="text-align:center">版本 ${escape(state.version)} · 已导入的素材保存在本机</p>`,'appearance');if(ready){const slot=$('.character-preview');slot.replaceChildren($('#model'));$('#model').style.cssText='position:relative;inset:0;width:100%;height:100%;';stage({type:'resume'});if($('#expression-blink'))$('#expression-blink').onchange=e=>stage({type:'expression',value:{autoBlink:e.target.checked}});}}
+  function appearance(){panel('角色预览',`<div class="character-preview">${icon('person.crop.rectangle.stack')}</div><p class="muted" style="text-align:center">${ready?escape(modelName()):'角色资源迁移预览'}</p><p style="text-align:center">导入角色 .snowbreak、官方 Q 版小人、.qmotion 通用动作包或网格 JSON。支持拖动旋转、双指缩放。</p>${state.models.length?`<div class="section group">${state.models.map(m=>`<button data-model="${escape(m.id)}" class="nav-row"><span class="row-copy">${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</span>${m.id===state.selectedModel?icon('checkmark.circle.fill'):icon('chevron.right')}</button>`).join('')}</div>`:''}${readyData?.frameCount?`<div class="inline">${button('idle-toggle','暂停待机')}${button('idle-rewind','回到开头')}<span class="muted" id="preview-frame">1/${readyData.frameCount}</span></div>`:''}${readyData?.morphs?`<div class="section">${check('expression-blink','自动眨眼',true)}${slider('expression-eyes','闭眼',0,0,1)}${slider('expression-mouth','张嘴',0,0,1)}${slider('expression-smile','微笑',0,0,1)}${button('expression-reset','重置表情')}</div>`:''}<div class="grid">${button('import','选择角色 / 动作包','primary')}${button('assets','App 文件夹','bordered')}</div><p class="muted" style="text-align:center">版本 ${escape(state.version)} · 已导入的素材保存在本机</p>`,'appearance');const modelEl=stageFrame();if(ready&&modelEl){const slot=$('.character-preview');slot.replaceChildren(modelEl);modelEl.style.cssText='position:relative;inset:0;width:100%;height:100%;';stage({type:'resume'});if($('#expression-blink'))$('#expression-blink').onchange=e=>stage({type:'expression',value:{autoBlink:e.target.checked}});}}
   function snowbreakImport(){panel('导入尘白角色与 AR 动作包',`${heading('尘白角色与 Q 版小人 · 本地流式加载')}<div class="section"><p>支持导入恩雅、芬妮、凯茜娅、琴诺、胧嫣、奈莉德、米娅、克拉丽娜 4K 整合包，以及官方《海姆达尔向前冲》Q 版小人整合包（HeimdallRush-Chibi-4K-v1.snowbreak，单包最高 1 GB 零爆内存流式加载）。</p><p>同时支持导入 .qmotion 通用 3D / AR 动作包（如 Nerida-AR-Universal-Motions-v1.qmotion），导入后所有 3D 角色均可复用。</p>${button('import','选择 .snowbreak / .qmotion 素材包','primary')}${button('assets','App 文件夹')}${state.models.some(m=>m.id!=='generic')?'<p class="package-notice">已保存角色素材，下次启动直接从本机加载。</p>':''}${state.hasUniversalMotions?'<p class="package-notice">已安装通用 3D / AR 动作包，可在动作菜单中随时播放。</p>':''}</div>${heading('触碰与 AR 互动')}<div class="section"><p>导入后可在动作菜单切换角色、陪伴模式、服饰与通用 AR 动作。开启 AR 模式可将角色实时投射到桌面或地面，支持 1:1 等身、桌面手办、Q 版小人一键切换及语音/文字通话。</p></div>`,'snowbreak');}
   function displayMenu(){
     const ori=state.preferences?.appOrientationMode||'auto',awake=Boolean(state.preferences?.deskPetKeepAwake),chibi=state.selectedModel==='HeimdallQ'||state.preferences?.proportionMode==='chibi';
@@ -606,7 +622,7 @@
   function embodiment(){const p=state.preferences||{};panel('身体与光照',`${heading('身体反馈')}<div class="section">${check('body-breathing','自然呼吸',p.bodyBreathing!==false)}${check('body-physics','胸部与臀部惯性',p.bodyPhysics!==false)}${slider('body-strength','物理强度',p.bodyStrength??.65,0,1.5)}${check('touch-ai','触碰时让 AI 回应',state.touchAI!==false)}${check('touch-haptics','手机轻振反馈',p.touchHaptics!==false)}<p class="muted">触碰额头、脸颊、手臂等位置可触发反馈。AI 回应使用你配置的 API。</p></div>${heading('打光与着色')}<div class="section"><div class="inline">${button('light-soft','柔和')}${button('light-sunset','夕阳')}${button('light-cool','清冷')}</div>${[['lightAzimuth','主光左右',34,-90,90],['lightElevation','主光高度',38,5,85],['lightKey','主光强度',1,0,1.8],['lightFill','环境补光',.7,.1,1.2],['lightWarmth','冷暖',.12,-1,1],['lightSoftness','阴影柔和度',.18,.02,.5],['lightRim','边缘光',.12,0,.5]].map(([k,t,d,min,max])=>slider(k,t,p[k]??d,min,max)).join('')}<p class="muted">返回主屏后应用。使用角色原贴图、MatCap 和脸部阴影，叠加可调卡通打光。</p>${button('save-embodiment','保存身体与光照','primary')}</div>`,'embodiment');}
   function images(){panel('相机与识图',`<div class="section group">${button('camera',camera?'关闭后置主摄视频':'开启后置主摄视频')}${button('choose-photo','从相册发送图片')}${button('choose-photo','从文件发送图片')}${button('local-vision','本机识图（已选照片／后摄）')}${button('self-portrait','附上自身模型画面')}</div><div class="section">${options('self-image-policy','自身形象输入',[['off','仅身体状态文字'],['questions','问及外观时附模型画面'],['always','每轮附模型画面（需识图 API）']],state.preferences?.selfAppearanceImagePolicy||'questions')}</div>`,'images');$('#self-image-policy').onchange=e=>run(()=>preference('selfAppearanceImagePolicy',e.target.value));}
   function showAttachment(){const p=$('#image-preview');p.hidden=!attachedImage;p.innerHTML=attachedImage?`<img alt="待发送的图片" src="${attachedImage.dataURL}"><span>${attachedImage.source==='selfPortrait'?'自身模型截图':'用户附图'}\n发送时交给当前识图 API，不写入备份</span>${button('remove-image','移除')}`:'';render();}
-  async function portrait(){if(!ready)throw Error('请先加载角色。');const dataURL=await new Promise((resolve,reject)=>{const ticket=crypto.randomUUID();const timeout=setTimeout(()=>{window.removeEventListener('message',receive);reject(Error('模型截图超时，请重试。'));},8000);function receive(e){if(e.origin!==location.origin||e.source!==$('#model').contentWindow||e.data?.qibanPortrait?.ticket!==ticket)return;clearTimeout(timeout);window.removeEventListener('message',receive);const r=e.data.qibanPortrait;if(r.error)reject(Error(r.error));else resolve(r.dataURL);}window.addEventListener('message',receive);stage({type:'androidPortrait',ticket});});if(!/^data:image\/jpeg;base64,/.test(dataURL)||dataURL.length>5e6)throw Error('模型截图无效。');return {dataURL,source:'selfPortrait'};}
+  async function portrait(){if(!ready)throw Error('请先加载角色。');const dataURL=await new Promise((resolve,reject)=>{const ticket=crypto.randomUUID();const timeout=setTimeout(()=>{window.removeEventListener('message',receive);reject(Error('模型截图超时，请重试。'));},8000);function receive(e){if(e.origin!==location.origin||e.source!==stageFrame()?.contentWindow||e.data?.qibanPortrait?.ticket!==ticket)return;clearTimeout(timeout);window.removeEventListener('message',receive);const r=e.data.qibanPortrait;if(r.error)reject(Error(r.error));else resolve(r.dataURL);}window.addEventListener('message',receive);stage({type:'androidPortrait',ticket});});if(!/^data:image\/jpeg;base64,/.test(dataURL)||dataURL.length>5e6)throw Error('模型截图无效。');return {dataURL,source:'selfPortrait'};}
   async function photo(file){if(!file)return;if(file.size>20e6)throw Error('图片超过20MB。');const bitmap=await createImageBitmap(file),ratio=Math.min(1,1024/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*ratio));canvas.height=Math.max(1,Math.round(bitmap.height*ratio));canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();attachedImage={dataURL:canvas.toDataURL('image/jpeg',.78),source:'user'};close();showAttachment();}
   function mood(){const m=archive.moods?.[archive.personaSessionKey]||{emotion:'calm',intensity:.25,closeness:.25,reason:'初次见面，平静陪伴。'},name={calm:'平静',happy:'开心',shy:'害羞',affectionate:'亲近',curious:'好奇',sad:'低落',uncomfortable:'不自在'}[m.emotion]||'平静';panel('心情与行为状态',`<div class="section"><h3>${name}</h3><p>${escape(m.reason)}</p><label>心情强度 ${Math.round(m.intensity*100)}%<div class="mood-meter"><i style="width:${m.intensity*100}%"></i></div></label><label>亲近度 ${Math.round(m.closeness*100)}%<div class="mood-meter"><i style="width:${m.closeness*100}%"></i></div></label></div><p class="hint">心情由本轮对话决定，动作以播放器身体实况为准。每段对话分别保存状态。</p>`,'mood');}
   function bodyInspector(){stage({type:'bodyState'});panel('当前身体状态',`<pre id="body-inspector" class="preview-code">${escape(JSON.stringify(bodyState,null,2))}</pre>`,'body-state');}
@@ -1094,7 +1110,7 @@
     }
   };
   window.addEventListener('message', e => {
-    if (e.origin !== location.origin || e.source !== $('#model').contentWindow) return;
+    if (e.origin !== location.origin || e.source !== stageFrame()?.contentWindow) return;
     const portrait = selected.startsWith('portrait:');
     if (e.data?.source === 'qiban-stage2d') {
       if (!portrait) return;
@@ -1166,7 +1182,7 @@
   window.QibanHome = {
     stage,
     arFrame(proj, mv, exposure, warmth) {
-      const win = $('#model')?.contentWindow;
+      const win = stageFrame()?.contentWindow;
       if (win) win.postMessage({ qibanStageCommand: { type: 'arFrame', proj, mv, exposure, warmth } }, location.origin);
     },
     receive: async event => {
@@ -1214,9 +1230,13 @@
         if (selected.endsWith('.snowbreak')) stage({ type: 'universalMotions', catalog: event.catalog });
       }
       if (event.type === 'releaseMemory') {
-        stage({ type: 'releaseMemory' });
-        notice('已释放显存与贴图缓存。');
+        stage({ type: 'releaseMemory', reload: false });
+        if (!event.silent) notice('已释放显存与贴图缓存。');
         setTimeout(() => { refreshCoreMemLine(); }, 350);
+      }
+      if (event.type === 'teardownStage') {
+        ready = false;
+        window.QibanStageLifecycle?.teardown({ markUnloaded: true });
       }
       if (event.type === 'settings') {
         await refresh();
@@ -1256,6 +1276,7 @@
       }
       if(event.type==='speech'){$('#speech-status').textContent=event.status||'';$('#stop-reading').hidden=!event.busy;}
       if (event.type === 'budget') {
+        window.QibanStageLifecycle?.updateBudget(event);
         stage({
           type: 'hardwareBudget',
           mode: event.mode,
@@ -1294,7 +1315,11 @@
       stageSuspended = false;
       sleepCheckTicket++;
       if (state) {
-        if(!$('#panel').open)stage({type:'resume'});
+        if (window.QibanStageLifecycle?.state().unloadedForMemory && selected) {
+          await queueModelChange(() => loadModel(selected));
+        } else if (!$('#panel').open) {
+          stage({ type: 'resume' });
+        }
         await refresh();
       }
     },
@@ -1305,6 +1330,7 @@
   };
   run(() => queueModelChange(async () => {
     await refresh();
+    if (state.paused) stageSuspended = true;
     if (state.requireModelChoice) {
       $('#empty').hidden = false;
       $('#empty p').textContent = '角色显示重复中断，请重新选择伙伴。';

@@ -44,7 +44,9 @@ import simd
             facing:abs(bodyYaw-targetBodyYaw)>2 ? "正在转身":abs(abs(yaw)-180)<3 ? "背向镜头":abs(yaw)<3 ? "面向镜头":"转向\(Int(yaw))度",lastResult:lastBodyResult)
     }
     func attachSnapshotView(_ view:SCNView){snapshotView = view;applyHardwareBudget()}
-    func applyHardwareBudget(){snapshotView?.preferredFramesPerSecond=AppleHardwareBudget.frameRate}
+    func applyHardwareBudget(fps: Int? = nil) {
+        snapshotView?.preferredFramesPerSecond = fps ?? StageThermalPolicy.currentDecision().sceneKitFPS
+    }
     func sceneKitSnapshot() -> [String:Any] {
         [
             "mounted": snapshotView != nil,

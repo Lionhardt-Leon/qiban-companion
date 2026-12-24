@@ -21,321 +21,6 @@ enum SpeechWAV {
     }
 }
 
-private final class SpeechEngineWorker:@unchecked Sendable {
-    private let queue=DispatchQueue(label:"qiban.offline-speech",qos:.userInitiated)
-    private let concurrentPoolQueue=DispatchQueue(label:"qiban.offline-speech.concurrent",qos:.userInitiated,attributes:.concurrent)
-    private let poolLock=NSLock()
-    private let fastConcurrencyGate=DispatchSemaphore(value:3)
-    private let hqConcurrencyGate=DispatchSemaphore(value:ProcessInfo.processInfo.physicalMemory >= 7_500_000_000 ? 3 : (ProcessInfo.processInfo.physicalMemory >= 5_500_000_000 ? 2 : 1))
-    private let poolGroup=DispatchGroup()
-    private var activeCancellations:[UUID:SpeechCancellation]=[:]
-    private var hqPool:[String:OfflineVoiceEngine]=[:]
-    private var hqOrder:[String]=[]
-    private var fastPool:[String:FastVoiceEngine]=[:]
-    private var fastOrder:[String]=[]
-    private var voiceLocks:[String:NSLock]=[:]
-    private var maxHqResident:Int {
-        let ram=ProcessInfo.processInfo.physicalMemory
-        // With SharedBertSessionCache (1 shared 368MB BERT):
-        // >=10GB (12GB+ iPhones): 5 hot characters; >=7.5GB (8GB): 3; >=5.5GB (6GB): 2; <5.5GB (4GB): 1.
-        if ram >= 10_000_000_000 { return 5 }
-        if ram >= 7_500_000_000 { return 3 }
-        if ram >= 5_500_000_000 { return 2 }
-        return 1
-    }
-    private let maxFastResident=4
-    private func registerCancellation(_ token:SpeechCancellation) -> UUID {
-        let id=UUID()
-        poolLock.lock(); activeCancellations[id]=token; poolLock.unlock()
-        return id
-    }
-    private func unregisterCancellation(_ id:UUID) {
-        poolLock.lock(); activeCancellations.removeValue(forKey:id); poolLock.unlock()
-    }
-    func cancelAllActive() {
-        poolLock.lock()
-        let tokens=Array(activeCancellations.values)
-        poolLock.unlock()
-        for t in tokens { t.cancel() }
-    }
-    private func lockForVoice(_ key:String)->NSLock {
-        poolLock.lock(); defer { poolLock.unlock() }
-        if let existing=voiceLocks[key] { return existing }
-        let created=NSLock(); voiceLocks[key]=created; return created
-    }
-    private func acquireFastEngine(key:String,root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,computeMode:VoiceComputeMode) throws -> FastVoiceEngine {
-        poolLock.lock()
-        if let existing=fastPool[key] {
-            fastOrder.removeAll{$0==key}; fastOrder.append(key)
-            poolLock.unlock()
-            return existing
-        }
-        poolLock.unlock()
-        let created=try FastVoiceEngine(root:root,voice:voice,computeMode:computeMode,sharedResourcesRoot:sharedResourcesRoot)
-        poolLock.lock(); defer { poolLock.unlock() }
-        fastPool[key]=created; fastOrder.removeAll{$0==key}; fastOrder.append(key)
-        while fastOrder.count > maxFastResident {
-            let victim=fastOrder.removeFirst(); fastPool.removeValue(forKey:victim)
-        }
-        return created
-    }
-    private func acquireHqEngine(key:String,root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) throws -> OfflineVoiceEngine {
-        poolLock.lock()
-        if let existing=hqPool[key] {
-            hqOrder.removeAll{$0==key}; hqOrder.append(key)
-            poolLock.unlock()
-            return existing
-        }
-        poolLock.unlock()
-        let created=try OfflineVoiceEngine(root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-        poolLock.lock(); defer { poolLock.unlock() }
-        hqPool[key]=created; hqOrder.removeAll{$0==key}; hqOrder.append(key)
-        while hqOrder.count > maxHqResident {
-            let victim=hqOrder.removeFirst()
-            // Remove from pool without calling clearSessionCache() directly: any in-flight
-            // synthesis keeps a strong local ref to the engine and ARC cleanly frees it upon return!
-            hqPool.removeValue(forKey:victim)
-        }
-        return created
-    }
-    func prewarm(root:URL,voice:VoiceManifest.Voice,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
-        queue.async {
-            let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
-            let vLock=self.lockForVoice(key)
-            vLock.lock(); defer { vLock.unlock() }
-            if let eng = try? self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert) {
-                eng.prewarm()
-            }
-        }
-    }
-    func prewarmFast(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,computeMode:VoiceComputeMode) {
-        queue.async {
-            let key="fast:\(voice.id)|\(computeMode.rawValue)"
-            let vLock=self.lockForVoice(key)
-            vLock.lock(); defer { vLock.unlock() }
-            _ = try? self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
-        }
-    }
-    func render(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        let pause = SpeechProsodyProfile.profile(for: emotion, intensity: actingIntensity).pauseMs
-        let segs = parts.map { SpeechSegment(text: $0, lang: voice.language, emotion: emotion, pauseMs: pause) }
-        renderSegments(root:root,voice:voice,segments:segs,speed:speed,actingIntensity:actingIntensity,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert,cancellation:cancellation,gate:gate,chunk:chunk,finish:finish)
-    }
-    func renderSegments(root:URL,voice:VoiceManifest.Voice,segments:[SpeechSegment],speed:Float,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        let tokenID=registerCancellation(cancellation)
-        poolGroup.enter()
-        queue.async {
-            defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-            let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
-            let vLock=self.lockForVoice(key)
-            vLock.lock(); defer { vLock.unlock() }
-            do {
-                let renderStarted=ProcessInfo.processInfo.systemUptime
-                try cancellation.check()
-                // Reuse the resident LRU pool (+ SharedBertSessionCache) so switching speakers
-                // in group chat has 0 ms model reload instead of destroying & rebuilding ONNX sessions!
-                let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                for (partIndex,seg) in segments.enumerated() {
-                    try gate.acquire()
-                    try cancellation.check()
-                    let leadMs = partIndex == 0 ? 80 : 12
-                    let trailMs = partIndex < segments.count - 1 ? max(0, min(1500, seg.pauseMs) - 12) : 0
-                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(seg.text,speed:speed,emotion:seg.emotion,actingIntensity:actingIntensity,cancellation:cancellation),rate:32000,leadSilenceMs:leadMs,trailSilenceMs:trailMs)}
-                    try cancellation.check();chunk(audio,(partIndex==0 ? String(format:"首段可播耗时 %.2fs\n",ProcessInfo.processInfo.systemUptime-renderStarted):"")+engine.diagnostics)
-                }
-                VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:"complete");finish(nil)
-            }catch {VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:error is CancellationError ? "cancelled":"failed");finish(error)}
-        }
-    }
-    func renderFast(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation,gate:SpeechBackpressure,chunk:@escaping(Data,String)->Void,finish:@escaping(Error?)->Void) {
-        let tokenID=registerCancellation(cancellation)
-        poolGroup.enter()
-        queue.async {
-            defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-            let key="fast:\(voice.id)|\(computeMode.rawValue)"
-            let vLock=self.lockForVoice(key)
-            vLock.lock(); defer { vLock.unlock() }
-            do {
-                let renderStarted=ProcessInfo.processInfo.systemUptime
-                try cancellation.check()
-                let engine=try self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
-                for (partIndex,text) in parts.enumerated() {
-                    try gate.acquire()
-                    try cancellation.check()
-                    let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,cancellation:cancellation),rate:engine.sampleRate,leadSilenceMs:80)}
-                    try cancellation.check();chunk(audio,(partIndex==0 ? String(format:"首段可播耗时 %.2fs（极速引擎）\n",ProcessInfo.processInfo.systemUptime-renderStarted):"")+engine.diagnostics)
-                }
-                VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:"complete");finish(nil)
-            }catch {VoiceBreadcrumb.record(voice:voice.id,stage:"finished",state:error is CancellationError ? "cancelled":"failed");finish(error)}
-        }
-    }
-    func renderFastSentence(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,text:String,speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation,isFirst:Bool) async throws -> (Data,String) {
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let tokenID=self.registerCancellation(cancellation)
-                self.poolGroup.enter()
-                self.queue.async {
-                    defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-                    let key="fast:\(voice.id)|\(computeMode.rawValue)"
-                    let vLock=self.lockForVoice(key)
-                    vLock.lock(); defer { vLock.unlock() }
-                    do {
-                        let started=ProcessInfo.processInfo.systemUptime
-                        try cancellation.check()
-                        let engine=try self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
-                        try cancellation.check()
-                        let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,cancellation:cancellation),rate:engine.sampleRate,leadSilenceMs:80)}
-                        try cancellation.check()
-                        let metrics=(isFirst ? String(format:"流式首句可播耗时 %.2fs（极速引擎）\n",ProcessInfo.processInfo.systemUptime-started):"")+engine.diagnostics
-                        continuation.resume(returning:(audio,metrics))
-                    } catch { continuation.resume(throwing:error) }
-                }
-            }
-        } onCancel: {
-            cancellation.cancel()
-        }
-    }
-    func renderHqSentence(root:URL,voice:VoiceManifest.Voice,text:String,speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation,isFirst:Bool) async throws -> (Data,String) {
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let tokenID=self.registerCancellation(cancellation)
-                self.poolGroup.enter()
-                self.queue.async {
-                    defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-                    let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
-                    let vLock=self.lockForVoice(key)
-                    vLock.lock(); defer { vLock.unlock() }
-                    do {
-                        let started=ProcessInfo.processInfo.systemUptime
-                        try cancellation.check()
-                        let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                        try cancellation.check()
-                        let audio=try autoreleasepool {SpeechWAV.encode(try engine.synthesize(text,speed:speed,emotion:emotion,actingIntensity:actingIntensity,cancellation:cancellation),rate:32000,leadSilenceMs:80)}
-                        try cancellation.check()
-                        let metrics=(isFirst ? String(format:"流式首句可播耗时 %.2fs\n",ProcessInfo.processInfo.systemUptime-started):"")+engine.diagnostics
-                        continuation.resume(returning:(audio,metrics))
-                    } catch { continuation.resume(throwing:error) }
-                }
-            }
-        } onCancel: {
-            cancellation.cancel()
-        }
-    }
-    func renderFastBuffer(root:URL,sharedResourcesRoot:URL?,voice:FastVoiceManifest.Voice,parts:[String],speed:Float,computeMode:VoiceComputeMode,cancellation:SpeechCancellation) async throws -> Data {
-        return try await withCheckedThrowingContinuation { continuation in
-            let tokenID=self.registerCancellation(cancellation)
-            self.poolGroup.enter()
-            concurrentPoolQueue.async {
-                defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-                self.fastConcurrencyGate.wait(); defer { self.fastConcurrencyGate.signal() }
-                let key="fast:\(voice.id)|\(computeMode.rawValue)"
-                let vLock=self.lockForVoice(key)
-                vLock.lock(); defer { vLock.unlock() }
-                do {
-                    try cancellation.check()
-                    let engine=try self.acquireFastEngine(key:key,root:root,sharedResourcesRoot:sharedResourcesRoot,voice:voice,computeMode:computeMode)
-                    var all:[Float]=[]
-                    for text in parts {
-                        try cancellation.check()
-                        let seg=try autoreleasepool { try engine.synthesize(text,speed:speed,cancellation:cancellation) }
-                        all.append(contentsOf:seg)
-                    }
-                    try cancellation.check()
-                    continuation.resume(returning:SpeechWAV.encode(all,rate:engine.sampleRate,leadSilenceMs:80))
-                } catch { continuation.resume(throwing:error) }
-            }
-        }
-    }
-    func renderBuffer(root:URL,voice:VoiceManifest.Voice,parts:[String],speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
-        let pause = SpeechProsodyProfile.profile(for: emotion, intensity: actingIntensity).pauseMs
-        let segs = parts.map { SpeechSegment(text: $0, lang: voice.language, emotion: emotion, pauseMs: pause) }
-        return try await renderSegmentsBuffer(root:root,voice:voice,segments:segs,speed:speed,actingIntensity:actingIntensity,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert,cancellation:cancellation)
-    }
-    func renderSegmentsBuffer(root:URL,voice:VoiceManifest.Voice,segments:[SpeechSegment],speed:Float,actingIntensity:SpeechActingIntensity = .delicate,computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool,cancellation:SpeechCancellation) async throws -> Data {
-        return try await withCheckedThrowingContinuation { continuation in
-            let tokenID=self.registerCancellation(cancellation)
-            self.poolGroup.enter()
-            concurrentPoolQueue.async {
-                defer { self.unregisterCancellation(tokenID); self.poolGroup.leave() }
-                self.hqConcurrencyGate.wait(); defer { self.hqConcurrencyGate.signal() }
-                let key="hq:\(voice.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
-                let vLock=self.lockForVoice(key)
-                vLock.lock(); defer { vLock.unlock() }
-                do {
-                    try cancellation.check()
-                    let engine=try self.acquireHqEngine(key:key,root:root,voice:voice,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert)
-                    var all:[Float]=[]
-                    for (idx,seg) in segments.enumerated() {
-                        try cancellation.check()
-                        let pcm=try autoreleasepool { try engine.synthesize(seg.text,speed:speed,emotion:seg.emotion,actingIntensity:actingIntensity,cancellation:cancellation) }
-                        all.append(contentsOf:pcm)
-                        if idx < segments.count - 1 {
-                            let gapSamples = max(0, min(1500, seg.pauseMs)) * 32
-                            if gapSamples > 0 { all.append(contentsOf: repeatElement(Float(0), count: gapSamples)) }
-                        }
-                    }
-                    try cancellation.check()
-                    continuation.resume(returning:SpeechWAV.encode(all,rate:32000,leadSilenceMs:80))
-                } catch { continuation.resume(throwing:error) }
-            }
-        }
-    }
-    func prewarmPool(fastRoot:URL,sharedResourcesRoot:URL?,fastVoices:[FastVoiceManifest.Voice],hqEntries:[(root:URL,voice:VoiceManifest.Voice)],computeMode:VoiceComputeMode,residentCache:Bool,skipChineseBert:Bool) {
-        poolGroup.enter()
-        concurrentPoolQueue.async {
-            defer { self.poolGroup.leave() }
-            for fv in fastVoices.prefix(self.maxFastResident) {
-                self.fastConcurrencyGate.wait()
-                let key="fast:\(fv.id)|\(computeMode.rawValue)"
-                let vLock=self.lockForVoice(key)
-                vLock.lock()
-                _ = try? self.acquireFastEngine(key:key,root:fastRoot,sharedResourcesRoot:sharedResourcesRoot,voice:fv,computeMode:computeMode)
-                vLock.unlock()
-                self.fastConcurrencyGate.signal()
-            }
-            for entry in hqEntries.prefix(self.maxHqResident) {
-                self.hqConcurrencyGate.wait()
-                let hv=entry.voice
-                let key="hq:\(hv.id)|\(computeMode.rawValue)|\(residentCache)|\(skipChineseBert)"
-                let vLock=self.lockForVoice(key)
-                vLock.lock()
-                if let eng = try? self.acquireHqEngine(key:key,root:entry.root,voice:hv,computeMode:computeMode,residentCache:residentCache,skipChineseBert:skipChineseBert) {
-                    eng.prewarm()
-                }
-                vLock.unlock()
-                self.hqConcurrencyGate.signal()
-            }
-        }
-    }
-    func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
-        let cleanID = VoiceEmotionRefStore.normalizeVoiceID(voiceID)
-        poolLock.lock()
-        let matching = hqPool.values.filter { VoiceEmotionRefStore.normalizeVoiceID($0.voice.id) == cleanID }
-        poolLock.unlock()
-        for engine in matching {
-            engine.invalidateEmotionRefCache(emotion: emotion)
-        }
-    }
-    func poolSnapshot() -> (hqResident:Int,hqLimit:Int,hqKeys:[String],fastResident:Int,fastLimit:Int,fastKeys:[String]) {
-        poolLock.lock(); defer { poolLock.unlock() }
-        return (hqPool.count, maxHqResident, Array(hqOrder), fastPool.count, maxFastResident, Array(fastOrder))
-    }
-    func unload() async {
-        cancelAllActive()
-        await withCheckedContinuation { continuation in
-            poolGroup.notify(queue: queue) {
-                self.poolLock.lock()
-                self.hqPool.removeAll(); self.hqOrder.removeAll()
-                self.fastPool.removeAll(); self.fastOrder.removeAll()
-                self.poolLock.unlock()
-                SharedBertSessionCache.shared.clear()
-                QibanG2PLock.invalidate()
-                continuation.resume()
-            }
-        }
-    }
-}
-
 @MainActor final class CompanionSpeech:NSObject,ObservableObject,AVAudioPlayerDelegate,AVSpeechSynthesizerDelegate {
     @Published private(set) var voices:[VoiceManifest.Voice]=[]
     @Published private(set) var packageName=""
@@ -347,7 +32,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     @Published private(set) var mouthLevel:Float=0
     @Published private(set) var playbackStarted:SpeechPlaybackStart?
     private var speakingMessageID:UUID?,startedGeneration:UUID?
-    private var memoryObserver:NSObjectProtocol?
+    private var lifecycle: SpeechMemoryLifecycle?
     private var interruptionObserver:NSObjectProtocol?
     private var mediaResetObserver:NSObjectProtocol?
     private var meter:Timer?
@@ -393,24 +78,95 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     private let remoteSynthesizer:RemoteSynthesizer?
     private let serviceKeyReader:ServiceClient.KeyReader
     override convenience init(){self.init(library:VoicePackageLibrary(),fastLibrary:FastVoicePackageLibrary())}
-    init(library:VoicePackageLibrary,fastLibrary:FastVoicePackageLibrary=FastVoicePackageLibrary(),remoteSynthesizer:RemoteSynthesizer?=nil,serviceKeyReader:@escaping ServiceClient.KeyReader=ServiceClient.readKey){self.library=library;self.fastLibrary=fastLibrary;self.remoteSynthesizer=remoteSynthesizer;self.serviceKeyReader=serviceKeyReader;super.init();library.sweepStaleTemporaries();fastLibrary.sweepStaleTemporaries();reload();if let previous=VoiceBreadcrumb.previousStatus {diagnostics=previous}
-        memoryObserver=NotificationCenter.default.addObserver(forName:UIApplication.didReceiveMemoryWarningNotification,object:nil,queue:.main){[weak self] _ in
-            Task{@MainActor [weak self] in guard let self=self else{return};self.stop();self.status="系统内存紧张，已停止本机合成并释放语音资源。";await self.worker.unload()}
+    init(
+        library: VoicePackageLibrary,
+        fastLibrary: FastVoicePackageLibrary = FastVoicePackageLibrary(),
+        remoteSynthesizer: RemoteSynthesizer? = nil,
+        serviceKeyReader: @escaping ServiceClient.KeyReader = ServiceClient.readKey,
+        idleTimeout: TimeInterval = SpeechPoolPolicy.defaultIdleTimeoutSeconds,
+        backgroundDelay: TimeInterval = SpeechPoolPolicy.defaultBackgroundDelaySeconds,
+        notificationCenter: NotificationCenter = .default,
+        useUIKitBackgroundTask: Bool = true
+    ) {
+        self.library = library
+        self.fastLibrary = fastLibrary
+        self.remoteSynthesizer = remoteSynthesizer
+        self.serviceKeyReader = serviceKeyReader
+        super.init()
+        library.sweepStaleTemporaries()
+        fastLibrary.sweepStaleTemporaries()
+        reload()
+        if let previous = VoiceBreadcrumb.previousStatus {
+            diagnostics = previous
         }
-        interruptionObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.interruptionNotification,object:nil,queue:.main){[weak self] note in
-            let rawType=(note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
-            if rawType == AVAudioSession.InterruptionType.began.rawValue {
-                Task{@MainActor [weak self] in guard let self=self,self.busy else{return};self.stop();self.status="语音播放被系统中断"}
+        worker.setActivityHandler { [weak self] active in
+            Task { @MainActor [weak self] in
+                self?.lifecycle?.noteSynthesisState(active: active)
             }
         }
-        mediaResetObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.mediaServicesWereResetNotification,object:nil,queue:.main){[weak self] _ in
-            Task{@MainActor [weak self] in guard let self=self else{return};self.stop();self.system=nil;self.status="系统音频服务已重置"}
+        lifecycle = SpeechMemoryLifecycle(
+            idleTimeout: idleTimeout,
+            backgroundDelay: backgroundDelay,
+            notificationCenter: notificationCenter,
+            useUIKitBackgroundTask: useUIKitBackgroundTask,
+            hasResidentResources: { [weak self] in
+                self?.worker.hasResidentResources() ?? false
+            },
+            isPlaybackBusy: { [weak self] in
+                self?.busy ?? false
+            },
+            isSynthesisActive: { [weak self] in
+                self?.worker.hasActiveSynthesis() ?? false
+            },
+            onStopNonCallPlayback: { [weak self] in
+                self?.stop()
+            },
+            onAbortBackgroundSynthesis: { [weak self] in
+                self?.worker.cancelAllActive(reason: "background")
+            },
+            onMemoryWarning: { [weak self] in
+                guard let self else { return }
+                self.stop()
+                self.status = "系统内存紧张，已停止本机合成并释放语音资源。"
+            },
+            onUnload: { [weak self] cancelActive, idleOnly, _ in
+                guard let self else { return }
+                if idleOnly {
+                    await self.worker.unloadIfIdle()
+                } else {
+                    await self.worker.unload(cancelActive: cancelActive)
+                }
+            }
+        )
+        interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                Task { @MainActor [weak self] in
+                    guard let self, self.busy else { return }
+                    self.stop()
+                    self.status = "语音播放被系统中断"
+                }
+            }
+        }
+        mediaResetObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stop()
+                self.system = nil
+                self.status = "系统音频服务已重置"
+            }
         }
     }
-    deinit{
-        if let observer=memoryObserver{NotificationCenter.default.removeObserver(observer)}
-        if let observer=interruptionObserver{NotificationCenter.default.removeObserver(observer)}
-        if let observer=mediaResetObserver{NotificationCenter.default.removeObserver(observer)}
+    deinit {
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = mediaResetObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+    func setVoiceCallActive(_ active: Bool, keepAliveInBackground: Bool = false) {
+        lifecycle?.setVoiceCallState(active: active, keepAliveInBackground: keepAliveInBackground)
     }
     func reload(){
         let packs=library.allInstalledPacks()
@@ -444,13 +200,44 @@ private final class SpeechEngineWorker:@unchecked Sendable {
     }
     func stop() {
         guard busy || player != nil || remoteTask != nil || cancellation != nil || systemUtterance != nil || !queued.isEmpty || completion != nil || !status.isEmpty || mouthLevel != 0 || streamContinuation != nil else { return }
-        let pendingCompletion=completion;completion=nil
-        streamContinuation?.finish();streamContinuation=nil;streamPreferences=nil;streamInCall=false;streamUsesSystem=false;systemUtterances=[]
-        remoteTask?.cancel();remoteTask=nil;remotePlayback=false;playerRate=1
-        meter?.invalidate();meter=nil;mouthLevel=0;speakingMessageID=nil;startedGeneration=nil
-        cancellation?.cancel();cancellation=nil;generation=UUID();gate?.cancel();gate=nil;queued=[]
-        completedDuration=0;totalSentencesCount=0;receivedChunksCount=0
-        player?.stop();player=nil;systemUtterance=nil;system?.stopSpeaking(at:.immediate);busy=false;status="";generationFinished=false
+        let pendingCompletion = completion
+        let hadActiveSynthesis = cancellation != nil
+        completion = nil
+        streamContinuation?.finish()
+        streamContinuation = nil
+        streamPreferences = nil
+        streamInCall = false
+        streamUsesSystem = false
+        systemUtterances = []
+        remoteTask?.cancel()
+        remoteTask = nil
+        remotePlayback = false
+        playerRate = 1
+        meter?.invalidate()
+        meter = nil
+        mouthLevel = 0
+        speakingMessageID = nil
+        startedGeneration = nil
+        cancellation?.cancel()
+        cancellation = nil
+        if hadActiveSynthesis {
+            VoiceBreadcrumb.markCancelledIfRunning(reason: "stopped")
+        }
+        generation = UUID()
+        gate?.cancel()
+        gate = nil
+        queued = []
+        completedDuration = 0
+        totalSentencesCount = 0
+        receivedChunksCount = 0
+        player?.stop()
+        player = nil
+        systemUtterance = nil
+        system?.stopSpeaking(at: .immediate)
+        busy = false
+        status = ""
+        generationFinished = false
+        lifecycle?.notePlaybackState(busy: false, inCall: false)
         pendingCompletion?(false)
     }
     func unload() async {stop();await worker.unload()}
@@ -475,14 +262,8 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         let segs = [SpeechSegment(text: text, lang: voice.language, emotion: emotion, pauseMs: pause)]
         speak(sample, preferences: previewPrefs, remote: nil, inCall: false, emotion: emotion, segments: segs)
     }
-    static func stripVoicePrefixes(_ raw:String) -> String {
-        var s = raw.trimmingCharacters(in:.whitespacesAndNewlines)
-        while s.hasPrefix("hq:") || s.hasPrefix("qwen3:") || s.hasPrefix("fast:") {
-            if s.hasPrefix("hq:") { s = String(s.dropFirst(3)) }
-            else if s.hasPrefix("qwen3:") { s = String(s.dropFirst(6)) }
-            else if s.hasPrefix("fast:") { s = String(s.dropFirst(5)) }
-        }
-        return s
+    nonisolated static func stripVoicePrefixes(_ raw: String) -> String {
+        SpeechPoolPolicy.stripVoicePrefixes(raw)
     }
     func cleanLegacyQwen3Data() {
         guard !importing else { return }
@@ -639,7 +420,10 @@ private final class SpeechEngineWorker:@unchecked Sendable {
                 completion?(true)
                 return
             }
-            busy=true;self.completion=completion;volume=preferences.volume
+            busy = true
+            self.completion = completion
+            volume = preferences.volume
+            lifecycle?.notePlaybackState(busy: true, inCall: inCall)
             if let remote=remote,remote.enabled {
                 try remote.validate(for:.tts)
                 let key=try serviceKeyReader(.tts,remote),ticket=generation
@@ -748,7 +532,10 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             } else {
                 hqVoice=nil
             }
-            busy=true;self.completion=completion;volume=preferences.volume
+            busy = true
+            self.completion = completion
+            volume = preferences.volume
+            lifecycle?.notePlaybackState(busy: true, inCall: inCall)
             streamPreferences=preferences;streamInCall=inCall;streamUsesSystem=useSystem
             totalSentencesCount=0;receivedChunksCount=0;generationFinished=false
             if useSystem {
@@ -866,7 +653,25 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             }
         }
     }
-    private func finish(){meter?.invalidate();meter=nil;mouthLevel=0;let callback=completion;completion=nil;systemUtterance=nil;systemUtterances=[];streamContinuation?.finish();streamContinuation=nil;streamPreferences=nil;streamInCall=false;streamUsesSystem=false;busy=false;status="";cancellation=nil;callback?(true)}
+    private func finish() {
+        meter?.invalidate()
+        meter = nil
+        mouthLevel = 0
+        let callback = completion
+        completion = nil
+        systemUtterance = nil
+        systemUtterances = []
+        streamContinuation?.finish()
+        streamContinuation = nil
+        streamPreferences = nil
+        streamInCall = false
+        streamUsesSystem = false
+        busy = false
+        status = ""
+        cancellation = nil
+        lifecycle?.notePlaybackState(busy: false, inCall: false)
+        callback?(true)
+    }
     private func fail(_ failure:Error,completion fallback:((Bool)->Void)?=nil) {let callback=completion ?? fallback;stop();error=failure.localizedDescription;status="语音失败："+failure.localizedDescription;callback?(false)}
     nonisolated func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer,successfully flag:Bool) {
         let finishedDur=player.duration
