@@ -4977,6 +4977,7 @@ clearDiagLogs();
   const iosHomeSrc = await readFile(join(ROOT, 'ios/Sources/CompanionHome.swift'), 'utf-8');
   const iosPanelsSrc = await readFile(join(ROOT, 'ios/Sources/HomePanelsView.swift'), 'utf-8');
   const iosCtrlSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
+  const iosBridgeSupportSrc = await readFile(join(ROOT, 'ios/Sources/WebViewBridgeSupport.swift'), 'utf-8');
   const iosViewSrc = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
   const iosRailSrc = await readFile(join(ROOT, 'ios/Sources/EdgeQuickRailView.swift'), 'utf-8');
   const iosTapticSrc = await readFile(join(ROOT, 'ios/Sources/TapticAudioEngine.swift'), 'utf-8');
@@ -5000,7 +5001,7 @@ clearDiagLogs();
 
   // 31B. 0ms hot-keepalive + zero white flash + 3D RAF hibernation + keyboard/layout protection
   check(() => assert.ok(iosHomeSrc.includes('hotChatController') && iosHomeSrc.includes('openHotChat()') && iosHomeSrc.includes('closeHotChat()'), 'iOS CompanionHome keeps ChatModuleController hot-resident without teardown'));
-  check(() => assert.ok(iosCtrlSrc.includes('keepAliveOnClose') && iosCtrlSrc.includes('prepareBackgroundHide()') && iosCtrlSrc.includes('prepareForegroundShow(') && iosCtrlSrc.includes('resignFirstResponder') && iosCtrlSrc.includes('view.scrollView.backgroundColor = canvasBG'), 'iOS ChatModuleController dismisses keyboard, reconciles layout & eliminates white flash'));
+  check(() => assert.ok(iosCtrlSrc.includes('keepAliveOnClose') && iosCtrlSrc.includes('prepareBackgroundHide()') && iosCtrlSrc.includes('prepareForegroundShow(') && (iosCtrlSrc.includes('resignFirstResponder') || iosBridgeSupportSrc.includes('resignFirstResponder')) && iosCtrlSrc.includes('view.scrollView.backgroundColor = canvasBG'), 'iOS ChatModuleController dismisses keyboard, reconciles layout & eliminates white flash'));
   check(() => assert.ok(iosViewSrc.includes('disposeOnDisappear: Bool') && iosViewSrc.includes('uiView.isOpaque = false'), 'iOS ChatModuleView supports hot keepalive & opaque=false'));
   check(() => assert.ok(!androidMainSrc.includes('next.reload()') && androidMainSrc.includes('hideKeyboard(') && androidMainSrc.includes('reconcileLayout') && androidMainSrc.includes('View.INVISIBLE'), 'Android MainActivity keeps chat WebView hot without reload, hides IME & reconciles layout'));
   check(() => assert.ok(rendererJs.includes('function pauseLoop()') && hostJs.includes('display?.pauseLoop?.()') && genericHostJs.includes('cancelAnimationFrame(rafId)'), 'Three.js WebGL hosts truly halt requestAnimationFrame during background hibernation'));
