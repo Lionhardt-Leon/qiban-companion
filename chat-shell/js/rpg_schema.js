@@ -109,8 +109,9 @@ export function resolveRpgActorNames(campaign = null, profile = globalThis.windo
 export function readGlobalUserPersona(profile = globalThis.window?.QibanProfile) {
   const p = profile && typeof profile === 'object' ? profile : {};
   let name = clampStr(p.userName || '', 40);
+  const hasExplicitDesc = typeof p.userDescription === 'string' || typeof p.userBio === 'string';
   let bio = clampStr(p.userDescription || p.userBio || '', 800);
-  if ((!name || !bio) && typeof p.nativeArchive === 'string' && p.nativeArchive.trim().startsWith('{')) {
+  if ((!name || (!bio && !hasExplicitDesc)) && typeof p.nativeArchive === 'string' && p.nativeArchive.trim().startsWith('{')) {
     try {
       const arch = JSON.parse(p.nativeArchive);
       const personas = arch?.settings?.personas;
@@ -118,7 +119,7 @@ export function readGlobalUserPersona(profile = globalThis.window?.QibanProfile)
       if (!bio && personas?.userDescription) bio = clampStr(personas.userDescription, 800);
     } catch {}
   }
-  if (!bio && typeof p.globalPrompt === 'string') {
+  if (!bio && !hasExplicitDesc && typeof p.globalPrompt === 'string') {
     const m = p.globalPrompt.match(/【用户人设】\s*\n([\s\S]*?)(?:\n【|$)/);
     if (m) bio = clampStr(m[1].replace(/^称呼[:：][^\n]*\n?/, ''), 800);
   }

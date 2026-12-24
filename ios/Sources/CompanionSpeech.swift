@@ -316,6 +316,10 @@ private final class SpeechEngineWorker:@unchecked Sendable {
             engine.invalidateEmotionRefCache(emotion: emotion)
         }
     }
+    func poolSnapshot() -> (hqResident:Int,hqLimit:Int,hqKeys:[String],fastResident:Int,fastLimit:Int,fastKeys:[String]) {
+        poolLock.lock(); defer { poolLock.unlock() }
+        return (hqPool.count, maxHqResident, Array(hqOrder), fastPool.count, maxFastResident, Array(fastOrder))
+    }
     func unload() async {
         cancelAllActive()
         await withCheckedContinuation { continuation in
@@ -450,6 +454,7 @@ private final class SpeechEngineWorker:@unchecked Sendable {
         pendingCompletion?(false)
     }
     func unload() async {stop();await worker.unload()}
+    func poolSnapshot() -> (hqResident:Int,hqLimit:Int,hqKeys:[String],fastResident:Int,fastLimit:Int,fastKeys:[String]) { worker.poolSnapshot() }
     func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
         worker.invalidateEmotionRefs(voiceID:voiceID,emotion:emotion)
     }

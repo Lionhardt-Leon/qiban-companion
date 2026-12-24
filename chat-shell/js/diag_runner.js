@@ -8,20 +8,21 @@ import { countMediaItems } from './media_store.js';
 import { normalizeEffortForProvider, requestLlmCompletion } from './llm_request.js';
 import { acquireMobileCameraStream, registerMediaStream } from './call_camera.js';
 import { getGroupCallState, loadGroupTtsConfig, stopAllMediaTracks } from './group_call_service.js';
-import { recordDiagEvent, redactDiagText } from './diag_logger.js';
+import { recordDiagEvent, redactDiagText, redactDiagValue } from './diag_logger.js';
 import { base64ToBytes, collectDiagEnv, collectSettingsSummary, copyDiagnosticsText, exportDiagnosticsFile, formatDiagFilename } from './diag_export.js';
 
 export { collectDiagEnv, collectSettingsSummary, copyDiagnosticsText, exportDiagnosticsFile, formatDiagFilename };
 
 export const VAULT_PROTECTED_KEYS = new Set([
   'fritia-settings', 'fritia_archive_sync', 'fritia_mcp_tool_config',
-  'fritia_settings', 'fritia_archive_config', 'fritia_mcp_config', 'fritia_tool_config'
+  'fritia_settings', 'fritia_archive_config', 'fritia_mcp_config', 'fritia_tool_config',
+  'fritia_qiban_group_tts_v1', 'fritia_qiban_group_pool_v1'
 ]);
-export const BACKUP_EXCLUDED_KEYS = new Set(['fritia_qiban_group_pool_v1']);
+export const BACKUP_EXCLUDED_KEYS = new Set(['fritia_qiban_group_pool_v1', 'fritia_qiban_group_tts_v1']);
 const KNOWN_FRITIA_KEYS = [
   STORAGE_KEY, 'fritia_settings', 'fritia_advanced_settings', 'fritia_qiban_theme_v1',
   'fritia_qiban_pro_override_v1', 'fritia_qiban_depth0_v1', 'fritia_qiban_regex_v1',
-  'fritia_qiban_structured_kb_v1', 'fritia_qiban_structured_memory_v1', 'fritia_qiban_stickers_v1',
+  'fritia_qiban_structured_kb_v1', 'fritia_qiban_structured_memory_v1', 'fritia_qiban_char_stickers',
   'fritia_qiban_gal_world_v1', 'fritia_qiban_group_pool_v1', 'fritia_qiban_group_tts_v1',
   'fritia_mcp_tool_config', 'fritia_archive_sync', 'fritia_qiban_use_app_tts'
 ];
@@ -268,4 +269,27 @@ export async function runApiBench({
   const totalMs = round1(perfNow() - tAll), status = okRows.length === n ? 'pass' : (okRows.length > 0 ? 'warn' : 'fail');
   const summary = `成功 ${okRows.length}/${n} 轮 · ${activeProv.model} (${protocol}) · 均TTFT ${avgTtftMs ?? '—'}ms · 均总耗时 ${avgTotalMs ?? '—'}ms · 均速 ${avgTokPerSec ?? '—'} tok/s · 最高缓存命中 ${maxCacheRate != null ? `${maxCacheRate}%` : '—'}`;
   return { id: 'api', title: `API 速率与缓存 ${n} 轮连测`, status, model: activeProv.model, protocol, totalMs, avgTtftMs, avgTotalMs, avgTokPerSec, maxCacheRate, rounds: rows, summary };
+}
+
+export async function runCoreDiagnosticsAudit({ native = globalThis.window?.QibanNative, includeMarkdown = true } = {}) {
+  if (!native?.available || typeof native?.call !== 'function') {
+    const reason = '当前非移动端原生容器，无法采集核心本体快照（优雅降级）。';
+    recordDiagEvent({ kind: 'core', ok: true, totalMs: 0, detail: reason });
+    return { id: 'core', title: '核心本体原生自检（qiban-core-diag/1）', status: 'warn', degraded: true, totalMs: 0, snapshot: null, markdown: '', reason, summary: reason };
+  }
+  const t0 = perfNow();
+  try {
+    const raw = await native.call('getCoreDiagnostics', { includeMarkdown: Boolean(includeMarkdown) });
+    const safe = redactDiagValue(raw || {}), totalMs = round1(perfNow() - t0);
+    const mem = safe.memory || {}, mt = safe.mainThread || {}, th = safe.thermalBudget || {}, hyg = safe.hygiene || {};
+    const memStr = mem.physFootprintMB != null ? `物理 ${mem.physFootprintMB}MB(余${mem.availableMemoryMB ?? '—'}MB)` : `Native ${mem.nativeHeapAllocatedMB ?? '—'}MB / JVM ${mem.jvmUsedMB ?? '—'}MB`;
+    const status = hyg.status === 'fail' ? 'fail' : (hyg.status === 'warn' ? 'warn' : 'pass');
+    const summary = `${safe.platform || 'native'} · ${memStr} · 卡顿 ${mt.hitchOver50Ms ?? 0}/${mt.hitchOver200Ms ?? 0} · 热态 ${th.thermalState || 'nominal'} · Vault ${String(hyg.status || 'ok').toUpperCase()}`;
+    recordDiagEvent({ kind: 'core', ok: status !== 'fail', totalMs, detail: summary });
+    return { id: 'core', title: '核心本体原生自检（qiban-core-diag/1）', status, degraded: false, totalMs, snapshot: safe, markdown: redactDiagText(String(safe.markdown || '')), summary };
+  } catch (err) {
+    const totalMs = round1(perfNow() - t0), reason = redactDiagText(err?.message || String(err));
+    recordDiagEvent({ kind: 'core', ok: false, totalMs, error: reason });
+    return { id: 'core', title: '核心本体原生自检（qiban-core-diag/1）', status: 'fail', degraded: false, totalMs, snapshot: null, markdown: '', error: reason, summary: `采集失败：${reason}` };
+  }
 }

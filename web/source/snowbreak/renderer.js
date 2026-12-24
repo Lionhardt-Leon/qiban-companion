@@ -29,10 +29,10 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
   const readStorage=k=>{try{return localStorage.getItem(k);}catch{return null;}};
   const budget=createRenderBudget();budget.configure({mode:performanceMode||readStorage('snowRenderMode')||'adaptive'});
   postFx.setEnabled(budget.snapshot().mode!=='battery');
-  let budgetRatio=0;
+  let budgetRatio=0,totalFrames=0;
   function setRenderBudget(value){budget.configure(value);const snap=budget.snapshot();lighting.setBudget(snap);postFx.setEnabled(snap.mode!=='battery');budgetRatio=0;fit();return performanceState();}
   function releaseCache(){if(disposed)return;renderer.renderLists?.dispose?.();}
-  function performanceState(){return {...budget.snapshot(),postFx:postFx.snapshot(),backend:'WebGL2 / GPU skinning',drawingBuffer:[canvas.width,canvas.height],pixelRatio:renderer.getPixelRatio(),drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,gpuResources:{textures:renderer.info.memory.textures,geometries:renderer.info.memory.geometries},gpuTimingAvailable:false};}
+  function performanceState(){return {...budget.snapshot(),postFx:postFx.snapshot(),backend:'WebGL2 / GPU skinning',frames:totalFrames,paused:canvas.dataset.snowbreakPaused==='true',drawingBuffer:[canvas.width,canvas.height],pixelRatio:renderer.getPixelRatio(),drawCalls:renderer.info.render.calls,triangles:renderer.info.render.triangles,gpuResources:{textures:renderer.info.memory.textures,geometries:renderer.info.memory.geometries},gpuTimingAvailable:false};}
   let textureBudget=null;let senses,sceneInteractions;let root,faceRoot,localScene,surfaceOverlay,framingBounds=null,sceneEnvelope=null,framingEvidence=null,activeFramingHash=null,disposed=false,onFrame=null,sampleTime=0;const bindings=[],geometries=new Set(),materials=new Set(),textures=new Set(),maps=new Map(),normalMaps=new Map(),ormMaps=new Map(),extraMaps=new Map(),states=new Map();
   const bodyBoneSet=new Set(),framingByClip=new Map();const rootLock=runtime.getAsset('rootMotionPolicy')?.data;
   let lastSkeletonUpdates=0,surfaceSequence=0,resizeCount=0,fitCount=0;let viewport=null,cachedBounds=null;
@@ -356,7 +356,7 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
       }
     }
     const arState=()=>({active:arActive,roomHidden:arRoomHidden,shadowCatcher:shadowCatcher.visible,groundOffsetY:arBaseOffsetY,proportionMode,chibiBlend});
-    const renderLoop=()=>{if(disposed||canvas.dataset.snowbreakPaused==='true'||document.hidden){budget.resetClock();return;}if(!budget.begin())return;const ratio=budget.ratio(canvas.clientWidth||innerWidth,canvas.clientHeight||innerHeight,devicePixelRatio||1);if(Math.abs(ratio-budgetRatio)>.02){budgetRatio=ratio;fit();}restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);};
+    const renderLoop=()=>{if(disposed||canvas.dataset.snowbreakPaused==='true'||document.hidden){budget.resetClock();return;}if(!budget.begin())return;const ratio=budget.ratio(canvas.clientWidth||innerWidth,canvas.clientHeight||innerHeight,devicePixelRatio||1);if(Math.abs(ratio-budgetRatio)>.02){budgetRatio=ratio;fit();}restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);totalFrames++;};
     function pauseLoop(){if(disposed)return;budget.resetClock();renderer.setAnimationLoop(null);}
     function kickLoop(){if(disposed)return;budget.resetClock();renderer.setAnimationLoop(null);renderer.setAnimationLoop(renderLoop);}
     const onWake=()=>{if(!disposed&&!document.hidden&&canvas.dataset.snowbreakPaused!=='true')kickLoop();};

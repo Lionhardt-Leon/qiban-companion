@@ -45,6 +45,15 @@ import simd
     }
     func attachSnapshotView(_ view:SCNView){snapshotView = view;applyHardwareBudget()}
     func applyHardwareBudget(){snapshotView?.preferredFramesPerSecond=AppleHardwareBudget.frameRate}
+    func sceneKitSnapshot() -> [String:Any] {
+        [
+            "mounted": snapshotView != nil,
+            "active": playback != nil,
+            "contentScaleFactor": Double(snapshotView?.contentScaleFactor ?? UIScreen.main.scale),
+            "preferredFramesPerSecond": snapshotView?.preferredFramesPerSecond ?? AppleHardwareBudget.frameRate,
+            "modelName": name
+        ]
+    }
     func portrait() throws -> CameraFrame {
         guard let view = snapshotView,let data = view.snapshot().jpegData(compressionQuality:0.7) else {throw CompanionError.message("模型画面尚未就绪。")}
         return try ChatImage.prepare(data,source:.selfPortrait)

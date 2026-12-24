@@ -3,11 +3,11 @@
 export const MAX_DIAG_LOGS = 100;
 export const DIAG_SCHEMA = 'qiban-diag/1';
 export const DIAG_KINDS = Object.freeze([
-  'chat', 'roundtable', 'tts', 'camera', 'storage', 'bridge', 'mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'probe', 'command', 'error'
+  'chat', 'roundtable', 'tts', 'camera', 'storage', 'bridge', 'core', 'mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'probe', 'command', 'error'
 ]);
 
 const KIND_SET = new Set(DIAG_KINDS);
-const SECRET_KEY_RE = /^(?:authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|passphrase|secret|client[-_]?secret|auth|token|access[-_]?token|refresh[-_]?token|api[-_]?token|auth[-_]?token|session[-_]?token|cookie|set-cookie|proxy-authorization)$/i;
+const SECRET_KEY_RE = /^(?:authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|passphrase|secret|client[-_]?secret|auth|token|access[-_]?token|refresh[-_]?token|api[-_]?token|auth[-_]?token|session[-_]?token|cookie|set-cookie|proxy-authorization|extrakeystext|extrattsendpointstext)$/i;
 const BASE64_KEY_RE = /(?:base64|dataurl)$/i;
 const DATA_B64_RE = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[^;,\s"']+)*;base64,([A-Za-z0-9+/=_-]{48,})/gi;
 const LONG_B64_RE = /\b[A-Za-z0-9+/]{512,}={0,2}\b/g;
@@ -16,7 +16,7 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const SK_KEY_RE = /\b(?:sk-[A-Za-z0-9._-]{4,}|rk-[A-Za-z0-9._-]{8,}|gh[pou]_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g;
 const URL_CRED_RE = /((?:https?|wss?|ftp):\/\/)([^/\s:@"'`<>]+):([^/\s@"'`<>]+)@/gi;
 const QUERY_SECRET_RE = /([?&][^=&\s"'`<>#]*(?:key|token|secret|auth|password|sig)[^=&\s"'`<>#]*=)([^&#\s"'`<>]+)/gi;
-const JSON_SECRET_RE = /("(?:authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|token|access[-_]?token|refresh[-_]?token|secret|auth)"\s*:\s*")([^"]*)(")/gi;
+const JSON_SECRET_RE = /("(?:authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|token|access[-_]?token|refresh[-_]?token|secret|auth|extrakeystext|extrattsendpointstext)"\s*:\s*")([^"]*)(")/gi;
 const KV_SECRET_RE = /((?:^|[\s,;{([|]))(authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|access[-_]?token|refresh[-_]?token|auth[-_]?token|token|secret)(\s*[:=]\s*)((?:(?:Bearer|Basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;}\])"']+))/gi;
 
 const logs = [];
@@ -118,7 +118,7 @@ export function getDiagLogs({ kind = 'all', limit = MAX_DIAG_LOGS } = {}) {
       : (kind === 'media'
         ? logs.filter(e => e.kind === 'tts' || e.kind === 'camera')
         : (kind === 'tools'
-          ? logs.filter(e => ['mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'storage', 'bridge', 'command'].includes(e.kind))
+          ? logs.filter(e => ['mcp', 'summary', 'rollout', 'fusion', 'diary', 'sticker', 'storage', 'bridge', 'core', 'command'].includes(e.kind))
           : (kind === 'chat'
             ? logs.filter(e => e.kind === 'chat' || e.kind === 'probe')
             : logs.filter(e => e.kind === kind)))));

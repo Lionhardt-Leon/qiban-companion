@@ -31,6 +31,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     var onOpenCallTheme:(()->Void)?
     private(set) var webView:WKWebView?
     private var server:ChatModuleServer?
+    var isMounted: Bool { webView != nil }
+    var isSuspended: Bool { suspended }
+    var serverDiagnostics: [String: Any] {
+        server?.diagnosticsSnapshot() ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
+    }
     private var requests:[String:Task<Void,Never>]=[:]
     private var observation:AnyCancellable?
     private var settingsObservation:AnyCancellable?
@@ -363,6 +368,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "ensureLoopback":
             let listening = await ensureLoopbackServerAlive()
             return ["ok": listening, "listening": listening]
+        case "getCoreDiagnostics":
+            let includeMarkdown = body["includeMarkdown"] as? Bool ?? false
+            return await CoreDiagnostics.shared.collectFromBridge(store: store, speech: speech, chatController: self, includeMarkdown: includeMarkdown)
         case "returnToHome","returnToCompanion":
             close();return ["ok":true]
         case "openCallTheme":
@@ -904,6 +912,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
+        CoreDiagnostics.shared.recordWebViewTerminated("chat")
         refreshID = nil
         contentProcessTerminated = true
         cancelRequests()

@@ -82,6 +82,7 @@ final class LocalOrigin {
     }
 
     private WebResourceResponse streamEntry(String name, String assetId) throws Exception {
+        long t0 = System.nanoTime();
         if (!assetId.matches("[a-f0-9]{64}")) return error(403, "资产标识无效");
         byte[] data;
         synchronized (zipLock) {
@@ -99,6 +100,7 @@ final class LocalOrigin {
                 throw new IOException("单个资产长度校验失败");
             }
         }
+        CoreDiagnostics.recordTiming("schemeZipInflateMaxMs", (System.nanoTime() - t0) / 1_000_000.0);
         Map<String,String> headers = new HashMap<>();
         headers.put("Cache-Control", "no-store");
         headers.put("X-Content-Type-Options", "nosniff");

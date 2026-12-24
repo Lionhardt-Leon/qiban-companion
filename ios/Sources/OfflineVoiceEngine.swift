@@ -148,6 +148,12 @@ final class SharedBertSessionCache: @unchecked Sendable {
         return (value, active.summary, reused)
     }
 
+    var isResident: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return session != nil
+    }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
@@ -170,6 +176,8 @@ final class OfflineVoiceEngine {
     private let sessionLock=NSLock()
     private var cachedSessions:[String:AcceleratedVoiceSession]=[:]
     private var stageMetrics:[String]=[]
+    private var lastRunBackend="CPU"
+    private var lastRunFallback=false
     struct RefFeature {
         let phones:[Int64]
         let bert:[Float]
@@ -275,7 +283,11 @@ final class OfflineVoiceEngine {
                 }
                 reused=false
             }
-            defer{stageMetrics.append(module+"（"+(reused ? "常驻":"加载")+"）："+session.summary)}
+            defer{
+                lastRunBackend=session.backend
+                if session.fallback { lastRunFallback=true }
+                stageMetrics.append(module+"（"+(reused ? "常驻":"加载")+"）："+session.summary)
+            }
             try cancellation.check();VoiceBreadcrumb.record(voice:voice.id,stage:module+"-run",state:"running");return try operation(session)
         }
     }
@@ -451,7 +463,7 @@ final class OfflineVoiceEngine {
         return try tensor(spec,[1,1025,frames])
     }
     func synthesize(_ text:String,speed:Float,emotion:SpeechEmotion = .neutral,actingIntensity:SpeechActingIntensity = .delicate,cancellation:SpeechCancellation) throws -> [Float] {
-        let started=ProcessInfo.processInfo.systemUptime;stageMetrics=[]
+        let started=ProcessInfo.processInfo.systemUptime;stageMetrics=[];lastRunBackend="CPU";lastRunFallback=false
         let prosody=SpeechProsodyProfile.profile(for:emotion,intensity:actingIntensity)
         try cancellation.check();let ref=refFeature(for:emotion,cancellation:cancellation)
         let target=try phones(text,cancellation:cancellation);try cancellation.check()
@@ -498,6 +510,7 @@ final class OfflineVoiceEngine {
         try cancellation.check();let elapsed=ProcessInfo.processInfo.systemUptime-started,duration=Double(samples.count)/32000
         let modeDesc=(residentCache ? "方案A 常驻多线程加速" : "分阶段省内存模式") + (voice.language=="zh" && skipChineseBert ? " · 已跳过BERT" : "")
         diagnostics="\(modeDesc)\n本段合成 "+String(format:"%.2fs / 音频 %.2fs · RTF %.2f",elapsed,duration,elapsed/max(duration,0.001))+" · \(emotion.rawValue) [\(ref.sourceTag)] "+String(format:"%.2fx",clampedSpeed)+"\n"+stageMetrics.joined(separator:"\n")
+        CoreDiagnostics.shared.recordTtsSynthesis(engine:"hq",voiceID:voice.id,backend:lastRunBackend,fallback:lastRunFallback,elapsedMs:elapsed*1000,audioSec:duration,ok:true)
         return samples
     }
     private func sample(_ output:[String:ORTValue],history:[Int64],allowEnd:Bool,prosody:SpeechProsodyProfile) throws -> Int64 {

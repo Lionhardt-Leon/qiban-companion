@@ -401,6 +401,7 @@ final class FastVoiceEngine {
         diagnostics = "方案B1 极速轻量 VITS-Lite（常驻单次推理）\n本段合成 " +
             String(format: "%.2fs / 音频 %.2fs · RTF %.2f", elapsed, duration, elapsed / max(duration, 0.001)) +
             "\n" + session.summary
+        CoreDiagnostics.shared.recordTtsSynthesis(engine: "fast", voiceID: voice.id, backend: session.backend, fallback: session.fallback, elapsedMs: elapsed * 1000, audioSec: duration, ok: true)
         return samples
     }
 

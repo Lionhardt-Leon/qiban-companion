@@ -16,18 +16,19 @@ export const DEFAULT_WEBDAV_FILE = 'qiban-chat-sync.json';
 
 export const WEBDAV_ALLOWED_KEYS = Object.freeze([
   STORAGE_KEY, KB_STORAGE_KEY, MEM_STORAGE_KEY, REGEX_STORAGE_KEY, THEME_KEY,
-  'fritia_qiban_depth0_v1', STICKER_STORAGE_KEY, 'fritia_qiban_group_tts_v1',
+  'fritia_qiban_depth0_v1', STICKER_STORAGE_KEY,
   'fritia_qiban_reply_length_v1', ADVANCED_SETTINGS_KEY, ...SOUL_SYNC_KEYS, RPG_STORE_KEY
 ]);
 
 export const WEBDAV_FORBIDDEN_KEYS = Object.freeze([
   'fritia_settings', 'fritia-settings', 'fritia_mcp_tool_config', 'fritia_mcp_config', 'fritia_tool_config',
-  'fritia_archive_sync', 'fritia_archive_config', 'fritia_qiban_group_pool_v1', 'fritia_qiban_native_archive', 'fritia_qiban_pro_override_v1'
+  'fritia_archive_sync', 'fritia_archive_config', 'fritia_qiban_group_pool_v1', 'fritia_qiban_group_tts_v1',
+  'fritia_qiban_native_archive', 'fritia_qiban_pro_override_v1'
 ]);
 
 const LOOPBACK_RE = /^(?:localhost|::1|0\.0\.0\.0|::|127\..+|169\.254\..+|.+\.localhost)$/i;
-const SECRET_FIELD_RE = /^(?:api[-_]?key|password|webdavpassword|authorization|secret|extrakeystext|fritia[-_]settings)$/i;
-const VAULT_OR_KEY_RE = /(?:qiban-vault:[0-9a-f]{16,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b)/gi;
+const SECRET_FIELD_RE = /^(?:api[-_]?key|password|webdavpassword|authorization|secret|extrakeystext|extrattsendpointstext|fritia[-_]settings)$/i;
+const VAULT_OR_KEY_RE = /(?:qiban-vault:[0-9a-f]{16,}|\bsk-(?:proj-)?[A-Za-z0-9._-]{8,}\b|\brk-[A-Za-z0-9._-]{8,}\b|\bAIza[0-9A-Za-z_-]{20,}\b)/gi;
 
 export function validateWebDavUrl(rawUrl = '') {
   const trimmed = String(rawUrl || '').trim();
@@ -137,7 +138,8 @@ export function assertSnapshotSafe(snapshot) {
   }
   const json = JSON.stringify(snapshot);
   if (/qiban-vault:/i.test(json)) throw new Error('安全拦截：检测到设备钥匙串凭据令牌，已阻止上传。');
-  if (/"fritia[_-]settings"\s*:/i.test(json)) throw new Error('安全拦截：检测到模型设置凭据字段，已阻止上传。');
+  if (/\\?"(?:fritia[_-]settings|extraKeysText|extraTtsEndpointsText)\\?"\s*:/i.test(json)) throw new Error('安全拦截：检测到敏感密钥配置字段，已阻止上传。');
+  if (/\b(?:sk-(?:proj-)?[A-Za-z0-9._-]{8,}|rk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,})\b/.test(json)) throw new Error('安全拦截：检测到明文 API 密钥，已阻止上传。');
   return json;
 }
 

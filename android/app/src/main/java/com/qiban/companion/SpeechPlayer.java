@@ -97,6 +97,15 @@ final class SpeechPlayer implements AutoCloseable {
     }
     private volatile boolean active=false;
     boolean isBusy(){return active;}
+    JSONObject poolSnapshot(){
+        JSONObject out=new JSONObject();
+        try{
+            JSONArray keys=new JSONArray();
+            synchronized(localVoicePool){for(String k:localVoicePool.keySet())keys.put(k);}
+            out.put("resident",keys.length()).put("limit",3).put("keys",keys);
+        }catch(JSONException ignored){}
+        return out;
+    }
     SpeechPlayer(Context context,ArchiveStore store,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){this.context=context;this.store=store;this.packs=packs;this.network=network;this.emotionRefStore=new VoiceEmotionRefStore(packs.emotionRefs);this.events=events;system=new TextToSpeech(context,status->{systemStatus=status;systemReady.countDown();});}
     String text(JSONObject body)throws Exception {JSONObject speech=store.settings().getJSONObject("speech");String zh=body.isNull("spokenChinese")?SpokenDialogue.dialogue(body.optString("text")):SpokenDialogue.explicit(body.optString("spokenChinese"));if(zh.isEmpty())return "";if(speech.optString("language","zh").equals("ja")){String ja=SpokenDialogue.explicit(body.optString("spokenJapanese"));if(ja.isEmpty())throw new IOException("这条消息尚无日文台词。");return ja;}return zh;}
     JSONObject speak(JSONObject input,Runnable actualStart)throws Exception {return speak(input,actualStart,null);}
@@ -176,7 +185,7 @@ final class SpeechPlayer implements AutoCloseable {
                 resolvedSegments=fb;
             }
         }
-        worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{event("speech",id,true,"正在准备语音");JSONObject remote=forceLocal?null:network.service("tts");boolean started=false;for(int idx=0;idx<resolvedSegments.size();idx++){if(ticket!=generation.get()||cancelled.get())break;SpokenDialogue.Segment seg=resolvedSegments.get(idx);String part=seg.text();Runnable begin=started?()->{}:actualStart;started=true;if(remote!=null&&remote.optBoolean("enabled")){byte[] wav=network.speech(remote,part,(float)speech.optDouble("speed",1));if(ticket!=generation.get())break;playWav(wav,speech,id,cancelled,begin);}else if(!speech.optString("voiceID","system.zh").startsWith("system.")){VoiceTarget vt=resolveLocalVoice(speech.optString("voiceID",""),targetLang);String key=vt.packDir().getName()+"|"+vt.voiceDir()+"|"+new File(vt.packDir(),"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");NeuralVoice eng=localVoicePool.get(key);if(eng==null){eng=new NeuralVoice(vt.packDir(),vt.voiceID(),vt.language(),vt.voiceDir(),!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)),emotionRefStore);localVoicePool.put(key,eng);}float[] rawAudio=eng.synthesize(part,(float)speech.optDouble("speed",1),seg.emotion(),actingIntensity,cancelled);if(ticket!=generation.get())break;int leadMs=idx==0?80:12;int trailMs=idx<resolvedSegments.size()-1?Math.max(0,seg.pauseMs()-12):0;float[] audio=padPcm(rawAudio,leadMs,trailMs);playPCM(audio,speech,id,cancelled,begin);}else playSystem(part,speech,id,cancelled,begin);}}catch(Exception|LinkageError e){if(ticket==generation.get())event("speech",id,false,"语音失败："+e.getMessage());}finally{active=false;if(ticket==generation.get()){event("speech",id,false,"");level(0);}}});
+        worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{event("speech",id,true,"正在准备语音");JSONObject remote=forceLocal?null:network.service("tts");boolean started=false;for(int idx=0;idx<resolvedSegments.size();idx++){if(ticket!=generation.get()||cancelled.get())break;SpokenDialogue.Segment seg=resolvedSegments.get(idx);String part=seg.text();Runnable begin=started?()->{}:actualStart;started=true;if(remote!=null&&remote.optBoolean("enabled")){byte[] wav=network.speech(remote,part,(float)speech.optDouble("speed",1));if(ticket!=generation.get())break;playWav(wav,speech,id,cancelled,begin);}else if(!speech.optString("voiceID","system.zh").startsWith("system.")){VoiceTarget vt=resolveLocalVoice(speech.optString("voiceID",""),targetLang);CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),vt.voiceID(),"synthesize","running");String key=vt.packDir().getName()+"|"+vt.voiceDir()+"|"+new File(vt.packDir(),"manifest.json").lastModified()+"|"+speech.optString("computeMode","automatic");NeuralVoice eng=localVoicePool.get(key);if(eng==null){eng=new NeuralVoice(vt.packDir(),vt.voiceID(),vt.language(),vt.voiceDir(),!speech.optString("computeMode","automatic").equals("cpu"),Math.min(4,Math.max(2,Runtime.getRuntime().availableProcessors()/2)),emotionRefStore);localVoicePool.put(key,eng);}float[] rawAudio=eng.synthesize(part,(float)speech.optDouble("speed",1),seg.emotion(),actingIntensity,cancelled);CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),vt.voiceID(),"finished","complete");if(ticket!=generation.get())break;int leadMs=idx==0?80:12;int trailMs=idx<resolvedSegments.size()-1?Math.max(0,seg.pauseMs()-12):0;float[] audio=padPcm(rawAudio,leadMs,trailMs);playPCM(audio,speech,id,cancelled,begin);}else playSystem(part,speech,id,cancelled,begin);}}catch(Exception|LinkageError e){CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),speech.optString("voiceID",""),"finished","failed");if(ticket==generation.get())event("speech",id,false,"语音失败："+e.getMessage());}finally{active=false;if(ticket==generation.get()){event("speech",id,false,"");level(0);}}});
         return new JSONObject().put("started",true).put("spokenChinese",zh).put("spokenJapanese",ja);
     }
     private void event(String type,String id,boolean busy,String status){try{events.accept(new JSONObject().put("type",type).put("id",id).put("busy",busy).put("status",status));}catch(JSONException ignored){}}
@@ -275,6 +284,7 @@ final class SpeechPlayer implements AutoCloseable {
         localSynthGate.acquire();
         float[] pcm;
         try{
+            CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),vt.voiceID(),"synthesize-wav","running");
             NeuralVoice engine=localVoicePool.get(poolKey);
             if(engine==null){
                 engine=new NeuralVoice(vt.packDir(),vt.voiceID(),vt.language(),vt.voiceDir(),!speech.optString("computeMode","automatic").equals("cpu"),Math.min(3,Math.max(2,Runtime.getRuntime().availableProcessors()/3)),emotionRefStore);
@@ -301,7 +311,8 @@ final class SpeechPlayer implements AutoCloseable {
                 System.arraycopy(audioSeg,0,pcm,cursor,audioSeg.length);
                 cursor+=audioSeg.length+gaps.get(i);
             }
-        }finally{localSynthGate.release();}
+            CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),vt.voiceID(),"finished","complete");
+        }catch(Exception|LinkageError e){CoreDiagnostics.recordBreadcrumb(context.getCacheDir(),vt.voiceID(),"finished","failed");throw e;}finally{localSynthGate.release();}
         byte[] wav=encodeWav16(pcm,32000);
         return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","offline");
     }

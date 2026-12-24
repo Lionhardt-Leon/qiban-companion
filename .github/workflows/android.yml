@@ -46,6 +46,7 @@ jobs:
           node tools/check-chat-long-window-guardrails.mjs
           node tools/check-chat-shell-hygiene.mjs
           node tools/check-chat-shell.mjs
+          node tools/check-chat-core-diag.mjs
           node tools/check-rpg-mode.mjs
           gradle -p android :app:testDebugUnitTest --console=plain
       - name: Restore private release signing identity

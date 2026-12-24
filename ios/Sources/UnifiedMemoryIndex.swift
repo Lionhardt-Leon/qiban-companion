@@ -201,6 +201,13 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return countLocked()
     }
 
+    func storageBytes() -> (dbBytes: Int, walBytes: Int, shmBytes: Int) {
+        let sizeOf: (URL) -> Int = { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+        let walURL = URL(fileURLWithPath: databaseURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: databaseURL.path + "-shm")
+        return (sizeOf(databaseURL), sizeOf(walURL), sizeOf(shmURL))
+    }
+
     func upsert(id: String, personaID: String, scope: String, source: String, content: String, importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
         let cleanID = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         let cleanContent = String(content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))

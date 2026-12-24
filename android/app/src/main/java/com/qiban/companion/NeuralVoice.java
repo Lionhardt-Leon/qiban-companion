@@ -83,6 +83,7 @@ final class NeuralVoice {
     private static final Object G2P_LOCK=new Object(),SHARED_BERT_LOCK=new Object();
     private static String lastG2PResources="",lastG2PConfig="",sharedBertKey="";
     private static OrtSession sharedBertSession=null;
+    static boolean isSharedBertResident(){synchronized(SHARED_BERT_LOCK){return sharedBertSession!=null;}}
     static void invalidateSharedSessions(){
         synchronized(G2P_LOCK){lastG2PResources="";lastG2PConfig="";}
         synchronized(SHARED_BERT_LOCK){
@@ -104,6 +105,7 @@ final class NeuralVoice {
     private final Map<String,RefFeature> refFeatureCache=new ConcurrentHashMap<>();
     private final JSONObject vocabulary;
     private final boolean accelerated;private final int threads;
+    private volatile String lastRunBackend="CPU";private volatile boolean lastRunFallback=false;
     private final Random random=new java.security.SecureRandom();
     NeuralVoice(File root,String language,boolean accelerated,int threads)throws Exception {this(root,language,"voices/"+language,accelerated,threads);}
     NeuralVoice(File root,String language,String voiceDir,boolean accelerated,int threads)throws Exception {this(root,"voice."+language,language,voiceDir,accelerated,threads,null);}
@@ -141,13 +143,13 @@ final class NeuralVoice {
             synchronized(SHARED_BERT_LOCK){
                 if(sharedBertSession==null||!key.equals(sharedBertKey)){
                     if(sharedBertSession!=null){try{sharedBertSession.close();}catch(Exception ignored){}sharedBertSession=null;}
-                    try(OrtSession.SessionOptions options=options("bert",accelerated)){sharedBertSession=env.createSession(file.getPath(),options);sharedBertKey=key;}
-                    catch(OrtException e){if(!accelerated)throw e;check(cancelled);try(OrtSession.SessionOptions options=options("bert",false)){sharedBertSession=env.createSession(file.getPath(),options);sharedBertKey=key;}}
+                    try(OrtSession.SessionOptions options=options("bert",accelerated)){sharedBertSession=env.createSession(file.getPath(),options);sharedBertKey=key;if(accelerated)lastRunBackend="NNAPI+CPU("+threads+"T)";}
+                    catch(OrtException e){if(!accelerated)throw e;check(cancelled);lastRunFallback=true;lastRunBackend="CPU("+threads+"T)";try(OrtSession.SessionOptions options=options("bert",false)){sharedBertSession=env.createSession(file.getPath(),options);sharedBertKey=key;}}
                 }
                 return run.run(sharedBertSession);
             }
         }
-        try(OrtSession.SessionOptions options=options(name,accelerated);OrtSession session=env.createSession(file.getPath(),options)){return run.run(session);}catch(OrtException e){if(!accelerated||!List.of("bert","sovits").contains(name))throw e;check(cancelled);try(OrtSession.SessionOptions options=options(name,false);OrtSession session=env.createSession(file.getPath(),options)){return run.run(session);}}
+        try(OrtSession.SessionOptions options=options(name,accelerated);OrtSession session=env.createSession(file.getPath(),options)){if(accelerated&&"sovits".equals(name))lastRunBackend="NNAPI+CPU("+threads+"T)";return run.run(session);}catch(OrtException e){if(!accelerated||!List.of("bert","sovits").contains(name))throw e;check(cancelled);lastRunFallback=true;lastRunBackend="CPU("+threads+"T)";try(OrtSession.SessionOptions options=options(name,false);OrtSession session=env.createSession(file.getPath(),options)){return run.run(session);}}
     }
     private OrtSession.SessionOptions options(String stage,boolean nnapi)throws OrtException {OrtSession.SessionOptions options=new OrtSession.SessionOptions();options.setIntraOpNumThreads(threads);options.setInterOpNumThreads(1);options.setMemoryPatternOptimization(false);options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);if(nnapi&&List.of("bert","sovits").contains(stage)){try{options.addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.CPU_DISABLED));}catch(OrtException ignored){}}return options;}
     private static void check(AtomicBoolean c)throws InterruptedException{if(c.get()||Thread.currentThread().isInterrupted())throw new InterruptedException("朗读已停止。");}
@@ -267,6 +269,7 @@ final class NeuralVoice {
         return synthesize(text,speed,"neutral","delicate",cancelled);
     }
     float[] synthesize(String text,float speed,String emotion,String actingIntensity,AtomicBoolean cancelled)throws Exception {
+        long t0=System.nanoTime();lastRunBackend="CPU("+threads+"T)";lastRunFallback=false;
         check(cancelled);
         SpokenDialogue.Prosody prosody=SpokenDialogue.prosodyFor(emotion,actingIntensity);
         float baseSpeed=Float.isFinite(speed)?speed:1.0f;
@@ -283,6 +286,7 @@ final class NeuralVoice {
             float gain=(float)Math.pow(10.0,prosody.gainDb()/20.0);
             for(int i=0;i<samples.length;i++)samples[i]=Math.max(-1f,Math.min(1f,samples[i]*gain));
         }
+        CoreDiagnostics.recordTtsSynthesis("hq",voiceID,lastRunBackend,lastRunFallback,(System.nanoTime()-t0)/1_000_000.0,samples.length/32000.0,true,null);
         return samples;
     }
 }

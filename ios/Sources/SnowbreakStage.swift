@@ -225,6 +225,8 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
         return mapped
     }
     private func extractEntry(_ archive: MappedArchive, name: String) throws -> Data {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { CoreDiagnostics.shared.recordTiming("schemeZipInflateMaxMs", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
         guard let entry = archive.entries[name] else { throw URLError(.fileDoesNotExist) }
         if entry.original == 0 { return Data() }
         if entry.method == 0 {
@@ -340,6 +342,14 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     private weak var webView:WKWebView?
     private var pageReady = false
     private var paused = false
+    private var rafSleepTask: Task<Void, Never>?
+    var isMounted: Bool { webView != nil }
+    var isPaused: Bool { paused }
+    func samplePerformance() async -> [String: Any]? {
+        guard let view = webView, pageReady else { return nil }
+        let js = "window.SnowbreakHost ? ({performance: window.SnowbreakHost.performance ? window.SnowbreakHost.performance() : null, textureBudget: window.SnowbreakHost.textureBudgetState ? window.SnowbreakHost.textureBudgetState() : null}) : null"
+        return (try? await view.evaluateJavaScript(js)) as? [String: Any]
+    }
     private var needsRenderRecovery=false
     private var lastRenderRecovery=Date.distantPast
     private var staged:URL?
@@ -636,8 +646,20 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     func pause() {
         guard !paused || isEditing || isInteracting || activeAction != nil else { return }
         paused = true;isEditing=false;isInteracting=false;interactionRevision += 1;send(["type":"pause"]);activeAction = nil
+        rafSleepTask?.cancel()
+        if webView != nil && pageReady {
+            rafSleepTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let before = ((await self.samplePerformance())?["performance"] as? [String: Any])?["frames"] as? Int
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, self.paused else { return }
+                let after = ((await self.samplePerformance())?["performance"] as? [String: Any])?["frames"] as? Int
+                let delta = (before != nil && after != nil) ? (after! - before!) : nil
+                CoreDiagnostics.shared.recordRafSleepCheck(CoreRafSleepCheck(surface: "snowbreak", verified: delta != nil, paused: true, windowMs: 500, framesBefore: before, framesAfter: after, frameDelta: delta, asleep: delta.map { $0 == 0 }, checkedAt: CoreDiagnostics.isoTimestamp()))
+            }
+        }
     }
-    func resume() { paused = false;if needsRenderRecovery {recoverRenderProcess();return};applyHardwareBudget();send(["type":"resume"]) }
+    func resume() { rafSleepTask?.cancel(); rafSleepTask = nil; paused = false;if needsRenderRecovery {recoverRenderProcess();return};applyHardwareBudget();send(["type":"resume"]) }
     func ensureRunning() { guard !paused, pageReady else { return }; if needsRenderRecovery { recoverRenderProcess(); return }; send(["type":"resume"]) }
     func applyHardwareBudget(reloadOnTierChange: Bool = false){send(["type":"hardwareBudget","mode":AppleHardwareBudget.currentMode.webMode,"thermal":AppleHardwareBudget.thermal,"lowPower":ProcessInfo.processInfo.isLowPowerModeEnabled,"reloadOnTierChange":reloadOnTierChange])}
     func editTouch() { interactionRevision += 1;send(["type":"edit"]) }
@@ -718,6 +740,7 @@ private final class WeakSnowbreakMessageProxy: NSObject, WKScriptMessageHandler 
     }
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
         guard self.webView === webView else{return}
+        CoreDiagnostics.shared.recordWebViewTerminated("snowbreak")
         ready=false;isEditing=false;activeAction=nil;interactionRevision+=1;needsRenderRecovery=true
         recoverRenderProcess()
     }

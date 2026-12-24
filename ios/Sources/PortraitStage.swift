@@ -39,6 +39,13 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     private var hostReady = false
     private var loadRequest: (selectionID: String, token: String)?
     private var paused=true
+    private var rafSleepTask: Task<Void, Never>?
+    var isMounted: Bool { view != nil }
+    var isPaused: Bool { paused }
+    func samplePerformance() async -> [String: Any]? {
+        guard let view, hostReady else { return nil }
+        return (try? await view.evaluateJavaScript("window.QibanPortrait?.performance ? window.QibanPortrait.performance() : null")) as? [String: Any]
+    }
     var selected:PortraitSelection? {models.first{$0.id==selectedID} ?? models.first}
     var name:String {selected?.name ?? "官方 2D 角色"}
     var modelKey:String {"portrait:"+(selected?.id ?? "none")}
@@ -174,6 +181,7 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard view === webView else { return }
+        CoreDiagnostics.shared.recordWebViewTerminated("portrait")
         hostReady = false
         resetLoad()
         webView.reload()
@@ -202,9 +210,21 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     func pause(){
         guard !paused else { return }
         paused = true
-        if view != nil && hostReady { send(["type":"pause","value":true]) }
+        if view != nil && hostReady {
+            send(["type":"pause","value":true])
+            rafSleepTask?.cancel()
+            rafSleepTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let before = (await self.samplePerformance())?["frames"] as? Int
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, self.paused else { return }
+                let after = (await self.samplePerformance())?["frames"] as? Int
+                let delta = (before != nil && after != nil) ? (after! - before!) : nil
+                CoreDiagnostics.shared.recordRafSleepCheck(CoreRafSleepCheck(surface: "portrait", verified: delta != nil, paused: true, windowMs: 500, framesBefore: before, framesAfter: after, frameDelta: delta, asleep: delta.map { $0 == 0 }, checkedAt: CoreDiagnostics.isoTimestamp()))
+            }
+        }
     }
-    func resume(){paused=false;if view != nil{load();send(["type":"pause","value":false])}}
+    func resume(){rafSleepTask?.cancel();rafSleepTask=nil;paused=false;if view != nil{load();send(["type":"pause","value":false])}}
     func portrait() async throws -> CameraFrame {
         guard let view, let request = loadRequest, ready, request.selectionID == selected?.id else {
             throw CompanionError.message("2D 角色还未就绪。")

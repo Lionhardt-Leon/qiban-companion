@@ -10,7 +10,7 @@ const cleanURL=(path,base)=>{
 const json=async url=>{const r=await fetch(url);if(!r.ok)throw Error('2D 资源读取失败（'+r.status+'）');return r.json();};
 export class PortraitPlayer {
   constructor(canvas,{onStatus=()=>{},onReady=()=>{},maxFPS=30}={}){
-    this.canvas=canvas;this.onStatus=onStatus;this.onReady=onReady;this.maxFPS=maxFPS;this.ticket=0;this.frame=0;this.paused=false;this.pauseAt=null;this.speech=0;this.lastLevel=0;this.lastTime=0;this.started=0;this.frames=0;this.gpu=null;
+    this.canvas=canvas;this.onStatus=onStatus;this.onReady=onReady;this.maxFPS=maxFPS;this.ticket=0;this.frame=0;this.paused=false;this.pauseAt=null;this.speech=0;this.lastLevel=0;this.lastTime=0;this.started=0;this.frames=0;this.lastTriangles=0;this.fps=0;this.renderer='none';this._fpsWinStart=0;this._fpsWinFrames=0;this.gpu=null;
     this.resize=new ResizeObserver(()=>this.size());this.resize.observe(canvas);
     this.lost=e=>{e.preventDefault();this.stop();this.onStatus('2D 图形上下文已暂停，正在恢复…');};this.restored=()=>{this.gpu=null;if(this.model)this.load(this.model,this.base).catch(()=>{});};
     this._vertBuf=new Float32Array(256*4);this._idxBuf=new Uint16Array(512);this._darkBuf=new Float32Array(3);
@@ -72,12 +72,22 @@ export class PortraitPlayer {
     const now=performance.now();
     this.paused=value;
     if(value){
-      this.pauseAt=now;this.stop();this.level(0);
+      this.pauseAt=now;this.stop();this.level(0);this.fps=0;this._fpsWinStart=0;this._fpsWinFrames=0;
     }else{
       if(this.pauseAt!==null)this.animationStart+=now-this.pauseAt;
-      this.pauseAt=null;this.lastTime=0;
+      this.pauseAt=null;this.lastTime=0;this._fpsWinStart=0;this._fpsWinFrames=0;
       if(!this.frame&&this.gpu&&this.skeleton)this.tick(now);
     }
+  }
+  performance(){
+    return {
+      fps:this.paused?0:this.fps,
+      frames:this.frames,
+      lastTriangles:this.lastTriangles||0,
+      renderer:this.renderer||'none',
+      isContextLost:Boolean(this.gpu?this.gpu.isContextLost?.():false),
+      paused:Boolean(this.paused)
+    };
   }
   tick(now){
     this.frame=0;if(this.paused||!this.gpu||!this.skeleton)return;
@@ -86,7 +96,11 @@ export class PortraitPlayer {
     if(now-this.lastLevel>400)this.speech=0;this.smoothSpeech+=(this.speech-this.smoothSpeech)*(1-Math.exp(-dt*18));
     const animation=this.skeleton.animations.get(this.animation),duration=animation?.duration||1;let time=(now-this.animationStart)/1000;
     if(this.oneShot&&time>=duration){this.expression(this.idle);time=0;}else time%=Math.max(duration,.01);
-    try{this.skeleton.pose(this.animation,time,this.smoothSpeech);this.draw();this.frames++;}catch(e){this.stop();this.onStatus('2D 动画中断：'+e.message);}
+    try{
+      this.skeleton.pose(this.animation,time,this.smoothSpeech);this.draw();this.frames++;
+      if(!this._fpsWinStart){this._fpsWinStart=now;this._fpsWinFrames=1;}
+      else{this._fpsWinFrames++;const span=now-this._fpsWinStart;if(span>=500){this.fps=Math.round((this._fpsWinFrames*1000/span)*10)/10;this._fpsWinStart=now;this._fpsWinFrames=0;}}
+    }catch(e){this.stop();this.onStatus('2D 动画中断：'+e.message);}
   }
   draw(){
     const gl=this.gpu;gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(this.program);

@@ -107,6 +107,19 @@ final class PackLibrary {
         state=new File(active,"chat-state");
         game=new File(active,"game-state.json");
     }
+    synchronized File stateDir() { return state; }
+    synchronized String readDefaultBase() {
+        Map<String,String> settingsMap=new HashMap<>();
+        for(String key:List.of("fritia_settings","fritia-settings")) {
+            try{
+                File f=recordFile(state,key);
+                if(!f.isFile()||f.length()>2L*FilesSupport.CHAT_RECORD_LIMIT+2048)continue;
+                JSONObject row=FilesSupport.json(f,2*FilesSupport.CHAT_RECORD_LIMIT+2048);
+                settingsMap.put(row.optString("key",key),row.optString("value",""));
+            }catch(Exception ignored){}
+        }
+        return SecretVault.resolveDefaultBase(settingsMap);
+    }
     synchronized String game()throws Exception {
         return game.isFile()?FilesSupport.text(game,FilesSupport.GAME_LIMIT):null;
     }

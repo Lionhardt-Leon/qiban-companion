@@ -9,7 +9,7 @@ import { getDefaultChatProvider, getSettings } from './settings.js';
 import { THINKING_LEVELS, normalizeEffortForProvider, requestLlmCompletion } from './llm_request.js';
 import { loadMcpConfig, mcpListTools, validateRemoteHttpUrl } from './mcp_client.js';
 import { recordDiagEvent, redactDiagText, redactDiagValue } from './diag_logger.js';
-import { runApiBench, runStorageAudit, runTtsBench } from './diag_runner.js';
+import { runApiBench, runCoreDiagnosticsAudit, runStorageAudit, runTtsBench } from './diag_runner.js';
 
 const RAW_MAX_TOKENS_CAP = 256;
 const RAW_ALLOWED_KEYS = new Set(['action', 'model', 'temperature', 'thinking', 'reasoning_effort', 'max_tokens', 'messages', 'extra_body']);
@@ -23,6 +23,7 @@ export const DIAG_COMMAND_TEMPLATES = Object.freeze([
   { cmd: '/regex', label: '/regex', sample: '/regex <think>内心独白</think>[状态：开心] 你好呀！' },
   { cmd: '/tts', label: '/tts', sample: '/tts 你好呀，测试本地离线语音首句延迟。' },
   { cmd: '/storage', label: '/storage', sample: '/storage' },
+  { cmd: '/core', label: '/core', sample: '/core' },
   { cmd: '/raw', label: '/raw', sample: '/raw {"action":"chat","max_tokens":48,"temperature":0.2,"messages":[{"role":"user","content":"只回复 PONG"}]}' }
 ]);
 
@@ -35,6 +36,7 @@ const HELP_TEXT = [
   '  /regex <测试文本>                       干跑展示与语音双通道正则（命中规则与前后对照）',
   '  /tts [play=0|1] <测试台词>              实测本地离线语音合成耗时与音频大小',
   '  /storage                               立即审计本地存储、读写耗时与 Vault 保护状态',
+  '  /core                                  拉取原生核心本体 8 项探针快照（qiban-core-diag/1）',
   '  /raw <JSON>                            安全结构化载荷测试（action: chat|mcp_list, max_tokens≤256）'
 ].join('\n');
 
@@ -179,6 +181,10 @@ export async function executeDiagCommand(rawInput = '', ctx = {}) {
       const res = await runStorageAudit({ storage, countMedia: ctx.countMedia });
       const topLines = res.topKeys.map((k, i) => `  ${i + 1}. ${k.key}: ${(k.bytes / 1024).toFixed(1)} KB [${k.vaultProtected ? 'Vault保护' : (k.backupExcluded ? '导出剥离' : '普通')}]`);
       return done(true, `${res.summary}\nTop 8 存储键：\n${topLines.join('\n') || '  (空)'}`, res);
+    }
+    if (parsed.command === '/core') {
+      const res = await runCoreDiagnosticsAudit({ native, includeMarkdown: true });
+      return done(res.status !== 'fail', res.markdown || res.summary, res);
     }
     if (parsed.command === '/kb') {
       const q = parsed.restText.trim();

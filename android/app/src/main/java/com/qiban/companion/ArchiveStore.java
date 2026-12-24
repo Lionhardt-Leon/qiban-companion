@@ -20,7 +20,9 @@ final class ArchiveStore {
         this.directory=directory;
         file=new File(active,"archive.json");
         boolean exists=file.isFile();
+        long loadStart=System.nanoTime();
         archive=exists?FilesSupport.json(file,FilesSupport.ARCHIVE_LIMIT):initial();
+        if(exists)CoreDiagnostics.recordTiming("archiveLoadMs",(System.nanoTime()-loadStart)/1_000_000.0);
         prepare(archive);
         validate(archive);
         boolean repaired=repairLegacyContact(archive);
@@ -35,6 +37,7 @@ final class ArchiveStore {
         file=newFile;
         archive=validated;
     }
+    synchronized File activeFile() { return file; }
     static boolean repairLegacyContact(JSONObject a)throws Exception {
         String broken=identifier("null");JSONObject card=find(a.getJSONObject("settings").getJSONObject("personas").getJSONArray("cards"),broken);
         if(card==null||a.optInt("contactIdentityRepair",0)>=1)return false;
@@ -66,7 +69,7 @@ final class ArchiveStore {
     }
     synchronized JSONObject snapshot()throws Exception{return FilesSupport.copy(archive);}
     synchronized JSONObject settings()throws Exception{return FilesSupport.copy(archive.getJSONObject("settings"));}
-    synchronized void save(JSONObject next)throws Exception {prepare(next);String owner=next.getString("personaSessionKey"),id=next.getJSONObject("activeSessionIDs").getString(owner);JSONObject meta=find(next.getJSONArray("conversationSessions"),id);if(meta!=null)meta.put("mood",next.getJSONObject("moods").getJSONObject(owner));validate(next);String serialized=next.toString();FilesSupport.requireBytes(serialized, FilesSupport.ARCHIVE_LIMIT);JSONObject detached=new JSONObject(serialized);FilesSupport.atomic(file,serialized);archive=detached;}
+    synchronized void save(JSONObject next)throws Exception {long t0=System.nanoTime();prepare(next);String owner=next.getString("personaSessionKey"),id=next.getJSONObject("activeSessionIDs").getString(owner);JSONObject meta=find(next.getJSONArray("conversationSessions"),id);if(meta!=null)meta.put("mood",next.getJSONObject("moods").getJSONObject(owner));validate(next);String serialized=next.toString();FilesSupport.requireBytes(serialized, FilesSupport.ARCHIVE_LIMIT);JSONObject detached=new JSONObject(serialized);FilesSupport.atomic(file,serialized);archive=detached;CoreDiagnostics.recordTiming("archiveCommitMs",(System.nanoTime()-t0)/1_000_000.0);}
     synchronized JSONObject commitSummary(String owner, String session, String messages,
                                           String previousMemory, String memory, JSONObject diary) throws Exception {
         if (!owner.equals(archive.getString("personaSessionKey"))
@@ -92,7 +95,7 @@ final class ArchiveStore {
         for(int i=0;i<cards.length();i++){JSONObject card=cards.getJSONObject(i);String key=card.getString("id");JSONArray sessions=new JSONArray();for(int j=0;j<a.getJSONArray("conversationSessions").length();j++){JSONObject m=a.getJSONArray("conversationSessions").getJSONObject(j);if(!m.getString("personaKey").equals(key))continue;JSONObject data=contents(a,m.getString("id"));sessions.put(new JSONObject().put("id",m.getString("id")).put("title",m.getString("title")).put("createdAt",milliseconds(m.getDouble("createdAt"))).put("updatedAt",milliseconds(m.getDouble("updatedAt"))).put("active",m.getString("id").equals(a.getJSONObject("activeSessionIDs").optString(key))).put("externalID",m.opt("externalID")).put("memories",data.optString("memories")));}
             contacts.put(new JSONObject().put("id",origins.optString(key,"qiban_"+key)).put("qibanId",key).put("name",card.getString("name")).put("description",card.optString("title")).put("prompt",prompt(card,lib)).put("examples",card.optString("examples")).put("scenario",card.optString("scenario")).put("source","qiban").put("tags",new JSONArray().put("App人设")).put("memories",contents(a,a.getJSONObject("activeSessionIDs").getString(key)).optString("memories")).put("resetToken","0").put("sessions",sessions));
         }
-        JSONObject services=s.optJSONObject("services");return new JSONObject().put("contacts",contacts).put("speechFormat","【朗读格式】只把角色实际说出口的台词写在中文引号“”或日文「」中；动作、外貌、心理独白写在（圆括号）内，纯动作不编造台词。").put("systemPrompt",lib.optString("systemPrompt")).put("globalPrompt",lib.optString("systemPrompt")+"\n【用户人设】\n"+lib.optString("userName")+"\n"+lib.optString("userDescription")).put("bodyNotice","当前为文字通讯，3D场景暂停，不要把文字描写当成身体已执行。").put("userName",lib.optString("userName").isEmpty()?"你":lib.optString("userName")).put("language",speech.optString("language","zh")).put("autoPlay",speech.optBoolean("autoPlay")).put("speechEnabled",speech.optBoolean("enabled",true)).put("model",s.optString("model")).put("temperature",s.optDouble("temperature",0.7)).put("configured",!s.optString("endpoint").isEmpty()&&!s.optString("model").isEmpty()).put("searchEnabled",services!=null&&services.optJSONObject("search")!=null&&services.getJSONObject("search").optBoolean("enabled")).put("activeId",origins.optString(a.getString("personaSessionKey"),"qiban_"+a.getString("personaSessionKey"))).put("nativeArchive",a.toString());
+        JSONObject services=s.optJSONObject("services");return new JSONObject().put("contacts",contacts).put("speechFormat","【朗读格式】只把角色实际说出口的台词写在中文引号“”或日文「」中；动作、外貌、心理独白写在（圆括号）内，纯动作不编造台词。").put("systemPrompt",lib.optString("systemPrompt")).put("globalPrompt",lib.optString("systemPrompt")+"\n【用户人设】\n"+lib.optString("userName")+"\n"+lib.optString("userDescription")).put("bodyNotice","当前为文字通讯，3D场景暂停，不要把文字描写当成身体已执行。").put("userName",lib.optString("userName").isEmpty()?"你":lib.optString("userName")).put("userDescription",lib.optString("userDescription")).put("language",speech.optString("language","zh")).put("autoPlay",speech.optBoolean("autoPlay")).put("speechEnabled",speech.optBoolean("enabled",true)).put("model",s.optString("model")).put("temperature",s.optDouble("temperature",0.7)).put("configured",!s.optString("endpoint").isEmpty()&&!s.optString("model").isEmpty()).put("searchEnabled",services!=null&&services.optJSONObject("search")!=null&&services.getJSONObject("search").optBoolean("enabled")).put("activeId",origins.optString(a.getString("personaSessionKey"),"qiban_"+a.getString("personaSessionKey")));
     }
     synchronized JSONObject globalPromptSnapshot()throws Exception {
         JSONObject a=snapshot(),lib=a.getJSONObject("settings").getJSONObject("personas");
