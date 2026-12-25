@@ -73,7 +73,7 @@ struct StickerVisionResult: Equatable {
     let usage: String
 }
 
-struct CharacterStickerLibrary {
+struct CharacterStickerLibrary: Sendable {
     static let maxPerCharacter = 500
     static let maxImageBytes = 20 * 1024 * 1024
     static let maxZipBytes: UInt64 = 1024 * 1024 * 1024 // 1 GB
@@ -110,9 +110,7 @@ struct CharacterStickerLibrary {
             return CharacterStickerPack()
         }
         let dir = folder(for: cardID)
-        pack.items = pack.items.filter { item in
-            Self.safeFileName(item.file) && FileManager.default.fileExists(atPath: dir.appendingPathComponent(item.file).path)
-        }
+        pack.items = ChatBootstrapScanner.filterExistingStickerItems(pack.items, in: dir)
         return pack
     }
 
@@ -313,7 +311,7 @@ struct CharacterStickerLibrary {
         return String(cleaned.prefix(40))
     }
 
-    private static func safeFileName(_ name: String) -> Bool {
+    static func safeFileName(_ name: String) -> Bool {
         !name.isEmpty && !name.contains("/") && !name.contains("\\") && !name.contains("..") && !name.contains("\0")
     }
 }

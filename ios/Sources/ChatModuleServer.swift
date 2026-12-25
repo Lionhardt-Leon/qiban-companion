@@ -1,153 +1,280 @@
 import Foundation
 import Network
 
-/// Serves a verified, user-imported static module only on the loopback address.
-/// The stable origin keeps IndexedDB across app restarts; the path is private
-/// to this server lifetime and cannot be guessed by another web page.
-final class ChatModuleServer:@unchecked Sendable {
-    private let queue=DispatchQueue(label:"qiban.chat.static")
-    private var listener:NWListener?
-    private var clients:[UUID:NWConnection]=[:]
-    private var running=false
-    private var stoppedExplicitly=false
-    private var restartWork:DispatchWorkItem?
-    private var restartAttempt=0
-    private var activeStartTask:Task<Bool,Never>?
-    private let stateLock=NSLock()
-    private let root:URL
-    private let bindPort:UInt16
-    private let artRoot:URL?
-    private let presentationRoot:URL?
-    private let stickerRoot:URL?
-    private let postHandler:((String,Data)->(String,Data)?)?
-    let token=UUID().uuidString
+/// Serves a verified static module only on the loopback address.
+/// `stateLock` is a strict leaf micro-lock over pure value state (nanosecond hold, zero I/O),
+/// removing all `@MainActor` `queue.sync` lock convoys; file reads & POST run off `queue`.
+final class ChatModuleServer: @unchecked Sendable {
+    private struct RuntimeState {
+        var running = false
+        var hasListener = false
+        var stoppedExplicitly = false
+        var restartAttempt = 0
+        var activeStartTask: Task<Bool, Never>?
+        var generation: UInt64 = 0
+    }
+
+    private final class StartAttempt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var timeoutItem: DispatchWorkItem?
+        private let onFinish: @Sendable () -> Void
+        init(continuation: CheckedContinuation<Void, Error>, onFinish: @escaping @Sendable () -> Void) {
+            self.continuation = continuation
+            self.onFinish = onFinish
+        }
+        func setTimeout(_ item: DispatchWorkItem) {
+            lock.lock()
+            let active = continuation != nil
+            if active { timeoutItem = item }
+            lock.unlock()
+            if !active { item.cancel() }
+        }
+        @discardableResult
+        func finish(_ outcome: Result<Void, Error>) -> Bool {
+            lock.lock()
+            guard let cont = continuation else {
+                lock.unlock()
+                return false
+            }
+            continuation = nil
+            let timeout = timeoutItem
+            timeoutItem = nil
+            lock.unlock()
+            timeout?.cancel()
+            onFinish()
+            if case .failure(let err) = outcome {
+                cont.resume(throwing: err)
+            } else {
+                cont.resume()
+            }
+            return true
+        }
+    }
+
+    let queue = DispatchQueue(label: "qiban.chat.static")
+    private let ioQueue = DispatchQueue(label: "qiban.chat.static.io", qos: .userInitiated, attributes: .concurrent)
+    private let stateLock = NSLock()
+    private var state = RuntimeState()
+    private var listener: NWListener?
+    private var clients: [UUID: NWConnection] = [:]
+    private var restartWork: DispatchWorkItem?
+    private var activeStartAttempt: StartAttempt?
+    private let root: URL
+    private let bindPort: UInt16
+    private let artRoot: URL?
+    private let presentationRoot: URL?
+    private let stickerRoot: URL?
+    private let postHandler: (@Sendable (String, Data) -> (String, Data)?)?
+    private let asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)?
+    let token = UUID().uuidString
     static let port:UInt16=49157
-    var pageURL:URL {URL(string:"http://127.0.0.1:\(bindPort)/\(token)/index.html")!}
-    var isListening:Bool { queue.sync { running && listener != nil } }
-    func diagnosticsSnapshot() -> [String:Any] {
-        queue.sync { ["isListening": running && listener != nil, "restartAttempt": restartAttempt, "port": Int(bindPort)] }
+
+    var pageURL: URL { URL(string: "http://127.0.0.1:\(bindPort)/\(token)/index.html")! }
+    var isListening: Bool { updateState { $0.running && $0.hasListener } }
+    func diagnosticsSnapshot() -> [String: Any] {
+        let snap = updateState { (listening: $0.running && $0.hasListener, attempt: $0.restartAttempt) }
+        return ["isListening": snap.listening, "restartAttempt": snap.attempt, "port": Int(bindPort)]
     }
-    init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil,postHandler:((String,Data)->(String,Data)?)?=nil){
-        self.root=root.resolvingSymlinksInPath().standardizedFileURL
-        self.bindPort=port
-        self.artRoot=artRoot?.resolvingSymlinksInPath().standardizedFileURL
-        self.presentationRoot=presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
-        self.stickerRoot=stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
-        self.postHandler=postHandler
+
+    init(root: URL, port: UInt16 = ChatModuleServer.port, artRoot: URL? = nil,
+         presentationRoot: URL? = nil, stickerRoot: URL? = nil,
+         postHandler: (@Sendable (String, Data) -> (String, Data)?)? = nil,
+         asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)? = nil) {
+        self.root = root.resolvingSymlinksInPath().standardizedFileURL
+        self.bindPort = port
+        self.artRoot = artRoot?.resolvingSymlinksInPath().standardizedFileURL
+        self.presentationRoot = presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
+        self.stickerRoot = stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
+        self.postHandler = postHandler
+        self.asyncPostHandler = asyncPostHandler
     }
+
+    deinit {
+        activeStartAttempt?.finish(.failure(CancellationError()))
+        restartWork?.cancel()
+        listener?.stateUpdateHandler = nil
+        listener?.cancel()
+        clients.values.forEach { $0.cancel() }
+    }
+    private func updateState<T>(_ body: (inout RuntimeState) -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body(&state)
+    }
+    private func listeningStatus() -> (listening: Bool, stopped: Bool) {
+        updateState { ($0.running && $0.hasListener, $0.stoppedExplicitly) }
+    }
+    private func setListening(_ value: Bool, ticket: UInt64) {
+        updateState { s in
+            guard s.generation == ticket else { return }
+            s.running = value
+            s.hasListener = value
+            if value { s.restartAttempt = 0 }
+        }
+    }
+    private func teardownNetworkLocked(includeClients: Bool) {
+        let attempt = activeStartAttempt
+        activeStartAttempt = nil
+        attempt?.finish(.failure(CancellationError()))
+        restartWork?.cancel()
+        restartWork = nil
+        listener?.stateUpdateHandler = nil
+        listener?.cancel()
+        listener = nil
+        if includeClients {
+            clients.values.forEach { $0.cancel() }
+            clients.removeAll()
+        }
+    }
+
     func start() async throws {
-        try await withCheckedThrowingContinuation { (continuation:CheckedContinuation<Void,Error>) in
-            queue.async {
-                self.stoppedExplicitly=false
-                self.restartWork?.cancel(); self.restartWork=nil
-                self.listener?.stateUpdateHandler=nil
-                self.listener?.cancel(); self.listener=nil
-                self.running=false
+        let ticket = updateState { s -> UInt64 in
+            s.generation &+= 1
+            s.stoppedExplicitly = false
+            s.running = false
+            s.hasListener = false
+            return s.generation
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async { [weak self] in
+                guard let self, self.updateState({ $0.generation }) == ticket else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.teardownNetworkLocked(includeClients: false)
                 do {
-                    let parameters=NWParameters(tls:nil,tcp:NWProtocolTCP.Options())
+                    let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
                     parameters.allowLocalEndpointReuse = true
-                    parameters.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:self.bindPort)!)
-                    let listener=try NWListener(using:parameters);self.listener=listener
-                    var answered=false
-                    let timeout=DispatchWorkItem { [weak self, weak listener] in
-                        guard !answered else { return }
-                        answered=true
-                        if self?.listener === listener { self?.listener?.cancel(); self?.listener=nil; self?.running=false }
-                        continuation.resume(throwing: CompanionError.message("本地静态服务启动超时，请重试。"))
+                    guard let endpointPort = NWEndpoint.Port(rawValue: self.bindPort) else {
+                        continuation.resume(throwing: CompanionError.message("本地静态服务端口无效。"))
+                        return
                     }
+                    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+                    let listener = try NWListener(using: parameters)
+                    self.listener = listener
+                    let attempt = StartAttempt(continuation: continuation) { [weak self] in
+                        self?.activeStartAttempt = nil
+                    }
+                    self.activeStartAttempt = attempt
+                    let timeout = DispatchWorkItem { [weak self, weak listener, attempt] in
+                        if let self, self.listener === listener {
+                            self.listener?.stateUpdateHandler = nil
+                            self.listener?.cancel()
+                            self.listener = nil
+                            self.setListening(false, ticket: ticket)
+                        }
+                        attempt.finish(.failure(CompanionError.message("本地静态服务启动超时，请重试。")))
+                    }
+                    attempt.setTimeout(timeout)
                     self.queue.asyncAfter(deadline: .now() + 5, execute: timeout)
-                    listener.stateUpdateHandler={[weak self, weak listener] state in
-                        guard let self=self else { return }
-                        let isCurrent = (self.listener === listener)
+                    listener.stateUpdateHandler = { [weak self, weak listener, attempt] state in
+                        guard let self else {
+                            attempt.finish(.failure(CancellationError()))
+                            return
+                        }
+                        let isCurrent = (self.listener === listener) && (self.updateState { $0.generation } == ticket)
                         switch state {
+                        case .ready where isCurrent:
+                            self.setListening(true, ticket: ticket)
+                            attempt.finish(.success(()))
                         case .ready:
-                            if isCurrent { self.running=true; self.restartAttempt=0 }
-                            if !answered { answered=true; timeout.cancel(); continuation.resume() }
-                        case .failed(let error):
-                            if isCurrent { self.running=false; self.listener?.cancel(); self.listener=nil }
-                            if !answered { answered=true; timeout.cancel(); continuation.resume(throwing:error) }
-                            else if isCurrent, !self.stoppedExplicitly { self.scheduleRestartLocked() }
-                        case .waiting(let error):
-                            if isCurrent { self.running=false }
-                            if !answered { answered=true; timeout.cancel(); listener?.cancel(); if isCurrent { self.listener=nil }; continuation.resume(throwing:error) }
-                            else if isCurrent, !self.stoppedExplicitly { listener?.cancel(); self.listener=nil; self.scheduleRestartLocked() }
+                            listener?.stateUpdateHandler = nil
+                            listener?.cancel()
+                            attempt.finish(.failure(CancellationError()))
+                        case .failed(let error), .waiting(let error):
+                            listener?.stateUpdateHandler = nil
+                            listener?.cancel()
+                            if isCurrent {
+                                self.listener = nil
+                                self.setListening(false, ticket: ticket)
+                            }
+                            if !attempt.finish(.failure(error)), isCurrent {
+                                self.scheduleRestartLocked()
+                            }
                         case .cancelled:
-                            if isCurrent { self.running=false; self.listener=nil }
-                            if !answered { answered=true; timeout.cancel(); continuation.resume(throwing:CancellationError()) }
+                            if isCurrent {
+                                self.listener = nil
+                                self.setListening(false, ticket: ticket)
+                            }
+                            attempt.finish(.failure(CancellationError()))
                         default:
                             break
                         }
                     }
-                    listener.newConnectionHandler={[weak self] connection in self?.accept(connection)}
-                    listener.start(queue:self.queue)
-                }catch{continuation.resume(throwing:error)}
+                    listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+                    listener.start(queue: self.queue)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
+
     private func scheduleRestartLocked() {
-        guard !stoppedExplicitly, restartWork == nil, restartAttempt < 5 else { return }
-        restartAttempt += 1
-        let delay = min(2.0, 0.25 * Double(restartAttempt))
+        guard restartWork == nil else { return }
+        let attempt: Int? = updateState { s in
+            guard !s.stoppedExplicitly, s.restartAttempt < 5 else { return nil }
+            s.restartAttempt += 1
+            return s.restartAttempt
+        }
+        guard let attempt else { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             self.restartWork = nil
-            guard !self.stoppedExplicitly, !self.running else { return }
-            Task { _ = await self.ensureRunning() }
+            let status = self.listeningStatus()
+            guard !status.stopped, !status.listening else { return }
+            Task.detached(priority: .utility) { [weak self] in _ = await self?.ensureRunning() }
         }
         restartWork = item
-        queue.asyncAfter(deadline: .now() + delay, execute: item)
+        queue.asyncAfter(deadline: .now() + min(2.0, 0.25 * Double(attempt)), execute: item)
     }
-    private func clearActiveStartTask() {
-        stateLock.lock(); defer { stateLock.unlock() }
-        activeStartTask = nil
-    }
-    private func getOrCreateStartTask(_ factory: () -> Task<Bool, Never>) -> Task<Bool, Never> {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if let existing = activeStartTask { return existing }
-        let created = factory()
-        activeStartTask = created
-        return created
-    }
+
     @discardableResult
     func ensureRunning() async -> Bool {
-        if isListening { return true }
-        let stopped = queue.sync { stoppedExplicitly }
-        if stopped { return false }
-        let task = getOrCreateStartTask {
-            Task<Bool, Never> { [weak self] in
-                defer { self?.clearActiveStartTask() }
+        let initial = listeningStatus()
+        if initial.listening { return true }
+        if initial.stopped { return false }
+        let task = updateState { s -> Task<Bool, Never> in
+            if let existing = s.activeStartTask { return existing }
+            let created = Task.detached(priority: .userInitiated) { [weak self] in
+                defer { self?.updateState { $0.activeStartTask = nil } }
                 guard let self else { return false }
                 for attempt in 0..<2 {
-                    if self.isListening { return true }
-                    do { try await self.start(); return true }
-                    catch {
+                    let cur = self.listeningStatus()
+                    if cur.listening { return true }
+                    if cur.stopped { return false }
+                    do {
+                        try await self.start()
+                        return true
+                    } catch {
                         if attempt == 0 { try? await Task.sleep(nanoseconds: 180_000_000) }
                     }
                 }
                 return self.isListening
             }
+            s.activeStartTask = created
+            return created
         }
         return await task.value
     }
+
     func simulateListenerDropForTesting() {
-        queue.sync {
-            self.running = false
-            self.listener?.stateUpdateHandler = nil
-            self.listener?.cancel()
-            self.listener = nil
-            for client in self.clients.values { client.cancel() }
-            self.clients.removeAll()
+        updateState { s in
+            s.generation &+= 1
+            s.running = false
+            s.hasListener = false
         }
+        queue.async { [weak self] in self?.teardownNetworkLocked(includeClients: true) }
     }
-    func stop(){
-        queue.async{
-            self.stoppedExplicitly=true
-            self.running=false
-            self.restartWork?.cancel(); self.restartWork=nil
-            self.listener?.stateUpdateHandler=nil
-            self.listener?.cancel();self.listener=nil
-            for client in self.clients.values{client.cancel()};self.clients.removeAll()
+    func stop() {
+        updateState { s in
+            s.generation &+= 1
+            s.stoppedExplicitly = true
+            s.running = false
+            s.hasListener = false
         }
+        queue.async { [weak self] in self?.teardownNetworkLocked(includeClients: true) }
     }
     private func accept(_ client:NWConnection) {
         guard clients.count < 32 else { client.cancel(); return }
@@ -169,57 +296,83 @@ final class ChatModuleServer:@unchecked Sendable {
                 let bodyStart=sep.upperBound
                 if buffer.count-bodyStart >= contentLength {
                     let reqBody=contentLength>0 ? buffer.subdata(in:bodyStart..<(bodyStart+contentLength)) : Data()
-                    self.respond(client,id:id,header:headData,reqBody:reqBody)
+                    self.dispatchRequest(client,id:id,header:headData,reqBody:reqBody)
                 } else if complete {self.close(client,id)} else {self.read(client,id:id,header:buffer)}
             } else if buffer.count>16384 || complete {self.close(client,id)} else {self.read(client,id:id,header:buffer)}
         }
     }
     private func close(_ client:NWConnection,_ id:UUID){client.cancel();clients.removeValue(forKey:id)}
-    private func respond(_ client:NWConnection,id:UUID,header:Data,reqBody:Data) {
-        let text=String(decoding:header,as:UTF8.self),lines=text.components(separatedBy:"\r\n")
-        let request=(lines.first ?? "").split(separator:" ")
-        var status="404 Not Found",body=Data("Not found".utf8),mime="text/plain; charset=utf-8"
-        if request.count==3,
-           lines.contains(where:{$0.lowercased().replacingOccurrences(of:" ",with:"").trimmingCharacters(in:.whitespacesAndNewlines)=="host:127.0.0.1:\(bindPort)"}),
-           let path=String(request[1]).components(separatedBy:"?").first?.removingPercentEncoding,
-           path.hasPrefix("/"+token+"/") {
-            let method=String(request[0])
-            let relative=String(path.dropFirst(token.count+2))
-            if method=="POST",let handler=postHandler,let res=handler(relative,reqBody) {
-                status=res.0;body=res.1;mime="application/json; charset=utf-8"
-            } else if ["GET","HEAD"].contains(method),VoiceManifest.safePath(relative) {
-                let isPresentation=relative.hasPrefix("presentation-data/") && presentationRoot != nil
-                let isSticker=relative.hasPrefix("qiban-stickers/") && stickerRoot != nil
-                let isArt=relative.hasPrefix("art/") && artRoot != nil
-                let base=isPresentation ? presentationRoot! : isSticker ? stickerRoot! : isArt ? artRoot! : root
-                let name=isPresentation ? String(relative.dropFirst(18)) : isSticker ? String(relative.dropFirst(15)) : isArt ? String(relative.dropFirst(4)) : relative
-                let ext=URL(fileURLWithPath:name).pathExtension.lowercased()
-                let subRootAllowed:Bool
-                if isPresentation {
-                    subRootAllowed = !name.hasSuffix(".html") && !name.hasSuffix(".js") && !name.hasSuffix(".mjs") && !name.hasSuffix(".svg")
-                } else if isSticker {
-                    subRootAllowed = ["png","jpg","jpeg","webp","gif"].contains(ext)
-                } else if isArt {
-                    subRootAllowed = ["png","jpg","jpeg","webp","gif","mp3","m4a","wav","json"].contains(ext)
-                } else {
-                    subRootAllowed = true
-                }
-                if subRootAllowed {
-                    let rawFile=base.appendingPathComponent(name)
-                    let file=rawFile.resolvingSymlinksInPath().standardizedFileURL
-                    if file.path.hasPrefix(base.path+"/"),
-                       let vals=try? rawFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
-                       vals.isRegularFile == true, vals.isSymbolicLink == false,
-                       let size=vals.fileSize, size<=64*1024*1024,
-                       let data=try? Data(contentsOf:file,options:.mappedIfSafe) {
-                        body=data;status="200 OK";mime=Self.mime(ext)
-                    }
-                }
+
+    private func sendResponse(_ response: Data, to client: NWConnection, id: UUID) {
+        queue.async { [weak self] in
+            guard let self, self.clients[id] != nil else { return }
+            client.send(content: response, completion: .contentProcessed { [weak self] _ in self?.close(client, id) })
+        }
+    }
+    private func dispatchRequest(_ client: NWConnection, id: UUID, header: Data, reqBody: Data) {
+        let lines = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")
+        let request = (lines.first ?? "").split(separator: " ")
+        let isHead = (request.first == "HEAD")
+        guard request.count == 3,
+              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(bindPort)" }),
+              let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding,
+              path.hasPrefix("/" + token + "/") else {
+            sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
+            return
+        }
+        let method = String(request[0])
+        let relative = String(path.dropFirst(token.count + 2))
+        if method == "POST", let asyncHandler = asyncPostHandler {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                self.sendResponse(Self.jsonOrNotFound(await asyncHandler(relative, reqBody)), to: client, id: id)
+            }
+            return
+        }
+        if method == "POST", let syncHandler = postHandler {
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.sendResponse(Self.jsonOrNotFound(syncHandler(relative, reqBody)), to: client, id: id)
+            }
+            return
+        }
+        if ["GET", "HEAD"].contains(method), VoiceManifest.safePath(relative) {
+            let rangeLine = lines.first(where: { $0.lowercased().hasPrefix("range:") })
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.sendResponse(self.buildStaticFileResponse(relative: relative, rangeLine: rangeLine, isHead: isHead), to: client, id: id)
+            }
+            return
+        }
+        sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
+    }
+
+    private func buildStaticFileResponse(relative: String, rangeLine: String?, isHead: Bool) -> Data {
+        let isPresentation=relative.hasPrefix("presentation-data/") && presentationRoot != nil
+        let isSticker=relative.hasPrefix("qiban-stickers/") && stickerRoot != nil
+        let isArt=relative.hasPrefix("art/") && artRoot != nil
+        let base=isPresentation ? presentationRoot! : isSticker ? stickerRoot! : isArt ? artRoot! : root
+        let name=isPresentation ? String(relative.dropFirst(18)) : isSticker ? String(relative.dropFirst(15)) : isArt ? String(relative.dropFirst(4)) : relative
+        let ext=URL(fileURLWithPath:name).pathExtension.lowercased()
+        let subRootAllowed:Bool
+        if isPresentation { subRootAllowed = !name.hasSuffix(".html") && !name.hasSuffix(".js") && !name.hasSuffix(".mjs") && !name.hasSuffix(".svg") }
+        else if isSticker { subRootAllowed = ["png","jpg","jpeg","webp","gif"].contains(ext) }
+        else if isArt { subRootAllowed = ["png","jpg","jpeg","webp","gif","mp3","m4a","wav","json"].contains(ext) }
+        else { subRootAllowed = true }
+        var status = "404 Not Found", body = Data("Not found".utf8), mime = "text/plain; charset=utf-8"
+        if subRootAllowed {
+            let rawFile=base.appendingPathComponent(name)
+            let file=rawFile.resolvingSymlinksInPath().standardizedFileURL
+            if file.path.hasPrefix(base.path+"/"),
+               let vals=try? rawFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+               vals.isRegularFile == true, vals.isSymbolicLink == false,
+               let size=vals.fileSize, size<=64*1024*1024,
+               let data=try? Data(contentsOf:file,options:.mappedIfSafe) {
+                body=data;status="200 OK";mime=Self.mime(ext)
             }
         }
-        // WebKit asks for byte ranges before it will play/seek local AAC media.
-        var rangeHeader=""
-        if status=="200 OK",let range=lines.first(where:{$0.lowercased().hasPrefix("range:")}) {
+        var rangeHeader = ""
+        if status == "200 OK", let range = rangeLine {
             let value=range.dropFirst(6).trimmingCharacters(in:.whitespaces)
             let pieces=value.hasPrefix("bytes=") ? String(value.dropFirst(6)).split(separator:"-",omittingEmptySubsequences:false):[]
             let size=body.count
@@ -231,10 +384,24 @@ final class ChatModuleServer:@unchecked Sendable {
                 rangeHeader="Content-Range: bytes \(start)-\(size-1)/\(size)\r\n"
             } else {body=Data();status="416 Range Not Satisfiable";rangeHeader="Content-Range: bytes */\(size)\r\n"}
         }
+        return Self.formatHTTP(status: status, mime: mime, body: body, rangeHeader: rangeHeader, isHead: isHead)
+    }
+
+    private static func jsonOrNotFound(_ res: (String, Data)?) -> Data {
+        guard let res else { return formatHTTP() }
+        return formatHTTP(status: res.0, mime: "application/json; charset=utf-8", body: res.1)
+    }
+    private static func formatHTTP(
+        status: String = "404 Not Found",
+        mime: String = "text/plain; charset=utf-8",
+        body: Data = Data("Not found".utf8),
+        rangeHeader: String = "",
+        isHead: Bool = false
+    ) -> Data {
         let csp="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'"
         var response=Data("HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\n\(rangeHeader)Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: \(csp)\r\n\r\n".utf8)
-        if request.first != "HEAD" {response.append(body)}
-        client.send(content:response,completion:.contentProcessed{[weak self] _ in self?.close(client,id)})
+        if !isHead { response.append(body) }
+        return response
     }
     private static func mime(_ ext:String)->String {
         ["html":"text/html; charset=utf-8","js":"text/javascript; charset=utf-8","mjs":"text/javascript; charset=utf-8","css":"text/css; charset=utf-8","json":"application/json; charset=utf-8","svg":"image/svg+xml","png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","webp":"image/webp","gif":"image/gif","ico":"image/x-icon","mp3":"audio/mpeg","m4a":"audio/mp4","wav":"audio/wav","txt":"text/plain; charset=utf-8","md":"text/plain; charset=utf-8","woff2":"font/woff2","pdf":"application/pdf" ][ext.lowercased()] ?? "application/octet-stream"

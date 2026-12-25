@@ -407,7 +407,7 @@ enum APIKeyStore {
                     let assistantName = currentCard?.name.isEmpty == false ? currentCard!.name : context.modelName
                     CompanionAssistantKit.shared.noteChatActivity(personaID: activeMemoryPersonaID, characterName: assistantName)
                     if !reply.assistantActions.isEmpty {
-                        CompanionAssistantKit.shared.dispatch(reply.assistantActions, personaID: activeMemoryPersonaID)
+                        CompanionAssistantKit.shared.dispatchOffMain(reply.assistantActions, personaID: activeMemoryPersonaID)
                     }
                 }
                 pendingImage = nil
@@ -520,7 +520,7 @@ enum APIKeyStore {
     func saveMemories(_ text: String) throws {
         var next = archive; next.memories = text; try commit(next)
         if usesSharedMemoryIndex {
-            UnifiedMemoryIndex.shared.upsertLines(text, personaID: activeMemoryPersonaID, scope: "private", source: "memory", importance: 1.2)
+            UnifiedMemoryIndex.shared.enqueueUpsertLines(text, personaID: activeMemoryPersonaID, scope: "private", source: "memory", importance: 1.2)
         }
     }
     func addDiary(_ text: String) throws {
@@ -528,14 +528,14 @@ enum APIKeyStore {
         let entry = JournalEntry(text: text)
         var next = archive; next.diary.insert(entry, at: 0); try commit(next)
         if usesSharedMemoryIndex {
-            UnifiedMemoryIndex.shared.upsert(id: "diary:\(entry.id.uuidString)", personaID: activeMemoryPersonaID, scope: "private", source: "diary", content: text, importance: 1.0, createdAt: Int64(entry.createdAt.timeIntervalSince1970))
+            UnifiedMemoryIndex.shared.enqueueUpsert(id: "diary:\(entry.id.uuidString)", personaID: activeMemoryPersonaID, scope: "private", source: "diary", content: text, importance: 1.0, createdAt: Int64(entry.createdAt.timeIntervalSince1970))
         }
     }
     func deleteDiary(at offsets: IndexSet) throws {
         let removedIDs = offsets.compactMap { archive.diary.indices.contains($0) ? archive.diary[$0].id.uuidString : nil }
         var next = archive; next.diary.remove(atOffsets: offsets); try commit(next)
         if usesSharedMemoryIndex {
-            for id in removedIDs { UnifiedMemoryIndex.shared.delete(id: "diary:\(id)") }
+            UnifiedMemoryIndex.shared.enqueueDeleteIDs(removedIDs.map { "diary:\($0)" })
         }
     }
     static let backupByteLimit = 100 * 1024 * 1024
@@ -571,8 +571,7 @@ enum APIKeyStore {
         do {
             try commit(restored)
             if usesSharedMemoryIndex {
-                let snap = restored
-                Task.detached(priority: .utility) { UnifiedMemoryIndex.shared.rebuild(archive: snap) }
+                UnifiedMemoryIndex.shared.enqueueRebuild(archive: restored)
             }
         } catch {
             if endpointChanged { try? APIKeyStore.write(oldKey, for:archive.settings.endpoint) }

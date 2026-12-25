@@ -14,7 +14,7 @@ enum ChatShellConfig {
     }
 }
 
-struct ChatModuleLibrary {
+struct ChatModuleLibrary: Sendable {
     let directory:URL
     struct CapacityError: LocalizedError {
         var errorDescription: String? { "通讯记录超过容量，请先导出恢复副本。" }
@@ -30,26 +30,38 @@ struct ChatModuleLibrary {
     private var stateDirectory:URL {directory.appendingPathComponent("state",isDirectory:true)}
     private struct StateRecord: Codable { let key: String; let value: String }
 
-    private func filesAndBytes() throws -> ([URL], Int) {
+    private func filesAndBytes() throws -> (files: [URL], bytes: Int, sizesByName: [String: Int]) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath:stateDirectory.path) else { return ([],0) }
-        let files = try fm.contentsOfDirectory(at:stateDirectory,includingPropertiesForKeys:[.fileSizeKey])
-            .filter { $0.pathExtension == "json" }
-        var bytes = 0
-        for file in files { bytes += try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0 }
-        return (files,bytes)
-    }
-    private func readDefaultBaseLocked() -> String {
-        var settingsMap:[String:String]=[:]
-        for key in ["fritia_settings","fritia-settings"] {
-            let name=SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined()+".json"
-            let file=stateDirectory.appendingPathComponent(name)
-            guard FileManager.default.fileExists(atPath:file.path),
-                  let data=try? Data(contentsOf:file,options:.mappedIfSafe),
-                  let rec=try? JSONDecoder().decode(StateRecord.self,from:data) else { continue }
-            settingsMap[rec.key]=rec.value
+        let rawEntries: [URL]
+        do {
+            rawEntries = try fm.contentsOfDirectory(at: stateDirectory, includingPropertiesForKeys: [.fileSizeKey])
+        } catch let err as NSError
+            where err.domain == NSCocoaErrorDomain
+                && (err.code == NSFileReadNoSuchFileError || err.code == NSFileNoSuchFileError) {
+            return ([], 0, [:])
         }
-        return ChatModuleVault.resolveDefaultBase(from:settingsMap)
+        let files = rawEntries.filter { $0.pathExtension == "json" }
+        var bytes = 0
+        var sizesByName: [String: Int] = [:]
+        sizesByName.reserveCapacity(files.count)
+        for file in files {
+            let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            sizesByName[file.lastPathComponent] = size
+            bytes += size
+        }
+        return (files, bytes, sizesByName)
+    }
+    private func readDefaultBaseLocked(existingNames: Set<String>? = nil) -> String {
+        var settingsMap: [String: String] = [:]
+        for key in ["fritia_settings", "fritia-settings"] {
+            let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".json"
+            if let existingNames, !existingNames.contains(name) { continue }
+            let file = stateDirectory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                  let rec = try? JSONDecoder().decode(StateRecord.self, from: data) else { continue }
+            settingsMap[rec.key] = rec.value
+        }
+        return ChatModuleVault.resolveDefaultBase(from: settingsMap)
     }
     private func protectedRecord(_ file: URL, defaultBase: String = "", store: ((String, Data) throws -> Void)? = nil) throws -> (StateRecord, Data?) {
         // Older writers limited the unescaped UTF-8 value. JSON escapes can use six bytes.
@@ -62,19 +74,20 @@ struct ChatModuleLibrary {
         return (safe,try JSONEncoder().encode(safe))
     }
     func state(vaultStore: ((String, Data) throws -> Void)? = nil) throws -> [String:String] {
-        Self.stateLock.lock(); defer { Self.stateLock.unlock() }
-        let (files,bytes) = try filesAndBytes()
+        Self.stateLock.lock()
+        defer { Self.stateLock.unlock() }
+        let (files, bytes, sizesByName) = try filesAndBytes()
         guard bytes <= stateLimit else { throw CapacityError() }
-        let defaultBase = readDefaultBaseLocked()
+        let defaultBase = readDefaultBaseLocked(existingNames: Set(sizesByName.keys))
         var total = bytes
-        var result: [String:String] = [:]
+        var result: [String: String] = [:]
         for file in files {
-            let (record,updated) = try protectedRecord(file,defaultBase:defaultBase,store:vaultStore)
+            let (record, updated) = try protectedRecord(file, defaultBase: defaultBase, store: vaultStore)
             if let updated {
-                let previous = try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                let previous = sizesByName[file.lastPathComponent] ?? 0
                 total += updated.count - previous
                 guard total <= stateLimit else { throw CapacityError() }
-                try updated.write(to:file,options:[.atomic,.completeFileProtection])
+                try updated.write(to: file, options: [.atomic, .completeFileProtection])
             }
             result[record.key] = record.value
         }
@@ -95,13 +108,21 @@ struct ChatModuleLibrary {
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
         let fm = FileManager.default
         if let encoded {
-            let (_,total) = try filesAndBytes()
-            let old = fm.fileExists(atPath:file.path) ? try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0 : 0
+            let (_, total, sizesByName) = try filesAndBytes()
+            let old = sizesByName[name] ?? 0
             guard total - old + encoded.count <= stateLimit || (total > stateLimit && encoded.count < old)
                 else { throw CapacityError() }
-            try fm.createDirectory(at:stateDirectory,withIntermediateDirectories:true)
-            try encoded.write(to:file,options:[.atomic,.completeFileProtection])
-        } else if fm.fileExists(atPath:file.path) { try fm.removeItem(at:file) }
+            try fm.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+            try encoded.write(to: file, options: [.atomic, .completeFileProtection])
+        } else {
+            do {
+                try fm.removeItem(at: file)
+            } catch let err as NSError
+                where err.domain == NSCocoaErrorDomain
+                    && (err.code == NSFileNoSuchFileError || err.code == NSFileReadNoSuchFileError) {
+                // Already absent on disk; nothing to remove.
+            }
+        }
         return safeValue
     }
 
@@ -109,8 +130,9 @@ struct ChatModuleLibrary {
     func exportStateRecords(to output: URL) throws {
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
         try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
-        let defaultBase = readDefaultBaseLocked()
-        for file in try filesAndBytes().0 {
+        let (files, _, sizesByName) = try filesAndBytes()
+        let defaultBase = readDefaultBaseLocked(existingNames: Set(sizesByName.keys))
+        for file in files {
             try autoreleasepool {
                 let (record,safe) = try protectedRecord(file,defaultBase:defaultBase)
                 guard !ChatModuleVault.isExcludedFromExport(record.key) else { return }
@@ -123,7 +145,7 @@ struct ChatModuleLibrary {
     /// Lightweight metadata audit of ChatModule/state without exposing values.
     func auditStateSummary() -> (totalBytes: Int, keyCount: Int, keySizes: [(key: String, bytes: Int)], plaintextLeakKeys: [String]) {
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
-        guard let (files, total) = try? filesAndBytes() else { return (0, 0, [], []) }
+        guard let (files, total, _) = try? filesAndBytes() else { return (0, 0, [], []) }
         var sizes: [(key: String, bytes: Int)] = []
         var leaked: [String] = []
         for file in files {

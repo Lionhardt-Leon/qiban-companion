@@ -1,25 +1,8 @@
 import SwiftUI
 import WebKit
 
-struct PortraitSelection:Identifiable {let id:String;let name:String;let model:[String:Any]}
-final class PortraitScheme:NSObject,WKURLSchemeHandler {
-    let library=PortraitLibrary()
-    func webView(_ webView:WKWebView,start task:WKURLSchemeTask) {
-        do {
-            guard let url=task.request.url,url.scheme=="companion-portrait",url.host=="local" else{throw URLError(.badURL)}
-            let file:URL,mime:String
-            if ["/index.html","/host.js"].contains(url.path),let root=Bundle.main.resourceURL?.appendingPathComponent("WebAssets/stage2d") {file=root.appendingPathComponent(url.lastPathComponent);mime=url.path.hasSuffix(".js") ? "application/javascript":"text/html"}
-            else {let path=String(url.path.dropFirst("/presentation-data/".count));guard url.path.hasPrefix("/presentation-data/"),PortraitLibrary.dataPath(path) else{throw URLError(.badURL)};file=library.directory.appendingPathComponent(path).standardizedFileURL;guard file.path.hasPrefix(library.directory.path+"/") else{throw URLError(.badURL)};mime=["png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","webp":"image/webp","json":"application/json"][file.pathExtension] ?? "text/plain"}
-            guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=20*1024*1024 else{throw URLError(.dataLengthExceedsMaximum)}
-            let data=try Data(contentsOf:file,options:.mappedIfSafe),response=HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":mime,"Content-Length":String(data.count),"Access-Control-Allow-Origin":"*","Cache-Control":"no-store"])!
-            task.didReceive(response);task.didReceive(data);task.didFinish()
-        }catch{task.didFailWithError(error)}
-    }
-    func webView(_ webView:WKWebView,stop task:WKURLSchemeTask){}
-}
-
-@MainActor final class PortraitStage:NSObject,ObservableObject,WKScriptMessageHandler,WKNavigationDelegate {
-    let library=PortraitLibrary()
+@MainActor final class PortraitStage: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
+    let library: PortraitLibrary
     @Published var models:[PortraitSelection]=[]
     @Published var selectedID=UserDefaults.standard.string(forKey:"portraitSelection") ?? ""
     @Published var ready=false
@@ -47,51 +30,55 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     var modelKey:String {"portrait:"+(selected?.id ?? "none")}
     var actions:[String] {ready ? (selected?.model["animations"] as? [String] ?? []) : []}
     var bodyState:BodyState {BodyState(lastResult:"当前为官方剧情 2D 动态立绘，只支持素材已有的表情和动画。不能执行 3D 肢体、服饰切换或离屏动作。")}
-    private static var cachedModels: [PortraitSelection] = []
+    private static var cachedModelsByPath: [String: [PortraitSelection]] = [:]
+    private var refreshGeneration: UInt64 = 0
+    private var refreshTask: Task<Void, Never>?
+
     override convenience init() { self.init(deferInitialLoad: false) }
-    init(deferInitialLoad: Bool){
+    init(deferInitialLoad: Bool, library: PortraitLibrary = PortraitLibrary()) {
+        self.library = library
         super.init()
-        models = Self.cachedModels
+        models = Self.cachedModelsByPath[library.directory.path] ?? []
         if !models.contains(where: { $0.id == selectedID }) { selectedID = models.first?.id ?? "" }
         if !deferInitialLoad { refreshAsync() }
     }
     func refreshAsync() {
+        _ = refreshCatalogAsync(reselectAfterLoad: false)
+    }
+    @discardableResult
+    func refreshCatalogAsync(reselectAfterLoad: Bool = false) -> Task<Void, Never> {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        refreshTask?.cancel()
         let lib = self.library
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task { @MainActor [weak self] in
             do {
-                let raw = try lib.catalog()["models"] as? [[String: Any]] ?? []
-                let list = raw.compactMap { row -> PortraitSelection? in
-                    guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
-                    return PortraitSelection(id: id, name: name, model: row)
+                let list = try await StageFileIO.loadPortraitSelections(library: lib)
+                guard let self, self.refreshGeneration == generation, !Task.isCancelled else { return }
+                Self.cachedModelsByPath[lib.directory.path] = list
+                self.models = list
+                if !list.contains(where: { $0.id == self.selectedID }) { self.selectedID = list.first?.id ?? "" }
+                self.error = nil
+                if reselectAfterLoad {
+                    if let selected = self.selected { self.select(selected.id) }
+                    else { self.resetLoad() }
+                } else if self.view != nil, self.hostReady, self.loadRequest == nil {
+                    self.load()
                 }
-                await MainActor.run {
-                    guard let self else { return }
-                    Self.cachedModels = list
-                    self.models = list
-                    if !list.contains(where: { $0.id == self.selectedID }) { self.selectedID = list.first?.id ?? "" }
-                    self.error = nil
-                    if self.view != nil, self.hostReady, self.loadRequest == nil {
-                        self.load()
-                    }
-                }
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run { self?.error = error.localizedDescription }
+                guard let self, self.refreshGeneration == generation else { return }
+                self.error = error.localizedDescription
             }
         }
-    }
-    func refresh(){
-        do {
-            let list = try (library.catalog()["models"] as? [[String:Any]] ?? []).map{PortraitSelection(id:$0["id"] as! String,name:$0["name"] as! String,model:$0)}
-            Self.cachedModels = list
-            models = list
-            if !models.contains(where:{$0.id==selectedID}){selectedID=models.first?.id ?? ""}
-            error = nil
-        } catch { self.error = error.localizedDescription }
+        refreshTask = task
+        return task
     }
     func makeView() -> WKWebView {
         if let view = view { return view }
         let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(PortraitScheme(), forURLScheme: "companion-portrait")
+        config.setURLSchemeHandler(PortraitScheme(library: library), forURLScheme: "companion-portrait")
         config.userContentController.add(WeakScriptMessageProxy(self), name: "qibanStage")
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
@@ -165,9 +152,7 @@ final class PortraitScheme:NSObject,WKURLSchemeHandler {
     }
 
     func reloadAfterImport() {
-        refresh()
-        if let selected { select(selected.id) }
-        else { resetLoad() }
+        _ = refreshCatalogAsync(reselectAfterLoad: true)
     }
 
     private func resetLoad() {
@@ -380,6 +365,31 @@ struct PortraitCharacterView: UIViewRepresentable {
             if busy{ProgressView("正在校验本地素材…")};if let error=error{Text(error).foregroundStyle(.red)}
             ForEach(stage.models){model in Button{if onSelect?(model) ?? true {stage.select(model.id)}}label:{HStack{Image(systemName:"person.crop.rectangle");Text(model.name);Spacer();if stage.selectedID==model.id{Image(systemName:"checkmark.circle.fill")}}.padding(15).frame(maxWidth:.infinity).background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:14))}}
             Text("2D 模式支持原作已有的表情演出，3D 互动模型仍可在设置中切回。GAL 配音沿用 App 中／日配音与 TTS。").font(.footnote).foregroundStyle(.secondary)
-        }.padding(22)}.sheet(isPresented:$importing){CharacterDocumentPicker{result in importing=false;do{if let url=try result.get(){busy=true;Task{do{let library=stage.library;try await Task.detached{try library.install(url)}.value;stage.reloadAfterImport();error=nil}catch{self.error=error.localizedDescription};busy=false}}}catch{self.error=error.localizedDescription}}}
+        }.padding(22)}
+        .sheet(isPresented: $importing) {
+            CharacterDocumentPicker { result in
+                importing = false
+                do {
+                    if let url = try result.get() {
+                        busy = true
+                        Task { @MainActor in
+                            do {
+                                let library = stage.library
+                                try await Task.detached(priority: .userInitiated) {
+                                    try library.install(url)
+                                }.value
+                                await stage.refreshCatalogAsync(reselectAfterLoad: true).value
+                                error = nil
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                            busy = false
+                        }
+                    }
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
     }
 }

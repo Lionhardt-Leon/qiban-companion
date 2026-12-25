@@ -51,9 +51,11 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
     private volatile float exposure = 1.06f;
     private volatile float warmth = 0.50f;
     private volatile boolean hasSensor = false;
-    private volatile long lastEmitNs = 0;
-    private final java.util.concurrent.atomic.AtomicBoolean frameInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
-    private volatile long frameSentNs = 0;
+    private volatile int displayRotation = Surface.ROTATION_0;
+    private volatile int viewWidth = 0;
+    private volatile int viewHeight = 0;
+    private final AndroidArSensorBridge sensorBridge;
+    private final float[] sensorRawMat = new float[16];
 
     private final float[] rotMat = new float[16];
     private final float[] remappedRot = new float[16];
@@ -74,6 +76,10 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
         if (rv == null && sensorManager != null) rv = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         rotationSensor = rv;
         lightSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT) : null;
+        sensorBridge = new AndroidArSensorBridge(
+            sensorManager, rotationSensor, lightSensor, this,
+            (script, done) -> app.script("home", script, done)
+        );
         Matrix.setIdentityM(rotMat, 0);
         Matrix.setIdentityM(remappedRot, 0);
         Matrix.setIdentityM(anchorCamInv, 0);
@@ -134,10 +140,16 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
         long gen = ++generation;
         tv.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                viewWidth = width;
+                viewHeight = height;
+                displayRotation = currentDisplayRotation();
                 applyAspectFillTransform(tv, width, height);
                 worker.post(() -> openCamera(surface, gen, result));
             }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                viewWidth = width;
+                viewHeight = height;
+                displayRotation = currentDisplayRotation();
                 applyAspectFillTransform(tv, width, height);
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
@@ -150,23 +162,30 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
             @Override public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
         });
 
-        registerSensors();
-        main.post(frameTicker);
+        refreshDisplayMetrics(tv);
+        sensorBridge.start(() -> buildAndSubmitFrame(false), 16L);
     }
 
-    private void registerSensors() {
-        if (sensorManager == null) return;
-        if (rotationSensor != null) sensorManager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_GAME);
-        if (lightSensor != null) sensorManager.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_UI);
+    private int currentDisplayRotation() {
+        try {
+            return app.getWindowManager().getDefaultDisplay().getRotation();
+        } catch (Exception ignored) {
+            return Surface.ROTATION_0;
+        }
     }
 
-    private void unregisterSensors() {
-        if (sensorManager != null) sensorManager.unregisterListener(this);
+    private void refreshDisplayMetrics(TextureView tv) {
+        displayRotation = currentDisplayRotation();
+        if (tv != null && tv.getWidth() > 0 && tv.getHeight() > 0) {
+            viewWidth = tv.getWidth();
+            viewHeight = tv.getHeight();
+        }
     }
 
     void onConfigurationChanged() {
         main.post(() -> {
             TextureView tv = previewView;
+            refreshDisplayMetrics(tv);
             if (tv != null && tv.getWidth() > 0 && tv.getHeight() > 0) {
                 applyAspectFillTransform(tv, tv.getWidth(), tv.getHeight());
             }
@@ -295,11 +314,12 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
             active = false;
             placed = false;
             hasAnchorOrientation = false;
-            main.removeCallbacks(frameTicker);
-            unregisterSensors();
+            sensorBridge.stop();
             worker.post(this::closeCamera);
             TextureView old = previewView;
             previewView = null;
+            viewWidth = 0;
+            viewHeight = 0;
             if (old != null) app.detachARBackground(old);
             app.setHomeWebViewTransparent(false);
             app.homeEvent(MainActivity.json("type", "arState", "state", stateJson()));
@@ -309,17 +329,16 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
     void pause() {
         if (!active) return;
         paused = true;
-        main.removeCallbacks(frameTicker);
-        unregisterSensors();
+        sensorBridge.stop();
         worker.post(this::closeCamera);
     }
 
     void resume() {
         if (!active || !paused || closed) return;
         paused = false;
-        registerSensors();
-        main.post(frameTicker);
         TextureView tv = previewView;
+        refreshDisplayMetrics(tv);
+        sensorBridge.start(() -> buildAndSubmitFrame(false), 16L);
         if (tv != null && tv.isAvailable()) {
             long gen = ++generation;
             CompletableFuture<Boolean> dummy = new CompletableFuture<>();
@@ -352,6 +371,7 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
                 if (!placed) { placed = true; captureAnchorOrientation(); }
             }
         }
+        sensorBridge.postToSensorThread(() -> buildAndSubmitFrame(true));
         return stateJson();
     }
 
@@ -378,9 +398,8 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
             return;
         }
         if (event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR || event.sensor.getType() == Sensor.TYPE_GAME_ROTATION_VECTOR) {
-            float[] raw = new float[16];
-            SensorManager.getRotationMatrixFromVector(raw, event.values);
-            int rot = app.getWindowManager().getDefaultDisplay().getRotation();
+            SensorManager.getRotationMatrixFromVector(sensorRawMat, event.values);
+            int rot = displayRotation;
             int axisX = SensorManager.AXIS_X, axisY = SensorManager.AXIS_Z;
             switch (rot) {
                 case Surface.ROTATION_90 -> { axisX = SensorManager.AXIS_Z; axisY = SensorManager.AXIS_MINUS_X; }
@@ -389,30 +408,21 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
                 default -> { axisX = SensorManager.AXIS_X; axisY = SensorManager.AXIS_Z; }
             }
             synchronized (rotMat) {
-                SensorManager.remapCoordinateSystem(raw, axisX, axisY, remappedRot);
+                SensorManager.remapCoordinateSystem(sensorRawMat, axisX, axisY, remappedRot);
                 hasSensor = true;
             }
+            buildAndSubmitFrame(false);
         }
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
-    private final Runnable frameTicker = new Runnable() {
-        @Override public void run() {
-            if (!active || paused || closed) return;
-            pushFrame();
-            main.postDelayed(this, 16);
-        }
-    };
-
-    private void pushFrame() {
-        long now = System.nanoTime();
-        if (now - lastEmitNs < 14_000_000L) return;
-        if (frameInFlight.get() && now - frameSentNs < 250_000_000L) return;
-        lastEmitNs = now;
-        TextureView tv = previewView;
-        if (tv == null || tv.getWidth() < 2 || tv.getHeight() < 2) return;
-        float aspect = (float) tv.getWidth() / (float) tv.getHeight();
+    private void buildAndSubmitFrame(boolean force) {
+        if (!active || paused || closed || !sensorBridge.shouldBuildFrame(force)) return;
+        int w = viewWidth;
+        int h = viewHeight;
+        if (w < 2 || h < 2) return;
+        float aspect = (float) w / (float) h;
         Matrix.perspectiveM(projMat, 0, 56f, aspect, 0.05f, 50f);
 
         float dist = "realScale".equals(scalePreset) ? 1.85f : 0.78f;
@@ -440,15 +450,7 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
             Matrix.scaleM(mvMat, 0, userScale, userScale, userScale);
         }
 
-        StringBuilder sb = new StringBuilder(320);
-        sb.append("window.QibanHome?.arFrame([");
-        for (int i = 0; i < 16; i++) { if (i > 0) sb.append(','); sb.append(String.format(Locale.US, "%.5f", projMat[i])); }
-        sb.append("],[");
-        for (int i = 0; i < 16; i++) { if (i > 0) sb.append(','); sb.append(String.format(Locale.US, "%.5f", mvMat[i])); }
-        sb.append("],").append(String.format(Locale.US, "%.4f,%.4f)", exposure, warmth));
-        frameInFlight.set(true);
-        frameSentNs = now;
-        app.script("home", sb.toString(), () -> frameInFlight.set(false));
+        sensorBridge.submitFrame(ArSensorPipeline.formatArFrameScript(projMat, mvMat, exposure, warmth));
     }
 
     Sensors.Snapshot snapshot() throws Exception {
@@ -509,6 +511,7 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        sensorBridge.close();
         stop();
         workerThread.quitSafely();
     }

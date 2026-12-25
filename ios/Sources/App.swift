@@ -83,7 +83,7 @@ import UniformTypeIdentifiers
                 } message: { Text(store.error ?? "") }
                 .task {
                     let snapshot = store.archive
-                    await Task.detached(priority: .utility) { UnifiedMemoryIndex.shared.ensureBuilt(archive: snapshot) }.value
+                    await UnifiedMemoryIndex.shared.ensureBuiltAsync(archive: snapshot)
                     CompanionAssistantKit.shared.deliverDueToHome(store: store)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in

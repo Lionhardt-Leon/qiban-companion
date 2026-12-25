@@ -14,7 +14,7 @@ struct PendingAssistantApproval: Identifiable, Equatable {
     let durationMinutes: Int
 }
 
-struct ProactiveMessageRecord: Equatable {
+struct ProactiveMessageRecord: Equatable, Sendable {
     let id, personaID, characterName, content: String
     let fireAt: Int64
 }
@@ -78,16 +78,39 @@ struct ProactiveMessageRecord: Equatable {
     }
 
     func dispatch(_ actions: [AssistantAction], personaID: String, index: UnifiedMemoryIndex = .shared) {
+        dispatchActions(actions, personaID: personaID, index: index, logOffMain: false)
+    }
+
+    func dispatchOffMain(_ actions: [AssistantAction], personaID: String, index: UnifiedMemoryIndex = .shared) {
+        dispatchActions(actions, personaID: personaID, index: index, logOffMain: true)
+    }
+
+    private func dispatchActions(
+        _ actions: [AssistantAction],
+        personaID: String,
+        index: UnifiedMemoryIndex,
+        logOffMain: Bool
+    ) {
         let pid = personaID.isEmpty ? lastPersonaID : UnifiedMemoryIndex.normalizePersonaID(personaID)
         for act in actions {
             switch act {
             case .log(let category, let detail):
-                index.logLife(personaID: pid, category: category, detail: detail)
+                if logOffMain {
+                    index.enqueueLogLife(personaID: pid, category: category, detail: detail)
+                } else {
+                    index.logLife(personaID: pid, category: category, detail: detail)
+                }
             case .remind(let title, let dateStr):
-                guard let due = Self.parseDate(dateStr) else { showNotice("提醒时间格式无法识别（\(dateStr)），已安全跳过。"); continue }
+                guard let due = Self.parseDate(dateStr) else {
+                    showNotice("提醒时间格式无法识别（\(dateStr)），已安全跳过。")
+                    continue
+                }
                 enqueue(PendingAssistantApproval(kind: .remind, title: title, dueDate: due, durationMinutes: 0))
             case .event(let title, let dateStr, let mins):
-                guard let due = Self.parseDate(dateStr) else { showNotice("日程时间格式无法识别（\(dateStr)），已安全跳过。"); continue }
+                guard let due = Self.parseDate(dateStr) else {
+                    showNotice("日程时间格式无法识别（\(dateStr)），已安全跳过。")
+                    continue
+                }
                 enqueue(PendingAssistantApproval(kind: .event, title: title, dueDate: due, durationMinutes: mins))
             }
         }
@@ -168,6 +191,36 @@ struct ProactiveMessageRecord: Equatable {
         } ?? []
     }
 
+    nonisolated static func saveProactiveAsync(
+        id: String = UUID().uuidString,
+        personaID: String,
+        characterName: String,
+        content: String,
+        fireAt: Int64,
+        index: UnifiedMemoryIndex = .shared
+    ) async {
+        await index.performOffMain(operation: "saveProactive") { idx in
+            Self.saveProactive(
+                id: id,
+                personaID: personaID,
+                characterName: characterName,
+                content: content,
+                fireAt: fireAt,
+                index: idx
+            )
+        }
+    }
+
+    nonisolated static func popDueProactiveAsync(
+        personaID: String? = nil,
+        index: UnifiedMemoryIndex = .shared,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) async -> [ProactiveMessageRecord] {
+        await index.performOffMain(operation: "popDueProactive") { idx in
+            Self.popDueProactive(personaID: personaID, index: idx, now: now)
+        }
+    }
+
     private func endBgTask() { if bgTaskID != .invalid { UIApplication.shared.endBackgroundTask(bgTaskID); bgTaskID = .invalid } }
 
     func handleEnterBackground(store: LocalStore) {
@@ -199,7 +252,7 @@ struct ProactiveMessageRecord: Equatable {
                       let raw = (try? JSONDecoder().decode(ChatResponse.self, from: data))?.choices.first?.message.content else { return }
                 let clean = SpokenDialogue.extractTags(raw).cleanText; guard !clean.isEmpty else { return }
                 let fireDate = Self.nextAllowedFireDate(from: Date(), delayHours: Double.random(in: 4.5...10.5)), msgID = UUID().uuidString
-                Self.saveProactive(id: msgID, personaID: pid, characterName: name, content: clean, fireAt: Int64(fireDate.timeIntervalSince1970))
+                await Self.saveProactiveAsync(id: msgID, personaID: pid, characterName: name, content: clean, fireAt: Int64(fireDate.timeIntervalSince1970))
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastProactiveKey)
                 let center = UNUserNotificationCenter.current()
                 let status = await center.notificationSettings().authorizationStatus
@@ -214,7 +267,13 @@ struct ProactiveMessageRecord: Equatable {
 
     func deliverDueToHome(store: LocalStore) {
         guard !inChatModule else { return }
-        for msg in Self.popDueProactive() { store.appendProactiveMessage(personaID: msg.personaID, content: msg.content) }
+        Task { @MainActor [weak self, weak store] in
+            let due = await Self.popDueProactiveAsync()
+            guard let self, let store, !self.inChatModule else { return }
+            for msg in due {
+                store.appendProactiveMessage(personaID: msg.personaID, content: msg.content)
+            }
+        }
     }
 }
 

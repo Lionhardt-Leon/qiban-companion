@@ -19,9 +19,21 @@ struct PortraitAsset:Codable,Identifiable {
 struct PortraitScene:Codable,Identifiable {var id:String;let name:String;var path:String}
 private struct PortraitManifest:Codable {let schema:String;let id:String;let title:String;let models:[PortraitAsset];let scenes:[PortraitScene]?;let files:[String:String]}
 
-struct PortraitLibrary {
-    let directory:URL
-    init(){directory=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent(AppIdentity.storageNamespace).appendingPathComponent("Portraits",isDirectory:true)}
+struct PortraitSelection: Identifiable, @unchecked Sendable {
+    let id: String
+    let name: String
+    let model: [String: Any]
+}
+
+struct PortraitLibrary: Sendable {
+    let directory: URL
+
+    init(directory: URL? = nil) {
+        self.directory = directory ?? FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(AppIdentity.storageNamespace)
+            .appendingPathComponent("Portraits", isDirectory: true)
+    }
     static func validID(_ s:String)->Bool{s.range(of:"^[A-Za-z0-9_-]{1,80}$",options:.regularExpression) != nil}
     static func dataPath(_ s:String)->Bool{VoiceManifest.safePath(s) && s.range(of:"^[A-Za-z0-9_./-]+\\.(json|atlas|png|jpe?g|webp)$",options:.regularExpression) != nil}
     func catalog() throws -> [String:Any] {
