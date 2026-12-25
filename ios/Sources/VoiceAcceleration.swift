@@ -70,6 +70,11 @@ final class AcceleratedVoiceSession {
         }
     }
     func resetMetrics(){calls=0;milliseconds=0}
+    func clearSessionCache() {
+        autoreleasepool {
+            session = nil
+        }
+    }
     var summary:String {backend+(fallback ? " · 已回退":"")+String(format:" · %.0f ms / %d次",milliseconds,calls)}
     static func cacheDirectory(root:URL) throws -> URL {
         let manifestURL=root.appendingPathComponent("manifest.json")

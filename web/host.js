@@ -43,9 +43,19 @@ const emit=message=>{
 const text=value=>{status.textContent=value;status.hidden=!value;};
 function cleanup(){interactionDepth=0;window.__snowbreakMigration=null;pausedScene=null;modelEditor?.dispose();modelEditor=null;danceControls.close();learned=null;finishPaint.hidden=true;presentation?.dispose();lighting?.dispose();editor?.dispose();adapter?.stop('renderer-close');voices?.dispose();display?.dispose();void runtime?.dispose();lighting=presentation=editor=adapter=voices=display=runtime=null;editorHost.replaceChildren();}
 
-function load(url,id,variant,preferredVariant){const ticket=++generation;const task=loading.catch(()=>{}).then(()=>ticket===generation?performLoad(url,id,variant,ticket,preferredVariant):undefined);loading=task;return task;}
+function load(url,id,variant,preferredVariant,initialPaused){
+  if(typeof initialPaused==='boolean'){
+    paused=initialPaused;
+    canvas.dataset.snowbreakPaused=paused?'true':'false';
+  }
+  const ticket=++generation;
+  const task=loading.catch(()=>{}).then(()=>ticket===generation?performLoad(url,id,variant,ticket,preferredVariant):undefined);
+  loading=task;
+  return task;
+}
 async function performLoad(url,id,variant,ticket,preferredVariant){
-  nonce=id;paused=false;canvas.dataset.snowbreakPaused='false';
+  nonce=id;
+  canvas.dataset.snowbreakPaused=paused?'true':'false';
   if(variant&&collection?.manifest?.characterId){try{localStorage.setItem(collection.manifest.characterId.toLowerCase()+'-collection-selection',variant);}catch{}}
   cleanup();text('正在加载本地角色…');
   if(variant)await new Promise(r=>setTimeout(r,120));
@@ -74,7 +84,9 @@ async function performLoad(url,id,variant,ticket,preferredVariant){
     };
     if(ticket!==generation){nextDisplay.dispose();nextVoices.dispose();void opened.runtime.dispose();return;}
     collection=opened.variants.length?opened:null;if(opened.selection)safeStorageSet(opened.manifest.characterId.toLowerCase()+'-collection-selection',opened.selection.id);
-    runtime=opened.runtime;display=nextDisplay;voices=nextVoices;display.setRenderBudget(hardwareBudget);
+    runtime=opened.runtime;display=nextDisplay;voices=nextVoices;
+    display.setPaused?.(paused);
+    display.setRenderBudget(hardwareBudget);
     voices.setLanguage?.(originalLanguage);
     syncBackground();
     adapter=createSnowbreakSampleAdapter(display,{audioForSample:sample=>voices.getAudio(sample)});
@@ -183,8 +195,42 @@ async function command(value){
     display?.sceneInteractions.setDeferredFeedback?.(deferredFeedback);
     return;
   }
+  if(value.type==='pause'){
+    const wasPaused=paused;
+    paused=true;
+    canvas.dataset.snowbreakPaused='true';
+    voices?.stop?.();
+    modelEditor?.close();
+    danceControls.close();
+    lighting?.close();
+    presentation?.close();
+    closeEditor();
+    if(!wasPaused&&adapter){
+      const suspended=adapter.snapshot();
+      pausedScene=suspended.sceneId?{id:suspended.sceneId,time:suspended.sceneTime}:null;
+      display?.sceneInteractions.suspend();
+      display?.embodiment.reset();
+      display?.resetSenses();
+      learned=null;
+      adapter.stop('background');
+    }
+    display?.pauseLoop?.();
+    return;
+  }
+  if(value.type==='resume'){
+    const wasPaused=paused;
+    paused=false;
+    canvas.dataset.snowbreakPaused='false';
+    last=performance.now();
+    display?.kickLoop?.();
+    if(adapter&&(wasPaused||adapter.snapshot().status==='stopped')){
+      if(pausedScene){adapter.enterScene(pausedScene.id,pausedScene.time);pausedScene=null;}
+      else adapter.enterStandby();
+    }
+    return;
+  }
   if(value.type==='dispose'){generation++;cleanup();return;}
-  if(value.type==='load')return load(value.url,value.nonce,null,value.preferredVariant||null);
+  if(value.type==='load')return load(value.url,value.nonce,null,value.preferredVariant||null,value.paused);
   if(value.type==='variant'){if(!collection?.variants.some(v=>v.id===value.id))return;return load(null,nonce,value.id);}
   if(value.type==='voiceLanguage'){
     if(!['zh','ja'].includes(value.language))throw new Error('不支持的原声语言');originalLanguage=value.language==='ja'?'Japanese':'Chinese';
@@ -210,17 +256,6 @@ async function command(value){
   if(value.type==='danceEdit'){danceControls.toggle();return;}
   if(value.type==='speechLevel'){display.embodiment.setSpeechLevel(value.value);return;}
   if(value.type==='gaze'){display.setGaze(value.x,value.y);return;}
-  if(value.type==='pause'){if(paused)return;voices?.stop?.();modelEditor?.close();danceControls.close();const suspended=adapter.snapshot();pausedScene=suspended.sceneId?{id:suspended.sceneId,time:suspended.sceneTime}:null;display.sceneInteractions.suspend();display.embodiment.reset();display.resetSenses();learned=null;paused=true;lighting?.close();presentation?.close();canvas.dataset.snowbreakPaused='true';display?.pauseLoop?.();adapter.stop('background');closeEditor();return;}
-  if(value.type==='resume'){
-    const wasPaused=paused;
-    paused=false;canvas.dataset.snowbreakPaused='false';last=performance.now();
-    display?.kickLoop?.();
-    if(wasPaused||adapter.snapshot().status==='stopped'){
-      if(pausedScene){adapter.enterScene(pausedScene.id,pausedScene.time);pausedScene=null;}
-      else adapter.enterStandby();
-    }
-    return;
-  }
   if(value.type==='stop'){display.embodiment.reset();if(learned){learned.stop=performance.now();return;}adapter.stop();adapter.enterStandby();return;}
   if(value.type==='officialTouchPoints'){const count=display.sceneInteractions.togglePoints();if(!count)emit({type:'notice',message:'当前包／场景没有已移植的原作触点；互动4、5需使用新版互动包。'});return;}
   if(value.type==='edit'){learned=null;presentation.close();if(editorHost.classList.contains('open')||!finishPaint.hidden)closeEditor();else editorHost.classList.add('open');return;}
@@ -235,9 +270,10 @@ async function command(value){
     display.sceneInteractions.cancel();
     if(/^show_0[2345]$/.test(value.id)||display.sampleOptions().find(s=>s.id===value.id)?.persistentState){learned=null;modelEditor.close();display.embodiment.reset();adapter.enterScene(value.id);if(display.sampleOptions().find(s=>s.id===value.id)?.persistentState)safeStorageSet(display.sceneSelectionKey,value.id);display.setupModelEditor();emit({type:'selfState',state:inspect()});return;}
     if(adapter.snapshot().sceneId){const mapped=value.id==='head'?display.sceneInteractions.headReaction():null;await adapter.playSceneReaction(mapped||value.id,{withVoice:!!value.withVoice});return;}
+    if(paused)return;
     display.embodiment.releaseHands();
     learned=null;presentation.close();
-    paused=false;adapter.stop();adapter.selectSample(value.id);adapter.setStandbyAfterSample(true);
+    adapter.stop();adapter.selectSample(value.id);adapter.setStandbyAfterSample(true);
     const result=value.withVoice&&voices.getAudio(value.id)?await adapter.playWithVoice():adapter.playSample();
     if(!result.accepted)emit({type:'notice',message:'动作或原声暂时无法播放，可关闭原声后重试。'});
   }
@@ -250,6 +286,6 @@ async function command(value){
 }
 function inspect(){if(!display)return null;const body=display.embodiment.snapshot(),state=adapter?.snapshot(),sample=display.sampleOptions().find(s=>s.id===display.sampleState().sampleId);const leg=display.sceneInteractions.legState();return {...body,legs:leg.legs,available:[...body.available,...leg.available],lastResult:state?.status==='playing'&&sample?'正在播放原作动作：'+sample.label:body.lastResult,legResult:leg.lastResult,sourceAction:state?.status==='playing'?sample?.id:null,learnedMotion:learned?{id:learned.id,time:motionTime(learned,performance.now()),rate:learned.rate,amplitude:danceControls.get().amplitude}:null,interactionScene:state?.sceneId||null,outfit:collection?.selection?.outfit||'unknown',mode:collection?.selection?.mode||'unknown'};}
 function portrait(){if(!display||paused)throw new Error('模型尚未就绪');const c=document.createElement('canvas'),ratio=1024/Math.max(canvas.width,canvas.height);c.width=Math.round(canvas.width*ratio);c.height=Math.round(canvas.height*ratio);const ctx=c.getContext('2d');ctx.fillStyle='#22202a';ctx.fillRect(0,0,c.width,c.height);display.drawSnapshot(ctx,c.width,c.height);return c.toDataURL('image/jpeg',.65);}
-window.SnowbreakHost={inspect,portrait,performance:()=>display?.performanceState(),arFrame:(proj,mv,exp,warmth)=>display?.setARFrame?.(proj,mv,exp,warmth),receive:value=>{void command(value).catch(error=>emit({type:'notice',message:String(error.message||error)}));}};
+window.SnowbreakHost={inspect,portrait,performance:()=>display?.performanceState(),textureBudgetState:()=>display?.textureBudgetState?.()||null,arFrame:(proj,mv,exp,warmth)=>display?.setARFrame?.(proj,mv,exp,warmth),receive:value=>{void command(value).catch(error=>emit({type:'notice',message:String(error.message||error)}));}};
 addEventListener('pagehide',()=>{generation++;cleanup();});
 emit({type:'pageReady'});

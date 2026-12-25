@@ -5,15 +5,147 @@ import CryptoKit
 enum ChatModuleVault {
     private struct Secret:Codable {let base:String;let value:String}
     private static let prefix="qiban-vault:"
-    static let exportExcludedKeys:Set<String>=["fritia_qiban_group_pool_v1","fritia_qiban_native_archive"]
+    private static let defaultManagedBase="https://qiban.app/v1"
+    static let protectedKeys:Set<String>=[
+        "fritia-settings","fritia_archive_sync","fritia_mcp_tool_config",
+        "fritia_settings","fritia_archive_config","fritia_mcp_config","fritia_tool_config",
+        "fritia_qiban_group_tts_v1","fritia_qiban_group_pool_v1"
+    ]
+    static let exportExcludedKeys:Set<String>=["fritia_qiban_group_pool_v1","fritia_qiban_group_tts_v1","fritia_qiban_native_archive"]
     static func isExcludedFromExport(_ key:String) -> Bool { exportExcludedKeys.contains(key) }
     static func sanitizeStorageForExport(_ storage:[String:String]) throws -> [String:String] {
+        let fallbackBase=resolveDefaultBase(from:storage)
         var out:[String:String]=[:]
         for (key,value) in storage {
             guard !isExcludedFromExport(key) else { continue }
-            out[key]=try protect(value,key:key)
+            out[key]=try protect(value,key:key,defaultBase:fallbackBase)
         }
         return out
+    }
+    static func resolveDefaultBase(from storage:[String:String]) -> String {
+        for key in ["fritia_settings","fritia-settings"] {
+            guard let raw=storage[key],!raw.isEmpty,
+                  let obj=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? [String:Any] else { continue }
+            if let list=obj["chatProviders"] as? [[String:Any]],!list.isEmpty {
+                let defId=(obj["defaultChatProviderId"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+                let chosen=list.first{($0["id"] as? String)==defId} ?? list.first
+                if let url=(chosen?["baseUrl"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines),
+                   normalizedOriginAndPath(url) != nil { return url }
+            }
+            if let url=(obj["baseUrl"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines),
+               normalizedOriginAndPath(url) != nil { return url }
+        }
+        return defaultManagedBase
+    }
+    private static func splitPipeLine(_ line:String,allowComma:Bool) -> [String] {
+        let seps:Set<Character>=allowComma ? ["|","｜",",","，"] : ["|","｜"]
+        return line.split(omittingEmptySubsequences:false,whereSeparator:{seps.contains($0)})
+            .map{String($0).trimmingCharacters(in:.whitespaces)}
+    }
+    private static func isHttpURL(_ raw:String) -> Bool {
+        let lower=raw.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+    private static func protectExtraTtsEndpointsText(_ raw:String,store:((String,Data) throws -> Void)?=nil) throws -> String {
+        let lines=raw.components(separatedBy:.newlines)
+        var out:[String]=[]
+        out.reserveCapacity(lines.count)
+        for rawLine in lines {
+            let trimmed=rawLine.trimmingCharacters(in:.whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { out.append(rawLine); continue }
+            var parts=splitPipeLine(trimmed,allowComma:false)
+            if parts.count>=2 {
+                let url=parts[0].trimmingCharacters(in:CharacterSet(charactersIn:"/"))
+                let secret=parts[1]
+                if !secret.isEmpty {
+                    parts[1]=try token(secret,base:url,store:store)
+                }
+                out.append(parts.joined(separator:" | "))
+            } else if trimmed.range(of:#"(?:sk-|rk-|AIza|Bearer\s)"#,options:.regularExpression) != nil {
+                throw CompanionError.message("保存通讯凭据需要有效的服务地址。")
+            } else {
+                out.append(rawLine)
+            }
+        }
+        return out.joined(separator:"\n")
+    }
+    private static func protectExtraKeysText(_ raw:String,defaultBase:String,store:((String,Data) throws -> Void)?=nil) throws -> String {
+        let fallback=normalizedOriginAndPath(defaultBase) != nil ? defaultBase : defaultManagedBase
+        let lines=raw.components(separatedBy:.newlines)
+        var out:[String]=[]
+        out.reserveCapacity(lines.count)
+        for rawLine in lines {
+            let trimmed=rawLine.trimmingCharacters(in:.whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { out.append(rawLine); continue }
+            var parts=splitPipeLine(trimmed,allowComma:true)
+            let rawKey=parts.first ?? ""
+            if rawKey.isEmpty { out.append(rawLine); continue }
+            let rawUrl=parts.count>=2 ? parts[1].trimmingCharacters(in:CharacterSet(charactersIn:"/")) : ""
+            let lineBase=isHttpURL(rawUrl) ? rawUrl : fallback
+            parts[0]=try token(rawKey,base:lineBase,store:store)
+            out.append(parts.joined(separator:" | "))
+        }
+        return out.joined(separator:"\n")
+    }
+    static func detectPlaintextSecrets(in storage:[String:String]) -> [String] {
+        var leaked:[String]=[]
+        for key in protectedKeys.sorted() {
+            guard let raw=storage[key],!raw.isEmpty else { continue }
+            if hasPlaintextSecret(raw,key:key) { leaked.append(key) }
+        }
+        return leaked
+    }
+    static func hasPlaintextSecret(_ raw:String,key:String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        guard let obj=try? JSONSerialization.jsonObject(with:Data(raw.utf8)) else {
+            return raw.range(of:#"\b(?:sk-[A-Za-z0-9._-]{6,}|rk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,})\b"#,options:.regularExpression) != nil
+        }
+        func scan(_ node:Any,inHeaders:Bool=false) -> Bool {
+            if let list=node as? [Any] { return list.contains{scan($0)} }
+            guard let dict=node as? [String:Any] else { return false }
+            let url=firstNonEmptyURL(dict) ?? ""
+            for (name,item) in dict {
+                let lower=name.lowercased()
+                if lower=="extrattsendpointstext",let text=item as? String {
+                    for line in text.components(separatedBy:.newlines) {
+                        let t=line.trimmingCharacters(in:.whitespacesAndNewlines)
+                        if t.isEmpty || t.hasPrefix("#") || t.hasPrefix("//") { continue }
+                        let parts=splitPipeLine(t,allowComma:false)
+                        if parts.count>=2 {
+                            if !parts[1].isEmpty,!parts[1].hasPrefix(prefix) { return true }
+                        } else if t.range(of:#"(?:sk-|rk-|AIza|Bearer\s)"#,options:.regularExpression) != nil {
+                            return true
+                        }
+                    }
+                } else if lower=="extrakeystext",let text=item as? String {
+                    for line in text.components(separatedBy:.newlines) {
+                        let t=line.trimmingCharacters(in:.whitespacesAndNewlines)
+                        if t.isEmpty || t.hasPrefix("#") || t.hasPrefix("//") { continue }
+                        let parts=splitPipeLine(t,allowComma:true)
+                        if let first=parts.first,!first.isEmpty,!first.hasPrefix(prefix),first != "qiban-app-managed" { return true }
+                    }
+                } else if (inHeaders || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
+                    let s=secret.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !s.isEmpty,!s.hasPrefix(prefix),!(s=="qiban-app-managed" && normalizedOriginAndPath(url)?.host=="qiban.app") {
+                        if !(s.hasPrefix("Bearer "+prefix)) { return true }
+                    }
+                } else if let text=item as? String {
+                    let trimmed=text.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),let nested=try? JSONSerialization.jsonObject(with:Data(text.utf8)),scan(nested) { return true }
+                } else if scan(item,inHeaders:lower=="headers") { return true }
+            }
+            return false
+        }
+        return scan(obj)
+    }
+    private static func firstNonEmptyURL(_ fields:[String:Any]) -> String? {
+        for k in ["baseUrl","url","serverUrl"] {
+            if let s = fields[k] as? String {
+                let t = s.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+        }
+        return nil
     }
     private static func query(_ id:String)->[String:Any] {
         [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:AppIdentity.keychainService,kSecAttrAccount as String:"chat-module-"+id]
@@ -30,39 +162,40 @@ enum ChatModuleVault {
         let trimmed = stdPath.count > 1 ? stdPath.trimmingCharacters(in: CharacterSet(charactersIn:"/")) : ""
         return (scheme, host, port, trimmed)
     }
-    private static func token(_ value:String,base:String) throws -> String {
+    private static func token(_ value:String,base:String,store:((String,Data) throws -> Void)?=nil) throws -> String {
         guard !value.isEmpty,!value.hasPrefix(prefix) else{return value}
         guard let norm=normalizedOriginAndPath(base) else {
             throw CompanionError.message("保存通讯凭据需要有效的服务地址。")
         }
         if norm.host=="qiban.app", value=="qiban-app-managed" {return value}
         let id=SHA256.hash(data:Data((base+"\n"+value).utf8)).map{String(format:"%02x",$0)}.joined()
-        let data=try JSONEncoder().encode(Secret(base:base,value:value)),attributes:[String:Any]=[kSecValueData as String:data,kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let data=try JSONEncoder().encode(Secret(base:base,value:value))
+        if let store {
+            try store(id,data)
+            return prefix+id
+        }
+        let attributes:[String:Any]=[kSecValueData as String:data,kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         let q=query(id),updated=SecItemUpdate(q as CFDictionary,attributes as CFDictionary)
         let status=updated==errSecItemNotFound ? SecItemAdd(q.merging(attributes){_,new in new} as CFDictionary,nil):updated
         guard status==errSecSuccess else{throw CompanionError.message("通讯密钥无法写入钥匙串。")}
         return prefix+id
     }
-    static func protect(_ value:String,key:String) throws -> String {
-        guard !value.isEmpty, ["fritia-settings","fritia_archive_sync","fritia_mcp_tool_config","fritia_settings","fritia_archive_config","fritia_mcp_config","fritia_tool_config"].contains(key) else{return value}
+    static func protect(_ value:String,key:String,defaultBase:String="",store:((String,Data) throws -> Void)?=nil) throws -> String {
+        guard !value.isEmpty, protectedKeys.contains(key) else{return value}
         let object=try JSONSerialization.jsonObject(with:Data(value.utf8))
-        func firstNonEmptyURL(_ fields:[String:Any]) -> String? {
-            for k in ["baseUrl","url","serverUrl"] {
-                if let s = fields[k] as? String {
-                    let t = s.trimmingCharacters(in:.whitespacesAndNewlines)
-                    if !t.isEmpty { return t }
-                }
-            }
-            return nil
-        }
         func walk(_ object:Any,base:String,headers:Bool=false) throws -> Any {
             if let list=object as? [Any] {return try list.map{try walk($0,base:base)}}
             guard var fields=object as? [String:Any] else{return object}
             let current=headers ? base : (firstNonEmptyURL(fields) ?? base)
             for (name,item) in fields {
-                if (headers || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(name.lowercased())),let secret=item as? String {
-                    fields[name]=try token(secret,base:current)
-                }else if let text=item as? String {
+                let lower=name.lowercased()
+                if lower=="extrattsendpointstext",let text=item as? String {
+                    fields[name]=try protectExtraTtsEndpointsText(text,store:store)
+                } else if lower=="extrakeystext",let text=item as? String {
+                    fields[name]=try protectExtraKeysText(text,defaultBase:defaultBase.isEmpty ? current : defaultBase,store:store)
+                } else if (headers || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
+                    fields[name]=try token(secret,base:current,store:store)
+                } else if let text=item as? String {
                     let trimmed=text.trimmingCharacters(in:.whitespacesAndNewlines)
                     if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),let embedded=try? JSONSerialization.jsonObject(with:Data(text.utf8)) {
                         fields[name]=String(decoding:try JSONSerialization.data(withJSONObject:walk(embedded,base:current),options:[.sortedKeys]),as:UTF8.self)
@@ -71,7 +204,7 @@ enum ChatModuleVault {
                     } else {
                         fields[name]=item
                     }
-                }else{fields[name]=try walk(item,base:current,headers:name.lowercased()=="headers")}
+                } else {fields[name]=try walk(item,base:current,headers:lower=="headers")}
             }
             return fields
         }

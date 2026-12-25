@@ -1,25 +1,16 @@
 /* Native 2D Gal stage UI (event-driven, reuses stage2d/player.mjs + theme.css variables). */
 
 import { PortraitPlayer } from '../stage2d/player.mjs';
+import { attachGalPlayer, detachGalPlayer, setGalExplicitPaused, setGalViewActive, syncGalPlayerState } from './gal_lifecycle.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages } from './storage.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { buildSpeakPayload } from '../adapter/tts-director.js';
 import {
-  ZONES,
-  bindCharacterModel,
-  canStartNativeCall,
-  clearActiveGalSession,
-  deleteGalNote,
-  describePortraitAction,
-  loadGalWorld,
-  localLocation,
-  matchingModel,
-  messageMood,
-  notesFor,
-  saveGalNote,
-  setActiveGalSession,
-  switchConversationScene
+  ZONES, bindCharacterModel, canStartNativeCall, clearActiveGalSession,
+  deleteGalNote, describePortraitAction, loadGalWorld, localLocation,
+  matchingModel, messageMood, notesFor, saveGalNote,
+  setActiveGalSession, switchConversationScene
 } from './gal_service.js';
 
 let host = null, root = null, player = null, catalog = { models: [], scenes: [] };
@@ -35,9 +26,8 @@ export function playGalExpression(exprId) {
   if (root && exprId && player) player.expression(exprId, !exprId.includes('_stand_'));
 }
 export function pauseGalPlayer(hidden) {
-  if (!root) return;
-  player?.pause(Boolean(hidden));
-  if (hidden) void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+  setGalExplicitPaused(Boolean(hidden));
+  if (root && hidden) void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
 }
 export function handleGalSpeechLevel(value) { if (root && player) player.level(value); }
 export function handleGalSpeechState(d = {}) {
@@ -103,13 +93,20 @@ async function mountModel() {
   canvas.hidden = !model; staticImg.hidden = Boolean(model);
   if (model) {
     $q('.gal-model-sub').textContent = `2D 动态立绘 · ${model.name}`;
+    setGalViewActive(true);
     try {
       await player.load({ ...model, fit: landscape ? { zoom: 1.05, y: 0.08 } : { zoom: 1.14, y: 0.04 } }, sameOrigin(model.base));
       if (ticket !== loadTicket || !player || !root) return;
-      player.pause(document.hidden);
-    } catch (e) { if (ticket === loadTicket && root) statusEl.textContent = `2D 加载失败：${e?.message || e}`; }
+      syncGalPlayerState();
+    } catch (e) {
+      if (ticket === loadTicket && root) {
+        setGalViewActive(false);
+        statusEl.textContent = `2D 加载失败：${e?.message || e}`;
+      }
+    }
   } else {
-    player?.pause();
+    setGalViewActive(false);
+    player?.release?.();
     $q('.gal-model-sub').textContent = '静态立绘 · 点此切换 2D 形象';
     const av = current.character?.avatar || '';
     if (av) { staticImg.hidden = false; host?.hydrateMedia?.(staticImg, av); } else staticImg.hidden = true;
@@ -170,7 +167,8 @@ function openModelPicker() {
     if (e.target.closest?.('[data-gal-imp]')) { void window.QibanNative?.call('importPortraits').catch(() => {}); closeSubDialog(); return; }
     const b = e.target.closest?.('[data-gal-model]'); if (!b) return;
     bindCharacterModel(current.character.id, b.dataset.galModel);
-    closeSubDialog(); player?.pause(false); await mountModel();
+    closeSubDialog();
+    await mountModel();
   });
 }
 
@@ -241,6 +239,7 @@ export async function openGalStage(mountEl, context) {
   mountEl.hidden = false;
   root = mountEl.querySelector('.gal-stage');
   player = new PortraitPlayer($q('canvas'), { onStatus: t => { if (root) $q('.gal-load').textContent = t; } });
+  attachGalPlayer(player);
   const world = loadGalWorld();
   const zone = world.scenes?.[s.conversation.id] || localLocation(s.character, world).zone;
   setSceneBg(zone);
@@ -283,6 +282,7 @@ export async function closeGalStage() {
   closeSubDialog(); clearTimeout(typingTimer); ++loadTicket;
   const oldPlayer = player, container = root.parentElement;
   player = null; root = null; current = null; selectedMsg = null;
+  detachGalPlayer(oldPlayer);
   clearActiveGalSession();
   oldPlayer?.dispose();
   if (container) { container.innerHTML = ''; container.hidden = true; }

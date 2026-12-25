@@ -260,5 +260,5 @@ export function installCharacterLights(scene,renderer){
   shadowCap=isPerf?2048:isBattery?512:(value.thermal==='critical'?512:value.thermal==='serious'||value.lowPower?1024:2048);
   const desired=isPerf?2048:isBattery?512:state.shadowSize;
   resizeShadow(Math.min(desired,shadowCap));
- },snapshot:()=>({...state,environment:true,shadowMapSize:key.shadow.mapSize.x}),dispose(){scene.environment=null;environment.dispose();key.shadow.dispose();key.target.removeFromParent();for(const light of [hemi,key,fill,rim])light.removeFromParent();}};
+ },snapshot:()=>({...state,environment:true,shadowMapSize:key.shadow.mapSize.x}),dispose(){scene.environment=null;environment.dispose();key.shadow.dispose();key.shadow.map=null;key.target.removeFromParent();for(const light of [hemi,key,fill,rim])light.removeFromParent();}};
 }

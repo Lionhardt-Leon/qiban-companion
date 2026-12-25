@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import CryptoKit
 @testable import QibanCompanion
 
 final class ChatModuleLibraryTests: XCTestCase {
@@ -138,15 +139,37 @@ final class ChatModuleLibraryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let library = ChatModuleLibrary(directory: root)
         let poolSecret = "sk-ios-group-pool-extra-secret-999"
+        let ttsSecret = "sk-ios-group-tts-extra-secret-888"
+        var vaultMem: [String: Data] = [:]
         let poolJson = #"{"coordinationMode":"parallel","extraKeysText":"\#(poolSecret)\nsk-second-key | https://api.example.com/v1 | gpt-4o"}"#
-        try library.persist(key: "fritia_qiban_group_pool_v1", value: poolJson)
+        let ttsJson = #"{"enabled":true,"extraTtsEndpointsText":"https://tts.example.com/v1/audio/speech | \#(ttsSecret) | tts-1 | alloy"}"#
+        let protectedPool = try ChatModuleVault.protect(poolJson, key: "fritia_qiban_group_pool_v1", defaultBase: "https://api.main.example.com/v1") { id, data in vaultMem[id] = data }
+        let protectedTts = try ChatModuleVault.protect(ttsJson, key: "fritia_qiban_group_tts_v1") { id, data in vaultMem[id] = data }
+        XCTAssertFalse(protectedPool.contains(poolSecret))
+        XCTAssertFalse(protectedPool.contains("sk-second-key"))
+        XCTAssertTrue(protectedPool.contains("qiban-vault:"))
+        XCTAssertFalse(protectedTts.contains(ttsSecret))
+        XCTAssertTrue(protectedTts.contains("qiban-vault:"))
+        XCTAssertEqual(vaultMem.count, 3)
+        XCTAssertFalse(ChatModuleVault.hasPlaintextSecret(protectedPool, key: "fritia_qiban_group_pool_v1"))
+        XCTAssertFalse(ChatModuleVault.hasPlaintextSecret(protectedTts, key: "fritia_qiban_group_tts_v1"))
+        XCTAssertTrue(ChatModuleVault.hasPlaintextSecret(poolJson, key: "fritia_qiban_group_pool_v1"))
+        XCTAssertTrue(ChatModuleVault.hasPlaintextSecret(ttsJson, key: "fritia_qiban_group_tts_v1"))
+        // Idempotent on re-protect without re-touching Keychain.
+        XCTAssertEqual(try ChatModuleVault.protect(protectedPool, key: "fritia_qiban_group_pool_v1"), protectedPool)
+        XCTAssertEqual(try ChatModuleVault.protect(protectedTts, key: "fritia_qiban_group_tts_v1"), protectedTts)
+
+        try library.persist(key: "fritia_qiban_group_pool_v1", value: protectedPool)
+        try library.persist(key: "fritia_qiban_group_tts_v1", value: protectedTts)
         try library.persist(key: "fritia_qiban_native_archive", value: #"{"schemaVersion":3,"memories":"dup"}"#)
         try library.persist(key: "fritia_next_chat_store", value: #"{"version":1,"conversations":[]}"#)
 
         XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_group_pool_v1"))
+        XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_group_tts_v1"))
         XCTAssertTrue(ChatModuleVault.isExcludedFromExport("fritia_qiban_native_archive"))
         let sanitized = try ChatModuleVault.sanitizeStorageForExport(try library.state())
         XCTAssertNil(sanitized["fritia_qiban_group_pool_v1"])
+        XCTAssertNil(sanitized["fritia_qiban_group_tts_v1"])
         XCTAssertNil(sanitized["fritia_qiban_native_archive"])
         XCTAssertNotNil(sanitized["fritia_next_chat_store"])
 
@@ -157,8 +180,10 @@ final class ChatModuleLibraryTests: XCTestCase {
         for file in exported {
             let text = try String(contentsOf: file, encoding: .utf8)
             XCTAssertFalse(text.contains("fritia_qiban_group_pool_v1"))
+            XCTAssertFalse(text.contains("fritia_qiban_group_tts_v1"))
             XCTAssertFalse(text.contains("fritia_qiban_native_archive"))
             XCTAssertFalse(text.contains(poolSecret))
+            XCTAssertFalse(text.contains(ttsSecret))
             XCTAssertTrue(text.contains("fritia_next_chat_store"))
         }
 
@@ -169,5 +194,140 @@ final class ChatModuleLibraryTests: XCTestCase {
         XCTAssertNil(session.configuration.urlCache)
         XCTAssertEqual(session.configuration.timeoutIntervalForResource, 120)
         XCTAssertTrue(session.delegate is NoRedirects)
+    }
+
+    @MainActor
+    func testChatBootstrapIncludesUserDescriptionAndOmitsNativeArchive() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalStore(directory: root)
+        try store.prepareChatSharing()
+        var next = store.archive
+        next.settings.personas?.userDescription = "喜欢深夜听雨的工程师"
+        try store.commit(next)
+        let bootstrap = try store.chatBootstrap()
+        XCTAssertEqual(bootstrap["userDescription"] as? String, "喜欢深夜听雨的工程师")
+        XCTAssertNil(bootstrap["nativeArchive"])
+    }
+
+    func testCoreDiagnosticsReportCompletenessAndZeroSecretRedaction() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let archiveURL = root.appendingPathComponent("archive-v1.json")
+        try Data("{\"schemaVersion\":3}".utf8).write(to: archiveURL)
+        let lib = ChatModuleLibrary(directory: root.appendingPathComponent("ChatModule"))
+        try lib.persist(key: "fritia_next_chat_store", value: #"{"version":1,"conversations":[]}"#)
+        try lib.persist(key: "fritia_long_term_memory", value: String(repeating: "L", count: 512))
+
+        let (storage, hygiene) = CoreDiagnostics.collectStorageAndHygiene(archiveURL: archiveURL, chatLibrary: lib)
+        XCTAssertEqual(storage["archiveFile"] as? String, "archive-v1.json")
+        XCTAssertEqual(hygiene["groupTtsProtected"] as? Bool, true)
+        XCTAssertEqual(hygiene["groupPoolProtected"] as? Bool, true)
+        XCTAssertEqual(hygiene["plaintextLeakDetected"] as? Bool, false)
+        let dead = try XCTUnwrap(storage["legacyDeadWeight"] as? [String: Any])
+        XCTAssertGreaterThanOrEqual((dead["totalBytes"] as? Int) ?? 0, 512)
+
+        let fakeSecret = "sk-core-diag-ios-secret-123456"
+        let fakeVault = "qiban-vault:" + String(repeating: "b", count: 64)
+        let synthRow: [String: Any] = ["ts": "now", "engine": "hq", "voiceID": "v1", "backend": "CoreML", "fallback": false, "elapsedMs": 120.0, "audioSec": 2.0, "rtf": 0.06, "ok": true]
+        let fakeTtsOnnx: [String: Any] = ["sharedBertResident": false, "recentSyntheses": [synthRow]]
+        let snowRow: [String: Any] = ["mounted": true, "visible": true, "ready": true, "paused": false, "terminatedCount": 0]
+        let fakeWebviews: [String: Any] = ["snowbreak": snowRow]
+        let fakeThermal: [String: Any] = ["thermalState": "nominal", "lowPowerMode": false, "renderMode": "balanced"]
+        let fakeSnapshot: [String: Any] = [
+            "schema": CoreDiagnostics.schema,
+            "generatedAt": CoreDiagnostics.isoTimestamp(),
+            "platform": "ios",
+            "appVersion": "1.0",
+            "device": "iPhone test \(fakeSecret) \(fakeVault)",
+            "memory": CoreDiagnostics.shared.memoryProbe(),
+            "stage": ["activeEngine": "snowbreak"],
+            "mainThread": CoreDiagnostics.shared.mainThreadProbe(),
+            "storage": storage,
+            "ttsOnnx": fakeTtsOnnx,
+            "webviews": fakeWebviews,
+            "thermalBudget": fakeThermal,
+            "hygiene": hygiene
+        ]
+        let md = CoreDiagnostics.renderMarkdown(snapshot: fakeSnapshot)
+        XCTAssertTrue(md.contains("qiban-core-diag/1"))
+        XCTAssertTrue(md.contains("## 1. 内存占用（memory）"))
+        XCTAssertTrue(md.contains("## 8. 安全卫生与 Vault 校验（hygiene）"))
+        XCTAssertFalse(md.contains(fakeSecret))
+        XCTAssertFalse(md.contains(fakeVault))
+        XCTAssertFalse(md.contains("qiban-vault:"))
+
+        // Simulator-safe memoryProbe check: when os_proc_available_memory() returns 0,
+        // availableMemoryMB renders cleanly without misleading "0.0 MB" or "— MB".
+        var simSnapshot = fakeSnapshot
+        let simMemory: [String: Any] = [
+            "physFootprintMB": 142.5,
+            "availableMemorySupported": false,
+            "availableMemoryBytes": NSNull(),
+            "availableMemoryMB": NSNull(),
+            "physicalMemoryMB": 4096.0,
+            "headroomRatio": NSNull()
+        ]
+        simSnapshot["memory"] = simMemory
+        let simMd = CoreDiagnostics.renderMarkdown(snapshot: simSnapshot)
+        XCTAssertTrue(simMd.contains("不可用"))
+        XCTAssertFalse(simMd.contains("— MB"))
+    }
+
+    func testStateMigratesLegacyPlaintextGroupTtsAndGroupPoolOnDisk() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let chatDir = root.appendingPathComponent("ChatModule", isDirectory: true)
+        let stateDir = chatDir.appendingPathComponent("state", isDirectory: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let archiveURL = root.appendingPathComponent("archive-v1.json")
+        try Data("{\"schemaVersion\":3}".utf8).write(to: archiveURL)
+
+        struct RawRecord: Codable { let key: String; let value: String }
+        func writeLegacy(_ key: String, _ value: String) throws -> URL {
+            let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".json"
+            let url = stateDir.appendingPathComponent(name)
+            try JSONEncoder().encode(RawRecord(key: key, value: value)).write(to: url, options: .atomic)
+            return url
+        }
+
+        let legacyTtsSecret = "sk-legacy-disk-tts-secret-4242"
+        let legacyPoolSecret = "sk-legacy-disk-pool-secret-5353"
+        let settingsJson = #"{"defaultChatProviderId":"custom","chatProviders":[{"id":"custom","baseUrl":"https://provider.example.invalid/v1","apiKey":"qiban-vault:\#(String(repeating: "d", count: 64))"}]}"#
+        _ = try writeLegacy("fritia_settings", settingsJson)
+        let ttsFile = try writeLegacy("fritia_qiban_group_tts_v1", #"{"enabled":true,"extraTtsEndpointsText":"https://tts.example.invalid/v1/audio/speech | \#(legacyTtsSecret) | tts-1 | nova"}"#)
+        let poolFile = try writeLegacy("fritia_qiban_group_pool_v1", #"{"coordinationMode":"parallel","extraKeysText":"\#(legacyPoolSecret)"}"#)
+
+        let lib = ChatModuleLibrary(directory: chatDir)
+        let (_, beforeHygiene) = CoreDiagnostics.collectStorageAndHygiene(archiveURL: archiveURL, chatLibrary: lib)
+        XCTAssertEqual(beforeHygiene["status"] as? String, "fail")
+        XCTAssertEqual(beforeHygiene["plaintextLeakDetected"] as? Bool, true)
+        let beforeLeaks = try XCTUnwrap(beforeHygiene["plaintextLeakKeys"] as? [String])
+        XCTAssertEqual(beforeLeaks, ["fritia_qiban_group_pool_v1", "fritia_qiban_group_tts_v1"])
+
+        var vaultMem: [String: Data] = [:]
+        let migrated = try lib.state { id, data in vaultMem[id] = data }
+        XCTAssertEqual(vaultMem.count, 2)
+        XCTAssertFalse((migrated["fritia_qiban_group_tts_v1"] ?? "").contains(legacyTtsSecret))
+        XCTAssertTrue((migrated["fritia_qiban_group_tts_v1"] ?? "").contains("qiban-vault:"))
+        XCTAssertFalse((migrated["fritia_qiban_group_pool_v1"] ?? "").contains(legacyPoolSecret))
+        XCTAssertTrue((migrated["fritia_qiban_group_pool_v1"] ?? "").contains("qiban-vault:"))
+
+        // Verify disk files were atomically rewritten with zero plaintext remaining.
+        let diskTts = try String(contentsOf: ttsFile, encoding: .utf8)
+        let diskPool = try String(contentsOf: poolFile, encoding: .utf8)
+        XCTAssertFalse(diskTts.contains(legacyTtsSecret))
+        XCTAssertTrue(diskTts.contains("qiban-vault:"))
+        XCTAssertFalse(diskPool.contains(legacyPoolSecret))
+        XCTAssertTrue(diskPool.contains("qiban-vault:"))
+
+        // Verify pure pool key inherited defaultChatProviderId baseUrl from fritia_settings.
+        let vaultObjects = vaultMem.values.compactMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: String] }
+        XCTAssertTrue(vaultObjects.contains { $0["base"] == "https://provider.example.invalid/v1" && $0["value"] == legacyPoolSecret })
+
+        let (_, afterHygiene) = CoreDiagnostics.collectStorageAndHygiene(archiveURL: archiveURL, chatLibrary: lib)
+        XCTAssertEqual(afterHygiene["status"] as? String, "pass")
+        XCTAssertEqual(afterHygiene["plaintextLeakDetected"] as? Bool, false)
     }
 }

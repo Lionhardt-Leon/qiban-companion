@@ -140,9 +140,22 @@
     $('#notice').style.display = 'block';
     timer = setTimeout(() => $('#notice').style.display = 'none', 6500);
   }
+  function stageFrame() {
+    return window.QibanStageLifecycle ? window.QibanStageLifecycle.getFrame() : $('#model');
+  }
+  function isStagePaused() {
+    if (window.QibanStageLifecycle) {
+      return window.QibanStageLifecycle.isStagePaused({
+        stageSuspended,
+        panelOpen: Boolean($('#panel')?.open),
+        currentPane
+      });
+    }
+    return Boolean(stageSuspended || document.hidden);
+  }
   function stage(value) {
     if(selected.startsWith('portrait:')){if(value.type==='resume')value={type:'pause',value:false};else if(value.type==='pause')value={type:'pause',value:true};else if(value.type==='action'||value.type==='play'||value.type==='sample')value={type:'expression',name:value.id,once:true};else if(value.type==='stop')value={type:'mood',value:'neutral'};}
-    const win = $('#model').contentWindow;
+    const win = stageFrame()?.contentWindow;
     if (win) win.postMessage({
       qibanStageCommand: value
     }, location.origin);
@@ -284,8 +297,8 @@
     return state;
   }
   const icon=window.QibanUI.icon;
-  let personaDraft=null,personaID='',personaTab='AI 人设',attachedImage=null,voiceCall=false,visionTicket=0,visionBusy=false;
-  const paneParents={api:'settings',services:'api',service:'services',persona:'settings',speech:'settings',history:'settings',messages:'settings',memories:'settings',diary:'settings',appearance:'settings',snowbreak:'settings',embodiment:'settings',assets:'settings',network:'settings',images:'',actions:'','display-menu':'',mood:'actions','body-state':'actions',sources:'',greetings:'','edit-message':'messages','persona-transfer':'persona-return','prompt-preview':'persona-return','local-vision':'images'};
+  let personaDraft=null,personaID='',personaTab='AI 人设',attachedImage=null,voiceCall=false,visionTicket=0,visionBusy=false,lastCoreDiagReport=null,lastCoreStageSnap=null,sleepCheckTicket=0,stageSuspended=false;
+  const paneParents={api:'settings',services:'api',service:'services',persona:'settings',speech:'settings',history:'settings',messages:'settings',memories:'settings',diary:'settings',appearance:'settings',snowbreak:'settings',embodiment:'settings',assets:'settings',network:'settings','core-diag':'settings',images:'',actions:'','display-menu':'',mood:'actions','body-state':'actions',sources:'',greetings:'','edit-message':'messages','persona-transfer':'persona-return','prompt-preview':'persona-return','local-vision':'images'};
   function syncARUI() {
     const active = Boolean(arState?.active);
     const placing = active && (!arState.placed || arAdjustOpen);
@@ -336,6 +349,7 @@
 
   async function loadModel(file) {
     if (!file) return;
+    sleepCheckTicket++;
     selected = file;
     nonce = crypto.randomUUID();
     ready = false;
@@ -344,28 +358,24 @@
       nonce
     });
     $('#empty').hidden = true;
-    const frame = $('#model');
-    const previous = frame.contentWindow;
-    // Stop the old local stage before navigating to the next heavy asset.
-    try {
-      if (previous?.QibanPortrait) previous.QibanPortrait.player.dispose();
-      else if (previous?.SnowbreakHost) {
-        previous.SnowbreakHost.receive({type:'pause'});
-        previous.SnowbreakHost.receive({type:'dispose'});
-      }
-    } catch (error) {
-      // WebView's own navigation error document can have an opaque origin.
-      if (error.name !== 'SecurityError') throw error;
+    if (window.QibanStageLifecycle) {
+      window.QibanStageLifecycle.mount(file);
+    } else if ($('#model')) {
+      $('#model').src = file.startsWith('portrait:')
+        ? '/presentation/index.html'
+        : '/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
     }
-    frame.src = file.startsWith('portrait:')?'/presentation/index.html':'/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
   }
   function loadStage() {
-    if(selected.startsWith('portrait:')){const model=state.portraits?.models?.find(m=>'portrait:'+m.id===selected);if(model)stage({type:'load',model,base:new URL(model.base,location.href).href});else notice('请重新导入官方2D素材包。');return;}
-    stage({
-      type: 'load',
-      url: '/package/' + selected,
-      nonce
-    });
+    const paused = isStagePaused();
+    if (selected.startsWith('portrait:')) {
+      window.QibanStageLifecycle?.applyStoredPortraitBudget?.();
+      const model = state.portraits?.models?.find(m => 'portrait:' + m.id === selected);
+      if (model) stage({ type: 'load', model, base: new URL(model.base, location.href).href, paused });
+      else notice('请重新导入官方2D素材包。');
+      return;
+    }
+    stage({ type: 'load', url: '/package/' + selected, nonce, paused });
     stage({type:'voice',enabled:state.preferences?.snowbreakVoice!==false});
     stage({
       type: 'voiceLanguage',
@@ -393,8 +403,15 @@
     $('#panel-back').hidden=!paneParents[pane];window.QibanUI.hydrate($('#panel-content'));
     if(!$('#panel').open)$('#panel').showModal();$('#panel').scrollTop=0;
   }
-  function close(resumeStage=true){visionTicket++;restoreModel();call('homePage',{open:false}).catch(()=>{});if($('#confirmation').open)$('#confirmation').close();$('#panel').close();currentPane='';personaDraft=null;if(resumeStage) stage({type:'resume'});call('editing',{value:false}).catch(()=>{});}
-  function restoreModel(){const model=$('#model');if(model.parentElement!==document.body){document.body.prepend(model);model.removeAttribute('style');}}
+  function close(resumeStage=true){visionTicket++;sleepCheckTicket++;restoreModel();call('homePage',{open:false}).catch(()=>{});if($('#confirmation').open)$('#confirmation').close();$('#panel').close();currentPane='';personaDraft=null;if(resumeStage) stage({type:'resume'});call('editing',{value:false}).catch(()=>{});}
+  function restoreModel() {
+    if (window.QibanStageLifecycle) {
+      window.QibanStageLifecycle.restoreToBody();
+    } else if ($('#model') && $('#model').parentElement !== document.body) {
+      document.body.prepend($('#model'));
+      $('#model').removeAttribute('style');
+    }
+  }
   function nav(id,title,symbol,summary='',disabled=false){return `<button type="button" ${disabled?'disabled':`data-do="${id}"`} class="nav-row${disabled?' disabled':''}">${icon(symbol)}<span class="row-copy">${escape(title)}${summary?`<small>${escape(summary)}</small>`:''}</span>${disabled?'':icon('chevron.right','chevron')}</button>`;}
   function heading(title){return `<h3 class="section-title">${escape(title)}</h3>`;}
   function slider(id,label,value,min,max,step=.01){return `<label>${escape(label)}<span class="slider-value" data-value="${id}">${Number(value).toFixed(step===.1?1:2)}</span><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${Number(value)}"></label>`;}
@@ -418,7 +435,7 @@
       +`${heading('外观与交互')}<div class="section group">${options('ui-theme-mode','外观主题（双态联动）',[['obsidian','暗夜丝绒（Obsidian）'],['paper','暖调宣纸（Paper）'],['system','跟随系统']],uiTheme)}${swatchHtml}${tapticHtml}${check('show-background','显示背景',prefs.showSceneBackground!==false)}${(readyData?.backgrounds||[]).length?options('background-name','场景',readyData.backgrounds.map(n=>[n,({Morning_BG:'清晨',SunnyDay_BG:'晴天',Night_BG:'夜晚'}[n]||n)]),prefs.sceneBackgroundName||'Morning_BG'):''}${options('orient-mode','屏幕方向（桌宠显示器）',[['auto','自动跟随旋转'],['portrait','锁定竖屏'],['landscape','锁定横屏']],ori)}${check('desk-keep-awake','常亮不息屏（桌宠显示器）',Boolean(prefs.deskPetKeepAwake))}${options('prop-mode','3D 角色比例',[['normal','1:1 原比例'],['chibi','Q版大头身']],prop)}${check('deferred-interaction','按住拖动结束后再回应',prefs.deferredInteraction!==false)}</div>`
       +`${heading('引擎与模型')}<div class="section group">${nav('api','模型与自定义 API（含密钥保险箱）','slider.horizontal.3')}${nav('persona','人设与陪伴','person.text.rectangle')}${nav('appearance','2D 立绘／3D 展示切换','person.crop.rectangle.stack')}${nav('snowbreak','导入尘白角色与 AR 动作包','person.crop.rectangle.stack')}${!snow?nav('embodiment','身体、触碰与光照','sun.max'):`<p class="muted">采用 4K PBR / MatCap 光照与实时地面投影，兼容全部尘白角色与官方海姆达尔 Q 版小人。</p>`}${options('perf-mode','性能与画质调度',[['performance','性能模式 · 4K原画（满血打光）'],['balanced','普通模式 · 2K均衡（日常推荐）'],['powersave','省电模式 · 1K低功耗']],perf)}${nav('speech','离线语音与中／日配音','speaker.wave.2')}</div>`
       +`${heading('数据与同步')}<div class="section group">${nav('backup','导出 .qbackup 完整备份','square.and.arrow.up.on.square')}${nav('restore','从 .qbackup / JSON 恢复备份','arrow.triangle.2.circlepath')}${nav('assets','本地素材库管理','person.crop.rectangle.stack')}${nav('chat','WebDAV 云同步','globe','前往通讯 → 设置 → WebDAV 同步')}<details class="group-item"><summary>旧版数据与兼容（原生记忆 / 日记）</summary><div class="stack"><p class="muted" style="padding:0">通讯页已启用 5.5 伴侣灵魂（状态卡、情绪印象档案、总目录与羁绊手信）。下方旧版主页记录仅作兼容保留，不再与新档案冲突。</p>${nav('chat','前往通讯查看 5.5 情绪印象档案','sparkles')}${nav('messages','主页聊天记录','bubble.left.and.bubble.right')}${nav('memories','旧版原生记忆（仅主页兼容）','heart.text.square')}${nav('diary','旧版原生日记（仅主页兼容）','book')}</div></details></div>`
-      +`${heading('自检与诊断')}<div class="section group"><p class="muted" style="padding:14px 16px 8px">设备：${escape(state.device||'Android')} · 版本 ${escape(state.version||'')}</p><button data-do="release-memory" class="nav-row">${icon('arrow.triangle.2.circlepath')}<span class="row-copy">释放显存与贴图缓存<small>切换高精模型后可手动回收 GPU 与解码缓存</small></span></button>${nav('network','手机本地与 UU 联机诊断','network')}${nav('chat','通讯自检日志与性能实验室','sparkles','前往通讯 → 设置 → 自检日志与测试台')}</div>`
+      +`${heading('自检与诊断')}<div class="section group"><p class="muted" style="padding:14px 16px 4px">设备：${escape(state.device||'Android')} · 版本 ${escape(state.version||'')}</p><p id="core-diag-mem" class="muted" style="padding:0 16px 8px">正在读取实时内存与热态…</p><button data-do="core-diag" class="nav-row">${icon('waveform')}<span class="row-copy">一键核心本体自检（qiban-core-diag/1）<small>独立于通讯壳：采集内存、3D/2D 帧率、rAF 休眠、主线程、存储与 Vault 审计并导出 .md</small></span>${icon('chevron.right','chevron')}</button><button data-do="release-memory" class="nav-row">${icon('arrow.triangle.2.circlepath')}<span class="row-copy">释放显存与贴图缓存<small>切换高精模型后可手动回收 GPU 与解码缓存，并实时刷新内存读数</small></span></button>${nav('network','手机本地与 UU 联机诊断','network')}${nav('chat','通讯自检日志与性能实验室','sparkles','前往通讯 → 设置 → 自检日志与测试台')}</div>`
       +`<p class="muted">本地保存 · 自定义服务 · Android 1 GB 模型流式引擎<br>人设、聊天与记忆随角色卡保存。语音、AR 现实投射和后置识图按需开启。</p>`,'settings');
     $('#current-model').onchange=e=>{const id=e.target.value;return run(()=>selectModel(id));};
     if($('#source-voice'))$('#source-voice').onchange=e=>run(async()=>{await preference('snowbreakVoice',e.target.checked);stage({type:'voice',enabled:e.target.checked});});
@@ -436,6 +453,65 @@
     if($('#taptic-sound-vol'))$('#taptic-sound-vol').onchange=e=>run(async()=>{const v=Number(e.target.value);await preference('soundVolume',v);state.preferences.taptic={...(state.preferences.taptic||{}),soundVolume:v};call('tapticTest',{cue:'confirm'}).catch(()=>{});});
     if($('#taptic-sound-timbre'))$('#taptic-sound-timbre').onchange=e=>run(async()=>{await preference('soundTimbre',e.target.value);state.preferences.taptic={...(state.preferences.taptic||{}),soundTimbre:e.target.value};call('tapticTest',{cue:'confirm'}).catch(()=>{});});
     if($('#perf-mode'))$('#perf-mode').onchange=e=>run(async()=>{const r=await call('renderQuality',{value:e.target.value});state.renderer=r.value||e.target.value;notice('已切换至：'+({performance:'性能模式（4K）',balanced:'普通模式（2K）',powersave:'省电模式（1K）'}[state.renderer]||state.renderer));});
+    refreshCoreMemLine();
+  }
+  function formatCoreMemLine(mem,thermal){
+    if(!mem)return '';
+    const bits=[`Native ${mem.nativeHeapAllocatedMB??'—'} MB`,`JVM ${mem.jvmUsedMB??'—'}/${mem.jvmMaxMB??'—'} MB`,`系统可用 ${mem.availMemMB??'—'} MB`];
+    if(thermal?.thermalState)bits.push(`热态 ${thermal.thermalState}`);
+    if(mem.lastReleaseBeforeMB!=null&&mem.lastReleaseAfterMB!=null)bits.push(`上次释放 ${mem.lastReleaseBeforeMB}→${mem.lastReleaseAfterMB} MB`);
+    return bits.join(' · ');
+  }
+  async function refreshCoreMemLine(){
+    try{
+      const r=await call('getCoreDiagnostics',{includeMarkdown:false});
+      const el=$('#core-diag-mem');
+      if(el&&r?.memory)el.textContent=formatCoreMemLine(r.memory,r.thermalBudget);
+    }catch{}
+  }
+  async function probeStageSnapshot({verifySleep=false,expectedTicket=null,requirePaused=false}={}){
+    const snap={};
+    try{
+      const win = stageFrame()?.contentWindow;
+      if(!win)return snap;
+      const is2d=selected.startsWith('portrait:');
+      if(win.SnowbreakHost&&!is2d){
+        const perf=typeof win.SnowbreakHost.performance==='function'?win.SnowbreakHost.performance():null;
+        const tex=typeof win.SnowbreakHost.textureBudgetState==='function'?win.SnowbreakHost.textureBudgetState():null;
+        if(perf||tex)snap.snowbreak={performance:perf||{},textureBudget:tex||{}};
+      }
+      if(win.QibanPortrait&&is2d){
+        const perf2d=typeof win.QibanPortrait.performance==='function'?win.QibanPortrait.performance():null;
+        if(perf2d)snap.portrait2d=perf2d;
+      }
+      if(verifySleep){
+        const surface=is2d?'portrait':'snowbreak';
+        const readFrames=()=>is2d?Number(win.QibanPortrait?.performance?.()?.frames):Number(win.SnowbreakHost?.performance?.()?.frames);
+        const before=readFrames();
+        if(Number.isFinite(before)){
+          await new Promise(resolve=>setTimeout(resolve,500));
+          if(expectedTicket!==null&&(expectedTicket!==sleepCheckTicket||(requirePaused&&!stageSuspended))){
+            return null;
+          }
+          const after=readFrames();
+          const delta=Number.isFinite(after)?Math.max(0,after-before):null;
+          snap.rafSleepCheck={surface,verified:delta!==null,paused:true,windowMs:500,framesBefore:before,framesAfter:Number.isFinite(after)?after:null,frameDelta:delta,asleep:delta===0};
+        }
+      }
+    }catch{}
+    return snap;
+  }
+  async function coreDiag(){
+    panel('核心本体原生自检',`<div class="section"><p class="muted">正在采集 8 项核心探针（含 500ms 暂停态 rAF 休眠验证）…</p></div>`,'core-diag');
+    const ticket=++sleepCheckTicket;
+    const stageSnap=await probeStageSnapshot({verifySleep:true,expectedTicket:ticket,requirePaused:false});
+    if(!stageSnap||ticket!==sleepCheckTicket||currentPane!=='core-diag')return;
+    lastCoreStageSnap=stageSnap;
+    const report=await call('getCoreDiagnostics',{includeMarkdown:true,stage:stageSnap});
+    lastCoreDiagReport=report;
+    const mem=report?.memory||{},mt=report?.mainThread||{},hyg=report?.hygiene||{},th=report?.thermalBudget||{};
+    const summary=`Native ${mem.nativeHeapAllocatedMB??'—'} MB · JVM ${mem.jvmUsedMB??'—'} MB · 系统可用 ${mem.availMemMB??'—'} MB · 卡顿(>50ms/>200ms) ${mt.hitchOver50Ms??0}/${mt.hitchOver200Ms??0} · 热态 ${th.thermalState||'nominal'} · Vault ${String(hyg.status||'unknown').toUpperCase()}`;
+    panel('核心本体原生自检',`<div class="section"><p class="muted">${escape(summary)}</p><div class="inline">${button('export-core-diag','导出脱敏 .md 报告','primary')}${button('copy-core-diag','复制报告')}${button('core-diag','重新采集')}</div></div><div class="section"><pre class="preview-code">${escape(report?.markdown||JSON.stringify(report||{},null,2))}</pre></div>`,'core-diag');
   }
   function api(){const s=archive.settings;panel('设置',`<form id="api-form"><div class="section group">${nav('services','独立功能接口','network')}<p class="muted">分别配置识图、联网搜索、TTS 和语音识别。未启用的功能沿用原设置。</p></div>${heading('主对话 API')}<div class="section">${field('endpoint','HTTPS 接口地址',s.endpoint)}${field('main-key','API Key（留空保留本设备密钥）','',false,'password')}${field('model-name','模型名称',s.model)}${slider('temperature','温度',s.temperature,0,2,.1)}</div><p class="hint">支持 OpenAI 兼容的 Chat Completions。填写完整接口路径或以 /v1 结尾的地址；当前仅支持 HTTPS。密钥保存在本机安全存储，不包含在备份中。</p><div class="section"><p class="muted">系统提示词、用户身份、AI 角色卡与身体能力，请在主页设置 → 人设与陪伴中管理。</p></div><div class="section group"><button class="full" id="save-api">保存设置</button></div>${heading('数据')}<div class="section group">${button('native-backup','导出本地备份')}${button('restore','从备份恢复')}</div><p class="hint">备份包含聊天、记忆、日记、人设和接口地址，不含密钥。恢复前自动保留当前资料快照。备份文件为明文，请妥善保管。</p><p class="hint">仅在发起对话时连接你配置的服务。最近最多 30 条消息及人设、记忆用于上下文；日记不会自动发送。没有官方登录或自动更新。</p></form>`,'api');$('#api-form').onsubmit=e=>run(async()=>{e.preventDefault();const settings=structuredClone(archive.settings);Object.assign(settings,{endpoint:$('#endpoint').value.trim(),model:$('#model-name').value.trim(),temperature:Number($('#temperature').value)});await call('saveSettings',{settings,mainKey:$('#main-key').value});await refresh();$('#save-api').textContent='已保存';notice('设置已保存。');});}
   const serviceKinds={vision:['图片与镜头识别','photo','跟随主对话接口'],search:['联网搜索','globe','关闭'],tts:['语音合成 TTS','speaker.wave.2','使用本机音色'],asr:['语音识别 ASR','waveform','使用本机识别']};
@@ -505,7 +581,7 @@
       await loadModel(file);
     });
   }
-  function appearance(){panel('角色预览',`<div class="character-preview">${icon('person.crop.rectangle.stack')}</div><p class="muted" style="text-align:center">${ready?escape(modelName()):'角色资源迁移预览'}</p><p style="text-align:center">导入角色 .snowbreak、官方 Q 版小人、.qmotion 通用动作包或网格 JSON。支持拖动旋转、双指缩放。</p>${state.models.length?`<div class="section group">${state.models.map(m=>`<button data-model="${escape(m.id)}" class="nav-row"><span class="row-copy">${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</span>${m.id===state.selectedModel?icon('checkmark.circle.fill'):icon('chevron.right')}</button>`).join('')}</div>`:''}${readyData?.frameCount?`<div class="inline">${button('idle-toggle','暂停待机')}${button('idle-rewind','回到开头')}<span class="muted" id="preview-frame">1/${readyData.frameCount}</span></div>`:''}${readyData?.morphs?`<div class="section">${check('expression-blink','自动眨眼',true)}${slider('expression-eyes','闭眼',0,0,1)}${slider('expression-mouth','张嘴',0,0,1)}${slider('expression-smile','微笑',0,0,1)}${button('expression-reset','重置表情')}</div>`:''}<div class="grid">${button('import','选择角色 / 动作包','primary')}${button('assets','App 文件夹','bordered')}</div><p class="muted" style="text-align:center">版本 ${escape(state.version)} · 已导入的素材保存在本机</p>`,'appearance');if(ready){const slot=$('.character-preview');slot.replaceChildren($('#model'));$('#model').style.cssText='position:relative;inset:0;width:100%;height:100%;';stage({type:'resume'});if($('#expression-blink'))$('#expression-blink').onchange=e=>stage({type:'expression',value:{autoBlink:e.target.checked}});}}
+  function appearance(){panel('角色预览',`<div class="character-preview">${icon('person.crop.rectangle.stack')}</div><p class="muted" style="text-align:center">${ready?escape(modelName()):'角色资源迁移预览'}</p><p style="text-align:center">导入角色 .snowbreak、官方 Q 版小人、.qmotion 通用动作包或网格 JSON。支持拖动旋转、双指缩放。</p>${state.models.length?`<div class="section group">${state.models.map(m=>`<button data-model="${escape(m.id)}" class="nav-row"><span class="row-copy">${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</span>${m.id===state.selectedModel?icon('checkmark.circle.fill'):icon('chevron.right')}</button>`).join('')}</div>`:''}${readyData?.frameCount?`<div class="inline">${button('idle-toggle','暂停待机')}${button('idle-rewind','回到开头')}<span class="muted" id="preview-frame">1/${readyData.frameCount}</span></div>`:''}${readyData?.morphs?`<div class="section">${check('expression-blink','自动眨眼',true)}${slider('expression-eyes','闭眼',0,0,1)}${slider('expression-mouth','张嘴',0,0,1)}${slider('expression-smile','微笑',0,0,1)}${button('expression-reset','重置表情')}</div>`:''}<div class="grid">${button('import','选择角色 / 动作包','primary')}${button('assets','App 文件夹','bordered')}</div><p class="muted" style="text-align:center">版本 ${escape(state.version)} · 已导入的素材保存在本机</p>`,'appearance');const modelEl=stageFrame();if(ready&&modelEl){const slot=$('.character-preview');slot.replaceChildren(modelEl);modelEl.style.cssText='position:relative;inset:0;width:100%;height:100%;';stage({type:'resume'});if($('#expression-blink'))$('#expression-blink').onchange=e=>stage({type:'expression',value:{autoBlink:e.target.checked}});}}
   function snowbreakImport(){panel('导入尘白角色与 AR 动作包',`${heading('尘白角色与 Q 版小人 · 本地流式加载')}<div class="section"><p>支持导入恩雅、芬妮、凯茜娅、琴诺、胧嫣、奈莉德、米娅、克拉丽娜 4K 整合包，以及官方《海姆达尔向前冲》Q 版小人整合包（HeimdallRush-Chibi-4K-v1.snowbreak，单包最高 1 GB 零爆内存流式加载）。</p><p>同时支持导入 .qmotion 通用 3D / AR 动作包（如 Nerida-AR-Universal-Motions-v1.qmotion），导入后所有 3D 角色均可复用。</p>${button('import','选择 .snowbreak / .qmotion 素材包','primary')}${button('assets','App 文件夹')}${state.models.some(m=>m.id!=='generic')?'<p class="package-notice">已保存角色素材，下次启动直接从本机加载。</p>':''}${state.hasUniversalMotions?'<p class="package-notice">已安装通用 3D / AR 动作包，可在动作菜单中随时播放。</p>':''}</div>${heading('触碰与 AR 互动')}<div class="section"><p>导入后可在动作菜单切换角色、陪伴模式、服饰与通用 AR 动作。开启 AR 模式可将角色实时投射到桌面或地面，支持 1:1 等身、桌面手办、Q 版小人一键切换及语音/文字通话。</p></div>`,'snowbreak');}
   function displayMenu(){
     const ori=state.preferences?.appOrientationMode||'auto',awake=Boolean(state.preferences?.deskPetKeepAwake),chibi=state.selectedModel==='HeimdallQ'||state.preferences?.proportionMode==='chibi';
@@ -546,7 +622,7 @@
   function embodiment(){const p=state.preferences||{};panel('身体与光照',`${heading('身体反馈')}<div class="section">${check('body-breathing','自然呼吸',p.bodyBreathing!==false)}${check('body-physics','胸部与臀部惯性',p.bodyPhysics!==false)}${slider('body-strength','物理强度',p.bodyStrength??.65,0,1.5)}${check('touch-ai','触碰时让 AI 回应',state.touchAI!==false)}${check('touch-haptics','手机轻振反馈',p.touchHaptics!==false)}<p class="muted">触碰额头、脸颊、手臂等位置可触发反馈。AI 回应使用你配置的 API。</p></div>${heading('打光与着色')}<div class="section"><div class="inline">${button('light-soft','柔和')}${button('light-sunset','夕阳')}${button('light-cool','清冷')}</div>${[['lightAzimuth','主光左右',34,-90,90],['lightElevation','主光高度',38,5,85],['lightKey','主光强度',1,0,1.8],['lightFill','环境补光',.7,.1,1.2],['lightWarmth','冷暖',.12,-1,1],['lightSoftness','阴影柔和度',.18,.02,.5],['lightRim','边缘光',.12,0,.5]].map(([k,t,d,min,max])=>slider(k,t,p[k]??d,min,max)).join('')}<p class="muted">返回主屏后应用。使用角色原贴图、MatCap 和脸部阴影，叠加可调卡通打光。</p>${button('save-embodiment','保存身体与光照','primary')}</div>`,'embodiment');}
   function images(){panel('相机与识图',`<div class="section group">${button('camera',camera?'关闭后置主摄视频':'开启后置主摄视频')}${button('choose-photo','从相册发送图片')}${button('choose-photo','从文件发送图片')}${button('local-vision','本机识图（已选照片／后摄）')}${button('self-portrait','附上自身模型画面')}</div><div class="section">${options('self-image-policy','自身形象输入',[['off','仅身体状态文字'],['questions','问及外观时附模型画面'],['always','每轮附模型画面（需识图 API）']],state.preferences?.selfAppearanceImagePolicy||'questions')}</div>`,'images');$('#self-image-policy').onchange=e=>run(()=>preference('selfAppearanceImagePolicy',e.target.value));}
   function showAttachment(){const p=$('#image-preview');p.hidden=!attachedImage;p.innerHTML=attachedImage?`<img alt="待发送的图片" src="${attachedImage.dataURL}"><span>${attachedImage.source==='selfPortrait'?'自身模型截图':'用户附图'}\n发送时交给当前识图 API，不写入备份</span>${button('remove-image','移除')}`:'';render();}
-  async function portrait(){if(!ready)throw Error('请先加载角色。');const dataURL=await new Promise((resolve,reject)=>{const ticket=crypto.randomUUID();const timeout=setTimeout(()=>{window.removeEventListener('message',receive);reject(Error('模型截图超时，请重试。'));},8000);function receive(e){if(e.origin!==location.origin||e.source!==$('#model').contentWindow||e.data?.qibanPortrait?.ticket!==ticket)return;clearTimeout(timeout);window.removeEventListener('message',receive);const r=e.data.qibanPortrait;if(r.error)reject(Error(r.error));else resolve(r.dataURL);}window.addEventListener('message',receive);stage({type:'androidPortrait',ticket});});if(!/^data:image\/jpeg;base64,/.test(dataURL)||dataURL.length>5e6)throw Error('模型截图无效。');return {dataURL,source:'selfPortrait'};}
+  async function portrait(){if(!ready)throw Error('请先加载角色。');const dataURL=await new Promise((resolve,reject)=>{const ticket=crypto.randomUUID();const timeout=setTimeout(()=>{window.removeEventListener('message',receive);reject(Error('模型截图超时，请重试。'));},8000);function receive(e){if(e.origin!==location.origin||e.source!==stageFrame()?.contentWindow||e.data?.qibanPortrait?.ticket!==ticket)return;clearTimeout(timeout);window.removeEventListener('message',receive);const r=e.data.qibanPortrait;if(r.error)reject(Error(r.error));else resolve(r.dataURL);}window.addEventListener('message',receive);stage({type:'androidPortrait',ticket});});if(!/^data:image\/jpeg;base64,/.test(dataURL)||dataURL.length>5e6)throw Error('模型截图无效。');return {dataURL,source:'selfPortrait'};}
   async function photo(file){if(!file)return;if(file.size>20e6)throw Error('图片超过20MB。');const bitmap=await createImageBitmap(file),ratio=Math.min(1,1024/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*ratio));canvas.height=Math.max(1,Math.round(bitmap.height*ratio));canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();attachedImage={dataURL:canvas.toDataURL('image/jpeg',.78),source:'user'};close();showAttachment();}
   function mood(){const m=archive.moods?.[archive.personaSessionKey]||{emotion:'calm',intensity:.25,closeness:.25,reason:'初次见面，平静陪伴。'},name={calm:'平静',happy:'开心',shy:'害羞',affectionate:'亲近',curious:'好奇',sad:'低落',uncomfortable:'不自在'}[m.emotion]||'平静';panel('心情与行为状态',`<div class="section"><h3>${name}</h3><p>${escape(m.reason)}</p><label>心情强度 ${Math.round(m.intensity*100)}%<div class="mood-meter"><i style="width:${m.intensity*100}%"></i></div></label><label>亲近度 ${Math.round(m.closeness*100)}%<div class="mood-meter"><i style="width:${m.closeness*100}%"></i></div></label></div><p class="hint">心情由本轮对话决定，动作以播放器身体实况为准。每段对话分别保存状态。</p>`,'mood');}
   function bodyInspector(){stage({type:'bodyState'});panel('当前身体状态',`<pre id="body-inspector" class="preview-code">${escape(JSON.stringify(bodyState,null,2))}</pre>`,'body-state');}
@@ -626,6 +702,18 @@
         return assets();
       case 'network':
         return network();
+      case 'core-diag':
+        return coreDiag();
+      case 'export-core-diag': {
+        const res = await call('exportCoreDiagnostics', { stage: lastCoreStageSnap || await probeStageSnapshot({ verifySleep: false }) });
+        return notice(res?.saved ? '已导出脱敏核心本体自检报告（.md）。' : '已取消导出。');
+      }
+      case 'copy-core-diag': {
+        const md = lastCoreDiagReport?.markdown || '';
+        if (!md) return notice('请先运行一次核心本体自检。');
+        try { await call('copyText', { text: md }); } catch { if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(md); else throw Error('剪贴板不可用。'); }
+        return notice('已复制脱敏核心本体自检报告。');
+      }
       case 'close':
         return close();
       case 'chat':
@@ -720,9 +808,22 @@
           value: $('#quality').value
         });
         return notice('功耗设置已应用。');
-      case 'release-memory':
-        await call('releaseMemory');
-        return notice('正在释放显存与贴图缓存…');
+      case 'release-memory': {
+        const res = await call('releaseMemory');
+        const mem = res?.memory;
+        if (mem) {
+          const el = $('#core-diag-mem');
+          if (el) el.textContent = formatCoreMemLine(mem, null);
+          const delta = (mem.lastReleaseBeforeMB != null && mem.lastReleaseAfterMB != null)
+            ? `（Native ${mem.lastReleaseBeforeMB} → ${mem.lastReleaseAfterMB} MB）`
+            : '';
+          notice('已释放显存与贴图缓存' + delta);
+        } else {
+          notice('正在释放显存与贴图缓存…');
+        }
+        setTimeout(() => { refreshCoreMemLine(); }, 350);
+        return;
+      }
       case 'display-menu':
         return displayMenu();
       case 'orient-auto':
@@ -1009,7 +1110,7 @@
     }
   };
   window.addEventListener('message', e => {
-    if (e.origin !== location.origin || e.source !== $('#model').contentWindow) return;
+    if (e.origin !== location.origin || e.source !== stageFrame()?.contentWindow) return;
     const portrait = selected.startsWith('portrait:');
     if (e.data?.source === 'qiban-stage2d') {
       if (!portrait) return;
@@ -1081,7 +1182,7 @@
   window.QibanHome = {
     stage,
     arFrame(proj, mv, exposure, warmth) {
-      const win = $('#model')?.contentWindow;
+      const win = stageFrame()?.contentWindow;
       if (win) win.postMessage({ qibanStageCommand: { type: 'arFrame', proj, mv, exposure, warmth } }, location.origin);
     },
     receive: async event => {
@@ -1129,8 +1230,13 @@
         if (selected.endsWith('.snowbreak')) stage({ type: 'universalMotions', catalog: event.catalog });
       }
       if (event.type === 'releaseMemory') {
-        stage({ type: 'releaseMemory' });
-        notice('已释放显存与贴图缓存。');
+        stage({ type: 'releaseMemory', reload: false });
+        if (!event.silent) notice('已释放显存与贴图缓存。');
+        setTimeout(() => { refreshCoreMemLine(); }, 350);
+      }
+      if (event.type === 'teardownStage') {
+        ready = false;
+        window.QibanStageLifecycle?.teardown({ markUnloaded: true });
       }
       if (event.type === 'settings') {
         await refresh();
@@ -1170,6 +1276,7 @@
       }
       if(event.type==='speech'){$('#speech-status').textContent=event.status||'';$('#stop-reading').hidden=!event.busy;}
       if (event.type === 'budget') {
+        window.QibanStageLifecycle?.updateBudget(event);
         stage({
           type: 'hardwareBudget',
           mode: event.mode,
@@ -1194,13 +1301,25 @@
       }
     },
     suspend() {
+      stageSuspended = true;
+      const ticket = ++sleepCheckTicket;
       stage({
         type: 'pause'
       });
+      probeStageSnapshot({ verifySleep: true, expectedTicket: ticket, requirePaused: true }).then(snap => {
+        if (ticket !== sleepCheckTicket || !stageSuspended) return;
+        if (snap && Object.keys(snap).length) call('reportStagePerf', { stage: snap }).catch(() => {});
+      }).catch(() => {});
     },
     async resume() {
+      stageSuspended = false;
+      sleepCheckTicket++;
       if (state) {
-        if(!$('#panel').open)stage({type:'resume'});
+        if (window.QibanStageLifecycle?.state().unloadedForMemory && selected) {
+          await queueModelChange(() => loadModel(selected));
+        } else if (!$('#panel').open) {
+          stage({ type: 'resume' });
+        }
         await refresh();
       }
     },
@@ -1211,6 +1330,7 @@
   };
   run(() => queueModelChange(async () => {
     await refresh();
+    if (state.paused) stageSuspended = true;
     if (state.requireModelChoice) {
       $('#empty').hidden = false;
       $('#empty p').textContent = '角色显示重复中断，请重新选择伙伴。';

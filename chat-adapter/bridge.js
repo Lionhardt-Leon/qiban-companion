@@ -128,6 +128,18 @@
       return;
     }
     if(event.type==='reconcileLayout'){window.QibanNative?.reconcileLayout?.();return;}
+    if (event.type === 'chatVisibility') {
+      window.QibanNative?.setChatVisible?.(Boolean(event.visible));
+      return;
+    }
+    if (event.type === 'suspend') {
+      window.QibanNative?.suspendSurface?.();
+      return;
+    }
+    if (event.type === 'resume') {
+      window.QibanNative?.resumeSurface?.();
+      return;
+    }
     if (event.type==='speech') {
       document.dispatchEvent(new CustomEvent('qiban-speech-state',{detail:event}));
       speechState=event;
@@ -218,6 +230,23 @@
         document.dispatchEvent(new CustomEvent('qiban-reconcile-layout',{detail:{height:vvh}}));
         window.dispatchEvent(new Event('resize'));
       }catch{}
+    },
+    setChatVisible(visible){
+      const next=Boolean(visible);
+      if(!next)stopWebSpeech();
+      document.dispatchEvent(new CustomEvent('qiban-chat-visibility',{detail:{visible:next}}));
+      return {visible:next};
+    },
+    suspendSurface(){
+      stopWebSpeech();
+      document.dispatchEvent(new CustomEvent('qiban-chat-visibility',{detail:{visible:false}}));
+      document.dispatchEvent(new CustomEvent('qiban-suspend',{detail:{source:'native'}}));
+      return {suspended:true,visible:false};
+    },
+    resumeSurface(){
+      document.dispatchEvent(new CustomEvent('qiban-chat-visibility',{detail:{visible:true}}));
+      document.dispatchEvent(new CustomEvent('qiban-resume',{detail:{source:'native'}}));
+      return {suspended:false,visible:true};
     },
     async stopAllSpeech(){stopWebSpeech();await call('stopSpeech');},
     async spokenText(text){return (await call('speechText',{text})).text;},

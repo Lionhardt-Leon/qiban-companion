@@ -4,7 +4,7 @@ import { escapeHtml } from './markdown.js';
 import { buildDiagnosticsMarkdown, clearDiagLogs, getDiagLogs, onDiagLogsUpdated } from './diag_logger.js';
 import {
   collectDiagEnv, collectSettingsSummary, copyDiagnosticsText, exportDiagnosticsFile,
-  runApiBench, runBridgeAudit, runCameraBench, runStorageAudit, runTtsBench
+  runApiBench, runBridgeAudit, runCameraBench, runCoreDiagnosticsAudit, runStorageAudit, runTtsBench
 } from './diag_runner.js';
 import { DIAG_COMMAND_TEMPLATES, executeDiagCommand } from './diag_commands.js';
 
@@ -14,6 +14,7 @@ const LOG_FILTERS = [
 ];
 const BENCH_ACTIONS = [
   { id: 'local', label: '本地存储与桥接体检（免费）' },
+  { id: 'core', label: '原生本体自检 qiban-core-diag/1（免费）' },
   { id: 'hardware', label: '本地语音 TTS 与摄像头实测（免费）' },
   { id: 'api', label: 'API 速率与缓存 3 轮连测（约 ¥0.002）' },
   { id: 'all-free', label: '全部本地零费用联检' }
@@ -154,6 +155,10 @@ export function openDiagnosticsModal(modal, { getStore, getActiveConv, getCharac
         upsertSuite(await runStorageAudit());
         labState.progress = '正在探测原生桥接与回环接口…'; render();
         upsertSuite(await runBridgeAudit({ conversation: getActiveConv?.() || null }));
+      }
+      if (group === 'core' || group === 'all-free') {
+        labState.progress = '正在拉取核心本体原生自检快照（qiban-core-diag/1）…'; render();
+        upsertSuite(await runCoreDiagnosticsAudit());
       }
       if (group === 'hardware' || group === 'all-free') {
         labState.progress = '正在实测本地离线语音 TTS 合成速度…'; render();

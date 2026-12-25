@@ -31,6 +31,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     var onOpenCallTheme:(()->Void)?
     private(set) var webView:WKWebView?
     private var server:ChatModuleServer?
+    var isMounted: Bool { webView != nil }
+    var isSuspended: Bool { suspended }
+    var recoveryState: WebContentRecoveryState { webLifecycle.recoveryState }
+    var serverDiagnostics: [String: Any] {
+        server?.diagnosticsSnapshot() ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
+    }
     private var requests:[String:Task<Void,Never>]=[:]
     private var observation:AnyCancellable?
     private var settingsObservation:AnyCancellable?
@@ -41,8 +47,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var activeObserver:NSObjectProtocol?
     private var sessionID=UUID()
     private var refreshID:UUID?
-    private var contentProcessTerminated=false
-    private var suspended=false
+    private let webLifecycle = ChatWebLifecycleCoordinator()
+    private var contentProcessTerminated: Bool { webLifecycle.contentProcessTerminated }
+    private var suspended: Bool { webLifecycle.suspended }
     private var exportContinuation:CheckedContinuation<[String:Any],Error>?
     private struct WriteSession {let handle:FileHandle;let url:URL;let expected:Int;var written:Int}
     private var writes:[String:WriteSession]=[:]
@@ -70,7 +77,18 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var httpSessionCreated = false
     private let temp=FileManager.default.temporaryDirectory.appendingPathComponent("qiban-chat-"+UUID().uuidString,isDirectory:true)
 
-    init(store:LocalStore,speech:CompanionSpeech,appearance:String=""){self.store=store;self.speech=speech;self.appearance=appearance;super.init()}
+    init(store: LocalStore, speech: CompanionSpeech, appearance: String = "") {
+        self.store = store
+        self.speech = speech
+        self.appearance = appearance
+        super.init()
+        webLifecycle.bind(
+            ensureServer: { [weak self] in await self?.ensureLoopbackServerAlive() ?? false },
+            onReload: { [weak self] in await self?.reloadAfterTermination() },
+            onStatus: { [weak self] in self?.status = $0 },
+            onError: { [weak self] in self?.error = $0 }
+        )
+    }
     func start() async {
         guard !Task.isCancelled,webView==nil,server==nil else{return}
         guard let siteRoot=ChatShellConfig.builtInSiteURL() else {
@@ -81,7 +99,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
             let server=ChatModuleServer(root:siteRoot,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory,postHandler:Self.makeLoopbackAPIHandler());self.server=server;try await server.start();try Task.checkCancellation()
             guard sessionID==ticket else {server.stop();return}
-            let content=WKUserContentController();content.addScriptMessageHandler(self,contentWorld:.page,name:"qibanChat")
+            let content = WKUserContentController()
+            content.addScriptMessageHandler(WeakScriptMessageReplyProxy(self), contentWorld: .page, name: "qibanChat")
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
             config.allowsInlineMediaPlayback=true;config.mediaTypesRequiringUserActionForPlayback=[]
             let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.uiDelegate=self
@@ -163,10 +182,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         guard let server = server else { return false }
         return await server.ensureRunning()
     }
-    func suspend(_ value:Bool) {
-        suspended=value
-        if value { cancelRequests(); stopSpeech() }
-        else { Task { _ = await self.ensureLoopbackServerAlive() } }
+    func suspend(_ value: Bool) {
+        webLifecycle.setSuspended(value, webView: webView) {
+            cancelRequests()
+            stopSpeech()
+        }
     }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
     func stopSpeech(){speechRevision=UUID();speechQueue=[];currentSpeechID="";speech.stop();Task{try? await emit(["type":"stopWebSpeech"])}}
@@ -181,28 +201,15 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         closing = true
         Task {
             defer { closing = false }
-            if let view=webView, !contentProcessTerminated {
-                let flushTask = Task {
-                    _ = try? await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();",arguments:[:],in:nil,contentWorld:.page)
-                }
-                let timeoutTask = Task {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    flushTask.cancel()
-                }
-                await flushTask.value
-                timeoutTask.cancel()
+            if let view = webView, !contentProcessTerminated {
+                await WebViewSurfaceBridge.flushChatWithTimeout(view, seconds: 3.0)
             }
-            dispose();onClose?()
+            dispose()
+            onClose?()
         }
     }
     func prepareBackgroundHide() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        webView?.endEditing(true)
-        if let view = webView, !contentProcessTerminated {
-            Task {
-                _ = try? await view.callAsyncJavaScript("if(window.QibanNative) await window.QibanNative.flush();", arguments: [:], in: nil, contentWorld: .page)
-            }
-        }
+        webLifecycle.prepareBackgroundHide(webView: webView)
     }
     func prepareForegroundShow(appearance updatedAppearance: String? = nil) {
         if let updatedAppearance { self.appearance = updatedAppearance }
@@ -210,10 +217,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let accentId = UserDefaults.standard.string(forKey: QibanThemeTokens.accentDefaultsKey) ?? QibanThemeTokens.defaultAccentId(for: mode)
         let customHex = UserDefaults.standard.string(forKey: QibanThemeTokens.customAccentDefaultsKey) ?? ""
         applyThemeToWebView(mode: mode, accentId: accentId, customAccent: customHex)
-        Task {
-            _ = await self.ensureLoopbackServerAlive()
+        webLifecycle.prepareForegroundShow(webView: webView) { [weak self] in
+            guard let self else { return }
             if self.ready, let snap = try? self.store.chatGlobalPromptSnapshot() {
-                var payload = snap; payload["type"] = "globalPromptSync"
+                var payload = snap
+                payload["type"] = "globalPromptSync"
                 try? await self.emit(payload)
             }
             try? await self.emit(["type": "reconcileLayout"])
@@ -232,7 +240,15 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func dispose() {
         GameOrientation.setGame(false)
-        sessionID=UUID();refreshID=nil;contentProcessTerminated=false;cancelRequests();stopSpeech();observation=nil;settingsObservation=nil;globalPromptObservation=nil;mouthObservation=nil
+        webLifecycle.resetForDispose()
+        sessionID = UUID()
+        refreshID = nil
+        cancelRequests()
+        stopSpeech()
+        observation = nil
+        settingsObservation = nil
+        globalPromptObservation = nil
+        mouthObservation = nil
         if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
         if let obs=foregroundObserver{NotificationCenter.default.removeObserver(obs);foregroundObserver=nil}
         if let obs=activeObserver{NotificationCenter.default.removeObserver(obs);activeObserver=nil}
@@ -246,9 +262,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func refresh() {
         guard let view = webView, refreshID == nil else { return }
         if contentProcessTerminated {
-            contentProcessTerminated = false
-            error = nil
-            view.reload()
+            webLifecycle.beginManualReload()
+            Task { await self.reloadAfterTermination() }
             return
         }
         let ticket = UUID()
@@ -296,7 +311,11 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "presentationCatalog":
             return try await Task.detached(priority: .userInitiated) { try PortraitLibrary().catalog() }.value
         case "importPortraits":stopSpeech();pane = .portrait;return ["opened":true]
-        case "ready":status="";return ["ready":true]
+        case "ready":
+            status = ""
+            error = nil
+            webLifecycle.markPageReady(webView: webView)
+            return ["ready": true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]
         case "bootstrap":
             var result=try store.chatBootstrap();let library=self.library
@@ -363,6 +382,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "ensureLoopback":
             let listening = await ensureLoopbackServerAlive()
             return ["ok": listening, "listening": listening]
+        case "getCoreDiagnostics":
+            let includeMarkdown = body["includeMarkdown"] as? Bool ?? false
+            return await CoreDiagnostics.shared.collectFromBridge(store: store, speech: speech, chatController: self, includeMarkdown: includeMarkdown)
         case "returnToHome","returnToCompanion":
             close();return ["ok":true]
         case "openCallTheme":
@@ -902,13 +924,22 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         if navigationAction.navigationType == .linkActivated,["http","https"].contains(url.scheme?.lowercased() ?? ""){UIApplication.shared.open(url)}
         decisionHandler(.cancel)
     }
+    private func reloadAfterTermination() async {
+        guard let view = webView else { return }
+        _ = await ensureLoopbackServerAlive()
+        guard webView === view, let server = server else { return }
+        webLifecycle.markReloadDispatched()
+        error = nil
+        status = "正在恢复本地通讯…"
+        view.load(URLRequest(url: server.pageURL))
+    }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
+        CoreDiagnostics.shared.recordWebViewTerminated("chat")
         refreshID = nil
-        contentProcessTerminated = true
         cancelRequests()
         stopSpeech()
-        error = "通讯页面被系统回收，可点重新打开；已写入的资料仍保存在本机。"
+        webLifecycle.handleProcessTerminated()
     }
     private func topPresenter() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }

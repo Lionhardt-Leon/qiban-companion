@@ -39,24 +39,37 @@ struct ChatModuleLibrary {
         for file in files { bytes += try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0 }
         return (files,bytes)
     }
-    private func protectedRecord(_ file: URL) throws -> (StateRecord, Data?) {
+    private func readDefaultBaseLocked() -> String {
+        var settingsMap:[String:String]=[:]
+        for key in ["fritia_settings","fritia-settings"] {
+            let name=SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined()+".json"
+            let file=stateDirectory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath:file.path),
+                  let data=try? Data(contentsOf:file,options:.mappedIfSafe),
+                  let rec=try? JSONDecoder().decode(StateRecord.self,from:data) else { continue }
+            settingsMap[rec.key]=rec.value
+        }
+        return ChatModuleVault.resolveDefaultBase(from:settingsMap)
+    }
+    private func protectedRecord(_ file: URL, defaultBase: String = "", store: ((String, Data) throws -> Void)? = nil) throws -> (StateRecord, Data?) {
         // Older writers limited the unescaped UTF-8 value. JSON escapes can use six bytes.
         guard let size = try file.resourceValues(forKeys:[.fileSizeKey]).fileSize,
               size <= 6 * 64 * 1024 * 1024 + 4096 else { throw CapacityError() }
         let record = try JSONDecoder().decode(StateRecord.self,from:Data(contentsOf:file,options:.mappedIfSafe))
-        let value = try ChatModuleVault.protect(record.value,key:record.key)
+        let value = try ChatModuleVault.protect(record.value,key:record.key,defaultBase:defaultBase,store:store)
         guard value != record.value else { return (record,nil) }
         let safe = StateRecord(key:record.key,value:value)
         return (safe,try JSONEncoder().encode(safe))
     }
-    func state() throws -> [String:String] {
+    func state(vaultStore: ((String, Data) throws -> Void)? = nil) throws -> [String:String] {
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
         let (files,bytes) = try filesAndBytes()
         guard bytes <= stateLimit else { throw CapacityError() }
+        let defaultBase = readDefaultBaseLocked()
         var total = bytes
         var result: [String:String] = [:]
         for file in files {
-            let (record,updated) = try protectedRecord(file)
+            let (record,updated) = try protectedRecord(file,defaultBase:defaultBase,store:vaultStore)
             if let updated {
                 let previous = try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
                 total += updated.count - previous
@@ -72,7 +85,12 @@ struct ChatModuleLibrary {
               (value?.utf8.count ?? 0)<=64*1024*1024 else { throw CapacityError() }
         let name=SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined()+".json"
         let file = stateDirectory.appendingPathComponent(name)
-        let safeValue = try value.map { try ChatModuleVault.protect($0,key:key) }
+        let defaultBase:String = {
+            guard key == "fritia_qiban_group_pool_v1" else { return "" }
+            Self.stateLock.lock(); defer { Self.stateLock.unlock() }
+            return readDefaultBaseLocked()
+        }()
+        let safeValue = try value.map { try ChatModuleVault.protect($0,key:key,defaultBase:defaultBase) }
         let encoded = try safeValue.map { try JSONEncoder().encode(StateRecord(key:key,value:$0)) }
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
         let fm = FileManager.default
@@ -91,14 +109,37 @@ struct ChatModuleLibrary {
     func exportStateRecords(to output: URL) throws {
         Self.stateLock.lock(); defer { Self.stateLock.unlock() }
         try FileManager.default.createDirectory(at:output,withIntermediateDirectories:true)
+        let defaultBase = readDefaultBaseLocked()
         for file in try filesAndBytes().0 {
             try autoreleasepool {
-                let (record,safe) = try protectedRecord(file)
+                let (record,safe) = try protectedRecord(file,defaultBase:defaultBase)
                 guard !ChatModuleVault.isExcludedFromExport(record.key) else { return }
                 let target = output.appendingPathComponent(file.lastPathComponent)
                 if let safe { try safe.write(to:target,options:[.atomic,.completeFileProtection]) }
                 else { try FileManager.default.copyItem(at:file,to:target) }
             }
         }
+    }
+    /// Lightweight metadata audit of ChatModule/state without exposing values.
+    func auditStateSummary() -> (totalBytes: Int, keyCount: Int, keySizes: [(key: String, bytes: Int)], plaintextLeakKeys: [String]) {
+        Self.stateLock.lock(); defer { Self.stateLock.unlock() }
+        guard let (files, total) = try? filesAndBytes() else { return (0, 0, [], []) }
+        var sizes: [(key: String, bytes: Int)] = []
+        var leaked: [String] = []
+        for file in files {
+            autoreleasepool {
+                let fileSize = (try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
+                guard fileSize <= 6 * 64 * 1024 * 1024 + 4096,
+                      let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                      let rec = try? JSONDecoder().decode(StateRecord.self, from: data) else { return }
+                sizes.append((rec.key, rec.value.utf8.count))
+                if ChatModuleVault.protectedKeys.contains(rec.key),
+                   ChatModuleVault.hasPlaintextSecret(rec.value, key: rec.key) {
+                    leaked.append(rec.key)
+                }
+            }
+        }
+        sizes.sort { $0.bytes > $1.bytes }
+        return (total, sizes.count, sizes, leaked.sorted())
     }
 }

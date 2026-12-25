@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { MAX_STAGE3D_DPR } from '../../render-budget.js';
 
 const FULLSCREEN_VERT = `
 varying vec2 vUv;
@@ -123,8 +124,11 @@ export function createSnowbreakPostFX(renderer) {
 
   let enabled = hasFloat;
   let width = 0, height = 0;
+  let desiredSamples = Math.min(2, maxSamples);
+  let activeSamples = 0;
   let sceneRT = null;
   let mips = []; // [{a, b, w, h}]
+  const drawingSize = new THREE.Vector2();
 
   const quadScene = new THREE.Scene();
   const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -161,33 +165,92 @@ export function createSnowbreakPostFX(renderer) {
   const quad = new THREE.Mesh(quadGeo, compositeMat);
   quadScene.add(quad);
 
-  function disposeTargets() {
-    sceneRT?.dispose(); sceneRT = null;
-    for (const m of mips) { m.a.dispose(); m.b.dispose(); }
-    mips = [];
+  function clearUniformTextures() {
+    thresholdMat.uniforms.tDiffuse.value = null;
+    blurMat.uniforms.tDiffuse.value = null;
+    compositeMat.uniforms.tScene.value = null;
+    compositeMat.uniforms.tBloom1.value = null;
+    compositeMat.uniforms.tBloom2.value = null;
+    compositeMat.uniforms.tBloom3.value = null;
   }
 
-  function ensureSize(w, h) {
+  function disposeTargets() {
+    clearUniformTextures();
+    sceneRT?.dispose();
+    sceneRT = null;
+    for (const m of mips) {
+      m.a.dispose();
+      m.b.dispose();
+    }
+    mips = [];
+    width = 0;
+    height = 0;
+    activeSamples = 0;
+  }
+
+  function clampTargetDimensions(rawW, rawH) {
+    const pixelRatio = typeof renderer.getPixelRatio === 'function' ? renderer.getPixelRatio() : 1;
+    const scaleDown = Number.isFinite(pixelRatio) && pixelRatio > MAX_STAGE3D_DPR
+      ? MAX_STAGE3D_DPR / pixelRatio
+      : 1;
+    return [
+      Math.max(1, Math.round(rawW * scaleDown)),
+      Math.max(1, Math.round(rawH * scaleDown))
+    ];
+  }
+
+  function ensureSize(rawW, rawH) {
     if (!enabled) return;
-    w = Math.max(1, Math.round(w));
-    h = Math.max(1, Math.round(h));
-    if (sceneRT && width === w && height === h) return;
+    const [w, h] = clampTargetDimensions(rawW, rawH);
+    const targetSamples = desiredSamples;
+    if (sceneRT && width === w && height === h && activeSamples === targetSamples) return;
     disposeTargets();
-    width = w; height = h;
-    sceneRT = new THREE.WebGLRenderTarget(w, h, {
+    width = w;
+    height = h;
+    activeSamples = targetSamples;
+    const sceneOpts = {
       type: rtType,
       format: THREE.RGBAFormat,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       depthBuffer: true,
       stencilBuffer: false,
-      samples: maxSamples,
-    });
+    };
+    if (targetSamples > 0) sceneOpts.samples = targetSamples;
+    sceneRT = new THREE.WebGLRenderTarget(w, h, sceneOpts);
     for (const div of [2, 4, 8]) {
       const mw = Math.max(1, Math.round(w / div));
       const mh = Math.max(1, Math.round(h / div));
-      const opts = { type: rtType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, stencilBuffer: false };
-      mips.push({ a: new THREE.WebGLRenderTarget(mw, mh, opts), b: new THREE.WebGLRenderTarget(mw, mh, opts), w: mw, h: mh });
+      const opts = {
+        type: rtType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false
+      };
+      mips.push({
+        a: new THREE.WebGLRenderTarget(mw, mh, opts),
+        b: new THREE.WebGLRenderTarget(mw, mh, opts),
+        w: mw,
+        h: mh
+      });
+    }
+  }
+
+  function setBudget(budgetSnap = {}) {
+    const mode = budgetSnap.mode || 'adaptive';
+    const thermal = budgetSnap.thermal || 'nominal';
+    const lowPower = Boolean(budgetSnap.lowPower);
+    let nextSamples = Math.min(2, maxSamples);
+    if (mode === 'battery' || thermal === 'critical' || (mode !== 'quality' && (thermal === 'serious' || lowPower))) {
+      nextSamples = 0;
+    } else if (mode === 'quality') {
+      nextSamples = Math.min(4, maxSamples);
+    }
+    desiredSamples = nextSamples;
+    if (sceneRT && activeSamples !== desiredSamples) {
+      disposeTargets();
     }
   }
 
@@ -196,7 +259,7 @@ export function createSnowbreakPostFX(renderer) {
       renderer.render(scene, camera);
       return;
     }
-    const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+    const size = renderer.getDrawingBufferSize(drawingSize);
     ensureSize(size.x, size.y);
 
     const prevTone = renderer.toneMapping;
@@ -255,10 +318,18 @@ export function createSnowbreakPostFX(renderer) {
       enabled = next;
       if (!enabled) disposeTargets();
     },
+    setBudget,
     setBloom(strength) {
       if (Number.isFinite(strength)) compositeMat.uniforms.uBloomStrength.value = THREE.MathUtils.clamp(strength, 0, 0.8);
     },
-    snapshot: () => ({ enabled, hasFloat, msaaSamples: enabled ? maxSamples : 0, bloomStrength: compositeMat.uniforms.uBloomStrength.value }),
+    snapshot: () => ({
+      enabled,
+      hasFloat,
+      msaaSamples: enabled ? desiredSamples : 0,
+      renderTargetCount: (sceneRT ? 1 : 0) + mips.length * 2,
+      targetSize: [width, height],
+      bloomStrength: compositeMat.uniforms.uBloomStrength.value
+    }),
     dispose() {
       disposeTargets();
       quadGeo.dispose();

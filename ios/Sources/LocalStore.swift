@@ -128,6 +128,7 @@ enum APIKeyStore {
     @Published private(set) var conversationID = UUID()
     private let directory: URL
     private let file: URL
+    var archiveFileURL: URL { file }
     private let usesSharedMemoryIndex: Bool
     private var requestTask: Task<Void, Never>?
     private var requestID: UUID?
@@ -167,9 +168,11 @@ enum APIKeyStore {
         do {
             try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: file.path) {
+                let loadStart = ProcessInfo.processInfo.systemUptime
                 let loaded = try JSONDecoder().decode(LocalArchive.self, from: Data(contentsOf: file))
                 try loaded.validate()
                 archive = loaded
+                CoreDiagnostics.shared.recordTiming("archiveLoadMs", ms: (ProcessInfo.processInfo.systemUptime - loadStart) * 1000)
             }
             storageReady = true
         } catch {
@@ -178,6 +181,7 @@ enum APIKeyStore {
     }
 
     func commit(_ value: LocalArchive) throws {
+        let commitStart = ProcessInfo.processInfo.systemUptime
         guard storageReady else { throw CompanionError.message("本地存储未就绪，未覆盖原数据。") }
         var next=value
         if let owner=next.personaSessionKey,let id=next.activeSessionIDs?[owner],let index=next.conversationSessions?.firstIndex(where:{$0.id==id}) {
@@ -190,6 +194,7 @@ enum APIKeyStore {
         try Self.checkBackupSize(data.count)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         archive = next
+        CoreDiagnostics.shared.recordTiming("archiveCommitMs", ms: (ProcessInfo.processInfo.systemUptime - commitStart) * 1000)
     }
 
     private var moodKey:String {currentCard?.id.uuidString ?? "model:"+context.modelKey}

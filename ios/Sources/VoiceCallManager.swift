@@ -659,6 +659,7 @@ struct VoiceCallStreamChunker {
         refreshAudioRoute()
 
         speech.stop()
+        speech.setVoiceCallActive(true, keepAliveInBackground: mode == .fullPhone)
         speech.prewarm(preferences: store.archive.settings.speech ?? SpeechPreferences(), inCall: true)
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -704,6 +705,7 @@ struct VoiceCallStreamChunker {
         phase = ""
         errorMessage = nil
         senses.stop()
+        speech?.setVoiceCallActive(false, keepAliveInBackground: false)
         speech?.stop()
         camera.stop()
         onHomeAction = nil

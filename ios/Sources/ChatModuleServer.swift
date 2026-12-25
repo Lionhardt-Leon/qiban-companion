@@ -24,6 +24,9 @@ final class ChatModuleServer:@unchecked Sendable {
     static let port:UInt16=49157
     var pageURL:URL {URL(string:"http://127.0.0.1:\(bindPort)/\(token)/index.html")!}
     var isListening:Bool { queue.sync { running && listener != nil } }
+    func diagnosticsSnapshot() -> [String:Any] {
+        queue.sync { ["isListening": running && listener != nil, "restartAttempt": restartAttempt, "port": Int(bindPort)] }
+    }
     init(root:URL,port:UInt16=ChatModuleServer.port,artRoot:URL?=nil,presentationRoot:URL?=nil,stickerRoot:URL?=nil,postHandler:((String,Data)->(String,Data)?)?=nil){
         self.root=root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort=port

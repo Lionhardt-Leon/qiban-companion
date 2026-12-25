@@ -13,7 +13,8 @@ struct CompanionHome: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var stage = CompanionStage()
     @StateObject private var snowbreak = SnowbreakStage()
-    @StateObject private var portrait = PortraitStage()
+    @StateObject private var portrait = PortraitStage(deferInitialLoad: true)
+    @StateObject private var thermalMemoryGuard = StageThermalMemoryGuard()
     @StateObject private var senses = CompanionSenses()
     @StateObject private var camera = RearCamera()
     @StateObject private var ar = SnowbreakARController()
@@ -25,7 +26,6 @@ struct CompanionHome: View {
     @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
     @AppStorage(QibanThemeTokens.customAccentDefaultsKey) private var uiCustomAccentHex = ""
     @State private var showLegacyDataCompat = false
-    @State private var diagCacheNotice = ""
     @State private var arPlacementMode = false
     @State private var arVisionAttach = false
     @State private var cleanDeskMode = false
@@ -34,7 +34,6 @@ struct CompanionHome: View {
     @State private var showingStageSheet = false
     @State private var showingPartnerSheet = false
     @State private var cachedHasNativeCharacter = false
-    @State private var cachedMemoryMB: Double = 0
     @State private var hotChatController: ChatModuleController?
     @State private var chatVisible = false
     private var activePalette: QibanThemePalette {
@@ -155,6 +154,17 @@ struct CompanionHome: View {
     private func syncThemeToHotChat() {
         hotChatController?.applyThemeToWebView(mode: uiThemeMode, accentId: uiAccentId, customAccent: uiCustomAccentHex)
     }
+    private func syncCoreDiagSurfaces() {
+        CoreDiagnostics.shared.attachHostSurfaces(
+            snowbreak: snowbreak,
+            portrait: portrait,
+            nativeStage: stage,
+            chatController: hotChatController,
+            activeEngine: engine,
+            chatVisible: chatVisible,
+            gameVisible: sheet == .games
+        )
+    }
     private func toggleHudVisibility() {
         guard !cleanDeskMode, !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) else { return }
         withAnimation(.easeOut(duration: 0.22)) {
@@ -175,7 +185,7 @@ struct CompanionHome: View {
             portrait.resume()
         } else {
             store.activateCompanion(modelKey)
-            portrait.pause()
+            portrait.teardown()
             if isSnowbreak { stage.stop(); snowbreak.resume(); ar.resumeSessionIfActive(); greetIfReady() }
             else {
                 if ar.active { ar.stop(); snowbreak.setARMode(false); arPlacementMode = false; arVisionAttach = false }
@@ -488,7 +498,10 @@ struct CompanionHome: View {
             .preferredColorScheme(activePalette.colorScheme)
             .tint(activePalette.accent)
         }
-        .onChange(of: sheet) { _, newValue in if newValue != nil { pauseHomeRenderers() } }
+        .onChange(of: sheet) { _, newValue in
+            if newValue != nil { pauseHomeRenderers() }
+            syncCoreDiagSurfaces()
+        }
     }
 
     private func withConversationObservers<V: View>(_ content: V) -> some View {
@@ -559,7 +572,19 @@ struct CompanionHome: View {
 
     private func withStageReadyObservers<V: View>(_ content: V) -> some View {
         content
-        .onChange(of:engine) { _, _ in clearTouches();pendingMotionRevision = nil;nativeEditing = false;resumeStage() }
+        .onChange(of: engine) { _, _ in
+            clearTouches()
+            pendingMotionRevision = nil
+            nativeEditing = false
+            resumeStage()
+            syncCoreDiagSurfaces()
+            thermalMemoryGuard.attach(
+                snowbreak: snowbreak,
+                portrait: portrait,
+                nativeStage: stage,
+                activeEngine: engine
+            )
+        }
         .onChange(of:nativePresentation) { _, value in stage.setPresentation(value);value.save() }
         .onChange(of:showBackground) { _, value in snowbreak.sceneVisible(value) }
         .onChange(of: arPlacementMode) { _, placing in
@@ -576,10 +601,11 @@ struct CompanionHome: View {
 
     private func withLifecycleObservers<V: View>(_ content: V) -> some View {
         content
-        .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
-        .onReceive(NotificationCenter.default.publisher(for:Notification.Name.NSProcessInfoPowerStateDidChange)){_ in snowbreak.applyHardwareBudget();stage.applyHardwareBudget()}
-        .onReceive(NotificationCenter.default.publisher(for:AppleHardwareBudget.modeChangedNotification)){_ in stage.applyHardwareBudget()}
         .task {
+            CoreDiagnostics.shared.installMainThreadMonitor()
+            CoreDiagnostics.shared.markColdStartReady()
+            syncCoreDiagSurfaces()
+            thermalMemoryGuard.attach(snowbreak: snowbreak, portrait: portrait, nativeStage: stage, activeEngine: engine)
             GameOrientation.applySaved()
             let cm = callManager
             let sp = speech
@@ -588,6 +614,9 @@ struct CompanionHome: View {
             }
             resumeStage()
             DailyInteractionTracker.shared.autoGenerateIfDue(store: store)
+        }
+        .onChange(of: chatVisible) { _, _ in
+            syncCoreDiagSurfaces()
         }
         .onDisappear { localVisionTicket=UUID();localVisionBusy=false;waitingBodyAction=nil;clearTouches();camera.stop();ar.stop();senses.suspend();speech.stop();stage.stop();snowbreak.pause();portrait.pause();hotChatController?.dispose();hotChatController=nil }
         .onChange(of: attachedImage?.jpeg) { _, data in
@@ -1388,22 +1417,18 @@ struct CompanionHome: View {
                     }.padding(16)
                 }
                 settingsSection("自检与诊断") {
-                    HStack {
-                        Text("主进程内存：\(String(format: "%.1f", cachedMemoryMB)) MB")
-                        Spacer()
-                        Text("热状态：\(AppleHardwareBudget.thermalLabel)")
-                    }.font(.caption.monospacedDigit()).foregroundStyle(palette.secondaryText).padding(16)
-                    Divider().padding(.leading, 50)
-                    settingsRow("释放网络与渲染临时缓存", icon: "arrow.triangle.2.circlepath") {
-                        URLCache.shared.removeAllCachedResponses()
-                        NotificationCenter.default.post(name: AppleHardwareBudget.releaseMemoryNotification, object: nil, userInfo: ["reload": false])
-                        diagCacheNotice = "已触发临时缓存与贴图索引回收。"
-                    }
-                    if !diagCacheNotice.isEmpty {
-                        Text(diagCacheNotice).font(.caption).foregroundStyle(palette.accent).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 10)
-                    }
-                    Divider().padding(.leading, 50)
-                    settingsRow("通讯自检日志与黑匣子实验室", icon: "stethoscope") { openHotChat() }
+                    CoreDiagnosticsSettingsSection(
+                        palette: palette,
+                        store: store,
+                        speech: speech,
+                        snowbreak: snowbreak,
+                        portrait: portrait,
+                        nativeStage: stage,
+                        chatController: hotChatController,
+                        activeEngine: engine,
+                        chatVisible: chatVisible,
+                        onOpenChat: { openHotChat() }
+                    )
                 }
                 Text("本地保存 · 自定义服务\n人设、聊天与记忆随角色卡保存。语音和后置识图按需开启。")
                     .font(.footnote).foregroundStyle(palette.secondaryText)
@@ -1416,11 +1441,8 @@ struct CompanionHome: View {
         .tint(palette.accent)
         .task {
             snowbreak.refreshLibrarySnapshotAsync()
-            let snap = await Task.detached(priority: .utility) {
-                (CharacterLibrary().hasCurrent, AppleHardwareBudget.memoryFootprintMB)
-            }.value
-            cachedHasNativeCharacter = snap.0
-            cachedMemoryMB = snap.1
+            portrait.refreshAsync()
+            cachedHasNativeCharacter = await Task.detached(priority: .utility) { CharacterLibrary().hasCurrent }.value
         }
     }
 

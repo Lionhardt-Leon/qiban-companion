@@ -45,6 +45,7 @@ jobs:
           node tools/check-chat-long-window-guardrails.mjs
           node tools/check-chat-shell-hygiene.mjs
           node tools/check-chat-shell.mjs
+          node tools/check-chat-core-diag.mjs
           node tools/check-rpg-mode.mjs
           node tools/check-portrait-clock.mjs
           node tools/check-card-game.mjs

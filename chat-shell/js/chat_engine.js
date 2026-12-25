@@ -32,10 +32,11 @@ import { resolveReplyLengthConfig } from './composer_guardrails.js';
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
 
 const GAL_TIME_HINT_RE = /(?:清晨|上午|中午|下午|傍晚|夜晚|深夜|\d{1,2}[:：]\d{2})/;
+const contentTextLen = c => (typeof c === 'string' ? c.length : (Array.isArray(c) ? c.reduce((n, p) => n + (p?.type === 'text' ? String(p.text || '').length : 0), 0) : 0));
 
 export async function buildPrivateMessages({
   conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80, advancedSettings = null,
-  replyLength = '',
+  replyLength = '', onTelemetry = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
   galDynamicBuilder = getGalDynamicContext, storage = globalThis.localStorage, date = new Date()
@@ -73,6 +74,8 @@ export async function buildPrivateMessages({
   const q = userText || userMessage?.text || '';
   const lengthCfg = resolveReplyLengthConfig(convEff, { presetId: replyLength, storage });
   let currentContent = await formatUserContentForModel(q, userMessage?.attachments || [], { includeImages: true });
+  const baseUserLen = contentTextLen(currentContent);
+  let baseReason = isRpg ? 'rpg' : (isAssistant ? 'office' : 'off'), cdKb = 0, cdFts = 0;
   if (isRpg) {
     const rpgTailBlocks = await buildRpgDynamicTail({ conversation, messages: prior, query: q, userMessage, searchMemory, storage });
     if (lengthCfg.tailInstruction) rpgTailBlocks.push({ text: lengthCfg.tailInstruction, priority: 100, preserve: true });
@@ -84,6 +87,7 @@ export async function buildPrivateMessages({
     const cdKey = recallCooldownKey(convEff);
     const sumAnchor = String(convEff?.qibanSummaryUpToId || '') || String(convEff?.qibanSummaryUpdatedAt || '');
     const cd = getRecallCooldownSets(cdKey, { prior, currentMsgId: currentId, summaryAnchor: sumAnchor });
+    cdKb = cd.kbIds.size; cdFts = cd.ftsIds.size;
     const selectedKbIds = [], selectedFtsIds = [];
     const [unifiedBlock, dynamicKb] = await Promise.all([
       searchMemory ? searchMemory({ query: q, personaId: personaIdOf(character), scope: 'private', ...(tailSaver ? { limit: 3 } : {}), excludeIds: cd.ftsIds, onSelectedIds: ids => selectedFtsIds.push(...ids) }) : '',
@@ -102,7 +106,8 @@ export async function buildPrivateMessages({
       : '';
     const cardOn = isSoul && isStateCardEnabled(convEff, prefs);
     const derivedCard = cardOn ? deriveStateCard(convEff, prior) : null;
-    const baselineRes = cardOn ? shouldInjectStateBaseline(convEff, prior) : { inject: false };
+    const baselineRes = cardOn ? shouldInjectStateBaseline(convEff, prior) : { inject: false, reason: 'off' };
+    baseReason = cardOn ? (baselineRes.reason || (baselineRes.inject ? 'inject' : 'skip')) : 'off';
     const stateCardTail = cardOn && baselineRes.inject
       ? formatStateTail(derivedCard, { maxChars: tailSaver ? STATE_TAIL_SAVER_MAX_CHARS : STATE_TAIL_MAX_CHARS })
       : '';
@@ -129,12 +134,13 @@ export async function buildPrivateMessages({
   } else if (lengthCfg.tailInstruction) {
     currentContent = attachDynamicTail(currentContent, [{ text: lengthCfg.tailInstruction, priority: 100, preserve: true }]);
   }
+  onTelemetry?.({ tailChars: Math.max(0, contentTextLen(currentContent) - baseUserLen), baseReason, cdKb, cdFts, lenId: lengthCfg.id || 'default' });
   return [{ role: 'system', content: system }, ...summaryAnchor, ...recent, { role: 'user', content: currentContent }];
 }
 
 export async function requestCharacterReply({
   store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
-  depth0Config = null, proOnce = null, proConfig = null, replyLength = '', mcpConfig = null, signal = null, onDelta = null,
+  depth0Config = null, proOnce = null, proConfig = null, replyLength = '', mcpConfig = null, signal = null, onDelta = null, onTelemetry = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
   galDynamicBuilder = getGalDynamicContext, date = new Date(),
@@ -148,7 +154,7 @@ export async function requestCharacterReply({
   const lengthCfg = resolveReplyLengthConfig(conversation, { presetId: replyLength, reasoningEffort: effEffort, storage });
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
-    userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, searchMemory, kbBuilder,
+    userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, onTelemetry, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
   const localTools = isCompanion && isSoulConversation(conversation)
@@ -179,10 +185,10 @@ export async function completePrivateMessageReply({
   onStore?.(nextStore, { phase: 'typing' });
   const turnStart = Date.now();
   try {
-    let lastTick = 0, sawText = false;
+    let lastTick = 0, sawText = false, turnTelem = null;
     const result = await requestCharacterReply({
       store: nextStore, conversation, character, userText: text || userMessage?.text || '',
-      userMessage, chatSettings, reasoningEffort, signal, fetchImpl, storage,
+      userMessage, chatSettings, reasoningEffort, signal, fetchImpl, storage, onTelemetry: t => { turnTelem = t; },
       onDelta: delta => {
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;
@@ -256,7 +262,8 @@ export async function completePrivateMessageReply({
     if (isCompanion && globalThis.window?.QibanNative?.available) {
       globalThis.window.QibanNative.call('recordInteraction', { cardID: character?.qibanId || '', characterName: character?.name || '', userText: text || userMessage?.text || '' }).catch(() => {});
     }
-    recordDiagEvent({ kind: 'chat', ok: true, model: result.model || '', totalMs: Date.now() - turnStart, detail: `${isAssistant ? 'office' : (isRpg ? 'rpg' : 'companion')} · ${replyText.length}字${result.toolCalls?.length ? ` · MCP×${result.toolCalls.length}` : ''}` });
+    const telemTag = turnTelem ? ` · tail:${turnTelem.tailChars} · base:${turnTelem.baseReason} · cd:-${turnTelem.cdKb}kb/-${turnTelem.cdFts}fts · len:${turnTelem.lenId}` : '';
+    recordDiagEvent({ kind: 'chat', ok: true, model: result.model || '', totalMs: Date.now() - turnStart, detail: `${isAssistant ? 'office' : (isRpg ? 'rpg' : 'companion')} · ${replyText.length}字${telemTag}${result.toolCalls?.length ? ` · MCP×${result.toolCalls.length}` : ''}` });
     return finalText;
   } catch (error) {
     const isAbort = error?.name === 'AbortError';
