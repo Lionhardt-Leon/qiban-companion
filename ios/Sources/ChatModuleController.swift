@@ -97,7 +97,15 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
-            let server=ChatModuleServer(root:siteRoot,presentationRoot:PortraitLibrary().directory,stickerRoot:CharacterStickerLibrary().directory,postHandler:Self.makeLoopbackAPIHandler());self.server=server;try await server.start();try Task.checkCancellation()
+            let server = ChatModuleServer(
+                root: siteRoot,
+                presentationRoot: PortraitLibrary().directory,
+                stickerRoot: CharacterStickerLibrary().directory,
+                asyncPostHandler: UnifiedMemoryLoopback.makeAsyncHandler()
+            )
+            self.server = server
+            try await server.start()
+            try Task.checkCancellation()
             guard sessionID==ticket else {server.stop();return}
             let content = WKUserContentController()
             content.addScriptMessageHandler(WeakScriptMessageReplyProxy(self), contentWorld: .page, name: "qibanChat")
@@ -318,15 +326,26 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return ["ready": true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]
         case "bootstrap":
-            var result=try store.chatBootstrap();let library=self.library
-            result["appearance"]=appearance
-            result["themeMode"]=QibanThemeTokens.normalize(UserDefaults.standard.string(forKey: "uiThemeMode"))
-            let storage: [String:String]
-            do { storage=try await Task.detached{try library.state()}.value; canRecoverState=false }
-            catch {
-                canRecoverState=true; self.error=error.localizedDescription; throw error
+            let library = self.library
+            let appearanceValue = appearance
+            let themeMode = QibanThemeTokens.normalize(UserDefaults.standard.string(forKey: "uiThemeMode"))
+            async let storageTask: [String: String] = Task.detached(priority: .userInitiated) {
+                try library.state()
+            }.value
+            var result = try await store.chatBootstrapAsync()
+            result["appearance"] = appearanceValue
+            result["themeMode"] = themeMode
+            let storage: [String: String]
+            do {
+                storage = try await storageTask
+                canRecoverState = false
+            } catch {
+                canRecoverState = true
+                self.error = error.localizedDescription
+                throw error
             }
-            result["storage"]=storage;appTTSMode=storage["fritia_qiban_use_app_tts"] != "false"
+            result["storage"] = storage
+            appTTSMode = storage["fritia_qiban_use_app_tts"] != "false"
             return result
         case "persist":
             let key=body["key"] as? String ?? "",library=self.library
@@ -984,7 +1003,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         presenter.present(alert, animated: true)
     }
 
-    nonisolated static func makeLoopbackAPIHandler(memoryIndex: UnifiedMemoryIndex = .shared) -> (String, Data) -> (String, Data)? {
+    nonisolated static func makeLoopbackAPIHandler(memoryIndex: UnifiedMemoryIndex = .shared) -> @Sendable (String, Data) -> (String, Data)? {
         return { relative, reqBody in
             let obj = (try? JSONSerialization.jsonObject(with: reqBody)) as? [String: Any]
             switch relative {
@@ -1072,7 +1091,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 let parsed = SpokenDialogue.extractTags(text), actions = parsed.actions
                 Task { @MainActor in
                     if !pid.isEmpty { CompanionAssistantKit.shared.noteChatActivity(personaID: pid, characterName: name) }
-                    if !actions.isEmpty { CompanionAssistantKit.shared.dispatch(actions, personaID: pid, index: memoryIndex) }
+                    if !actions.isEmpty { CompanionAssistantKit.shared.dispatchOffMain(actions, personaID: pid, index: memoryIndex) }
                 }
                 return ("200 OK", (try? JSONSerialization.data(withJSONObject: ["ok": true, "clean_text": parsed.cleanText, "action_count": actions.count])) ?? Data(#"{"ok":true}"#.utf8))
             default:

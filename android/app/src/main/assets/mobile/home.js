@@ -361,7 +361,19 @@
     if (window.QibanStageLifecycle) {
       window.QibanStageLifecycle.mount(file);
     } else if ($('#model')) {
-      $('#model').src = file.startsWith('portrait:')
+      const frame = $('#model');
+      const previous = frame.contentWindow;
+      try {
+        if (previous?.QibanPortrait) {
+          previous.QibanPortrait.player?.dispose?.();
+        } else if (previous?.SnowbreakHost) {
+          previous.SnowbreakHost.receive({ type: 'pause' });
+          previous.SnowbreakHost.receive({ type: 'dispose' });
+        }
+      } catch (error) {
+        if (error?.name !== 'SecurityError') throw error;
+      }
+      frame.src = file.startsWith('portrait:')
         ? '/presentation/index.html'
         : '/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
     }
@@ -475,25 +487,36 @@
       const win = stageFrame()?.contentWindow;
       if(!win)return snap;
       const is2d=selected.startsWith('portrait:');
+      const readPerf=()=>is2d
+        ?(win.QibanPortrait&&typeof win.QibanPortrait.performance==='function'?win.QibanPortrait.performance():null)
+        :(win.SnowbreakHost&&typeof win.SnowbreakHost.performance==='function'?win.SnowbreakHost.performance():null);
+      const initialPerf=readPerf();
       if(win.SnowbreakHost&&!is2d){
-        const perf=typeof win.SnowbreakHost.performance==='function'?win.SnowbreakHost.performance():null;
         const tex=typeof win.SnowbreakHost.textureBudgetState==='function'?win.SnowbreakHost.textureBudgetState():null;
-        if(perf||tex)snap.snowbreak={performance:perf||{},textureBudget:tex||{}};
+        if(initialPerf||tex)snap.snowbreak={performance:initialPerf||{},textureBudget:tex||{}};
       }
-      if(win.QibanPortrait&&is2d){
-        const perf2d=typeof win.QibanPortrait.performance==='function'?win.QibanPortrait.performance():null;
-        if(perf2d)snap.portrait2d=perf2d;
+      if(win.QibanPortrait&&is2d&&initialPerf){
+        snap.portrait2d=initialPerf;
       }
       if(verifySleep){
         const surface=is2d?'portrait':'snowbreak';
-        const readFrames=()=>is2d?Number(win.QibanPortrait?.performance?.()?.frames):Number(win.SnowbreakHost?.performance?.()?.frames);
-        const before=readFrames();
+        const before=Number(initialPerf?.frames);
         if(Number.isFinite(before)){
           await new Promise(resolve=>setTimeout(resolve,500));
           if(expectedTicket!==null&&(expectedTicket!==sleepCheckTicket||(requirePaused&&!stageSuspended))){
             return null;
           }
-          const after=readFrames();
+          const afterPerf=readPerf();
+          if(afterPerf){
+            if(is2d){
+              snap.portrait2d=afterPerf;
+            }else if(snap.snowbreak){
+              snap.snowbreak.performance=afterPerf;
+            }else{
+              snap.snowbreak={performance:afterPerf,textureBudget:{}};
+            }
+          }
+          const after=Number(afterPerf?.frames);
           const delta=Number.isFinite(after)?Math.max(0,after-before):null;
           snap.rafSleepCheck={surface,verified:delta!==null,paused:true,windowMs:500,framesBefore:before,framesAfter:Number.isFinite(after)?after:null,frameDelta:delta,asleep:delta===0};
         }

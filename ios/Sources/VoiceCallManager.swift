@@ -686,7 +686,7 @@ struct VoiceCallStreamChunker {
             if !callTurnSnippets.isEmpty {
                 let summary = "通话(\(elapsedSeconds / 60)分\(elapsedSeconds % 60)秒)：" + callTurnSnippets.suffix(3).joined(separator: "；")
                 let pid = cardID?.uuidString ?? store?.currentCard?.id.uuidString ?? "default"
-                UnifiedMemoryIndex.shared.upsert(id: "call:\(UUID().uuidString)", personaID: pid, scope: "private", source: "call", content: summary, importance: 1.2)
+                UnifiedMemoryIndex.shared.enqueueUpsert(id: "call:\(UUID().uuidString)", personaID: pid, scope: "private", source: "call", content: summary, importance: 1.2)
             }
         }
         callTurnSnippets = []

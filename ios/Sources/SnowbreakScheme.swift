@@ -5,7 +5,7 @@ import WebKit
 /// Memory-mapped streaming ZIP scheme handler for `.snowbreak` character packages.
 /// Releases in-memory mapped archive handles on load completion, model switch, or memory pressure
 /// while leaving verified `.snowbreak` files on disk for fast on-demand reopening.
-final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
+final class SnowbreakScheme: NSObject, WKURLSchemeHandler, @unchecked Sendable {
     struct ZipEntry {
         let offset: Int
         let compressed: Int
@@ -22,12 +22,44 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
         let entries: [String: ZipEntry]
     }
 
+    static let lowMemoryConcurrencyThresholdBytes: UInt64 = 6 * 1024 * 1024 * 1024
+
+    static func defaultMaxConcurrentOperations(
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        physicalMemory <= lowMemoryConcurrencyThresholdBytes ? 1 : 2
+    }
+
     let library: SnowbreakLibrary
     private let lock = NSLock()
+    private let openLock = NSLock()
+    private let taskRegistry = SchemeTaskRegistry()
+    private let workQueue: OperationQueue
+    private let onBeforeResolve: (@Sendable (URL) -> Void)?
     private var cached: MappedArchive?
+    private var cacheGeneration: UInt64 = 0
 
-    init(library: SnowbreakLibrary) {
+    init(
+        library: SnowbreakLibrary,
+        workQueue: OperationQueue? = nil,
+        onBeforeResolve: (@Sendable (URL) -> Void)? = nil
+    ) {
         self.library = library
+        if let workQueue {
+            self.workQueue = workQueue
+        } else {
+            let queue = OperationQueue()
+            queue.name = "qiban.snowbreak.scheme.io"
+            queue.qualityOfService = .userInitiated
+            queue.maxConcurrentOperationCount = Self.defaultMaxConcurrentOperations()
+            self.workQueue = queue
+        }
+        self.onBeforeResolve = onBeforeResolve
+        super.init()
+    }
+
+    var activeTaskCount: Int {
+        taskRegistry.activeTaskCount
     }
 
     var hasCachedArchive: Bool {
@@ -38,6 +70,7 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
 
     func clearCache() {
         lock.lock()
+        cacheGeneration &+= 1
         cached = nil
         lock.unlock()
     }
@@ -80,6 +113,17 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
             lock.unlock()
             return hit
         }
+        lock.unlock()
+
+        openLock.lock()
+        defer { openLock.unlock() }
+
+        lock.lock()
+        if let hit = cached, hit.path == file.path, hit.size == size, hit.modTime == mtime {
+            lock.unlock()
+            return hit
+        }
+        let generation = cacheGeneration
         lock.unlock()
 
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
@@ -165,7 +209,9 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
             entries: entries
         )
         lock.lock()
-        cached = mapped
+        if cacheGeneration == generation {
+            cached = mapped
+        }
         lock.unlock()
         return mapped
     }
@@ -246,27 +292,28 @@ final class SnowbreakScheme: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        do {
-            guard let url = urlSchemeTask.request.url else { throw URLError(.badURL) }
-            let (data, type) = try resource(url)
-            let response = HTTPURLResponse(
-                url: url,
-                statusCode: 200,
-                httpVersion: "HTTP/1.1",
-                headerFields: [
-                    "Content-Type": type,
-                    "Content-Length": String(data.count),
-                    "Access-Control-Allow-Origin": "*",
-                    "Cache-Control": "no-store"
-                ]
-            )!
-            urlSchemeTask.didReceive(response)
-            urlSchemeTask.didReceive(data)
-            urlSchemeTask.didFinish()
-        } catch {
-            urlSchemeTask.didFailWithError(error)
+        let entry = taskRegistry.register(urlSchemeTask)
+        guard let url = urlSchemeTask.request.url else {
+            taskRegistry.deliverFailure(entry, error: URLError(.badURL))
+            return
+        }
+        workQueue.addOperation { [weak self] in
+            guard let self else { return }
+            guard self.taskRegistry.isActive(entry) else { return }
+            self.onBeforeResolve?(url)
+            guard self.taskRegistry.isActive(entry) else { return }
+            let result: Result<(Data, String), Error>
+            do {
+                result = .success(try self.resource(url))
+            } catch {
+                result = .failure(error)
+            }
+            guard self.taskRegistry.isActive(entry) else { return }
+            self.taskRegistry.deliver(entry, url: url, result: result)
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        taskRegistry.stop(urlSchemeTask)
+    }
 }

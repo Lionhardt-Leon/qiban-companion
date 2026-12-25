@@ -432,7 +432,8 @@ final class CoreDiagnostics: @unchecked Sendable {
     static func collectStorageAndHygiene(
         archiveURL: URL,
         chatLibrary: ChatModuleLibrary = ChatModuleLibrary(),
-        memoryIndex: UnifiedMemoryIndex = UnifiedMemoryIndex.shared
+        memoryIndex: UnifiedMemoryIndex = UnifiedMemoryIndex.shared,
+        memoryMetrics: UnifiedMemoryStorageMetrics? = nil
     ) -> (storage: [String: Any], hygiene: [String: Any]) {
         let fm = FileManager.default
         let archiveBytes = (try? archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -451,8 +452,18 @@ final class CoreDiagnostics: @unchecked Sendable {
             legacyByKey[row.key] = row.bytes
             legacyTotal += row.bytes
         }
-        let idxSizes = memoryIndex.storageBytes()
-        let idxCount = memoryIndex.count()
+        let idxSizes: (dbBytes: Int, walBytes: Int, shmBytes: Int)
+        let idxCount: Int
+        let idxCheckpoint: [String: Any]?
+        if let metrics = memoryMetrics {
+            idxSizes = (metrics.dbBytes, metrics.walBytes, metrics.shmBytes)
+            idxCount = metrics.entryCount
+            idxCheckpoint = metrics.lastCheckpoint?.toDictionary()
+        } else {
+            idxSizes = memoryIndex.storageBytes()
+            idxCount = memoryIndex.count()
+            idxCheckpoint = memoryIndex.lastCheckpointSummary()
+        }
         let walRatio = idxSizes.dbBytes > 0 ? round2(Double(idxSizes.walBytes) / Double(idxSizes.dbBytes)) : 0.0
         var idxDict: [String: Any] = [
             "supported": true,
@@ -463,7 +474,7 @@ final class CoreDiagnostics: @unchecked Sendable {
             "walToDbRatio": walRatio,
             "entryCount": idxCount
         ]
-        if let ckpt = memoryIndex.lastCheckpointSummary() {
+        if let ckpt = idxCheckpoint {
             idxDict["lastCheckpoint"] = ckpt
         }
         let legacyDict: [String: Any] = [
@@ -520,8 +531,9 @@ final class CoreDiagnostics: @unchecked Sendable {
         runSleepVerify: Bool = true
     ) async -> [String: Any] {
         let archiveURL = store.archiveFileURL
+        let memMetrics = await UnifiedMemoryIndex.shared.storageMetricsAsync()
         let disk = await Task.detached(priority: .utility) {
-            Self.collectStorageAndHygiene(archiveURL: archiveURL)
+            Self.collectStorageAndHygiene(archiveURL: archiveURL, memoryMetrics: memMetrics)
         }.value
 
         // Stage telemetry (3D Snowbreak + 2D Spine + Chat GAL 2D + SceneKit + rAF sleep verification).

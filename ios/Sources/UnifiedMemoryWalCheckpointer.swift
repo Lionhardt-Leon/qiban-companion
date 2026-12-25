@@ -143,6 +143,15 @@ final class UnifiedMemoryWalCheckpointer: @unchecked Sendable {
         }
     }
 
+    func runAsync(mode: WalCheckpointMode) async -> WalCheckpointResult {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                let result = self?.runScheduled(mode: mode) ?? WalCheckpointResult.skipped(mode: mode)
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
     func runSync(mode: WalCheckpointMode) -> WalCheckpointResult {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             return runScheduled(mode: mode) ?? WalCheckpointResult.skipped(mode: mode)
@@ -184,11 +193,15 @@ final class UnifiedMemoryWalCheckpointer: @unchecked Sendable {
         _ = semaphore.wait(timeout: .now() + 5.0)
     }
 
-    func lastSummary() -> [String: Any]? {
+    func lastCheckpointResult() -> WalCheckpointResult? {
         stateLock.lock()
         let result = lastResult
         stateLock.unlock()
-        return result?.toDictionary()
+        return result
+    }
+
+    func lastSummary() -> [String: Any]? {
+        lastCheckpointResult()?.toDictionary()
     }
 
     static func runPragmaCheckpoint(db: OpaquePointer, mode: WalCheckpointMode) -> WalCheckpointResult {

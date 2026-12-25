@@ -1,119 +1,6 @@
 import SwiftUI
 import WebKit
 
-struct SnowbreakLibrary {
-    static let maxPackageBytes = 1024 * 1024 * 1024 // 1 GB compressed (ready for interactive rooms)
-    static let maxDecodedBytes = 1536 * 1024 * 1024 // 1.5 GB decoded
-    static let supportedCharacters = ["Enya","Fenny","Katya","Cherno","Longyan","Nerida","Mia","Clarina","HeimdallQ"]
-    let directory: URL
-    private static let deprecatedCleanupOnce: Void = {
-        let dir = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appendingPathComponent(AppIdentity.storageNamespace+"/SnowbreakLibrary",isDirectory:true)
-        DispatchQueue.global(qos: .background).async {
-            for deprecated in ["Augusta.snowbreak","Qingxiao.snowbreak"] {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(deprecated))
-            }
-        }
-    }()
-    init(directory: URL? = nil) {
-        self.directory = directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appendingPathComponent(AppIdentity.storageNamespace+"/SnowbreakLibrary",isDirectory:true)
-        _ = Self.deprecatedCleanupOnce
-    }
-    var current: URL { directory.appendingPathComponent("current.snowbreak") }
-    var universalMotionsURL: URL { directory.appendingPathComponent("universal-motions.json") }
-    var hasUniversalMotions: Bool { FileManager.default.fileExists(atPath: universalMotionsURL.path) }
-    func savedFile(_ id:String)->URL {
-        let safe = Self.supportedCharacters.contains(id) ? id : "Enya"
-        return directory.appendingPathComponent("\(safe).snowbreak")
-    }
-    var savedCharacters:[String] {Self.supportedCharacters.filter{FileManager.default.fileExists(atPath:savedFile($0).path)}}
-    var hasCurrent: Bool { FileManager.default.fileExists(atPath:current.path) }
-    func loadUniversalMotionsObject() -> [String:Any]? {
-        guard let data = try? Data(contentsOf: universalMotionsURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else { return nil }
-        return obj
-    }
-    func saveUniversalMotions(_ data: Data) throws -> [String:Any] {
-        guard (16...16*1024*1024).contains(data.count),
-              let incoming = try? JSONSerialization.jsonObject(with: data) as? [String:Any],
-              let schema = incoming["schema"] as? String,
-              schema.hasPrefix("companion-upper-body-transfer/"),
-              let incomingClips = incoming["clips"] as? [[String:Any]], !incomingClips.isEmpty else {
-            throw CompanionError.message("请选择有效的通用动作包（.qmotion）。")
-        }
-        var merged = loadUniversalMotionsObject() ?? incoming
-        var existingClips = (merged["clips"] as? [[String:Any]]) ?? []
-        var byID: [String: [String:Any]] = [:]
-        var order: [String] = []
-        for clip in existingClips {
-            if let id = clip["id"] as? String { byID[id] = clip; if !order.contains(id) { order.append(id) } }
-        }
-        for clip in incomingClips {
-            if let id = clip["id"] as? String { byID[id] = clip; if !order.contains(id) { order.append(id) } }
-        }
-        merged["schema"] = incoming["schema"]
-        merged["sourceCharacter"] = incoming["sourceCharacter"] ?? "UniversalMMD"
-        merged["targetCharacter"] = "Universal"
-        merged["stance"] = incoming["stance"] ?? "standing"
-        merged["clips"] = order.compactMap { byID[$0] }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let encoded = try JSONSerialization.data(withJSONObject: merged)
-        try encoded.write(to: universalMotionsURL, options: [.atomic, .completeFileProtection])
-        return merged
-    }
-    func stage(_ data: Data) throws -> URL {
-        guard (22...Self.maxPackageBytes).contains(data.count), data.prefix(4) == Data([0x50,0x4b,3,4]) else {
-            throw CompanionError.message("请选择完整的角色 .snowbreak 素材包（不超过 1 GB）。")
-        }
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        let url = directory.appendingPathComponent("staged-\(UUID().uuidString).snowbreak")
-        try data.write(to:url,options:[.atomic,.completeFileProtection]); return url
-    }
-    /// Zero-copy file staging for large packages (up to 1 GB): verifies magic header without loading file into RAM.
-    func stageFile(_ sourceURL: URL) throws -> URL {
-        let size = try sourceURL.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max
-        guard (22...Self.maxPackageBytes).contains(size) else {
-            throw CompanionError.message("请选择完整的角色 .snowbreak 素材包（不超过 1 GB）。")
-        }
-        let handle = try FileHandle(forReadingFrom: sourceURL)
-        defer { try? handle.close() }
-        let header = handle.readData(ofLength: 4)
-        guard header == Data([0x50,0x4b,3,4]) else {
-            throw CompanionError.message("文件不是有效的 .snowbreak ZIP 资源包。")
-        }
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        let dst = directory.appendingPathComponent("staged-\(UUID().uuidString).snowbreak")
-        if FileManager.default.fileExists(atPath: dst.path) { try? FileManager.default.removeItem(at: dst) }
-        try FileManager.default.copyItem(at: sourceURL, to: dst)
-        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dst.path)
-        return dst
-    }
-    private func copyReplacing(from src: URL, to dst: URL) throws {
-        let tmp = dst.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)-\(dst.lastPathComponent)")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try FileManager.default.copyItem(at: src, to: tmp)
-        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: tmp.path)
-        if FileManager.default.fileExists(atPath: dst.path) {
-            _ = try FileManager.default.replaceItemAt(dst, withItemAt: tmp)
-        } else {
-            try FileManager.default.moveItem(at: tmp, to: dst)
-        }
-    }
-    func commit(_ staged: URL,characterID:String = "Enya") throws {
-        guard Self.supportedCharacters.contains(characterID) else{throw CompanionError.message("不支持的角色标识。")}
-        guard staged.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
-              staged.lastPathComponent.hasPrefix("staged-") else { throw CompanionError.message("角色暂存路径无效。") }
-        try copyReplacing(from: staged, to: savedFile(characterID))
-        try copyReplacing(from: staged, to: current)
-        try? FileManager.default.removeItem(at:staged)
-    }
-    func ensureSavedCopy(for characterID: String) throws {
-        guard hasCurrent, !savedCharacters.contains(characterID) else { return }
-        try copyReplacing(from: current, to: savedFile(characterID))
-    }
-}
-
 struct SnowbreakTouchEvent {
     let id = UUID(); let label:String;var gesture="tap";var confidence=1.0;var source="manual-skinned-triangle";var held=false
     var message:String {
@@ -142,6 +29,8 @@ struct SnowbreakTouchEvent {
     var modelKey:String {characterID.lowercased()}
     @Published private(set) var savedCharacters:[String]=[]
     @Published private(set) var hasSavedCurrent = false
+    @Published private(set) var hasUniversalMotions = false
+    @Published private(set) var isImporting = false
     @Published private(set) var sampleLabels:[String:String]=[:]
     @Published private(set) var universalLabels:[String:String]=[:]
     @Published private(set) var ready = false
@@ -244,6 +133,11 @@ struct SnowbreakTouchEvent {
 
     private var schemeHandler: SnowbreakScheme?
     private var budgetObservers: [NSObjectProtocol] = []
+    private var importRevision: UInt64 = 0
+    private var importTask: Task<Bool, Never>?
+    private var motionImportTask: Task<Bool, Never>?
+    private var commitTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
 
     init(library:SnowbreakLibrary = SnowbreakLibrary()) {
         self.library = library
@@ -257,13 +151,12 @@ struct SnowbreakTouchEvent {
     }
     func refreshLibrarySnapshotAsync() {
         let lib = self.library
-        Task.detached(priority: .utility) { [weak self] in
-            let chars = lib.savedCharacters
-            let hasCur = lib.hasCurrent
-            await MainActor.run {
-                self?.savedCharacters = chars
-                self?.hasSavedCurrent = hasCur
-            }
+        Task { @MainActor [weak self] in
+            let snapshot = await StageFileIO.loadSnowbreakSnapshot(library: lib)
+            guard let self else { return }
+            self.savedCharacters = snapshot.savedCharacters
+            self.hasSavedCurrent = snapshot.hasCurrent
+            self.hasUniversalMotions = snapshot.hasUniversalMotions
         }
     }
     deinit {
@@ -295,64 +188,118 @@ struct SnowbreakTouchEvent {
         recovery.reset()
         view.load(URLRequest(url:URL(string:"companion-snowbreak://local/index.html")!));return view
     }
-    @discardableResult func importFile(_ url:URL) -> Bool {
-        do {
-            let access = url.startAccessingSecurityScopedResource();defer { if access { url.stopAccessingSecurityScopedResource() } }
-            var coordinationError:NSError?,readError:Error?,stagedURL:URL?
-            NSFileCoordinator().coordinate(readingItemAt:url,options:[],error:&coordinationError) { file in
-                do {
-                    stagedURL = try library.stageFile(file)
-                } catch { readError = error }
+    @discardableResult
+    func importFile(_ url: URL) -> Task<Bool, Never> {
+        importRevision &+= 1
+        let revision = importRevision
+        importTask?.cancel()
+        commitTask?.cancel()
+        loadTask?.cancel()
+        isImporting = true
+        error = nil
+        let lib = self.library
+        let task = Task { @MainActor [weak self] () -> Bool in
+            do {
+                let stagedURL = try await StageFileIO.stageExternalSnowbreakFile(url, library: lib)
+                guard let self, self.importRevision == revision, !Task.isCancelled else {
+                    StageFileIO.removeFileInBackground(stagedURL)
+                    return false
+                }
+                if let oldStaged = self.staged { StageFileIO.removeFileInBackground(oldStaged) }
+                self.schemeHandler?.clearCache()
+                self.staged = stagedURL
+                self.nonce = UUID().uuidString
+                self.ready = false
+                self.error = nil
+                self.isImporting = false
+                UserDefaults.standard.set("snowbreak", forKey: "characterEngine")
+                if self.pageReady { self.loadSelected() }
+                return true
+            } catch is CancellationError {
+                return false
+            } catch {
+                guard let self, self.importRevision == revision else { return false }
+                self.error = error.localizedDescription
+                self.isImporting = false
+                return false
             }
-            if let failure = coordinationError { throw failure }
-            if let failure = readError { throw failure }
-            guard let stagedURL = stagedURL else { throw CompanionError.message("没有读到角色包。") }
-            if let oldStaged = staged { try? FileManager.default.removeItem(at: oldStaged) }
-            schemeHandler?.clearCache()
-            staged = stagedURL;nonce = UUID().uuidString;ready = false;error = nil
-            UserDefaults.standard.set("snowbreak",forKey:"characterEngine")
-            if pageReady { loadSelected() }
-            return true
-        } catch { self.error = error.localizedDescription;return false }
+        }
+        importTask = task
+        return task
     }
-    @discardableResult func importUniversalMotion(_ url:URL) -> Bool {
-        do {
-            let access = url.startAccessingSecurityScopedResource();defer { if access { url.stopAccessingSecurityScopedResource() } }
-            var coordinationError:NSError?,readError:Error?,data:Data?
-            NSFileCoordinator().coordinate(readingItemAt:url,options:[],error:&coordinationError) { file in
-                do {
-                    let size = try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max
-                    guard size <= 16*1024*1024 else { throw CompanionError.message("通用动作包超过16MB。") }
-                    data = try Data(contentsOf:file)
-                } catch { readError = error }
+    @discardableResult
+    func importUniversalMotion(_ url: URL) -> Task<Bool, Never> {
+        motionImportTask?.cancel()
+        let lib = self.library
+        let task = Task { @MainActor [weak self] () -> Bool in
+            do {
+                let catalog = try await StageFileIO.importUniversalMotion(url, library: lib)
+                guard let self, !Task.isCancelled else { return false }
+                self.hasUniversalMotions = true
+                self.error = nil
+                self.notice = "已导入通用动作包，所有 3D 角色均可使用。"
+                if self.pageReady { self.send(["type": "universalMotions", "catalog": catalog.value]) }
+                return true
+            } catch is CancellationError {
+                return false
+            } catch {
+                guard let self, !Task.isCancelled else { return false }
+                self.error = error.localizedDescription
+                return false
             }
-            if let failure = coordinationError { throw failure }
-            if let failure = readError { throw failure }
-            guard let data = data else { throw CompanionError.message("没有读到通用动作包。") }
-            let catalog = try library.saveUniversalMotions(data)
-            error = nil; notice = "已导入通用动作包，所有 3D 角色均可使用。"
-            if pageReady { send(["type":"universalMotions","catalog":catalog]) }
-            return true
-        } catch { self.error = error.localizedDescription; return false }
+        }
+        motionImportTask = task
+        return task
     }
-    private func pushUniversalMotions() {
-        if let catalog = library.loadUniversalMotionsObject() {
-            send(["type":"universalMotions","catalog":catalog])
+    private func pushUniversalMotions(expectedNonce: String) {
+        let lib = self.library
+        Task { @MainActor [weak self] in
+            guard let catalog = await StageFileIO.loadUniversalMotions(library: lib) else { return }
+            guard let self, self.pageReady, self.nonce == expectedNonce else { return }
+            self.hasUniversalMotions = true
+            self.send(["type": "universalMotions", "catalog": catalog.value])
         }
     }
-    private func loadSelected() {
-        let file = staged ?? (library.hasCurrent ? library.current : nil)
-        guard let file = file else { error = "请在设置中导入本地角色 .snowbreak 包。";return }
+    private func dispatchLoad(file: URL) {
+        let activeNonce = nonce
         applyHardwareBudget()
-        pushUniversalMotions()
+        pushUniversalMotions(expectedNonce: activeNonce)
         var payload: [String: Any] = [
             "type": "load",
             "url": "companion-snowbreak://local/package/" + file.lastPathComponent,
-            "nonce": nonce,
+            "nonce": activeNonce,
             "paused": paused
         ]
-        if let pref = pendingPreferredVariant { payload["preferredVariant"] = pref; pendingPreferredVariant = nil }
+        if let pref = pendingPreferredVariant {
+            payload["preferredVariant"] = pref
+            pendingPreferredVariant = nil
+        }
         send(payload)
+    }
+    private func loadSelected() {
+        loadTask?.cancel()
+        if let file = staged {
+            dispatchLoad(file: file)
+            return
+        }
+        if hasSavedCurrent {
+            dispatchLoad(file: library.current)
+            return
+        }
+        let activeNonce = nonce
+        let lib = self.library
+        loadTask = Task { @MainActor [weak self] in
+            let currentFile = await StageFileIO.resolveCurrentPackageURL(library: lib)
+            guard let self, self.pageReady, self.nonce == activeNonce, self.staged == nil, !Task.isCancelled else {
+                return
+            }
+            guard let currentFile else {
+                self.error = "请在设置中导入本地角色 .snowbreak 包。"
+                return
+            }
+            self.hasSavedCurrent = true
+            self.dispatchLoad(file: currentFile)
+        }
     }
     private func send(_ value:[String:Any]) {
         guard pageReady,let data = try? JSONSerialization.data(withJSONObject:value),let json = String(data:data,encoding:.utf8) else { return }
@@ -379,58 +326,53 @@ struct SnowbreakTouchEvent {
                 actions.append("universal_" + clip)
             }
         case "ready":
-            applyHardwareBudget();isEditing=false;isInteracting=false
-            guard let identity=body["characterId"] as? String,SnowbreakLibrary.supportedCharacters.contains(identity) else {error="不支持的角色包。";return}
-            do {
-                if staged == nil { try library.ensureSavedCopy(for: identity) }
-                if let staged = staged {
-                    try library.commit(staged, characterID: identity)
-                    self.staged = nil
+            applyHardwareBudget()
+            isEditing = false
+            isInteracting = false
+            guard let identity = body["characterId"] as? String,
+                  SnowbreakLibrary.supportedCharacters.contains(identity) else {
+                error = "不支持的角色包。"
+                return
+            }
+            let parsed = SnowbreakReadyPayload.parse(body: body, identity: identity)
+            let activeNonce = nonce
+            let stagedToCommit = staged
+            let lib = library
+            commitTask?.cancel()
+            commitTask = Task { @MainActor [weak self] in
+                do {
+                    let snapshot = try await StageFileIO.commitReadyPackage(
+                        staged: stagedToCommit,
+                        characterID: identity,
+                        library: lib
+                    )
+                    guard let self, self.nonce == activeNonce, !Task.isCancelled else { return }
+                    if self.staged == stagedToCommit { self.staged = nil }
+                    self.schemeHandler?.clearCache()
+                    self.recovery.markReady()
+                    self.characterID = identity
+                    self.savedCharacters = snapshot.savedCharacters
+                    self.hasSavedCurrent = snapshot.hasCurrent
+                    self.hasUniversalMotions = snapshot.hasUniversalMotions
+                    self.variantIDs = parsed.variantIDs
+                    self.variantLabels = parsed.variantLabels
+                    self.companionMode = parsed.companionMode
+                    self.companionOutfit = parsed.companionOutfit
+                    self.sampleLabels = parsed.sampleLabels
+                    self.universalLabels = parsed.universalLabels
+                    self.actions = parsed.actions
+                    self.bodyActions = parsed.bodyActions
+                    self.ready = true
+                    self.error = nil
+                    if self.notice?.hasPrefix("渲染已中断") == true { self.notice = nil }
+                    if self.paused { self.send(["type": "pause"]) }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard let self, self.nonce == activeNonce else { return }
+                    self.error = "角色保存失败：" + error.localizedDescription
                 }
-                schemeHandler?.clearCache()
-                recovery.markReady()
-                characterID=identity;savedCharacters=library.savedCharacters;hasSavedCurrent=true
-                let variants = body["variants"] as? [[String:String]] ?? []
-                let allowedVariants: Set<String> = ["standing_normal","standing_nude","standing_underwear","standing_lv2","interaction_normal","interaction_nude","interaction_underwear","interaction_lv2"]
-                var vIDs: [String] = []
-                var vLabels: [String:String] = [:]
-                for v in variants {
-                    guard let id = v["id"] else { continue }
-                    let ok = identity == "HeimdallQ"
-                        ? id.range(of: "^standing_[a-z0-9_]{1,32}$", options: .regularExpression) != nil
-                        : allowedVariants.contains(id)
-                    guard ok else { continue }
-                    vIDs.append(id)
-                    if let lbl = v["label"], !lbl.isEmpty { vLabels[id] = lbl }
-                }
-                variantIDs = vIDs
-                variantLabels = vLabels
-                if let selected=body["selection"] as? [String:String] { companionMode=selected["mode"] ?? "standing";companionOutfit=selected["outfit"] ?? "normal" }
-                else {companionMode = body["stance"] as? String == "standing" ? "standing":"interaction";companionOutfit = "normal"}
-                let samples = body["samples"] as? [String] ?? []
-                let rawLabels = body["sampleLabels"] as? [String:String] ?? [:]
-                var labelMap: [String:String] = [:]
-                for (k,v) in rawLabels { labelMap["snowbreak_" + k] = v }
-                sampleLabels = labelMap
-                let rawUniversal = body["learnedLabels"] as? [String:String] ?? [:]
-                var uMap: [String:String] = [:]
-                for (k,v) in rawUniversal where k.hasPrefix("mmd_") || k.hasPrefix("ar_") { uMap["universal_" + k] = v }
-                universalLabels = uMap
-                if identity == "Enya" || identity == "Fenny" {
-                    actions = ["head","left","right","home_login","home_invite","home_shy","home_check","home_kiss","home_jealous","home_marry","home_sigh","home_stage","home_stand","show_02","show_03","show_04","show_05","sequence","idle_01","idle_02"].filter { samples.contains($0) }.map { "snowbreak_"+$0 }
-                    if identity == "Fenny" {actions += DialogueMotion.fennyScenes.map(\.id).filter{samples.contains(String($0.dropFirst("snowbreak_".count)))}}
-                } else {
-                    actions = samples.filter { !$0.contains("_reaction_") && $0.range(of:"^[a-zA-Z0-9_-]{1,64}$",options:.regularExpression) != nil }.map { "snowbreak_" + $0 }
-                }
-                let learned = body["learned"] as? [String] ?? []
-                actions += ["yuki_hello","yuki_Yes","yuki_No","yuki_Peace_hand","yuki_dance_90bpm","yuki_dance_120bpm","yuki_f_vibe_dance_60_bpm_002"].filter { learned.contains($0) && (!$0.contains("dance") || body["stance"] as? String == "standing") }.map { "enya_"+$0 }
-                for clip in learned where (clip.hasPrefix("mmd_") || clip.hasPrefix("ar_")) && !samples.contains(clip) {
-                    actions.append("universal_" + clip)
-                }
-                ready = true;error = nil;if notice?.hasPrefix("渲染已中断") == true {notice=nil}
-                bodyActions = (body["bodyActions"] as? [String] ?? []).filter{BodyCommand(rawValue:$0) != nil || BodyGesture.ids.contains($0)}
-                if paused { send(["type":"pause"]) }
-            } catch { self.error = "角色保存失败："+error.localizedDescription }
+            }
         case "playback":
             let active = body["active"] as? Bool == true
             // Playback events are not user edits and must not invalidate a pending AI turn.
@@ -449,8 +391,12 @@ struct SnowbreakTouchEvent {
             if !paused { blankTapCount += 1 }
         case "error":
             schemeHandler?.clearCache()
-            error = String((body["message"] as? String ?? "角色加载失败。").prefix(500));ready = false
-            if let failed = staged { try? FileManager.default.removeItem(at:failed);staged = nil }
+            error = String((body["message"] as? String ?? "角色加载失败。").prefix(500))
+            ready = false
+            if let failed = staged {
+                staged = nil
+                StageFileIO.removeFileInBackground(failed)
+            }
         case "notice": notice = String((body["message"] as? String ?? "").prefix(200))
         default: break
         }
@@ -554,29 +500,63 @@ struct SnowbreakTouchEvent {
             play(allowed, withVoice: false, automatic: true)
         }
     }
-    func selectCharacter(_ identity:String, preferredVariant:String? = nil){
-        guard SnowbreakLibrary.supportedCharacters.contains(identity) else{return}
+    func selectCharacter(_ identity: String, preferredVariant: String? = nil) {
+        guard SnowbreakLibrary.supportedCharacters.contains(identity) else { return }
         if identity == characterID {
             if let pref = preferredVariant, pref.hasPrefix(companionMode + "_") {
                 selectVariant(outfit: String(pref.dropFirst((companionMode + "_").count)))
             }
             return
         }
-        do {
-            let file = library.savedFile(identity)
-            guard FileManager.default.fileExists(atPath: file.path) else { return }
-            interactionRevision += 1
-            pause()
-            paused = false
-            if let oldStaged = staged { try? FileManager.default.removeItem(at: oldStaged) }
-            schemeHandler?.clearCache()
-            staged = try library.stageFile(file)
-            pendingPreferredVariant = preferredVariant
-            nonce = UUID().uuidString
-            ready = false
-            error = nil
-            loadSelected()
-        } catch { self.error = error.localizedDescription }
+        importRevision &+= 1
+        let revision = importRevision
+        importTask?.cancel()
+        commitTask?.cancel()
+        loadTask?.cancel()
+        let wasReady = ready
+        interactionRevision += 1
+        pause()
+        rafSleepTask?.cancel()
+        rafSleepTask = nil
+        paused = false
+        ready = false
+        error = nil
+        isImporting = true
+        let lib = self.library
+        importTask = Task { @MainActor [weak self] () -> Bool in
+            do {
+                guard let stagedURL = try await StageFileIO.stageSavedCharacter(identity, library: lib) else {
+                    guard let self, self.importRevision == revision else { return false }
+                    self.isImporting = false
+                    if wasReady {
+                        self.ready = true
+                        self.send(["type": "resume"])
+                    }
+                    return false
+                }
+                guard let self, self.importRevision == revision, !Task.isCancelled else {
+                    StageFileIO.removeFileInBackground(stagedURL)
+                    return false
+                }
+                if let oldStaged = self.staged { StageFileIO.removeFileInBackground(oldStaged) }
+                self.schemeHandler?.clearCache()
+                self.staged = stagedURL
+                self.pendingPreferredVariant = preferredVariant
+                self.nonce = UUID().uuidString
+                self.ready = false
+                self.error = nil
+                self.isImporting = false
+                if self.pageReady { self.loadSelected() }
+                return true
+            } catch is CancellationError {
+                return false
+            } catch {
+                guard let self, self.importRevision == revision else { return false }
+                self.error = error.localizedDescription
+                self.isImporting = false
+                return false
+            }
+        }
     }
     func editLighting() { send(["type":"lightingEdit"]) }
     func editFrame() { interactionRevision += 1;isEditing=true;send(["type":"frameEdit"]) }
@@ -585,6 +565,8 @@ struct SnowbreakTouchEvent {
         view.stopLoading();view.navigationDelegate = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName:"snowbreak")
         if webView === view {
+            commitTask?.cancel()
+            loadTask?.cancel()
             schemeHandler?.clearCache()
             schemeHandler = nil
             webView = nil
@@ -639,6 +621,8 @@ struct SnowbreakTouchEvent {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
         CoreDiagnostics.shared.recordWebViewTerminated("snowbreak")
+        commitTask?.cancel()
+        loadTask?.cancel()
         ready = false
         pageReady = false
         isEditing = false
@@ -681,15 +665,18 @@ struct SnowbreakImportView:View {
             Form {
                 Section("3D 角色皮肤 · 本地导入") {
                     Text("支持导入恩雅、芬妮、凯茜娅、琴诺、胧嫣、奈莉德、米娅、克罗瑞娜及「海姆达尔向前冲 Q版小人合集」等 .snowbreak 角色包。可用模式、动作、场景和原声由素材包决定。")
-                    Button("选择角色皮肤包 (.snowbreak)") { picking = true }.accessibilityIdentifier("importSnowbreak")
-                    Button("App 文件夹") { local = true }
-                    if stage.library.hasCurrent { Text("已保存角色素材，下次启动会从本机加载。") }
+                    Button("选择角色皮肤包 (.snowbreak)") { picking = true }
+                        .accessibilityIdentifier("importSnowbreak")
+                        .disabled(stage.isImporting)
+                    Button("App 文件夹") { local = true }.disabled(stage.isImporting)
+                    if stage.isImporting { ProgressView("正在后台校验并导入角色包…") }
+                    if stage.hasSavedCurrent { Text("已保存角色素材，下次启动会从本机加载。") }
                     if let error = stage.error { Text(error).foregroundStyle(.red) }
                 }
                 Section("通用 3D / AR 动作包") {
                     Text("导入 .qmotion 通用动作包（如奈莉德 AR 通用动作包）后，所有已导入的 3D 角色在看板娘与 AR 模式均可使用。")
-                    Button("导入通用动作包 (.qmotion)") { pickingMotion = true }
-                    if stage.library.hasUniversalMotions { Text("已安装通用 3D / AR 动作包。").foregroundStyle(.secondary) }
+                    Button("导入通用动作包 (.qmotion)") { pickingMotion = true }.disabled(stage.isImporting)
+                    if stage.hasUniversalMotions { Text("已安装通用 3D / AR 动作包。").foregroundStyle(.secondary) }
                     if let notice = stage.notice, notice.contains("通用动作") { Text(notice).foregroundStyle(.secondary) }
                 }
                 Section("触碰") {
@@ -709,11 +696,13 @@ struct SnowbreakImportView:View {
             }
         }.sheet(isPresented:$local) { LocalCharacterFileList(choose:choose) }
     }
-    private func choose(_ url:URL) {
-        if url.pathExtension.lowercased() == "qmotion" {
-            _ = stage.importUniversalMotion(url)
-        } else if stage.importFile(url) {
-            dismiss()
+    private func choose(_ url: URL) {
+        Task { @MainActor in
+            if url.pathExtension.lowercased() == "qmotion" {
+                _ = await stage.importUniversalMotion(url).value
+            } else if await stage.importFile(url).value {
+                dismiss()
+            }
         }
     }
 }

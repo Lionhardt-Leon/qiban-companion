@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-struct MemoryRecord: Equatable {
+struct MemoryRecord: Equatable, Sendable {
     let id: String
     let personaID: String
     let scope: String
@@ -11,7 +11,7 @@ struct MemoryRecord: Equatable {
     let createdAt: Int64
 }
 
-struct LifeLogRecord: Equatable {
+struct LifeLogRecord: Equatable, Sendable {
     let id: String
     let personaID: String
     let category: String
@@ -24,7 +24,11 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     static let shared = UnifiedMemoryIndex()
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private let lock = NSLock()
+    let ioQueue = DispatchQueue(label: "qiban.memory.sqlite.io", qos: .userInitiated)
+    private let observerLock = NSLock()
+    private var offMainObserver: (@Sendable (String, Bool) -> Void)?
     private var db: OpaquePointer?
+    private var closed = false
     var walCheckpointer: UnifiedMemoryWalCheckpointer?
     let databaseURL: URL
 
@@ -34,7 +38,6 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             .appendingPathComponent("UnifiedMemoryIndex", isDirectory: true)
             .appendingPathComponent("memory.sqlite3")
         self.databaseURL = resolved
-        openIfNeededLocked()
         self.walCheckpointer = makeWalCheckpointer(notificationCenter: notificationCenter, passiveThresholdBytes: walPassiveThresholdBytes)
     }
 
@@ -42,9 +45,23 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         close()
     }
 
+    func setOffMainObserverForTesting(_ observer: (@Sendable (String, Bool) -> Void)?) {
+        observerLock.lock()
+        offMainObserver = observer
+        observerLock.unlock()
+    }
+
+    func recordOffMainExecution(_ operation: String) {
+        observerLock.lock()
+        let observer = offMainObserver
+        observerLock.unlock()
+        observer?(operation, Thread.isMainThread)
+    }
+
     func detachDatabaseHandle() -> OpaquePointer? {
         lock.lock()
         defer { lock.unlock() }
+        closed = true
         let closing = db
         db = nil
         return closing
@@ -63,7 +80,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     }
 
     private func openIfNeededLocked() {
-        if db != nil { return }
+        guard !closed, db == nil else { return }
         try? FileManager.default.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX

@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.*;
 import org.json.*;
 
 final class SpeechPlayer implements AutoCloseable {
-    private final Context context;private final ArchiveStore store;private final PackLibrary packs;private final NetworkBroker network;final VoiceEmotionRefStore emotionRefStore;
+    private final Context context;private final NetworkBroker.StoreSupplier storeSupplier;private final PackLibrary packs;private final NetworkBroker network;final VoiceEmotionRefStore emotionRefStore;
     private final java.util.function.Consumer<JSONObject> events;private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());private final AtomicInteger generation=new AtomicInteger();private volatile AtomicBoolean cancellation=new AtomicBoolean();
     private final Object playbackLock=new Object();
@@ -109,7 +109,7 @@ final class SpeechPlayer implements AutoCloseable {
         String emo=SpokenDialogue.normalizeEmotion(input.optString("emotion","neutral"));
         String lang=languageForVoice(rawVoice);
         String line=VoiceEmotionRefStore.previewText(emo,lang);
-        JSONObject global=store.settings().getJSONObject("speech");
+        JSONObject global=store().settings().getJSONObject("speech");
         JSONObject draft=input.optJSONObject("preferences")!=null?new JSONObject(input.getJSONObject("preferences").toString()):new JSONObject(global.toString());
         draft.put("enabled",true).put("voiceID",rawVoice).put("language",lang);
         String acting=SpokenDialogue.normalizeActingIntensity(draft.optString("actingIntensity",global.optString("actingIntensity","delicate")));
@@ -154,8 +154,20 @@ final class SpeechPlayer implements AutoCloseable {
         }
         return out;
     }
-    SpeechPlayer(Context context,ArchiveStore store,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){this.context=context;this.store=store;this.packs=packs;this.network=network;this.emotionRefStore=new VoiceEmotionRefStore(packs.emotionRefs);this.events=events;system=new TextToSpeech(context,status->{systemStatus=status;systemReady.countDown();});}
-    String text(JSONObject body)throws Exception {JSONObject speech=store.settings().getJSONObject("speech");String zh=body.isNull("spokenChinese")?SpokenDialogue.dialogue(body.optString("text")):SpokenDialogue.explicit(body.optString("spokenChinese"));if(zh.isEmpty())return "";if(speech.optString("language","zh").equals("ja")){String ja=SpokenDialogue.explicit(body.optString("spokenJapanese"));if(ja.isEmpty())throw new IOException("这条消息尚无日文台词。");return ja;}return zh;}
+    SpeechPlayer(Context context,ArchiveStore store,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){
+        this(context, () -> store, packs, network, events);
+    }
+    SpeechPlayer(Context context,NetworkBroker.StoreSupplier storeSupplier,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){
+        this.context=context;this.storeSupplier=storeSupplier;this.packs=packs;this.network=network;this.emotionRefStore=new VoiceEmotionRefStore(packs.emotionRefs);this.events=events;system=new TextToSpeech(context,status->{systemStatus=status;systemReady.countDown();});
+    }
+    private ArchiveStore store() throws Exception {
+        ArchiveStore s = storeSupplier == null ? null : storeSupplier.get();
+        if (s == null) {
+            throw new IOException("本地资料尚未就绪。");
+        }
+        return s;
+    }
+    String text(JSONObject body)throws Exception {JSONObject speech=store().settings().getJSONObject("speech");String zh=body.isNull("spokenChinese")?SpokenDialogue.dialogue(body.optString("text")):SpokenDialogue.explicit(body.optString("spokenChinese"));if(zh.isEmpty())return "";if(speech.optString("language","zh").equals("ja")){String ja=SpokenDialogue.explicit(body.optString("spokenJapanese"));if(ja.isEmpty())throw new IOException("这条消息尚无日文台词。");return ja;}return zh;}
     JSONObject speak(JSONObject input,Runnable actualStart)throws Exception {return speak(input,actualStart,null);}
     JSONObject preview(JSONObject input,JSONObject draft)throws Exception{return speak(input,()->{},draft);}
     private static List<SpokenDialogue.Segment> parseSegments(JSONArray raw,String defaultEmotion,String defaultLang){
@@ -189,7 +201,7 @@ final class SpeechPlayer implements AutoCloseable {
         return out;
     }
     private JSONObject speak(JSONObject input,Runnable actualStart,JSONObject draft)throws Exception {
-        JSONObject global=store.settings().getJSONObject("speech"),speech=new JSONObject((draft==null?global:draft).toString());if(!global.optBoolean("enabled",true))return new JSONObject().put("skipped",true);
+        JSONObject global=store().settings().getJSONObject("speech"),speech=new JSONObject((draft==null?global:draft).toString());if(!global.optBoolean("enabled",true))return new JSONObject().put("skipped",true);
         String overrideRaw=input.optString("voiceID","").trim();
         boolean forceLocal=overrideRaw.startsWith("hq:")||overrideRaw.startsWith("fast:")||overrideRaw.startsWith("qwen3:");
         if(!overrideRaw.isEmpty()){
@@ -352,7 +364,7 @@ final class SpeechPlayer implements AutoCloseable {
     }
     private void playWav(byte[] wav,JSONObject speech,String id,AtomicBoolean cancelled,Runnable begin)throws Exception {if(wav.length<44||wav.length>12*1024*1024||!new String(wav,0,4,java.nio.charset.StandardCharsets.US_ASCII).equals("RIFF")||!new String(wav,8,4,java.nio.charset.StandardCharsets.US_ASCII).equals("WAVE"))throw new IOException("云端 TTS 未返回有效 WAV。");File file=File.createTempFile("qiban-speech-",".wav",context.getCacheDir());FilesSupport.atomic(file,wav);MediaPlayer player=new MediaPlayer();CountDownLatch done=new CountDownLatch(1);try{player.setDataSource(file.getPath());player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());player.setOnCompletionListener(p->done.countDown());player.setOnErrorListener((p,w,e)->{done.countDown();return true;});player.prepare();if(player.getDuration()>120000)throw new IOException("单段语音超过120秒。");float volume=(float)speech.optDouble("volume",1);player.setVolume(volume,volume);synchronized(playbackLock){if(cancelled.get())return;media=player;player.start();}begin.run();event("speech",id,true,"正在朗读");WavEnvelope envelope=WavEnvelope.parse(wav);while(!cancelled.get()&&!done.await(80,TimeUnit.MILLISECONDS)){int pos=0;synchronized(playbackLock){if(media==player)try{pos=player.getCurrentPosition();}catch(IllegalStateException ignored){}}level(envelope==null?.25f:envelope.at(pos));} }finally{synchronized(playbackLock){if(media==player)media=null;}player.release();file.delete();level(0);}}
     private void playSystem(String text,JSONObject speech,String id,AtomicBoolean cancelled,Runnable begin)throws Exception {if(!systemReady.await(10,TimeUnit.SECONDS)||systemStatus!=TextToSpeech.SUCCESS)throw new IOException("本机没有可用的系统语音服务，请安装音色或导入 .qvoice。");Locale language=speech.optString("language","zh").equals("ja")?Locale.JAPANESE:Locale.SIMPLIFIED_CHINESE;int result=system.setLanguage(language);if(result<0)throw new IOException("系统未安装所选语言音色，请在安卓语音设置中下载。");Set<Voice> voices=system.getVoices();Voice offline=null;if(voices!=null)for(Voice v:voices){Locale vl=v.getLocale();Set<String> features=v.getFeatures();if(vl!=null&&vl.getLanguage().equals(language.getLanguage())&&!v.isNetworkConnectionRequired()&&(features==null||!features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))){offline=v;if(v.equals(system.getVoice()))break;}}if(offline==null||system.setVoice(offline)<0)throw new IOException("系统未安装本机离线音色，请下载对应语言或导入 .qvoice。");system.setSpeechRate((float)Math.max(0.7,Math.min(1.3,speech.optDouble("speed",1))));CountDownLatch done=new CountDownLatch(1);String utterance=UUID.randomUUID().toString();system.setOnUtteranceProgressListener(new UtteranceProgressListener(){@Override public void onStart(String u){if(!u.equals(utterance)||cancelled.get())return;begin.run();event("speech",id,true,"正在朗读");level(.35f);}@Override public void onDone(String u){if(u.equals(utterance))done.countDown();}@Override public void onError(String u){if(u.equals(utterance))done.countDown();}@Override public void onError(String u,int errorCode){if(u.equals(utterance))done.countDown();}@Override public void onStop(String u,boolean interrupted){if(u.equals(utterance))done.countDown();}});Bundle params=new Bundle();params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME,(float)speech.optDouble("volume",1));main.post(()->{if(cancelled.get()||system.speak(text,TextToSpeech.QUEUE_FLUSH,params,utterance)!=TextToSpeech.SUCCESS)done.countDown();});long deadline=SystemClock.elapsedRealtime()+30_000L;while(!cancelled.get()&&SystemClock.elapsedRealtime()<deadline&&!done.await(100,TimeUnit.MILLISECONDS)){}level(0);}
-    void previewWav(byte[] wav)throws Exception {stop();JSONObject preferences=store.settings().getJSONObject("speech");int ticket=generation.get();worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{playWav(wav,preferences,"preview",cancelled,()->{});}catch(Exception error){if(ticket==generation.get())event("speech","preview",false,error.getMessage());}finally{active=false;if(ticket==generation.get())event("speech","preview",false,"");}});}
+    void previewWav(byte[] wav)throws Exception {stop();JSONObject preferences=store().settings().getJSONObject("speech");int ticket=generation.get();worker.execute(()->{if(ticket!=generation.get())return;AtomicBoolean cancelled=new AtomicBoolean();cancellation=cancelled;active=true;try{playWav(wav,preferences,"preview",cancelled,()->{});}catch(Exception error){if(ticket==generation.get())event("speech","preview",false,error.getMessage());}finally{active=false;if(ticket==generation.get())event("speech","preview",false,"");}});}
     void stop() {
         active = false;
         generation.incrementAndGet();
@@ -385,7 +397,7 @@ final class SpeechPlayer implements AutoCloseable {
         event("speech", "", false, "");
     }
     JSONObject listVoices()throws Exception {
-        JSONObject speech=store.settings().getJSONObject("speech"),remote=network.service("tts");
+        JSONObject speech=store().settings().getJSONObject("speech"),remote=network.service("tts");
         JSONArray voices=new JSONArray();
         Set<String> seen=new HashSet<>();
         for(File packDir:packs.allVoicePackDirs()){
@@ -396,7 +408,7 @@ final class SpeechPlayer implements AutoCloseable {
         return new JSONObject().put("language",speech.optString("language","zh")).put("remoteEnabled",remote!=null&&remote.optBoolean("enabled")).put("remoteVoice",remote==null?"":remote.optString("voice")).put("remoteProtocol",remote==null?"":remote.optString("apiProtocol")).put("qwen3Voices",new JSONArray()).put("fastVoices",new JSONArray()).put("voices",voices);
     }
     JSONObject synthesizeWav(JSONObject input)throws Exception {
-        JSONObject speech=store.settings().getJSONObject("speech");
+        JSONObject speech=store().settings().getJSONObject("speech");
         String lang=input.optString("language",speech.optString("language","zh"));
         String actingRaw=input.optString("actingIntensity","").trim();
         String actingIntensity=SpokenDialogue.normalizeActingIntensity(actingRaw.isEmpty()?speech.optString("actingIntensity","delicate"):actingRaw);

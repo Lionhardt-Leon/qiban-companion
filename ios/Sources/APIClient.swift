@@ -447,8 +447,8 @@ struct APIClient {
         }
         let question = history.last(where: { $0.role == "user" })?.content ?? ""
         let activePersonaID = settings.personas?.card(for: (settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
-        let retrieved = question.isEmpty ? [] : UnifiedMemoryIndex.shared.search(query: question, personaID: activePersonaID, scope: "private", limit: 5)
-        let recentLogs = UnifiedMemoryIndex.shared.recentLifeLogs(personaID: activePersonaID, days: 7, limit: 3)
+        let retrieved = question.isEmpty ? [] : await UnifiedMemoryIndex.shared.searchAsync(query: question, personaID: activePersonaID, scope: "private", limit: 5)
+        let recentLogs = await UnifiedMemoryIndex.shared.recentLifeLogsAsync(personaID: activePersonaID, days: 7, limit: 3)
         var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image: useVision ? nil : image, retrievedMemories: retrieved, lifeLogs: recentLogs, stream: true)
         let session = suppliedSession ?? Self.makeSession(timeout: 120)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }
@@ -489,8 +489,8 @@ struct APIClient {
         // Capture and validate this turn's attachments before auxiliary network calls.
         let question=history.last(where:{$0.role=="user"})?.content ?? ""
         let activePersonaID=settings.personas?.card(for:(settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
-        let retrieved = question.isEmpty ? [] : UnifiedMemoryIndex.shared.search(query: question, personaID: activePersonaID, scope: "private", limit: 5)
-        let recentLogs = UnifiedMemoryIndex.shared.recentLifeLogs(personaID: activePersonaID, days: 7, limit: 3)
+        let retrieved = question.isEmpty ? [] : await UnifiedMemoryIndex.shared.searchAsync(query: question, personaID: activePersonaID, scope: "private", limit: 5)
+        let recentLogs = await UnifiedMemoryIndex.shared.recentLifeLogsAsync(personaID: activePersonaID, days: 7, limit: 3)
         var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved, lifeLogs: recentLogs)
         let session = suppliedSession ?? Self.makeSession(timeout: 120)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }

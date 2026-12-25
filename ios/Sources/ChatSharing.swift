@@ -47,43 +47,65 @@ extension LocalStore {
             var next=archive;next.prepareConversationSessions();try commit(next)
         }
     }
-    func chatContactSnapshot(_ card:PersonaCard)->[String:Any] {
-        var settings=archive.settings;var library=settings.personas!
-        library.defaultCardID=card.id;library.modelBindings["native"]=card.id
-        // The communications module adds examples and scenario as separate prompt sections.
-        if let index=library.cards.firstIndex(where:{$0.id==card.id}) {
-            library.cards[index].examples=""
-            library.cards[index].scenario=""
-        }
-        settings.personas=library
-        let rendered=(try? PersonaPrompt.character(settings:settings,context:CompanionContext())) ?? card.description
-        let session=chatSession(card.id)
-        return ["id":archive.chatContactOrigins?[card.id.uuidString] ?? "qiban_"+card.id.uuidString,"qibanId":card.id.uuidString,"name":card.name,"description":card.title,
-                "prompt":rendered,"examples":card.examples,"scenario":card.scenario,"source":"qiban","tags":["App人设"],
-                "stickers":CharacterStickerLibrary().webSnapshot(for:card.id),
-                "memories":session.memories,"resetToken":archive.chatResetTokens?[card.id.uuidString] ?? "0",
-                "sessions":(archive.conversationSessions ?? []).filter{$0.personaKey==card.id.uuidString}.map{meta->[String:Any] in
-                    ["id":meta.id,"title":meta.title,"createdAt":meta.createdAt.timeIntervalSince1970*1000,"updatedAt":max(meta.updatedAt,archive.sessionContents(meta.id).messages.last?.createdAt ?? meta.updatedAt).timeIntervalSince1970*1000,"active":archive.activeSessionIDs?[card.id.uuidString]==meta.id,"externalID":meta.externalID as Any? ?? NSNull(),"memories":archive.sessionContents(meta.id).memories]
-                }]
+    func chatContactSnapshot(_ card: PersonaCard) -> [String: Any] {
+        let stickers = CharacterStickerLibrary().webSnapshot(for: card.id)
+        return ChatBootstrapScanner.buildContactSnapshot(card: card, archive: archive, stickers: stickers)
     }
-    func chatBootstrap() throws -> [String:Any] {
+    nonisolated static func assembleBootstrapPayload(
+        archive: LocalArchive,
+        currentCardID: UUID?,
+        contacts: [[String: Any]]
+    ) -> [String: Any] {
+        let library = archive.settings.personas!
+        let global = "【App系统提示词】\n" + library.systemPrompt + "\n【用户人设】\n称呼：" + library.userName + "\n" + library.userDescription
+        let status = "\n【本App当前界面】现在是文字通讯模式，模型场景暂停；没有执行新的骨骼或触碰动作。不要把文字描写当作身体已执行。用户随时可以回到模型陪伴页面。"
+        let preferences = archive.settings.speech ?? SpeechPreferences()
+        let activeUUID = (currentCardID ?? library.defaultCardID!).uuidString
+        return [
+            "contacts": contacts,
+            "speechFormat": SpokenDialogue.textInstruction,
+            "systemPrompt": library.systemPrompt,
+            "globalPrompt": global + status,
+            "bodyNotice": status,
+            "userName": library.userName.isEmpty ? "你" : library.userName,
+            "userDescription":library.userDescription,
+            "language": preferences.language,
+            "autoPlay": preferences.autoPlay,
+            "speechEnabled": preferences.isEnabled,
+            "model": archive.settings.model,
+            "temperature": archive.settings.temperature,
+            "configured": !archive.settings.endpoint.isEmpty && !archive.settings.model.isEmpty,
+            "searchEnabled": archive.settings.services?.search.enabled == true,
+            "activeId": archive.chatContactOrigins?[activeUUID] ?? "qiban_" + activeUUID
+        ]
+    }
+    func chatBootstrap() throws -> [String: Any] {
         let started = ProcessInfo.processInfo.systemUptime
         defer { CoreDiagnostics.shared.recordTiming("chatBootstrapMs", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
-        try prepareChatSharing();let library=archive.settings.personas!
-        let global="【App系统提示词】\n"+library.systemPrompt+"\n【用户人设】\n称呼："+library.userName+"\n"+library.userDescription
-        let status="\n【本App当前界面】现在是文字通讯模式，模型场景暂停；没有执行新的骨骼或触碰动作。不要把文字描写当作身体已执行。用户随时可以回到模型陪伴页面。"
-        let preferences=archive.settings.speech ?? SpeechPreferences()
-        return ["contacts":library.cards.map{chatContactSnapshot($0)},"speechFormat":SpokenDialogue.textInstruction,"systemPrompt":library.systemPrompt,"globalPrompt":global+status,"bodyNotice":status,
-                "userName":library.userName.isEmpty ? "你":library.userName,"userDescription":library.userDescription,
-                "language":preferences.language,"autoPlay":preferences.autoPlay,"speechEnabled":preferences.isEnabled,
-                "model":archive.settings.model,"temperature":archive.settings.temperature,
-                "configured":!archive.settings.endpoint.isEmpty && !archive.settings.model.isEmpty,
-                "searchEnabled":archive.settings.services?.search.enabled==true,
-                "activeId":archive.chatContactOrigins?[(currentCard?.id ?? library.defaultCardID!).uuidString] ?? "qiban_"+(currentCard?.id ?? library.defaultCardID!).uuidString]
+        try prepareChatSharing()
+        let contacts = ChatBootstrapScanner.buildContactSnapshots(
+            archive: archive,
+            stickerLibrary: CharacterStickerLibrary()
+        )
+        return Self.assembleBootstrapPayload(archive: archive, currentCardID: currentCard?.id, contacts: contacts)
     }
-    private func chatSession(_ id:UUID)->PersonaConversation {
-        if archive.personaSessionKey==id.uuidString {return PersonaConversation(messages:archive.messages,memories:archive.memories,diary:archive.diary)}
-        return archive.personaConversations?[id.uuidString] ?? PersonaConversation()
+    func chatBootstrapAsync(
+        stickerLibrary: CharacterStickerLibrary = CharacterStickerLibrary(),
+        onBackgroundWork: (@Sendable () -> Void)? = nil
+    ) async throws -> [String: Any] {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { CoreDiagnostics.shared.recordTiming("chatBootstrapMs", ms: (ProcessInfo.processInfo.systemUptime - started) * 1000) }
+        try prepareChatSharing()
+        let archiveSnapshot = archive
+        let activeCardID = currentCard?.id
+        let payload = await ChatBootstrapScanner.buildBootstrapPayloadAsync(
+            archive: archiveSnapshot,
+            currentCardID: activeCardID,
+            stickerLibrary: stickerLibrary,
+            onBackgroundWork: onBackgroundWork,
+            assemble: Self.assembleBootstrapPayload
+        )
+        return payload.value
     }
     func chatMessages(cardID:String,offset:Int,sessionID:String?=nil)->[String:Any] {
         guard let id=UUID(uuidString:cardID),archive.settings.personas?.cards.contains(where:{$0.id==id})==true else{return ["messages":[],"more":false]}
