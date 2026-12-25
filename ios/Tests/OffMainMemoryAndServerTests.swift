@@ -54,7 +54,7 @@ final class OffMainMemoryAndServerTests: XCTestCase {
         let now: Int64 = 1_800_000_000
 
         await index.upsertAsync(
-            id: "async_m1", personaID: "enya", scope: "private", source: "memory",
+            id: "diary:async_m1", personaID: "enya", scope: "private", source: "diary",
             content: "离主线程写入校验：海港星光观测日记", importance: 1.4, createdAt: now
         )
         await index.upsertLinesAsync(
@@ -96,7 +96,9 @@ final class OffMainMemoryAndServerTests: XCTestCase {
 
         let removedScope = await index.deleteScopeAsync("rpg:camp_offmain")
         XCTAssertEqual(removedScope, 1)
-        await index.deleteAsync(id: "async_m1")
+        await index.deleteAsync(id: "diary:async_m1")
+        let remaining = await index.countAsync()
+        XCTAssertEqual(remaining, 2)
 
         let ckpt = await index.checkpointAsync(truncate: true)
         XCTAssertFalse(ckpt.executedOnMainThread)
