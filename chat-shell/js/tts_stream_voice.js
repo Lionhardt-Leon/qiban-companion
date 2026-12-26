@@ -13,6 +13,22 @@ let voicesInFlight = null;
 let boundApi = null;
 let unbindEvents = null;
 const eventHooks = new Set();
+const activeNativeTurns = new Set();
+
+export function markNativeTurnActive(turnId) {
+  const id = String(turnId || '').trim();
+  if (id) activeNativeTurns.add(id);
+}
+
+export function clearNativeTurns(turnId = '') {
+  const id = String(turnId || '').trim();
+  if (id) activeNativeTurns.delete(id);
+  else activeNativeTurns.clear();
+}
+
+export function hasActiveNativeTurns() {
+  return activeNativeTurns.size > 0;
+}
 
 export function supportsStreamingTts(api = globalThis.window?.QibanNative) {
   return Boolean(api?.available && api?.supportsStreamingTts?.() === true);
@@ -29,6 +45,7 @@ export async function refreshStreamingNativeVoices(api = globalThis.window?.Qiba
   }
   try {
     nativeVoicesCache = await api.call('listVoices');
+    if (nativeVoicesCache) api.cachedVoices = nativeVoicesCache;
   } catch {
     nativeVoicesCache = null;
   }
@@ -46,14 +63,26 @@ export function ensureStreamingNativeVoices(api = globalThis.window?.QibanNative
   return voicesInFlight;
 }
 
-export function isOfflineNativeVoiceDescriptor(voice, nativeVoices = nativeVoicesCache) {
+export function normalizeOfflineVoiceId(rawId, nativeVoices = null) {
+  const id = String(rawId || '').trim();
+  if (!id || NON_OFFLINE_PREFIX_RE.test(id) || OFFLINE_PREFIX_RE.test(id)) return id;
+  const info = nativeVoices || nativeVoicesCache;
+  if (!info) return id;
+  const strip = v => String(v?.id || '').trim().replace(OFFLINE_PREFIX_RE, '');
+  if ((info.voices || []).some(v => strip(v) === id)) return `hq:${id}`;
+  if ((info.fastVoices || []).some(v => strip(v) === id)) return `fast:${id}`;
+  return id;
+}
+
+export function isOfflineNativeVoiceDescriptor(voice, nativeVoices = null) {
   if (!voice || voice.kind !== 'native') return false;
-  const id = String(voice.voiceId || '').trim();
+  const info = nativeVoices || nativeVoicesCache;
+  const id = normalizeOfflineVoiceId(voice.voiceId, info);
   if (NON_OFFLINE_PREFIX_RE.test(id)) return false;
   if (OFFLINE_PREFIX_RE.test(id)) return true;
-  if (!nativeVoices) return false;
-  const localCount = (nativeVoices.voices?.length || 0) + (nativeVoices.fastVoices?.length || 0);
-  return localCount > 0 && nativeVoices.remoteEnabled !== true;
+  if (!info) return Boolean(supportsStreamingTts());
+  const localCount = (info.voices?.length || 0) + (info.fastVoices?.length || 0);
+  return localCount > 0 && info.remoteEnabled !== true;
 }
 
 export function resolveOfflineStreamingVoice({
@@ -83,8 +112,9 @@ export function resolveOfflineStreamingVoice({
     return { eligible: false, reason: 'non_native_binding' };
   }
 
-  const explicit = String(voiceID || bound?.voiceId || '').trim();
-  const language = String(nativeVoices?.language || profile?.language || 'zh');
+  const info = nativeVoices || nativeVoicesCache;
+  const explicit = normalizeOfflineVoiceId(voiceID || bound?.voiceId || '', info);
+  const language = String(info?.language || profile?.language || 'zh');
   if (explicit) {
     if (NON_OFFLINE_PREFIX_RE.test(explicit)) return { eligible: false, reason: 'non_offline_voice' };
     if (OFFLINE_PREFIX_RE.test(explicit)) {
@@ -92,16 +122,16 @@ export function resolveOfflineStreamingVoice({
     }
   }
 
-  if (nativeVoices) {
-    const localCount = (nativeVoices.voices?.length || 0) + (nativeVoices.fastVoices?.length || 0);
-    if (nativeVoices.remoteEnabled === true) return { eligible: false, reason: 'remote_tts_enabled' };
+  if (info) {
+    const localCount = (info.voices?.length || 0) + (info.fastVoices?.length || 0);
+    if (info.remoteEnabled === true) return { eligible: false, reason: 'remote_tts_enabled' };
     if (localCount === 0) return { eligible: false, reason: 'no_offline_voices' };
-    const matched = resolveChatVoiceForCharacter(character, nativeVoices, {
+    const matched = resolveChatVoiceForCharacter(character, info, {
       isGroup: conversation?.type === 'group',
       config: cfg
     });
     if (matched && NON_OFFLINE_PREFIX_RE.test(matched)) return { eligible: false, reason: 'non_offline_voice' };
-    const defaultVoice = matched || nativeVoices.voices?.[0]?.id || nativeVoices.fastVoices?.[0]?.id || '';
+    const defaultVoice = matched || info.voices?.[0]?.id || info.fastVoices?.[0]?.id || '';
     return { eligible: true, speakerId: defaultVoice, language, bluetoothOnly };
   }
 
@@ -120,11 +150,16 @@ function dispatchNativeStreamingEvent(ev) {
   if (!ev || ev.type !== 'streamingTts') return;
   const kind = String(ev.event || '');
   if (kind === 'playbackStarted') {
+    if (ev.turnId) markNativeTurnActive(ev.turnId);
     recordDiagEvent({
       kind: 'tts', ok: true, ttftMs: ev.ttfaMs, totalMs: ev.ttfaMs,
       detail: `streaming ${ev.speakerId || 'offline'} · 首块${ev.firstChunkChars ?? 0}字 · TTFA ${ev.ttfaMs ?? 0}ms`
     });
+  } else if (kind === 'turnFinished') {
+    clearNativeTurns(ev.turnId);
   } else if (kind === 'interrupted') {
+    if (ev.turnId) clearNativeTurns(ev.turnId);
+    else clearNativeTurns();
     const reason = String(ev.reason || 'interrupted');
     recordDiagEvent({
       kind: 'tts', ok: true, totalMs: ev.cancelMs,
@@ -134,6 +169,7 @@ function dispatchNativeStreamingEvent(ev) {
       boundApi?.notice?.('🎧 耳机/蓝牙已断开，已静音防外放。');
     }
   } else if (kind === 'error') {
+    clearNativeTurns(ev.turnId);
     recordDiagEvent({
       kind: 'tts', ok: false,
       detail: `streaming ${ev.turnId || ''}`,
@@ -171,6 +207,7 @@ export function attachStreamingTtsHooks(api = globalThis.window?.QibanNative, st
 export function resetStreamingVoiceState() {
   nativeVoicesCache = null;
   voicesInFlight = null;
+  activeNativeTurns.clear();
   unbindEvents?.();
   unbindEvents = null;
   boundApi = null;

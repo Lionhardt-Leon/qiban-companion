@@ -74,10 +74,10 @@ actor StreamingTtsPipeline {
             interruptExisting: interruptExisting
         )
         if let preemption = started.preemption {
-            let cancelMs = await player.fadeOutAndStop(
-                fadeMs: StreamingTtsContract.defaultFadeOutMs,
-                reason: .preempted
-            )
+            var cancelMs: Double = 0
+            if preemption.hadActivePlayback || player.isPlaying {
+                cancelMs = await player.fadeOutAndStop(fadeMs: StreamingTtsContract.defaultFadeOutMs, reason: .preempted)
+            }
             telemetry?.recordBargeIn(cancelMs: cancelMs)
             emit(.interrupted(
                 turnId: preemption.interruptedTurnId,
@@ -117,20 +117,11 @@ actor StreamingTtsPipeline {
         interruptExisting: Bool = true,
         bluetoothOnly: Bool? = nil
     ) async -> UInt64 {
-        let epoch = await streamStart(
-            turnId: turnId,
-            speakerId: speakerId,
-            priority: priority,
-            language: language,
-            speed: speed,
-            emotion: emotion,
-            actingIntensity: actingIntensity,
-            interruptExisting: interruptExisting,
-            bluetoothOnly: bluetoothOnly
+        await runFullTextTurn(
+            turnId: turnId, speakerId: speakerId, text: text, priority: priority,
+            language: language, speed: speed, emotion: emotion, actingIntensity: actingIntensity,
+            interruptExisting: interruptExisting, bluetoothOnly: bluetoothOnly
         )
-        await streamAppend(turnId: turnId, textDelta: text)
-        await streamFinish(turnId: turnId)
-        return epoch
     }
 
     /// Enqueues a group-chat speaker turn without interrupting the active speaker;
@@ -144,17 +135,32 @@ actor StreamingTtsPipeline {
         language: String = "zh",
         speed: Float = 1.0,
         emotion: SpeechEmotion = .neutral,
-        actingIntensity: SpeechActingIntensity = .delicate
+        actingIntensity: SpeechActingIntensity = .delicate,
+        bluetoothOnly: Bool? = nil
+    ) async -> UInt64 {
+        await runFullTextTurn(
+            turnId: turnId, speakerId: speakerId, text: text, priority: priority,
+            language: language, speed: speed, emotion: emotion, actingIntensity: actingIntensity,
+            interruptExisting: false, bluetoothOnly: bluetoothOnly
+        )
+    }
+
+    private func runFullTextTurn(
+        turnId: String,
+        speakerId: String,
+        text: String,
+        priority: StreamingTtsPriority,
+        language: String,
+        speed: Float,
+        emotion: SpeechEmotion,
+        actingIntensity: SpeechActingIntensity,
+        interruptExisting: Bool,
+        bluetoothOnly: Bool?
     ) async -> UInt64 {
         let epoch = await streamStart(
-            turnId: turnId,
-            speakerId: speakerId,
-            priority: priority,
-            language: language,
-            speed: speed,
-            emotion: emotion,
-            actingIntensity: actingIntensity,
-            interruptExisting: false
+            turnId: turnId, speakerId: speakerId, priority: priority, language: language,
+            speed: speed, emotion: emotion, actingIntensity: actingIntensity,
+            interruptExisting: interruptExisting, bluetoothOnly: bluetoothOnly
         )
         await streamAppend(turnId: turnId, textDelta: text)
         await streamFinish(turnId: turnId)
@@ -169,7 +175,7 @@ actor StreamingTtsPipeline {
         let effect = await arbiter.cancelTurn(turnId: turnId)
         guard effect.matched else { return 0 }
         var cancelMs: Double = 0
-        if effect.wasPlayingTurn {
+        if effect.wasPlayingTurn || player.isPlaying {
             cancelMs = await player.fadeOutAndStop(
                 fadeMs: StreamingTtsContract.defaultFadeOutMs,
                 reason: reason
@@ -187,13 +193,16 @@ actor StreamingTtsPipeline {
         return cancelMs
     }
 
-    @discardableResult
-    func bargeIn(reason: StreamingTtsInterruptReason = .userBargeIn) async -> Double {
+    func bargeInWithStatus(reason: StreamingTtsInterruptReason = .userBargeIn) async -> StreamingTtsBargeInResult {
         let effect = await arbiter.bargeIn()
-        let cancelMs = await player.fadeOutAndStop(
-            fadeMs: StreamingTtsContract.defaultFadeOutMs,
-            reason: reason
-        )
+        let playerBusy = player.isPlaying
+        guard effect.hadActiveWork || playerBusy else {
+            return StreamingTtsBargeInResult(idle: true, cancelMs: 0, generationEpoch: effect.newEpoch)
+        }
+        var cancelMs: Double = 0
+        if effect.hadActivePlayback || playerBusy {
+            cancelMs = await player.fadeOutAndStop(fadeMs: StreamingTtsContract.defaultFadeOutMs, reason: reason)
+        }
         telemetry?.recordBargeIn(cancelMs: cancelMs)
         emit(.interrupted(
             turnId: effect.interruptedTurnId,
@@ -202,10 +211,14 @@ actor StreamingTtsPipeline {
             generationEpoch: effect.newEpoch
         ))
         await syncBusyState()
-        return cancelMs
+        return StreamingTtsBargeInResult(idle: false, cancelMs: cancelMs, generationEpoch: effect.newEpoch)
     }
 
-    // MARK: - Producer-Consumer Pumps
+    @discardableResult
+    func bargeIn(reason: StreamingTtsInterruptReason = .userBargeIn) async -> Double {
+        let res = await bargeInWithStatus(reason: reason)
+        return res.cancelMs
+    }
 
     private func kickPumps() {
         ensureSynthPumpRunning()

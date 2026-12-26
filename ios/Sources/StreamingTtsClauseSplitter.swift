@@ -12,13 +12,13 @@ struct StreamingTtsSplitConfig: Equatable, Sendable {
     let nextHardLimitChars: Int
 
     static let `default` = StreamingTtsSplitConfig(
-        firstMinChars: 8,
-        firstTargetMaxChars: 18,
-        firstHardLimitChars: 22,
-        nextMinChars: 24,
-        nextTargetMaxChars: 48,
-        nextWeakFallbackChars: 56,
-        nextHardLimitChars: 64
+        firstMinChars: 6,
+        firstTargetMaxChars: 12,
+        firstHardLimitChars: 16,
+        nextMinChars: 16,
+        nextTargetMaxChars: 28,
+        nextWeakFallbackChars: 34,
+        nextHardLimitChars: 40
     )
 }
 
@@ -199,7 +199,7 @@ struct StreamingTtsClauseSplitter: Sendable {
             }
         }
 
-        // First-chunk hard ceiling (22 effective chars) at safe word boundary.
+        // First-chunk hard ceiling (16 effective chars) at safe word boundary.
         if emittedCount == 0 && pendingEffective >= config.firstHardLimitChars {
             if !isAsciiWord {
                 flushPrefix(at: pending.endIndex, into: &emitted)
@@ -211,7 +211,7 @@ struct StreamingTtsClauseSplitter: Sendable {
             }
         }
 
-        // Subsequent chunks: > 56 effective chars falls back to the last weak punctuation.
+        // Subsequent chunks: > 34 effective chars falls back to the last weak punctuation.
         if emittedCount > 0 && pendingEffective > config.nextWeakFallbackChars {
             if let cutIdx = findLastWeakCutIndex(minEffective: config.nextMinChars, maxEffective: config.nextWeakFallbackChars) {
                 flushPrefix(at: cutIdx, into: &emitted)

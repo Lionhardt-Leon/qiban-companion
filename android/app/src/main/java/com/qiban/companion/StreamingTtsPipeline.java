@@ -91,10 +91,12 @@ final class StreamingTtsPipeline implements AutoCloseable {
                 turnId, speakerId, priority, language, speed, emotion, actingIntensity, interruptExisting
         );
         if (started.preemption() != null) {
-            double cancelMs = player.fadeOutAndStop(
-                    StreamingTtsContract.DEFAULT_FADE_OUT_MS,
-                    StreamingTtsContract.InterruptReason.PREEMPTED
-            );
+            double cancelMs = (started.preemption().hadActivePlayback() || player.isPlaying())
+                    ? player.fadeOutAndStop(
+                            StreamingTtsContract.DEFAULT_FADE_OUT_MS,
+                            StreamingTtsContract.InterruptReason.PREEMPTED
+                    )
+                    : 0.0;
             recordBargeInTelemetry(cancelMs);
             emit(StreamingTtsEvent.interrupted(
                     started.preemption().interruptedTurnId(),
@@ -144,15 +146,21 @@ final class StreamingTtsPipeline implements AutoCloseable {
             String turnId, String speakerId, String text, StreamingTtsContract.Priority priority,
             String language, float speed, String emotion, String actingIntensity
     ) {
+        return enqueueSpeakerTurn(
+                turnId, speakerId, text, priority, language, speed, emotion, actingIntensity, null
+        );
+    }
+
+    long enqueueSpeakerTurn(
+            String turnId, String speakerId, String text, StreamingTtsContract.Priority priority,
+            String language, float speed, String emotion, String actingIntensity, Boolean bluetoothOnly
+    ) {
         StreamingTtsContract.Priority effectivePriority =
                 priority == null ? StreamingTtsContract.Priority.GROUP_TURN : priority;
-        long epoch = streamStart(
-                turnId, speakerId, effectivePriority, language, speed,
-                emotion, actingIntensity, false, null
+        return speakFullText(
+                turnId, speakerId, text, effectivePriority, language, speed,
+                emotion, actingIntensity, false, bluetoothOnly
         );
-        streamAppend(turnId, text);
-        streamFinish(turnId);
-        return epoch;
     }
 
     double streamCancel(String turnId, StreamingTtsContract.InterruptReason reason) {
@@ -163,7 +171,7 @@ final class StreamingTtsPipeline implements AutoCloseable {
             return 0.0;
         }
         double cancelMs = 0.0;
-        if (effect.wasPlayingTurn()) {
+        if (effect.wasPlayingTurn() || player.isPlaying()) {
             cancelMs = player.fadeOutAndStop(StreamingTtsContract.DEFAULT_FADE_OUT_MS, effectiveReason);
             recordBargeInTelemetry(cancelMs);
         }
@@ -173,38 +181,49 @@ final class StreamingTtsPipeline implements AutoCloseable {
         return cancelMs;
     }
 
-    double bargeIn(StreamingTtsContract.InterruptReason reason) {
+    StreamingTtsArbiterModels.BargeInResult bargeInWithStatus(StreamingTtsContract.InterruptReason reason) {
         StreamingTtsContract.InterruptReason effectiveReason =
                 reason == null ? StreamingTtsContract.InterruptReason.USER_BARGE_IN : reason;
         StreamingTtsArbiterModels.BargeInEffect effect = arbiter.bargeIn();
-        double cancelMs = player.fadeOutAndStop(StreamingTtsContract.DEFAULT_FADE_OUT_MS, effectiveReason);
-        recordBargeInTelemetry(cancelMs);
-        emit(StreamingTtsEvent.interrupted(
-                effect.interruptedTurnId(), effectiveReason, cancelMs, effect.newEpoch()
-        ));
-        syncBusyState();
-        return cancelMs;
+        boolean playerBusy = player.isPlaying();
+        if (!effect.hadActiveWork() && !playerBusy) {
+            return new StreamingTtsArbiterModels.BargeInResult(true, 0.0, effect.newEpoch());
+        }
+        double cancelMs = completeBargeInFadeAndEmit(effect, effectiveReason, playerBusy);
+        return new StreamingTtsArbiterModels.BargeInResult(false, cancelMs, effect.newEpoch());
+    }
+
+    double bargeIn(StreamingTtsContract.InterruptReason reason) {
+        return bargeInWithStatus(reason).cancelMs();
     }
 
     /**
      * Non-blocking barge-in safe for UI-thread hooks (e.g. {@code SpeechPlayer.stop()}):
-     * bumps epoch and cancels in-flight synthesis immediately, then runs audio fade-out off-main.
+     * silent no-op when idle; otherwise cancels in-flight synthesis immediately and fades out off-main.
      */
     void bargeInNonBlocking(StreamingTtsContract.InterruptReason reason) {
-        if (!isBusy()) {
-            return;
-        }
         StreamingTtsContract.InterruptReason effectiveReason =
                 reason == null ? StreamingTtsContract.InterruptReason.EXPLICIT_STOP : reason;
         StreamingTtsArbiterModels.BargeInEffect effect = arbiter.bargeIn();
-        pumps.submitAsyncStop(() -> {
-            double cancelMs = player.fadeOutAndStop(StreamingTtsContract.DEFAULT_FADE_OUT_MS, effectiveReason);
-            recordBargeInTelemetry(cancelMs);
-            emit(StreamingTtsEvent.interrupted(
-                    effect.interruptedTurnId(), effectiveReason, cancelMs, effect.newEpoch()
-            ));
-            syncBusyState();
-        });
+        boolean playerBusy = player.isPlaying();
+        if (!effect.hadActiveWork() && !playerBusy) {
+            return;
+        }
+        pumps.submitAsyncStop(() -> completeBargeInFadeAndEmit(effect, effectiveReason, playerBusy));
+    }
+
+    private double completeBargeInFadeAndEmit(
+            StreamingTtsArbiterModels.BargeInEffect effect,
+            StreamingTtsContract.InterruptReason reason,
+            boolean playerBusy
+    ) {
+        double cancelMs = (effect.hadActivePlayback() || playerBusy)
+                ? player.fadeOutAndStop(StreamingTtsContract.DEFAULT_FADE_OUT_MS, reason)
+                : 0.0;
+        recordBargeInTelemetry(cancelMs);
+        emit(StreamingTtsEvent.interrupted(effect.interruptedTurnId(), reason, cancelMs, effect.newEpoch()));
+        syncBusyState();
+        return cancelMs;
     }
 
     @Override

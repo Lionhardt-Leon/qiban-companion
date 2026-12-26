@@ -1,12 +1,15 @@
 /* Zero-DOM Group Chat & Group Voice Call streaming TTS arbiter coordinator (qiban-stream-tts/1). */
 
-import { cleanSpokenCallLine, loadGroupTtsConfig } from '../adapter/group-tts.js';
+import { cleanSpokenCallLine, loadGroupTtsConfig, resolveChatVoiceForCharacter } from '../adapter/group-tts.js';
 import { directSpeech } from '../adapter/tts-director.js';
 import { filterTextForStreamingTts } from './tts_stream_filter.js';
 import {
-  attachStreamingTtsHooks, ensureStreamingNativeVoices, isOfflineNativeVoiceDescriptor,
+  attachStreamingTtsHooks, clearNativeTurns, ensureStreamingNativeVoices, getCachedStreamingVoices,
+  hasActiveNativeTurns, isOfflineNativeVoiceDescriptor, markNativeTurnActive, normalizeOfflineVoiceId,
   onInternalStreamingTtsEvent, resolveOfflineStreamingVoice, supportsStreamingTts
 } from './tts_stream_voice.js';
+
+const OFFLINE_ID_RE = /^(?:hq|fast|qwen3):/i;
 
 const TURN_SAFETY_TIMEOUT_MS = 90_000;
 
@@ -63,15 +66,14 @@ export function createGroupStreamCoordinator({
     }
   });
 
-  function canHandle({ voice, nativeVoices, config } = {}) {
+  function canHandle({ voice, nativeVoices } = {}) {
     const api = apiProvider();
     if (!supportsStreamingTts(api)) return false;
-    if (config?.playbackMode === 'simultaneous') return false;
-    return isOfflineNativeVoiceDescriptor(voice, nativeVoices);
+    return isOfflineNativeVoiceDescriptor(voice, nativeVoices || getCachedStreamingVoices());
   }
 
   function enqueueTurn({
-    id, text = '', rawText = '', voice, config = loadGroupTtsConfig(), nativeVoices = null,
+    id, character = null, speakerIndex = 0, text = '', rawText = '', voice, config = loadGroupTtsConfig(), nativeVoices = null,
     prevChain = Promise.resolve(), prevKind = 'none', isCurrent = () => true,
     releaseNext = null, fallback = null, onSynthStart = null, onPlayStart = null, onLevel = null, onPlayEnd = null
   }) {
@@ -116,42 +118,63 @@ export function createGroupStreamCoordinator({
     activeTurns.set(turnId, entry);
     onSynthStart?.();
 
+    const runFallback = async res => {
+      if (entry.done) return res;
+      clearTimeout(entry.timer);
+      activeTurns.delete(turnId);
+      entry.done = true;
+      if (typeof fallback === 'function' && isCurrent()) {
+        try {
+          const fbJob = fallback();
+          await fbJob?.playPromise;
+        } finally {
+          entry.releaseNext?.();
+          entry.resolvePlay?.();
+        }
+        return res;
+      }
+      entry.onPlayEnd?.(false);
+      entry.releaseNext?.();
+      entry.resolvePlay?.();
+      return res;
+    };
+
     const dispatchTask = enqueueTail.then(async () => {
       await barrier;
       if (entry.done || !isCurrent()) {
         finishTurn(turnId, false);
         return { skipped: true };
       }
+      const voices = nativeVoices || getCachedStreamingVoices() || await ensureStreamingNativeVoices(api);
+      if (entry.done || !isCurrent()) {
+        finishTurn(turnId, false);
+        return { skipped: true };
+      }
+      let speakerId = normalizeOfflineVoiceId(voice?.voiceId || '', voices);
+      if (!OFFLINE_ID_RE.test(speakerId)) {
+        const localCount = (voices?.voices?.length || 0) + (voices?.fastVoices?.length || 0);
+        if (voices && (voices.remoteEnabled === true || localCount === 0)) {
+          return runFallback({ ok: false, remoteFallback: true });
+        }
+        speakerId = resolveChatVoiceForCharacter(character, voices, { speakerIndex, isGroup: true, config })
+          || voices?.voices?.[0]?.id || voices?.fastVoices?.[0]?.id || speakerId;
+      }
       entry.timer = setTimeout(() => finishTurn(turnId, false), Math.max(1000, safetyTimeoutMs));
+      markNativeTurnActive(turnId);
       const res = await api.enqueueSpeakerTurn({
         turnId,
-        speakerId: voice?.voiceId || '',
+        speakerId,
         text: filtered,
         priority: 'groupTurn',
-        language: nativeVoices?.language || 'zh',
+        language: voices?.language || 'zh',
         speed: config?.speed ?? 1.0,
         emotion,
         actingIntensity: 'delicate',
         bluetoothOnly
       });
       if (!res?.ok) {
-        if (entry.done) return res;
-        clearTimeout(entry.timer);
-        activeTurns.delete(turnId);
-        entry.done = true;
-        if (typeof fallback === 'function' && isCurrent()) {
-          try {
-            const fbJob = fallback();
-            await fbJob?.playPromise;
-          } finally {
-            entry.releaseNext?.();
-            entry.resolvePlay?.();
-          }
-          return res;
-        }
-        entry.onPlayEnd?.(false);
-        entry.releaseNext?.();
-        entry.resolvePlay?.();
+        clearNativeTurns(turnId);
+        return runFallback(res);
       }
       return res;
     });
@@ -171,29 +194,43 @@ export function createGroupStreamCoordinator({
 
   function bargeIn(reason = 'user_barge_in') {
     const api = apiProvider();
+    const hadWork = activeTurns.size > 0 || hasActiveNativeTurns();
     failAllTurns();
+    clearNativeTurns();
     webBarrier = Promise.resolve();
-    enqueueTail = Promise.resolve();
-    if (!supportsStreamingTts(api)) return Promise.resolve({ ok: false, unsupported: true });
-    return api.bargeIn({ reason });
+    if (!supportsStreamingTts(api)) {
+      enqueueTail = Promise.resolve();
+      return Promise.resolve({ ok: false, unsupported: true });
+    }
+    if (!hadWork && reason !== 'user_barge_in') {
+      enqueueTail = Promise.resolve();
+      return Promise.resolve({ ok: true, idle: true, cancelMs: 0 });
+    }
+    const p = api.bargeIn({ reason });
+    enqueueTail = p.catch(() => {});
+    return p;
   }
 
   function stopAll() {
     const hadTurns = activeTurns.size > 0;
     failAllTurns();
     webBarrier = Promise.resolve();
-    enqueueTail = Promise.resolve();
     const api = apiProvider();
     if (hadTurns && supportsStreamingTts(api)) {
-      void api.bargeIn({ reason: 'explicit_stop' });
+      clearNativeTurns();
+      enqueueTail = api.bargeIn({ reason: 'explicit_stop' }).catch(() => {});
+    } else {
+      enqueueTail = Promise.resolve();
     }
   }
 
   function onOutputBlocked() {
+    const hadTurns = activeTurns.size > 0;
     failAllTurns();
     const api = apiProvider();
-    if (supportsStreamingTts(api)) {
-      void api.bargeIn({ reason: 'audio_route_blocked' });
+    if (hadTurns && supportsStreamingTts(api)) {
+      clearNativeTurns();
+      enqueueTail = api.bargeIn({ reason: 'audio_route_blocked' }).catch(() => {});
     }
   }
 
@@ -231,8 +268,10 @@ export async function speakGroupAutoMessageOrFallback({
     return fallbackSpeak?.();
   }
   const directed = directSpeech(spokenText || clean, { language: gate.language });
+  const turnId = `gmsg_${msg?.id || Date.now()}`;
+  markNativeTurnActive(turnId);
   const res = await api.enqueueSpeakerTurn({
-    turnId: `gmsg_${msg?.id || Date.now()}`,
+    turnId,
     speakerId: gate.speakerId,
     text: clean,
     priority: 'groupTurn',
@@ -242,6 +281,9 @@ export async function speakGroupAutoMessageOrFallback({
     actingIntensity: 'delicate',
     bluetoothOnly: gate.bluetoothOnly
   });
-  if (!res?.ok) return fallbackSpeak?.();
+  if (!res?.ok) {
+    clearNativeTurns(turnId);
+    return fallbackSpeak?.();
+  }
   return res;
 }

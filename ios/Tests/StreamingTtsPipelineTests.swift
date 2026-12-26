@@ -299,4 +299,158 @@ final class StreamingTtsPipelineTests: XCTestCase {
         XCTAssertEqual(probeState.unloadReasons.last, .backgroundReclaim)
         withExtendedLifetime(lifecycle) {}
     }
+
+    func testIdleBargeInAndRouteEventsEmitZeroGhostEventsAndPreserveTelemetry() async {
+        let synth = StreamingTtsMockSynthesizer(chunkDelayMs: 25)
+        let sink = StreamingTtsMockPcmSink(chunkDurationMs: 240)
+        let log = StreamingTtsMockEventLog()
+        let telemetry = StreamingTtsTelemetryStore()
+        telemetry.recordBargeIn(cancelMs: 18.4)
+
+        let pipeline = StreamingTtsPipeline(
+            synthesizer: synth,
+            player: sink,
+            telemetry: telemetry,
+            onEvent: { event in
+                Task { await log.append(event) }
+            }
+        )
+
+        // 1. Repeated idle barge-in calls must be silent no-ops and preserve lastBargeInCancelMs.
+        for reason: StreamingTtsInterruptReason in [.backgrounded, .explicitStop, .audioRouteBlocked, .explicitStop] {
+            let res = await pipeline.bargeInWithStatus(reason: reason)
+            XCTAssertTrue(res.idle)
+            XCTAssertEqual(res.cancelMs, 0.0, accuracy: 0.01)
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let eventsAfterIdle = await log.events
+        XCTAssertEqual(eventsAfterIdle.count, 0)
+        XCTAssertEqual(telemetry.snapshotFields()["lastBargeInCancelMs"] as? Double, 18.4)
+
+        // 2. Idle StreamingPcmPlayer ignores duplicate routeChangeNotification callbacks.
+        let center = NotificationCenter()
+        let routeHits = StreamingCancellationFlag()
+        let realPlayer = StreamingPcmPlayer(
+            sampleRate: 32000,
+            notificationCenter: center,
+            routeChecker: { false }
+        )
+        realPlayer.onRouteBlocked = {
+            routeHits.cancel()
+        }
+        realPlayer.updateBluetoothOnly(true)
+        for _ in 0..<5 {
+            center.post(name: AVAudioSession.routeChangeNotification, object: nil)
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(routeHits.isCancelled)
+
+        // 3. Double explicit_stop during active playback emits ONLY 1 interrupted event in < 100ms.
+        _ = await pipeline.speakFullText(turnId: "exp1", speakerId: "hq:enya_zh", text: Self.threeChunkSample)
+        await waitUntil { sink.isPlaying }
+        let r1 = await pipeline.bargeInWithStatus(reason: .explicitStop)
+        let r2 = await pipeline.bargeInWithStatus(reason: .explicitStop)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertFalse(r1.idle)
+        XCTAssertTrue(r2.idle)
+        XCTAssertLessThan(r1.cancelMs, 100.0)
+        let allEvents = await log.events
+        let interruptedCount = allEvents.filter {
+            if case .interrupted = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(interruptedCount, 1)
+    }
+
+    @MainActor func testHomeAndOneOnOneOfflineSpeechRouteThroughStreamingPipeline() async throws {
+        defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("qiban-home-stream-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Install a valid synthetic v2 HQ voice manifest so VoicePackageLibrary.allVoices() loads cleanly.
+        let packDir = dir.appendingPathComponent("packs/demo-pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: packDir, withIntermediateDirectories: true)
+        let zeroSha = String(repeating: "0", count: 64)
+        var manifestFiles: [String: VoiceManifest.File] = [
+            "shared/bert.onnx": .init(bytes: 0, sha256: zeroSha),
+            "shared/tokenizer.json": .init(bytes: 0, sha256: zeroSha),
+            "resources/empty.dict": .init(bytes: 0, sha256: zeroSha)
+        ]
+        for f in ["config.json", "conditioning.json", "reference_bert.bin", "prompt_semantic.bin", "refer_spec.bin", "gpt_encoder.onnx", "gpt_step.onnx", "sovits.onnx"] {
+            manifestFiles["voices/zh/\(f)"] = .init(bytes: 0, sha256: zeroSha)
+        }
+        let manifest = VoiceManifest(
+            schema: "qiban-offline-voice/2",
+            id: "demo-pack",
+            title: "测试离线包",
+            frontendRevision: "384a2f995c48ef1903373ac8814569a8925779ba",
+            voices: [.init(id: "enya_zh", title: "恩雅", language: "zh", directory: "voices/zh")],
+            files: manifestFiles
+        )
+        try JSONEncoder().encode(manifest).write(to: packDir.appendingPathComponent("manifest.json"))
+
+        let speech = CompanionSpeech(
+            library: VoicePackageLibrary(directory: dir),
+            fastLibrary: FastVoicePackageLibrary(directory: dir.appendingPathComponent("fast", isDirectory: true)),
+            useUIKitBackgroundTask: false
+        )
+        XCTAssertEqual(speech.voices.first?.id, "enya_zh")
+
+        let synth = StreamingTtsMockSynthesizer(chunkDelayMs: 20)
+        let sink = StreamingTtsMockPcmSink(chunkDurationMs: 45)
+        let telemetry = StreamingTtsTelemetryStore()
+        speech.nativeStreamingHost.pipelineFactoryForTesting = { onEvent, onMouthLevel, onBusyChanged in
+            onMouthLevel(0.42)
+            return StreamingTtsPipeline(
+                synthesizer: synth,
+                player: sink,
+                telemetry: telemetry,
+                onEvent: onEvent,
+                onBusyChanged: onBusyChanged
+            )
+        }
+
+        var prefs = SpeechPreferences()
+        prefs.enabled = true
+        prefs.voiceID = "enya_zh"
+        prefs.language = "zh"
+
+        // 1. Home offline speak() routes via StreamingTtsPipeline, fires playbackStarted & completion(true).
+        let homeDone = StreamingCancellationFlag()
+        let homeOk = StreamingCancellationFlag()
+        let msg = Message(role: "assistant", content: "早上好呀指挥官，今天外面的风特别温柔呢！")
+        speech.speak(msg, preferences: prefs, remote: nil, inCall: false, bluetoothOnly: false) { ok in
+            if ok { homeOk.cancel() }
+            homeDone.cancel()
+        }
+        await waitUntil { homeDone.isCancelled }
+        XCTAssertTrue(homeOk.isCancelled)
+        XCTAssertEqual(speech.playbackStarted?.messageID, msg.id)
+        XCTAssertEqual(telemetry.snapshotFields()["lastPipelineMode"] as? String, "streaming")
+
+        // 2. Native 1v1 VoiceCall beginStreamingSpeak() + enqueueStreamingSentence() + finishStreamingSpeak().
+        let callDone = StreamingCancellationFlag()
+        let callOk = StreamingCancellationFlag()
+        let callMsgId = UUID()
+        let began = speech.beginStreamingSpeak(
+            messageID: callMsgId,
+            preferences: prefs,
+            remote: nil,
+            inCall: true,
+            speakerphone: true,
+            bluetoothOnly: false
+        ) { ok in
+            if ok { callOk.cancel() }
+            callDone.cancel()
+        }
+        XCTAssertTrue(began)
+        speech.enqueueStreamingSentence("欢迎回来呀，今天过得开心吗？")
+        speech.enqueueStreamingSentence("晚点我们一起去海边散步吧。")
+        speech.finishStreamingSpeak()
+        await waitUntil { callDone.isCancelled }
+        XCTAssertTrue(callOk.isCancelled)
+        XCTAssertEqual(speech.playbackStarted?.messageID, callMsgId)
+        XCTAssertFalse(speech.busy)
+    }
 }

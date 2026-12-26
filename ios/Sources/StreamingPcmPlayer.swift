@@ -14,6 +14,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var engineColdStarted = true
+    private var idlePauseWorkItem: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
     var onMouthLevel: (@Sendable (Float) -> Void)?
@@ -56,7 +57,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         let active = syncState.setBluetoothOnly(enabled)
         if enabled && active && !routeChecker() {
             audioQueue.async { [weak self] in
-                self?.enforceRouteBlockOnAudioQueue()
+                self?.enforceRouteBlockOnAudioQueue(fromActivePlay: true)
             }
         }
     }
@@ -90,6 +91,20 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     func fadeOutAndStop(fadeMs: Int, reason: StreamingTtsInterruptReason) async -> Double {
         let started = ProcessInfo.processInfo.systemUptime
         let clampedFade = max(4, min(StreamingTtsContract.defaultFadeOutMs, fadeMs))
+        let (wasPlaying, drained) = syncState.bumpEpochAndDrainWithState()
+        for callback in drained {
+            callback(false)
+        }
+        onMouthLevel?(0)
+        guard wasPlaying else {
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.playerNode?.stop()
+                self.playerNode?.reset()
+                self.scheduleIdleEnginePauseOnAudioQueue()
+            }
+            return 0
+        }
         return await withCheckedContinuation { continuation in
             audioQueue.async { [weak self] in
                 guard let self else {
@@ -110,9 +125,12 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         onStart: @escaping @Sendable (TimeInterval) async -> Void,
         finish: @escaping (Bool) -> Void
     ) {
+        idlePauseWorkItem?.cancel()
+        idlePauseWorkItem = nil
+        let entryEpoch = syncState.currentEpoch()
         let snapshot = syncState.readConfig()
         if snapshot.bluetoothOnly && !routeChecker() {
-            onRouteBlocked?()
+            enforceRouteBlockOnAudioQueue(fromActivePlay: true)
             finish(false)
             return
         }
@@ -128,14 +146,17 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
             finish(true)
             return
         }
-        engineColdStarted = false
 
         guard let node = ensureEngineReadyOnAudioQueue() else {
             finish(false)
             return
         }
 
-        let (epoch, token) = syncState.registerCompletion(finish)
+        guard let token = syncState.registerCompletionIfEpochMatches(entryEpoch, finish) else {
+            finish(false)
+            return
+        }
+        engineColdStarted = false
         node.volume = snapshot.volume
         if !node.isPlaying {
             node.play()
@@ -151,7 +172,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
                 await startTask.value
                 guard let self else { return }
                 self.audioQueue.async { [weak self] in
-                    self?.completeTokenOnAudioQueue(token: token, expectedEpoch: epoch)
+                    self?.completeTokenOnAudioQueue(token: token, expectedEpoch: entryEpoch)
                 }
             }
         }
@@ -161,8 +182,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         let (callback, stillPlaying) = syncState.takeCompletion(token: token, expectedEpoch: expectedEpoch)
         if !stillPlaying {
             onMouthLevel?(0)
-            engine?.pause()
-            engineColdStarted = true
+            scheduleIdleEnginePauseOnAudioQueue()
         }
         callback?(true)
     }
@@ -172,18 +192,12 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         startedAt: TimeInterval,
         done: @escaping (Double) -> Void
     ) {
-        for callback in syncState.bumpEpochAndDrain() {
-            callback(false)
-        }
-        onMouthLevel?(0)
-
         guard let node = playerNode, node.isPlaying else {
             playerNode?.stop()
             playerNode?.reset()
-            engine?.pause()
-            engineColdStarted = true
             let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
             done(elapsedMs)
+            scheduleIdleEnginePauseOnAudioQueue()
             return
         }
 
@@ -200,13 +214,23 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
                     self.playerNode?.stop()
                     self.playerNode?.reset()
                     self.playerNode?.volume = self.syncState.readConfig().volume
-                    self.engine?.pause()
-                    self.engineColdStarted = true
                     let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
                     done(elapsedMs)
+                    self.scheduleIdleEnginePauseOnAudioQueue()
                 }
             }
         }
+    }
+
+    private func scheduleIdleEnginePauseOnAudioQueue() {
+        idlePauseWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.syncState.isPlaying else { return }
+            self.engine?.pause()
+            self.engineColdStarted = true
+        }
+        idlePauseWorkItem = item
+        audioQueue.asyncAfter(deadline: .now() + 2.0, execute: item)
     }
 
     private func ensureEngineReadyOnAudioQueue() -> AVAudioPlayerNode? {
@@ -233,17 +257,18 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         return activeNode
     }
 
-    private func enforceRouteBlockOnAudioQueue() {
+    private func enforceRouteBlockOnAudioQueue(fromActivePlay: Bool = false) {
+        let (wasPlaying, drained) = syncState.bumpEpochAndDrainWithState()
+        guard wasPlaying || fromActivePlay else { return }
         playerNode?.volume = 0
         playerNode?.stop()
         playerNode?.reset()
-        engine?.pause()
-        engineColdStarted = true
-        for callback in syncState.bumpEpochAndDrain() {
+        for callback in drained {
             callback(false)
         }
         onMouthLevel?(0)
         onRouteBlocked?()
+        scheduleIdleEnginePauseOnAudioQueue()
     }
 
     private func installAudioSessionObservers() {
@@ -254,9 +279,9 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             let cfg = self.syncState.readConfig()
-            if cfg.bluetoothOnly && !self.routeChecker() {
+            if cfg.bluetoothOnly && self.syncState.isPlaying && !self.routeChecker() {
                 self.audioQueue.async { [weak self] in
-                    self?.enforceRouteBlockOnAudioQueue()
+                    self?.enforceRouteBlockOnAudioQueue(fromActivePlay: false)
                 }
             }
         }
@@ -267,7 +292,11 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         ) { [weak self] note in
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
             if rawType == AVAudioSession.InterruptionType.began.rawValue {
-                guard let self else { return }
+                guard let self, self.syncState.isPlaying else { return }
+                let (_, drained) = self.syncState.bumpEpochAndDrainWithState()
+                for callback in drained {
+                    callback(false)
+                }
                 self.audioQueue.async { [weak self] in
                     guard let self else { return }
                     self.stopWithFadeOnAudioQueue(

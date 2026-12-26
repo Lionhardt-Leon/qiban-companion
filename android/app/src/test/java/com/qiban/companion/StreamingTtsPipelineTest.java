@@ -264,6 +264,55 @@ public class StreamingTtsPipelineTest {
         }
     }
 
+    @Test
+    public void idleBargeInEmitsZeroGhostEventsPreservesTelemetryAndExplicitStopSingleFires() throws Exception {
+        StreamingTtsTestMocks.MockSynthesizer synth = new StreamingTtsTestMocks.MockSynthesizer(25L, 2);
+        StreamingTtsTestMocks.MockPcmPlayer sink = new StreamingTtsTestMocks.MockPcmPlayer(240L);
+        List<StreamingTtsEvent> events = new CopyOnWriteArrayList<>();
+        StreamingTtsTelemetryStore telemetry = new StreamingTtsTelemetryStore();
+        telemetry.recordBargeIn(18.4);
+
+        try (StreamingTtsPipeline pipeline = new StreamingTtsPipeline(
+                synth, sink, telemetry, events::add, null
+        )) {
+            // 1. Repeated idle barge-in calls must be silent no-ops and preserve lastBargeInCancelMs.
+            StreamingTtsContract.InterruptReason[] reasons = new StreamingTtsContract.InterruptReason[]{
+                    StreamingTtsContract.InterruptReason.BACKGROUNDED,
+                    StreamingTtsContract.InterruptReason.EXPLICIT_STOP,
+                    StreamingTtsContract.InterruptReason.AUDIO_ROUTE_BLOCKED,
+                    StreamingTtsContract.InterruptReason.EXPLICIT_STOP
+            };
+            for (StreamingTtsContract.InterruptReason r : reasons) {
+                StreamingTtsArbiterModels.BargeInResult res = pipeline.bargeInWithStatus(r);
+                assertTrue(res.idle());
+                assertEquals(0.0, res.cancelMs(), 0.01);
+            }
+            pipeline.bargeInNonBlocking(StreamingTtsContract.InterruptReason.EXPLICIT_STOP);
+            Thread.sleep(40L);
+            assertTrue("Idle bargeIn must produce 0 ghost interrupted events", events.isEmpty());
+            assertEquals(18.4, telemetry.snapshotJson().optDouble("lastBargeInCancelMs"), 0.01);
+
+            // 2. Double explicit_stop during active playback emits ONLY 1 interrupted event in < 100ms.
+            pipeline.speakFullText(
+                    "exp1", "hq:enya_zh", THREE_CHUNK_SAMPLE,
+                    StreamingTtsContract.Priority.USER_REPLY, "zh", 1.0f, "neutral", "delicate", true, null
+            );
+            assertTrue(StreamingTtsTestMocks.waitUntil(2000L, sink::isPlaying));
+            StreamingTtsArbiterModels.BargeInResult r1 =
+                    pipeline.bargeInWithStatus(StreamingTtsContract.InterruptReason.EXPLICIT_STOP);
+            StreamingTtsArbiterModels.BargeInResult r2 =
+                    pipeline.bargeInWithStatus(StreamingTtsContract.InterruptReason.EXPLICIT_STOP);
+            Thread.sleep(40L);
+            assertFalse(r1.idle());
+            assertTrue(r2.idle());
+            assertTrue(r1.cancelMs() < 100.0);
+            long interruptedCount = events.stream()
+                    .filter(e -> e.kind == StreamingTtsEvent.Kind.INTERRUPTED)
+                    .count();
+            assertEquals(1L, interruptedCount);
+        }
+    }
+
     private static int indexOfEvent(List<StreamingTtsEvent> events, StreamingTtsEvent.Kind kind, String turnId) {
         List<StreamingTtsEvent> snapshot = new ArrayList<>(events);
         for (int i = 0; i < snapshot.size(); i++) {

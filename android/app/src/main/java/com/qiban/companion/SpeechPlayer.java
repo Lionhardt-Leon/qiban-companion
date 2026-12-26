@@ -22,7 +22,8 @@ final class SpeechPlayer implements AutoCloseable {
             this::isBusy,
             NeuralVoice::releaseSharedBert
     );
-    final Semaphore localSynthGate = new Semaphore(2);
+    final Semaphore localSynthGate = new Semaphore(1, true);
+    private final Set<AtomicBoolean> activeLegacySyntheses = ConcurrentHashMap.newKeySet();
     private final Map<String, String> japanese = new ConcurrentHashMap<>();
     private record VoiceTarget(File packDir,String voiceID,String language,String voiceDir){}
     private VoiceTarget resolveLocalVoice(String selId,String fallbackLanguage)throws IOException {
@@ -129,7 +130,18 @@ final class SpeechPlayer implements AutoCloseable {
     private volatile boolean active=false;
     volatile boolean streamingBusy = false;
     volatile Runnable streamingStopHook = null;
+    volatile AndroidSpeechStreamingHost homeStreamingDelegate = null;
     final AtomicInteger synthInFlight = new AtomicInteger();
+
+    boolean cancelAllLegacySyntheses() {
+        boolean had = active;
+        cancellation.set(true);
+        for (AtomicBoolean token : activeLegacySyntheses) {
+            token.set(true);
+            had = true;
+        }
+        return had;
+    }
 
     NeuralVoice acquireVoiceForStreaming(String cleanId, String language, String computeMode) throws Exception {
         return acquireLocalVoice(resolveLocalVoice(cleanId, language), computeMode, localInferenceThreads());
@@ -195,16 +207,8 @@ final class SpeechPlayer implements AutoCloseable {
         }
         return out;
     }
-    private static float[] padPcm(float[] src,int leadMs,int trailMs){
-        int lead=Math.max(0,leadMs*32),trail=Math.max(0,trailMs*32);
-        if(lead==0&&trail==0)return src;
-        float[] out=new float[lead+src.length+trail];
-        int fade=lead>0?Math.min(src.length,96):0;
-        for(int i=0;i<src.length;i++){
-            float g=(fade>0&&i<fade)?((float)i/fade):1.0f;
-            out[lead+i]=src[i]*g;
-        }
-        return out;
+    private static float[] padPcm(float[] src, int leadMs, int trailMs) {
+        return AndroidSpeechStreamingHost.padPcm(src, leadMs, trailMs);
     }
     private JSONObject speak(JSONObject input,Runnable actualStart,JSONObject draft)throws Exception {
         JSONObject global=store().settings().getJSONObject("speech"),speech=new JSONObject((draft==null?global:draft).toString());if(!global.optBoolean("enabled",true))return new JSONObject().put("skipped",true);
@@ -250,6 +254,14 @@ final class SpeechPlayer implements AutoCloseable {
                 for(String p:SpokenDialogue.sentences(line))fb.add(new SpokenDialogue.Segment(p,targetLang,emo,pause));
                 resolvedSegments=fb;
             }
+        }
+        JSONObject remotePref = forceLocal ? null : network.service("tts");
+        boolean useRemote = remotePref != null && remotePref.optBoolean("enabled");
+        String selVoice = speech.optString("voiceID", "system.zh");
+        AndroidSpeechStreamingHost homeDelegate = homeStreamingDelegate;
+        if (!useRemote && !selVoice.startsWith("system.") && homeDelegate != null && !packs.allVoicePackDirs().isEmpty()
+                && homeDelegate.trySpeakSegments(id, selVoice, resolvedSegments, targetLang, speech, emotionOverride, actingIntensity, actualStart)) {
+            return new JSONObject().put("started", true).put("spokenChinese", zh).put("spokenJapanese", ja);
         }
         worker.execute(() -> {
             if (ticket != generation.get()) {
@@ -374,7 +386,11 @@ final class SpeechPlayer implements AutoCloseable {
     void stop() {
         active = false;
         generation.incrementAndGet();
-        cancellation.set(true);
+        cancelAllLegacySyntheses();
+        AndroidSpeechStreamingHost homeDelegate = homeStreamingDelegate;
+        if (homeDelegate != null) {
+            homeDelegate.onStop();
+        }
         Runnable stopHook = streamingStopHook;
         if (stopHook != null) {
             stopHook.run();
@@ -455,21 +471,32 @@ final class SpeechPlayer implements AutoCloseable {
         if(segments.isEmpty())return new JSONObject().put("skipped",true);
         String computeMode = speech.optString("computeMode", "automatic");
         int threads = localInferenceThreads();
-        localSynthGate.acquire();
-        synthInFlight.incrementAndGet();
-        localVoicePool.onActivityStarted();
+        AtomicBoolean localCancel = new AtomicBoolean(false);
+        activeLegacySyntheses.add(localCancel);
+        boolean acquired = false;
         float[] pcm;
         try {
+            if (localCancel.get() || Thread.currentThread().isInterrupted()) {
+                localCancel.set(true);
+                throw new InterruptedException("语音合成已取消。");
+            }
+            localSynthGate.acquire();
+            acquired = true;
+            synthInFlight.incrementAndGet();
+            localVoicePool.onActivityStarted();
+            if (localCancel.get() || Thread.currentThread().isInterrupted()) {
+                localCancel.set(true);
+                throw new InterruptedException("语音合成已取消。");
+            }
             CoreDiagnostics.recordBreadcrumb(context.getCacheDir(), vt.voiceID(), "synthesize-wav", "running");
             NeuralVoice engine = acquireLocalVoice(vt, computeMode, threads);
             ArrayList<float[]> chunks = new ArrayList<>(segments.size());
             ArrayList<Integer> gaps = new ArrayList<>(segments.size());
             int leadPad = 2560; // 80ms lead-in silence at 32kHz to prevent Bluetooth first-syllable clipping
             int totalLen = leadPad;
-            AtomicBoolean localCancel = new AtomicBoolean(false);
             for (int i = 0; i < segments.size(); i++) {
                 SpokenDialogue.Segment seg = segments.get(i);
-                if (Thread.currentThread().isInterrupted()) {
+                if (localCancel.get() || Thread.currentThread().isInterrupted()) {
                     localCancel.set(true);
                     throw new InterruptedException("语音合成已取消。");
                 }
@@ -488,26 +515,20 @@ final class SpeechPlayer implements AutoCloseable {
             }
             CoreDiagnostics.recordBreadcrumb(context.getCacheDir(), vt.voiceID(), "finished", "complete");
         } catch (Exception | LinkageError e) {
-            String state = (e instanceof InterruptedException) ? "cancelled" : "failed";
+            String state = (e instanceof InterruptedException || localCancel.get()) ? "cancelled" : "failed";
             CoreDiagnostics.recordBreadcrumb(context.getCacheDir(), vt.voiceID(), "finished", state);
             throw e;
         } finally {
-            localVoicePool.onActivityFinished();
-            synthInFlight.decrementAndGet();
-            localSynthGate.release();
+            activeLegacySyntheses.remove(localCancel);
+            if (acquired) {
+                localVoicePool.onActivityFinished();
+                synthInFlight.decrementAndGet();
+                localSynthGate.release();
+            }
         }
-        byte[] wav=encodeWav16(pcm,32000);
-        return new JSONObject().put("audioBase64",android.util.Base64.encodeToString(wav,android.util.Base64.NO_WRAP)).put("mime","audio/wav").put("source","offline");
+        byte[] wav = AndroidSpeechStreamingHost.encodeWav16(pcm, 32000);
+        return new JSONObject().put("audioBase64", android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)).put("mime", "audio/wav").put("source", "offline");
     }
-    private static byte[] encodeWav16(float[] samples,int rate){
-        int dataLen=samples.length*2;byte[] out=new byte[44+dataLen];
-        out[0]='R';out[1]='I';out[2]='F';out[3]='F';putIntLE(out,4,36+dataLen);out[8]='W';out[9]='A';out[10]='V';out[11]='E';
-        out[12]='f';out[13]='m';out[14]='t';out[15]=' ';putIntLE(out,16,16);out[20]=1;out[22]=1;putIntLE(out,24,rate);putIntLE(out,28,rate*2);out[32]=2;out[34]=16;
-        out[36]='d';out[37]='a';out[38]='t';out[39]='a';putIntLE(out,40,dataLen);
-        int pos=44;for(float s:samples){float c=Float.isFinite(s)?Math.max(-1f,Math.min(1f,s)):0f;int v=(int)(c*32767f);out[pos++]=(byte)(v&0xff);out[pos++]=(byte)((v>>8)&0xff);}
-        return out;
-    }
-    private static void putIntLE(byte[] b,int o,int v){b[o]=(byte)(v&0xff);b[o+1]=(byte)((v>>8)&0xff);b[o+2]=(byte)((v>>16)&0xff);b[o+3]=(byte)((v>>24)&0xff);}
     void releaseMemory() {
         stop();
         localVoicePool.releaseAll(NeuralVoice::releaseSharedBert);

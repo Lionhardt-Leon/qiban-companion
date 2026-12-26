@@ -50,8 +50,11 @@ final class StreamingTtsArbiterModels {
             long newEpoch,
             String interruptedTurnId,
             List<StreamingTtsContract.CancellationFlag> cancelledFlags,
-            boolean hadActivePlayback
+            boolean hadActivePlayback,
+            boolean hadActiveWork
     ) {}
+
+    record BargeInResult(boolean idle, double cancelMs, long generationEpoch) {}
 
     record StartTurnResult(long epoch, BargeInEffect preemption) {}
 
@@ -82,6 +85,7 @@ final class StreamingTtsArbiterModels {
         final String emotion;
         final String actingIntensity;
         final long createdNanos;
+        long activeSinceNanos;
         final StreamingTtsClauseSplitter splitter;
         final Deque<PendingChunk> pendingChunks = new ArrayDeque<>();
 
@@ -105,6 +109,7 @@ final class StreamingTtsArbiterModels {
                 String actingIntensity,
                 long generationEpoch,
                 long createdNanos,
+                long activeSinceNanos,
                 StreamingTtsClauseSplitter splitter
         ) {
             this.turnId = turnId;
@@ -116,6 +121,7 @@ final class StreamingTtsArbiterModels {
             this.actingIntensity = actingIntensity;
             this.generationEpoch = generationEpoch;
             this.createdNanos = createdNanos;
+            this.activeSinceNanos = activeSinceNanos;
             this.splitter = splitter;
         }
 
@@ -162,6 +168,27 @@ final class StreamingTtsArbiterModels {
         }
     }
 
+    static TurnState createTurn(
+            String turnId, String speakerId, StreamingTtsContract.Priority priority,
+            String language, float speed, String emotion, String actingIntensity,
+            long epoch, long nowNanos, boolean isImmediateHead,
+            StreamingTtsClauseSplitter.SplitConfig splitConfig
+    ) {
+        return new TurnState(
+                turnId,
+                speakerId == null ? "" : speakerId,
+                priority,
+                safeDefault(language, "zh"),
+                speed,
+                safeDefault(emotion, "neutral"),
+                safeDefault(actingIntensity, "delicate"),
+                epoch,
+                nowNanos,
+                isImmediateHead ? nowNanos : -1L,
+                new StreamingTtsClauseSplitter(splitConfig)
+        );
+    }
+
     static TurnState findActiveMutableTurn(List<TurnState> turns, String turnId) {
         for (TurnState turn : turns) {
             if (Objects.equals(turn.turnId, turnId) && !turn.cancelled && !turn.inputFinished) {
@@ -198,13 +225,20 @@ final class StreamingTtsArbiterModels {
         return -1;
     }
 
-    static void pruneDrainedTurns(List<TurnState> turns, String playingTurnId) {
+    static void promoteHeadIfNeeded(List<TurnState> turns, long nowNanos) {
+        if (!turns.isEmpty() && turns.get(0).activeSinceNanos < 0L) {
+            turns.get(0).activeSinceNanos = nowNanos;
+        }
+    }
+
+    static void pruneDrainedTurns(List<TurnState> turns, String playingTurnId, long nowNanos) {
         Iterator<TurnState> it = turns.iterator();
         while (it.hasNext()) {
             if (it.next().isFullyDrained(playingTurnId)) {
                 it.remove();
             }
         }
+        promoteHeadIfNeeded(turns, nowNanos);
     }
 
     static void restampAll(

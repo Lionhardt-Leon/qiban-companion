@@ -243,11 +243,12 @@ const iosSpoken = await readFile(join(ROOT, 'ios/Sources/SpokenDialogue.swift'),
 const iosPrefs = await readFile(join(ROOT, 'ios/Sources/SpeechPreferences.swift'), 'utf-8');
 const iosEngine = await readFile(join(ROOT, 'ios/Sources/OfflineVoiceEngine.swift'), 'utf-8');
 const iosSpeech = await readFile(join(ROOT, 'ios/Sources/CompanionSpeech.swift'), 'utf-8');
+const iosWorkerRender = await readFile(join(ROOT, 'ios/Sources/SpeechEngineWorker+Render.swift'), 'utf-8');
 const iosCtrl = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
 check(() => assert.ok(iosSpoken.includes('soft, intimate') && iosSpoken.includes('SpeechActingIntensity') && iosSpoken.includes('SpeechProsodyProfile')));
 check(() => assert.ok(iosPrefs.includes('var actingIntensity:String? = nil') && iosPrefs.includes('mergeShortInterjections')));
 check(() => assert.ok(iosEngine.includes('prosody.speedMultiplier') && iosEngine.includes('cumulative >= topP')));
-check(() => assert.ok(iosSpeech.includes('renderSegments(') && iosSpeech.includes('renderSegmentsBuffer(') && iosSpeech.includes('trailSilenceMs')));
+check(() => assert.ok((iosSpeech + '\n' + iosWorkerRender).includes('renderSegments(') && iosSpeech.includes('renderSegmentsBuffer(') && iosSpeech.includes('trailSilenceMs')));
 check(() => assert.ok(iosCtrl.includes('parseSegments(') && iosCtrl.includes('actingIntensity')));
 
 const andArchive = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/ArchiveStore.java'), 'utf-8');

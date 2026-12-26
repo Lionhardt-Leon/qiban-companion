@@ -72,8 +72,8 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         this.onRouteBlocked = onRouteBlocked;
         this.deviceCallback = StreamingPcmAudioRoute.registerRemovalGuard(
                 audioManager,
-                () -> !closed.get() && isPrivacyBlocked(),
-                this::enforceRouteBlockImmediate
+                () -> !closed.get() && playing.get() && isPrivacyBlocked(),
+                () -> enforceRouteBlockImmediate(false)
         );
     }
 
@@ -86,7 +86,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
     public void updateBluetoothOnly(boolean enabled) {
         bluetoothOnly.set(enabled);
         if (enabled && playing.get() && !headsetChecker.getAsBoolean()) {
-            enforceRouteBlockImmediate();
+            enforceRouteBlockImmediate(true);
         }
     }
 
@@ -103,7 +103,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
             return !closed.get();
         }
         if (isPrivacyBlocked()) {
-            enforceRouteBlockImmediate();
+            enforceRouteBlockImmediate(true);
             return false;
         }
         int leadMs;
@@ -231,7 +231,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
                 return false;
             }
             if (isPrivacyBlocked()) {
-                enforceRouteBlockImmediate();
+                enforceRouteBlockImmediate(true);
                 return false;
             }
             int count = Math.min(WRITE_SLICE_SAMPLES, pcm.length - offset);
@@ -267,7 +267,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         long lastProgressNs = System.nanoTime();
         while (!closed.get() && localEpoch == playbackEpoch.get()) {
             if (isPrivacyBlocked()) {
-                enforceRouteBlockImmediate();
+                enforceRouteBlockImmediate(true);
                 return false;
             }
             long head;
@@ -306,8 +306,11 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         return track;
     }
 
-    private void enforceRouteBlockImmediate() {
-        playing.set(false);
+    private void enforceRouteBlockImmediate(boolean fromPlayAttempt) {
+        boolean wasPlaying = playing.getAndSet(false);
+        if (!wasPlaying && !fromPlayAttempt) {
+            return;
+        }
         playbackEpoch.incrementAndGet();
         synchronized (trackOpLock) {
             StreamingPcmAudioRoute.pauseFlushRestore(track, true, targetVolume);

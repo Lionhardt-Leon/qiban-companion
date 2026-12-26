@@ -49,6 +49,13 @@ struct StreamingTtsBargeInEffect: Sendable {
     let interruptedTurnId: String?
     let cancelledFlags: [StreamingCancellationFlag]
     let hadActivePlayback: Bool
+    let hadActiveWork: Bool
+}
+
+struct StreamingTtsBargeInResult: Sendable {
+    let idle: Bool
+    let cancelMs: Double
+    let generationEpoch: UInt64
 }
 
 struct StreamingTtsCancelTurnEffect: Sendable {
@@ -77,6 +84,7 @@ struct StreamingTtsTurnState: Sendable {
     let actingIntensity: SpeechActingIntensity
     var generationEpoch: UInt64
     let createdUptime: TimeInterval
+    var activeSinceUptime: TimeInterval? = nil
     var splitter: StreamingTtsClauseSplitter
     var inputFinished: Bool = false
     var pendingChunks: [StreamingTtsPendingChunk] = []
@@ -94,6 +102,52 @@ struct StreamingTtsTurnState: Sendable {
             && inFlightSynthCount == 0
             && readyCount == 0
             && playingTurnId != turnId
+    }
+
+    static func promoteHeadIfNeeded(_ turns: inout [StreamingTtsTurnState], nowUptime: TimeInterval) {
+        if !turns.isEmpty && turns[0].activeSinceUptime == nil {
+            turns[0].activeSinceUptime = nowUptime
+        }
+    }
+
+    static func restampAll(
+        turns: inout [StreamingTtsTurnState],
+        readyChunks: inout [StreamingPcmChunk],
+        epoch: UInt64
+    ) {
+        for i in turns.indices {
+            turns[i].generationEpoch = epoch
+            turns[i].pendingChunks = turns[i].pendingChunks.map { $0.withEpoch(epoch) }
+        }
+        readyChunks = readyChunks.map { $0.withEpoch(epoch) }
+    }
+
+    mutating func enqueuePieces(_ pieces: [String]) -> [StreamingTtsPendingChunk] {
+        guard !pieces.isEmpty else { return [] }
+        var added: [StreamingTtsPendingChunk] = []
+        for piece in pieces {
+            let chunkIndex = nextChunkIndex
+            nextChunkIndex += 1
+            let isFirst = (chunkIndex == 0)
+            if isFirst {
+                firstChunkChars = StreamingTtsClauseSplitter.effectiveCharCount(of: piece)
+            }
+            let item = StreamingTtsPendingChunk(
+                turnId: turnId,
+                speakerId: speakerId,
+                chunkIndex: chunkIndex,
+                text: piece,
+                language: language,
+                speed: speed,
+                emotion: emotion,
+                actingIntensity: actingIntensity,
+                generationEpoch: generationEpoch,
+                isFirstChunkOfTurn: isFirst
+            )
+            pendingChunks.append(item)
+            added.append(item)
+        }
+        return added
     }
 }
 

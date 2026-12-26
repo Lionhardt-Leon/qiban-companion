@@ -159,15 +159,27 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         return result
     }
 
-    func registerCompletion(_ finish: @escaping (Bool) -> Void) -> (UInt64, UInt64) {
+    func currentEpoch() -> UInt64 {
         lock.lock()
+        let value = playbackEpoch
+        lock.unlock()
+        return value
+    }
+
+    func registerCompletionIfEpochMatches(
+        _ expectedEpoch: UInt64,
+        _ finish: @escaping (Bool) -> Void
+    ) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard playbackEpoch == expectedEpoch else {
+            return nil
+        }
         nextToken &+= 1
         let token = nextToken
-        let epoch = playbackEpoch
         pendingCompletions[token] = finish
         playing = true
-        lock.unlock()
-        return (epoch, token)
+        return token
     }
 
     func takeCompletion(token: UInt64, expectedEpoch: UInt64) -> (((Bool) -> Void)?, Bool) {
@@ -181,14 +193,19 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         return (callback, playing)
     }
 
-    func bumpEpochAndDrain() -> [(Bool) -> Void] {
+    func bumpEpochAndDrainWithState() -> (wasPlaying: Bool, callbacks: [(Bool) -> Void]) {
         lock.lock()
+        let wasPlaying = playing
         playbackEpoch &+= 1
         playing = false
         let callbacks = Array(pendingCompletions.values)
         pendingCompletions.removeAll()
         lock.unlock()
-        return callbacks
+        return (wasPlaying, callbacks)
+    }
+
+    func bumpEpochAndDrain() -> [(Bool) -> Void] {
+        bumpEpochAndDrainWithState().callbacks
     }
 
     func drainAll() -> [(Bool) -> Void] {
@@ -198,5 +215,24 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         pendingCompletions.removeAll()
         lock.unlock()
         return callbacks
+    }
+}
+
+/// Synchronous leaf-locked weak box to wire audio-player callbacks to a pipeline without retain cycles.
+final class StreamingPipelineWeakBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var ref: StreamingTtsPipeline?
+
+    func set(_ pipeline: StreamingTtsPipeline?) {
+        lock.lock()
+        ref = pipeline
+        lock.unlock()
+    }
+
+    func get() -> StreamingTtsPipeline? {
+        lock.lock()
+        let value = ref
+        lock.unlock()
+        return value
     }
 }

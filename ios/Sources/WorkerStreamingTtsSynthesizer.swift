@@ -25,10 +25,16 @@ final class WorkerStreamingTtsSynthesizer: StreamingTtsSynthesizer, @unchecked S
 
     private weak var worker: SpeechEngineWorker?
     private let resolveVoice: VoiceResolver
+    private let onDiagnostics: (@Sendable (String) -> Void)?
 
-    init(worker: SpeechEngineWorker, resolveVoice: @escaping VoiceResolver) {
+    init(
+        worker: SpeechEngineWorker,
+        resolveVoice: @escaping VoiceResolver,
+        onDiagnostics: (@Sendable (String) -> Void)? = nil
+    ) {
         self.worker = worker
         self.resolveVoice = resolveVoice
+        self.onDiagnostics = onDiagnostics
     }
 
     func synthesizeChunk(
@@ -68,6 +74,7 @@ final class WorkerStreamingTtsSynthesizer: StreamingTtsSynthesizer, @unchecked S
                 isFirst: request.isFirstChunkOfTurn
             )
             let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - started) * 1000.0)
+            onDiagnostics?(rendered.diagnostics)
             return StreamingTtsSynthOutput(
                 samples: rendered.samples,
                 sampleRate: rendered.sampleRate,
@@ -86,6 +93,7 @@ final class WorkerStreamingTtsSynthesizer: StreamingTtsSynthesizer, @unchecked S
                 isFirst: request.isFirstChunkOfTurn
             )
             let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - started) * 1000.0)
+            onDiagnostics?(rendered.diagnostics)
             return StreamingTtsSynthOutput(
                 samples: rendered.samples,
                 sampleRate: rendered.sampleRate,

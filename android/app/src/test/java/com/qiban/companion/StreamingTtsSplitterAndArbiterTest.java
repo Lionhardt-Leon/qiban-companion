@@ -17,54 +17,54 @@ import org.junit.Test;
 public class StreamingTtsSplitterAndArbiterTest {
     @Test
     public void twoTierFirstChunkWeakPunctAndHardCeilingMatchIosVectors() {
-        // 1. First chunk cuts immediately on weak punctuation within 8..18 effective chars.
+        // 1. First chunk cuts immediately on weak punctuation within 6..12 effective chars.
         String sample = "今天外面的阳光特别温柔，我们待会儿一起去海边散散步吧，顺便买两杯冰美式坐在长椅上慢慢聊天。晚上回去再做一顿热乎乎的晚餐。";
         List<String> chunks = StreamingTtsClauseSplitter.splitAll(sample);
         assertTrue(chunks.size() >= 2);
         assertEquals("今天外面的阳光特别温柔，", chunks.get(0));
         int firstEff = StreamingTtsClauseSplitter.effectiveCharCount(chunks.get(0));
-        assertTrue(firstEff >= 8 && firstEff <= 18);
+        assertTrue(firstEff >= 6 && firstEff <= 12);
 
-        // 2. Unpunctuated Chinese hits exact 22-char hard ceiling for Chunk 0.
+        // 2. Unpunctuated Chinese hits exact 16-char hard ceiling for Chunk 0.
         String unpunctZh = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳";
         List<String> zhChunks = StreamingTtsClauseSplitter.splitAll(unpunctZh);
         assertEquals(2, zhChunks.size());
-        assertEquals(22, StreamingTtsClauseSplitter.effectiveCharCount(zhChunks.get(0)));
+        assertEquals(16, StreamingTtsClauseSplitter.effectiveCharCount(zhChunks.get(0)));
         assertEquals(unpunctZh, String.join("", zhChunks));
 
-        // 3. Unpunctuated English cuts at safe word boundary without slicing words.
-        String unpunctEn = "Welcome back Commander superlongword continues after boundary";
+        // 3. Unpunctuated English cuts at safe word boundary (<= 16 effective chars) without slicing words.
+        String unpunctEn = "Hello Commander superlongword continues after boundary";
         List<String> enChunks = StreamingTtsClauseSplitter.splitAll(unpunctEn);
         assertTrue(enChunks.size() >= 2);
-        assertEquals("Welcome back Commander", enChunks.get(0));
+        assertEquals("Hello Commander", enChunks.get(0));
         assertTrue(enChunks.get(1).startsWith("superlongword"));
     }
 
     @Test
     public void twoTierSubsequentCadenceWeakFallbackAndWallHardLimit() {
-        // 1. Subsequent chunks stay in 24..48 cadence and prefer strong sentence-end punctuation.
+        // 1. Subsequent chunks stay in 16..28 target cadence and prefer strong sentence-end punctuation.
         String text = "欢迎回来呀指挥官，今天下午在阳台晒太阳，看到一只橘猫趴在栏杆上睡大觉。晚风吹过来的时候空气里都是淡淡的桂花香，感觉整个人都彻底放松下来了。";
         List<String> chunks = StreamingTtsClauseSplitter.splitAll(text);
         assertEquals(3, chunks.size());
         assertEquals("欢迎回来呀指挥官，", chunks.get(0));
         assertTrue(chunks.get(1).endsWith("。"));
         int secondEff = StreamingTtsClauseSplitter.effectiveCharCount(chunks.get(1));
-        assertTrue(secondEff >= 24 && secondEff <= 48);
+        assertTrue(secondEff >= 16 && secondEff <= 28);
 
-        // 2. Subsequent chunk exceeding 56 chars without strong punct falls back to weak punctuation.
-        String longClause = "第一句先快速出来，接下来这一段刻意不放任何句号和感叹号，中间只在第三十多个字附近放一个逗号，然后继续写很多很多描述直到彻底超过五十六个有效字符以上看看会不会自动回退切分。";
+        // 2. Subsequent chunk exceeding 34 chars without strong punct falls back to weak punctuation (<= 34).
+        String longClause = "第一句先快速出来，接下来这一段刻意不放句号感叹号，只在二十多个字附近放一个逗号，然后继续写很多描述直到彻底超过三十四个有效字符以上看看会不会自动回退切分。";
         List<String> longChunks = StreamingTtsClauseSplitter.splitAll(longClause);
         assertTrue(longChunks.size() >= 3);
         assertEquals("第一句先快速出来，", longChunks.get(0));
         assertTrue(longChunks.get(1).endsWith("，"));
-        assertTrue(StreamingTtsClauseSplitter.effectiveCharCount(longChunks.get(1)) <= 56);
+        assertTrue(StreamingTtsClauseSplitter.effectiveCharCount(longChunks.get(1)) <= 34);
 
-        // 3. Absolute 64-char hard limit bounds completely unpunctuated wall of text.
-        String wall = "第一句先快速出来，" + "甲".repeat(80);
+        // 3. Absolute 40-char hard limit bounds completely unpunctuated wall of text (far from 375-step T2S limit).
+        String wall = "第一句先快速出来，" + "甲".repeat(55);
         List<String> wallChunks = StreamingTtsClauseSplitter.splitAll(wall);
         assertEquals(3, wallChunks.size());
-        assertEquals(64, StreamingTtsClauseSplitter.effectiveCharCount(wallChunks.get(1)));
-        assertEquals(16, StreamingTtsClauseSplitter.effectiveCharCount(wallChunks.get(2)));
+        assertEquals(40, StreamingTtsClauseSplitter.effectiveCharCount(wallChunks.get(1)));
+        assertEquals(15, StreamingTtsClauseSplitter.effectiveCharCount(wallChunks.get(2)));
     }
 
     @Test
@@ -241,5 +241,47 @@ public class StreamingTtsSplitterAndArbiterTest {
         assertEquals("user_barge_in", intJson.optString("reason"));
         JSONObject errJson = StreamingTtsEvent.error("t1", "boom", 2L).toBridgeJson();
         assertEquals("error", errJson.optString("event"));
+    }
+
+    @Test
+    public void queuedGroupSpeakerTtfaExcludesPrecedingSpeakerWait() {
+        StreamingTtsArbiter arbiter = new StreamingTtsArbiter();
+        long t0 = 100_000_000_000L; // 100.0s
+        arbiter.startTurn(
+                "spA", "hq:enya_zh", StreamingTtsContract.Priority.GROUP_TURN,
+                "zh", 1.0f, "neutral", "delicate", false, t0
+        );
+        arbiter.appendDelta("spA", "第一句先开始说话吧！");
+        arbiter.finishInput("spA");
+
+        // Speaker B enqueues 50ms later while Speaker A is still head of queue.
+        arbiter.startTurn(
+                "spB", "hq:katya_zh", StreamingTtsContract.Priority.GROUP_TURN,
+                "zh", 1.0f, "neutral", "delicate", false, t0 + 50_000_000L
+        );
+        arbiter.appendDelta("spB", "第二位说话人排在后面等待接棒。");
+        arbiter.finishInput("spB");
+
+        StreamingTtsArbiterModels.SynthWork workA = arbiter.takeNextSynthWork();
+        StreamingTtsContract.SynthOutput out = new StreamingTtsContract.SynthOutput(
+                new float[]{0.1f, 0.2f}, 32000, "ok", 10.0
+        );
+        arbiter.completeSynthesis(workA.request(), out);
+        StreamingTtsContract.PcmChunk playA = arbiter.takeNextPlaybackChunk();
+        StreamingTtsArbiterModels.PlaybackStartInfo startA =
+                arbiter.markPlaybackStarted("spA", playA.generationEpoch(), t0 + 450_000_000L);
+        assertEquals(450.0, startA.ttfaMs(), 0.5);
+
+        StreamingTtsArbiterModels.SynthWork workB = arbiter.takeNextSynthWork();
+        arbiter.completeSynthesis(workB.request(), out);
+
+        // Speaker A finishes at t0 + 7.0s -> Speaker B promoted to head at t0 + 7.0s.
+        arbiter.finishPlaybackChunk(playA, t0 + 7_000_000_000L);
+        StreamingTtsContract.PcmChunk playB = arbiter.takeNextPlaybackChunk();
+        StreamingTtsArbiterModels.PlaybackStartInfo startB =
+                arbiter.markPlaybackStarted("spB", playB.generationEpoch(), t0 + 7_250_000_000L);
+
+        // Speaker B TTFA must reflect ONLY the 250ms handoff gap, NOT the 7.2s queue wait!
+        assertEquals(250.0, startB.ttfaMs(), 0.5);
     }
 }

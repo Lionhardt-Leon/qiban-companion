@@ -3,9 +3,9 @@
 import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { createTtsStreamFilter, filterTextForStreamingTts } from './tts_stream_filter.js';
 import {
-  attachStreamingTtsHooks, ensureStreamingNativeVoices, getCachedStreamingVoices,
-  onInternalStreamingTtsEvent, refreshStreamingNativeVoices, resetStreamingVoiceState,
-  resolveOfflineStreamingVoice, supportsStreamingTts
+  attachStreamingTtsHooks, clearNativeTurns, ensureStreamingNativeVoices, getCachedStreamingVoices,
+  hasActiveNativeTurns, markNativeTurnActive, onInternalStreamingTtsEvent, refreshStreamingNativeVoices,
+  resetStreamingVoiceState, resolveOfflineStreamingVoice, supportsStreamingTts
 } from './tts_stream_voice.js';
 
 export { attachStreamingTtsHooks, refreshStreamingNativeVoices, resolveOfflineStreamingVoice, supportsStreamingTts };
@@ -89,6 +89,7 @@ function dispatchFilteredChunk(session, chunk) {
         return;
       }
       session.streamStartedOk = true;
+      markNativeTurnActive(session.turnId);
       if (session.cancelled || activeTurn !== session) return;
       await session.api.streamAppend(session.turnId, chunk);
       session.appendedCount++;
@@ -208,11 +209,13 @@ export function cancelStreamingTts(turnId, reason = 'cancel_turn', api = globalT
   if (session) {
     session.cancelled = true;
     markHandledMessage(session.turnId);
+    clearNativeTurns(session.turnId);
     activeTurn = null;
     if (session.started && supportsStreamingTts(session.api)) {
       return session.api.streamCancel(session.turnId, reason);
     }
   } else if (turnId && supportsStreamingTts(api)) {
+    clearNativeTurns(turnId);
     return api.streamCancel(turnId, reason);
   }
   return Promise.resolve({ ok: true, skipped: true });
@@ -220,12 +223,15 @@ export function cancelStreamingTts(turnId, reason = 'cancel_turn', api = globalT
 
 export function interruptStreamingTts(reason = 'user_barge_in', api = globalThis.window?.QibanNative) {
   const targetApi = activeTurn?.api || api;
+  const hadActive = Boolean(activeTurn) || hasActiveNativeTurns();
   if (activeTurn) {
     activeTurn.cancelled = true;
     markHandledMessage(activeTurn.turnId);
     activeTurn = null;
   }
+  clearNativeTurns();
   if (!supportsStreamingTts(targetApi)) return Promise.resolve({ ok: false, unsupported: true });
+  if (!hadActive) return Promise.resolve({ ok: true, idle: true, cancelMs: 0 });
   return targetApi.bargeIn({ reason });
 }
 
@@ -271,6 +277,7 @@ export async function speakMessageStreamingOrFallback({
       interruptExisting: true
     });
     if (startRes?.ok) {
+      markNativeTurnActive(turnId);
       await api.streamAppend(turnId, spokenText);
       await api.streamFinish(turnId);
       return { ok: true, streaming: true, turnId };

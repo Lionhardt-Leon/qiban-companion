@@ -26,22 +26,12 @@ final class StreamingTtsArbiter {
     private Integer playingChunkIndex = null;
 
     StreamingTtsArbiter() {
-        this(
-                StreamingTtsClauseSplitter.SplitConfig.DEFAULT,
-                StreamingTtsContract.MAX_PRE_SYNTH_BUFFER_DEPTH,
-                System::nanoTime
-        );
+        this(StreamingTtsClauseSplitter.SplitConfig.DEFAULT, StreamingTtsContract.MAX_PRE_SYNTH_BUFFER_DEPTH, System::nanoTime);
     }
 
-    StreamingTtsArbiter(
-            StreamingTtsClauseSplitter.SplitConfig splitConfig,
-            int maxBufferedChunks,
-            LongSupplier nanoClock
-    ) {
+    StreamingTtsArbiter(StreamingTtsClauseSplitter.SplitConfig splitConfig, int maxBufferedChunks, LongSupplier nanoClock) {
         this.splitConfig = splitConfig == null ? StreamingTtsClauseSplitter.SplitConfig.DEFAULT : splitConfig;
-        this.maxBufferedChunks = Math.max(
-                1, Math.min(StreamingTtsContract.MAX_PRE_SYNTH_BUFFER_DEPTH, maxBufferedChunks)
-        );
+        this.maxBufferedChunks = Math.max(1, Math.min(StreamingTtsContract.MAX_PRE_SYNTH_BUFFER_DEPTH, maxBufferedChunks));
         this.nanoClock = nanoClock == null ? System::nanoTime : nanoClock;
     }
 
@@ -100,17 +90,9 @@ final class StreamingTtsArbiter {
                 generationEpoch = 1L;
             }
             epoch = generationEpoch;
-            turns.add(new StreamingTtsArbiterModels.TurnState(
-                    turnId,
-                    speakerId == null ? "" : speakerId,
-                    safePriority,
-                    StreamingTtsArbiterModels.safeDefault(language, "zh"),
-                    safeSpeed,
-                    StreamingTtsArbiterModels.safeDefault(emotion, "neutral"),
-                    StreamingTtsArbiterModels.safeDefault(actingIntensity, "delicate"),
-                    epoch,
-                    nowNanos,
-                    new StreamingTtsClauseSplitter(splitConfig)
+            turns.add(StreamingTtsArbiterModels.createTurn(
+                    turnId, speakerId, safePriority, language, safeSpeed,
+                    emotion, actingIntensity, epoch, nowNanos, turns.isEmpty(), splitConfig
             ));
         }
         if (preemption != null) {
@@ -139,7 +121,7 @@ final class StreamingTtsArbiter {
             }
             turn.inputFinished = true;
             List<StreamingTtsArbiterModels.PendingChunk> added = turn.enqueuePieces(turn.splitter.finish());
-            StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId);
+            StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId, nanoClock.getAsLong());
             return added;
         }
     }
@@ -190,7 +172,7 @@ final class StreamingTtsArbiter {
             if (turn != null) {
                 turn.inFlightSynthCount = Math.max(0, turn.inFlightSynthCount - 1);
             }
-            StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId);
+            StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId, nanoClock.getAsLong());
         }
     }
 
@@ -221,12 +203,17 @@ final class StreamingTtsArbiter {
                 return null;
             }
             turn.startedPlayback = true;
-            double ttfaMs = Math.max(0.0, (nowNanos - turn.createdNanos) / 1_000_000.0);
+            long origin = turn.activeSinceNanos >= 0L ? turn.activeSinceNanos : turn.createdNanos;
+            double ttfaMs = Math.max(0.0, (nowNanos - origin) / 1_000_000.0);
             return new StreamingTtsArbiterModels.PlaybackStartInfo(ttfaMs, turn.firstChunkChars, turn.speakerId);
         }
     }
 
     StreamingTtsArbiterModels.ChunkFinishResult finishPlaybackChunk(StreamingTtsContract.PcmChunk chunk) {
+        return finishPlaybackChunk(chunk, nanoClock.getAsLong());
+    }
+
+    StreamingTtsArbiterModels.ChunkFinishResult finishPlaybackChunk(StreamingTtsContract.PcmChunk chunk, long nowNanos) {
         synchronized (lock) {
             if (Objects.equals(playingTurnId, chunk.turnId())
                     && Objects.equals(playingChunkIndex, chunk.chunkIndex())) {
@@ -245,7 +232,7 @@ final class StreamingTtsArbiter {
             boolean done = turn.isFullyDrained(playingTurnId);
             if (done) {
                 turns.remove(idx);
-                StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId);
+                StreamingTtsArbiterModels.pruneDrainedTurns(turns, playingTurnId, nowNanos);
             }
             return new StreamingTtsArbiterModels.ChunkFinishResult(
                     done, chunk.turnId(), turn.speakerId, turn.playedCount, generationEpoch, hasActiveWorkLocked()
@@ -263,6 +250,10 @@ final class StreamingTtsArbiter {
     }
 
     StreamingTtsArbiterModels.CancelTurnEffect cancelTurn(String turnId) {
+        return cancelTurn(turnId, nanoClock.getAsLong());
+    }
+
+    StreamingTtsArbiterModels.CancelTurnEffect cancelTurn(String turnId, long nowNanos) {
         StreamingTtsArbiterModels.CancelTurnEffect effect;
         synchronized (lock) {
             int idx = StreamingTtsArbiterModels.findTurnIndexById(turns, turnId);
@@ -288,6 +279,7 @@ final class StreamingTtsArbiter {
                 rebindOtherInFlightSynthLocked(toCancel);
                 StreamingTtsArbiterModels.restampAll(turns, readyChunks, generationEpoch);
             }
+            StreamingTtsArbiterModels.promoteHeadIfNeeded(turns, nowNanos);
             effect = new StreamingTtsArbiterModels.CancelTurnEffect(true, wasPlaying, generationEpoch, toCancel);
         }
         StreamingTtsArbiterModels.cancelFlagsOutsideLock(effect.cancelledFlags());
@@ -308,6 +300,9 @@ final class StreamingTtsArbiter {
     }
 
     private StreamingTtsArbiterModels.BargeInEffect performBargeInLocked() {
+        if (!hasActiveWorkLocked()) {
+            return new StreamingTtsArbiterModels.BargeInEffect(generationEpoch, null, List.of(), false, false);
+        }
         String interruptedTurn = playingTurnId != null
                 ? playingTurnId
                 : (turns.isEmpty() ? null : turns.get(0).turnId);
@@ -323,7 +318,7 @@ final class StreamingTtsArbiter {
         playingChunkIndex = null;
         turns.clear();
         readyChunks.clear();
-        return new StreamingTtsArbiterModels.BargeInEffect(generationEpoch, interruptedTurn, toCancel, hadPlayback);
+        return new StreamingTtsArbiterModels.BargeInEffect(generationEpoch, interruptedTurn, toCancel, hadPlayback, true);
     }
 
     private StreamingTtsArbiterModels.SynthWork dequeueSynthWorkLocked(StreamingTtsArbiterModels.TurnState turn) {

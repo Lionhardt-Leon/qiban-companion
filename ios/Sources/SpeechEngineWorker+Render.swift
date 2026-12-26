@@ -49,7 +49,7 @@ extension SpeechEngineWorker {
         finish: @escaping (Error?) -> Void
     ) {
         let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
-        runSynthesis(on: queue, key: key, voiceID: voice.id, cancellation: cancellation, work: {
+        runSynthesis(on: queue, gate: hqInferenceGate, key: key, voiceID: voice.id, cancellation: cancellation, work: {
             let renderStarted = ProcessInfo.processInfo.systemUptime
             let engine = try self.acquireHqEngine(key: key, root: root, voice: voice, computeMode: computeMode, residentCache: residentCache, skipChineseBert: skipChineseBert)
             for (partIndex, seg) in segments.enumerated() {
@@ -146,7 +146,7 @@ extension SpeechEngineWorker {
         isFirst: Bool
     ) async throws -> (Data, String) {
         let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
-        return try await runSynthesisAsync(on: queue, key: key, voiceID: voice.id, cancellation: cancellation) {
+        return try await runSynthesisAsync(on: queue, gate: hqInferenceGate, key: key, voiceID: voice.id, cancellation: cancellation) {
             let started = ProcessInfo.processInfo.systemUptime
             let engine = try self.acquireHqEngine(key: key, root: root, voice: voice, computeMode: computeMode, residentCache: residentCache, skipChineseBert: skipChineseBert)
             try cancellation.check()
@@ -220,7 +220,7 @@ extension SpeechEngineWorker {
         cancellation: SpeechCancellation
     ) async throws -> Data {
         let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
-        return try await runSynthesisAsync(on: concurrentPoolQueue, gate: hqConcurrencyGate, key: key, voiceID: voice.id, cancellation: cancellation) {
+        return try await runSynthesisAsync(on: concurrentPoolQueue, gate: hqInferenceGate, key: key, voiceID: voice.id, cancellation: cancellation) {
             let engine = try self.acquireHqEngine(key: key, root: root, voice: voice, computeMode: computeMode, residentCache: residentCache, skipChineseBert: skipChineseBert)
             var all: [Float] = []
             for (idx, seg) in segments.enumerated() {
@@ -253,7 +253,7 @@ extension SpeechEngineWorker {
         isFirst: Bool
     ) async throws -> (samples: [Float], sampleRate: Int, diagnostics: String) {
         let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
-        return try await runSynthesisAsync(on: queue, key: key, voiceID: voice.id, cancellation: cancellation) {
+        return try await runSynthesisAsync(on: queue, gate: hqInferenceGate, key: key, voiceID: voice.id, cancellation: cancellation) {
             let started = ProcessInfo.processInfo.systemUptime
             let engine = try self.acquireHqEngine(
                 key: key,

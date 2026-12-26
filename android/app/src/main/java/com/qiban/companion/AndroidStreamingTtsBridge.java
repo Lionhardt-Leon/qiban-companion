@@ -1,7 +1,6 @@
 package com.qiban.companion;
 
 import java.io.IOException;
-import java.util.UUID;
 import org.json.JSONObject;
 
 /**
@@ -12,6 +11,7 @@ import org.json.JSONObject;
  */
 final class AndroidStreamingTtsBridge implements AutoCloseable {
     private final MainActivity app;
+    private final AndroidSpeechStreamingHost homeHost;
     private final Object initLock = new Object();
     private volatile StreamingPcmPlayer player = null;
     private volatile StreamingTtsPipeline pipeline = null;
@@ -20,12 +20,14 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
 
     private AndroidStreamingTtsBridge(MainActivity app) {
         this.app = app;
+        this.homeHost = new AndroidSpeechStreamingHost(app, this);
     }
 
     static AndroidStreamingTtsBridge attach(MainActivity app) {
         AndroidStreamingTtsBridge bridge = new AndroidStreamingTtsBridge(app);
         if (app != null && app.speech != null) {
             app.speech.streamingStopHook = bridge::stopFromSpeechPlayer;
+            app.speech.homeStreamingDelegate = bridge.homeHost;
         }
         return bridge;
     }
@@ -43,10 +45,28 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
     }
 
     void stopFromSpeechPlayer() {
+        homeHost.onStop();
         StreamingTtsPipeline active = pipeline;
         if (active != null) {
             active.bargeInNonBlocking(StreamingTtsContract.InterruptReason.EXPLICIT_STOP);
         }
+    }
+
+    boolean speakHomeTurn(
+            String turnId, String speakerId, String text, String language,
+            float speed, String emotion, String actingIntensity, float volume
+    ) {
+        if (closed) {
+            return false;
+        }
+        JSONObject prefs = readSpeechPreferences();
+        StreamingTtsPipeline pipe = ensurePipeline(prefs);
+        pipe.updateVolume(volume);
+        pipe.speakFullText(
+                turnId, speakerId, text, StreamingTtsContract.Priority.USER_REPLY,
+                language, speed, emotion, actingIntensity, true, null
+        );
+        return true;
     }
 
     JSONObject handleCommand(String command, JSONObject body) throws Exception {
@@ -91,13 +111,14 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
             JSONObject req,
             JSONObject prefs
     ) {
-        String turnId = resolveTurnId(req);
-        String speakerId = resolveSpeakerId(req, prefs);
+        homeHost.onStop();
+        String turnId = AndroidSpeechStreamingHost.resolveTurnId(req);
+        String speakerId = AndroidSpeechStreamingHost.resolveSpeakerId(req, prefs);
         StreamingTtsContract.Priority priority = StreamingTtsContract.Priority.parse(req.optString("priority", "userReply"));
-        String lang = resolveLanguage(req, prefs);
-        float speed = resolveSpeed(req, prefs);
+        String lang = AndroidSpeechStreamingHost.resolveLanguage(req, prefs);
+        float speed = AndroidSpeechStreamingHost.resolveSpeed(req, prefs);
         String emotion = SpokenDialogue.normalizeEmotion(req.optString("emotion", "neutral"));
-        String intensity = resolveActingIntensity(req, prefs);
+        String intensity = AndroidSpeechStreamingHost.resolveActingIntensity(req, prefs);
         boolean interruptExisting = req.optBoolean("interruptExisting", false);
         Boolean btOnly = req.has("bluetoothOnly") ? req.optBoolean("bluetoothOnly") : null;
         if (btOnly != null) {
@@ -141,13 +162,16 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
     }
 
     private JSONObject handleBargeIn(StreamingTtsPipeline pipe, JSONObject req) {
+        homeHost.onStop();
         StreamingTtsContract.InterruptReason reason =
                 StreamingTtsContract.InterruptReason.parse(req.optString("reason", "user_barge_in"));
-        double cancelMs = pipe.bargeIn(reason);
+        StreamingTtsArbiterModels.BargeInResult res = pipe.bargeInWithStatus(reason);
+        boolean hadLegacy = app != null && app.speech != null && app.speech.cancelAllLegacySyntheses();
         return MainActivity.json(
                 "ok", true,
-                "cancelMs", StreamingTtsContract.round1(cancelMs),
-                "generationEpoch", pipe.currentEpoch()
+                "idle", res.idle() && !hadLegacy,
+                "cancelMs", StreamingTtsContract.round1(res.cancelMs()),
+                "generationEpoch", res.generationEpoch()
         );
     }
 
@@ -156,19 +180,24 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
             JSONObject req,
             JSONObject prefs
     ) {
-        String turnId = resolveTurnId(req);
-        String speakerId = resolveSpeakerId(req, prefs);
+        homeHost.onStop();
+        String turnId = AndroidSpeechStreamingHost.resolveTurnId(req);
+        String speakerId = AndroidSpeechStreamingHost.resolveSpeakerId(req, prefs);
         String text = req.optString("text", "");
         StreamingTtsContract.Priority priority = StreamingTtsContract.Priority.parse(
                 req.has("priority") ? req.optString("priority", "groupTurn") : "groupTurn"
         );
-        String lang = resolveLanguage(req, prefs);
-        float speed = resolveSpeed(req, prefs);
+        String lang = AndroidSpeechStreamingHost.resolveLanguage(req, prefs);
+        float speed = AndroidSpeechStreamingHost.resolveSpeed(req, prefs);
         String emotion = SpokenDialogue.normalizeEmotion(req.optString("emotion", "neutral"));
-        String intensity = resolveActingIntensity(req, prefs);
+        String intensity = AndroidSpeechStreamingHost.resolveActingIntensity(req, prefs);
+        Boolean btOnly = req.has("bluetoothOnly") ? req.optBoolean("bluetoothOnly") : null;
+        if (btOnly != null) {
+            bluetoothOnly = btOnly;
+        }
         pipe.updateVolume((float) prefs.optDouble("volume", 1.0));
         long epoch = pipe.enqueueSpeakerTurn(
-                turnId, speakerId, text, priority, lang, speed, emotion, intensity
+                turnId, speakerId, text, priority, lang, speed, emotion, intensity, btOnly
         );
         return MainActivity.json("ok", true, "turnId", turnId, "generationEpoch", epoch);
     }
@@ -200,7 +229,12 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
                     this::synthesizeChunkOnPool,
                     createdPlayer,
                     CoreDiagnostics.STREAMING_TTS_TELEMETRY,
-                    event -> app.speechEvent(event.toBridgeJson()),
+                    event -> {
+                        homeHost.onPipelineEvent(event);
+                        if (!homeHost.isHomeTurn(event.turnId)) {
+                            app.speechEvent(event.toBridgeJson());
+                        }
+                    },
                     busy -> {
                         if (app.speech != null) {
                             app.speech.streamingBusy = busy;
@@ -282,54 +316,7 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
         return new JSONObject();
     }
 
-    private static String resolveTurnId(JSONObject req) {
-        String id = req.optString("turnId", "").trim();
-        return id.isEmpty() ? UUID.randomUUID().toString() : id;
-    }
-
-    private static String resolveSpeakerId(JSONObject req, JSONObject prefs) {
-        String raw = req.optString("speakerId", "").trim();
-        if (raw.isEmpty()) {
-            raw = req.optString("voiceID", "").trim();
-        }
-        return raw.isEmpty() ? prefs.optString("voiceID", "") : raw;
-    }
-
-    private static String resolveLanguage(JSONObject req, JSONObject prefs) {
-        String lang = req.optString("language", "").trim();
-        return lang.isEmpty() ? prefs.optString("language", "zh") : lang;
-    }
-
-    private static float resolveSpeed(JSONObject req, JSONObject prefs) {
-        double raw = req.has("speed") ? req.optDouble("speed", 1.0) : prefs.optDouble("speed", 1.0);
-        if (!Double.isFinite(raw)) {
-            return 1.0f;
-        }
-        return (float) Math.max(0.7, Math.min(1.3, raw));
-    }
-
-    private static String resolveActingIntensity(JSONObject req, JSONObject prefs) {
-        String raw = req.optString("actingIntensity", "").trim();
-        if (raw.isEmpty()) {
-            raw = prefs.optString("actingIntensity", "delicate");
-        }
-        return SpokenDialogue.normalizeActingIntensity(raw);
-    }
-
     private static String stripVoicePrefix(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        String trimmed = raw.trim();
-        if (trimmed.startsWith("qwen3:")) {
-            return trimmed.substring(6);
-        }
-        if (trimmed.startsWith("hq:")) {
-            return trimmed.substring(3);
-        }
-        if (trimmed.startsWith("fast:")) {
-            return trimmed.substring(5);
-        }
-        return trimmed;
+        return VoiceEmotionRefStore.normalizeVoiceID(raw);
     }
 }

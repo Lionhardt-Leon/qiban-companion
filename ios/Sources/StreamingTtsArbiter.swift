@@ -61,6 +61,7 @@ actor StreamingTtsArbiter {
             generationEpoch = 1
         }
 
+        let isImmediateHead = turns.isEmpty
         let entry = StreamingTtsTurnState(
             turnId: turnId,
             speakerId: speakerId,
@@ -71,6 +72,7 @@ actor StreamingTtsArbiter {
             actingIntensity: actingIntensity,
             generationEpoch: generationEpoch,
             createdUptime: nowUptime,
+            activeSinceUptime: isImmediateHead ? nowUptime : nil,
             splitter: StreamingTtsClauseSplitter(config: splitConfig)
         )
         turns.append(entry)
@@ -83,19 +85,22 @@ actor StreamingTtsArbiter {
             return []
         }
         let pieces = turns[idx].splitter.appendDelta(textDelta)
-        return enqueueSplitPieces(pieces, atTurnIndex: idx)
+        return turns[idx].enqueuePieces(pieces)
     }
 
     @discardableResult
-    func finishInput(turnId: String) -> [StreamingTtsPendingChunk] {
+    func finishInput(
+        turnId: String,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> [StreamingTtsPendingChunk] {
         guard let idx = turns.firstIndex(where: { $0.turnId == turnId && !$0.cancelled }) else {
             return []
         }
         guard !turns[idx].inputFinished else { return [] }
         turns[idx].inputFinished = true
         let tailPieces = turns[idx].splitter.finish()
-        let added = enqueueSplitPieces(tailPieces, atTurnIndex: idx)
-        pruneEmptyCompletedTurns()
+        let added = turns[idx].enqueuePieces(tailPieces)
+        pruneEmptyCompletedTurns(nowUptime: nowUptime)
         return added
     }
 
@@ -151,7 +156,10 @@ actor StreamingTtsArbiter {
         return chunk
     }
 
-    func failSynthesis(request: StreamingTtsSynthRequest) {
+    func failSynthesis(
+        request: StreamingTtsSynthRequest,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
         if activeSynthItem?.turnId == request.turnId
             && activeSynthItem?.chunkIndex == request.chunkIndex
             && activeSynthItem?.generationEpoch == request.generationEpoch {
@@ -161,7 +169,7 @@ actor StreamingTtsArbiter {
         if let idx = turns.firstIndex(where: { $0.turnId == request.turnId }) {
             turns[idx].inFlightSynthCount = max(0, turns[idx].inFlightSynthCount - 1)
         }
-        pruneEmptyCompletedTurns()
+        pruneEmptyCompletedTurns(nowUptime: nowUptime)
     }
 
     func takeNextPlaybackChunk() -> StreamingPcmChunk? {
@@ -191,11 +199,15 @@ actor StreamingTtsArbiter {
             return nil
         }
         turns[idx].startedPlayback = true
-        let ttfaMs = max(0, (nowUptime - turns[idx].createdUptime) * 1000.0)
+        let origin = turns[idx].activeSinceUptime ?? turns[idx].createdUptime
+        let ttfaMs = max(0, (nowUptime - origin) * 1000.0)
         return (ttfaMs, turns[idx].firstChunkChars, turns[idx].speakerId)
     }
 
-    func finishPlaybackChunk(_ chunk: StreamingPcmChunk) -> StreamingTtsChunkFinishResult? {
+    func finishPlaybackChunk(
+        _ chunk: StreamingPcmChunk,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> StreamingTtsChunkFinishResult? {
         if playingTurnId == chunk.turnId && playingChunkIndex == chunk.chunkIndex {
             playingTurnId = nil
             playingChunkIndex = nil
@@ -210,7 +222,7 @@ actor StreamingTtsArbiter {
             let total = turn.playedCount
             let speakerId = turn.speakerId
             turns.remove(at: idx)
-            pruneEmptyCompletedTurns()
+            pruneEmptyCompletedTurns(nowUptime: nowUptime)
             return StreamingTtsChunkFinishResult(
                 turnCompleted: true,
                 turnId: chunk.turnId,
@@ -234,7 +246,10 @@ actor StreamingTtsArbiter {
         performBargeInInternal()
     }
 
-    func cancelTurn(turnId: String) -> StreamingTtsCancelTurnEffect {
+    func cancelTurn(
+        turnId: String,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> StreamingTtsCancelTurnEffect {
         guard let idx = turns.firstIndex(where: { $0.turnId == turnId }) else {
             return StreamingTtsCancelTurnEffect(matched: false, wasPlayingTurn: false, newEpoch: generationEpoch, cancelledFlags: [])
         }
@@ -268,12 +283,9 @@ actor StreamingTtsArbiter {
                     turns[otherIdx].pendingChunks.insert(otherItem.withEpoch(generationEpoch), at: 0)
                 }
             }
-            for i in turns.indices {
-                turns[i].generationEpoch = generationEpoch
-                turns[i].pendingChunks = turns[i].pendingChunks.map { $0.withEpoch(generationEpoch) }
-            }
-            readyChunks = readyChunks.map { $0.withEpoch(generationEpoch) }
+            StreamingTtsTurnState.restampAll(turns: &turns, readyChunks: &readyChunks, epoch: generationEpoch)
         }
+        StreamingTtsTurnState.promoteHeadIfNeeded(&turns, nowUptime: nowUptime)
         return StreamingTtsCancelTurnEffect(
             matched: true,
             wasPlayingTurn: wasPlaying,
@@ -283,6 +295,12 @@ actor StreamingTtsArbiter {
     }
 
     private func performBargeInInternal() -> StreamingTtsBargeInEffect {
+        guard hasActiveWork() else {
+            return StreamingTtsBargeInEffect(
+                newEpoch: generationEpoch, interruptedTurnId: nil,
+                cancelledFlags: [], hadActivePlayback: false, hadActiveWork: false
+            )
+        }
         let interruptedTurn = playingTurnId ?? turns.first?.turnId
         let hadPlayback = playingTurnId != nil
         var flags: [StreamingCancellationFlag] = []
@@ -298,39 +316,9 @@ actor StreamingTtsArbiter {
         turns.removeAll()
         readyChunks.removeAll()
         return StreamingTtsBargeInEffect(
-            newEpoch: generationEpoch,
-            interruptedTurnId: interruptedTurn,
-            cancelledFlags: flags,
-            hadActivePlayback: hadPlayback
+            newEpoch: generationEpoch, interruptedTurnId: interruptedTurn,
+            cancelledFlags: flags, hadActivePlayback: hadPlayback, hadActiveWork: true
         )
-    }
-
-    private func enqueueSplitPieces(_ pieces: [String], atTurnIndex idx: Int) -> [StreamingTtsPendingChunk] {
-        guard !pieces.isEmpty else { return [] }
-        var added: [StreamingTtsPendingChunk] = []
-        for piece in pieces {
-            let chunkIndex = turns[idx].nextChunkIndex
-            turns[idx].nextChunkIndex += 1
-            let isFirst = (chunkIndex == 0)
-            if isFirst {
-                turns[idx].firstChunkChars = StreamingTtsClauseSplitter.effectiveCharCount(of: piece)
-            }
-            let item = StreamingTtsPendingChunk(
-                turnId: turns[idx].turnId,
-                speakerId: turns[idx].speakerId,
-                chunkIndex: chunkIndex,
-                text: piece,
-                language: turns[idx].language,
-                speed: turns[idx].speed,
-                emotion: turns[idx].emotion,
-                actingIntensity: turns[idx].actingIntensity,
-                generationEpoch: turns[idx].generationEpoch,
-                isFirstChunkOfTurn: isFirst
-            )
-            turns[idx].pendingChunks.append(item)
-            added.append(item)
-        }
-        return added
     }
 
     private func dequeueSynthWork(fromTurnIndex idx: Int) -> (StreamingTtsSynthRequest, StreamingCancellationFlag) {
@@ -342,7 +330,8 @@ actor StreamingTtsArbiter {
         return (item.toSynthRequest(), flag)
     }
 
-    private func pruneEmptyCompletedTurns() {
+    private func pruneEmptyCompletedTurns(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         turns.removeAll { $0.isFullyDrained(playingTurnId: playingTurnId) }
+        StreamingTtsTurnState.promoteHeadIfNeeded(&turns, nowUptime: nowUptime)
     }
 }

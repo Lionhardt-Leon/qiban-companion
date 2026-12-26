@@ -157,55 +157,47 @@ enum StreamingTtsSpeechFactory {
         preferencesProvider: @escaping @MainActor @Sendable () -> SpeechPreferences,
         onEvent: (@Sendable (StreamingTtsEvent) -> Void)?,
         onMouthLevel: @escaping @Sendable (Float) -> Void,
-        onBusyChanged: @escaping @Sendable (Bool) -> Void
+        onBusyChanged: @escaping @Sendable (Bool) -> Void,
+        onDiagnostics: (@Sendable (String) -> Void)? = nil
     ) -> StreamingTtsPipeline {
-        let synth = WorkerStreamingTtsSynthesizer(worker: worker) { [weak speech] speakerId, language in
-            guard let speech else { return nil }
-            let prefs = preferencesProvider()
-            return resolveVoiceTarget(
-                speech: speech,
-                preferences: prefs,
-                speakerId: speakerId,
-                language: language
-            )
-        }
+        let synth = WorkerStreamingTtsSynthesizer(
+            worker: worker,
+            resolveVoice: { [weak speech] speakerId, language in
+                guard let speech else { return nil }
+                return resolveVoiceTarget(
+                    speech: speech,
+                    preferences: preferencesProvider(),
+                    speakerId: speakerId,
+                    language: language
+                )
+            },
+            onDiagnostics: onDiagnostics
+        )
+        let box = StreamingPipelineWeakBox()
         let player = StreamingPcmPlayer()
         player.onMouthLevel = onMouthLevel
+        player.onRouteBlocked = {
+            Task {
+                if let p = box.get() {
+                    _ = await p.bargeIn(reason: .audioRouteBlocked)
+                }
+            }
+        }
+        player.onSessionInterrupted = {
+            Task {
+                if let p = box.get() {
+                    _ = await p.bargeIn(reason: .audioSessionInterrupted)
+                }
+            }
+        }
         player.updateVolume(preferencesProvider().volume)
-        return StreamingTtsPipeline(
+        let pipe = StreamingTtsPipeline(
             synthesizer: synth,
             player: player,
             onEvent: onEvent,
             onBusyChanged: onBusyChanged
         )
-    }
-}
-
-extension CompanionSpeech {
-    @MainActor
-    func makeStreamingPipeline(
-        preferencesProvider: @escaping @MainActor @Sendable () -> SpeechPreferences,
-        onEvent: (@Sendable (StreamingTtsEvent) -> Void)? = nil
-    ) -> StreamingTtsPipeline {
-        let pipe = StreamingTtsSpeechFactory.makePipeline(
-            speech: self,
-            worker: worker,
-            preferencesProvider: preferencesProvider,
-            onEvent: onEvent,
-            onMouthLevel: { [weak self] level in
-                guard let self else { return }
-                Task { @MainActor [weak self] in
-                    self?.updateStreamingMouthLevel(level)
-                }
-            },
-            onBusyChanged: { [weak self] active in
-                guard let self else { return }
-                Task { @MainActor [weak self] in
-                    self?.applyStreamingBusyState(active)
-                }
-            }
-        )
-        managedStreamingPipeline = pipe
+        box.set(pipe)
         return pipe
     }
 }
@@ -258,6 +250,22 @@ final class StreamingTtsBridgeHandler {
         }
     }
 
+    private func parseTurnOptions(_ body: [String: Any], prefs: SpeechPreferences, defaultPriority: String) -> (
+        turnId: String, speakerId: String, priority: StreamingTtsPriority, language: String,
+        speed: Float, emotion: SpeechEmotion, intensity: SpeechActingIntensity, bluetoothOnly: Bool?
+    ) {
+        let turnId = (body["turnId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let speakerId = (body["speakerId"] as? String) ?? (body["voiceID"] as? String) ?? ""
+        let priority = StreamingTtsPriority.parse((body["priority"] as? String) ?? defaultPriority)
+        let lang = (body["language"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? prefs.language
+        let rawSpeed = Float((body["speed"] as? NSNumber)?.doubleValue ?? Double(prefs.speed))
+        let speed = max(0.7, min(1.3, rawSpeed.isFinite ? rawSpeed : 1.0))
+        let emotion = SpeechEmotion.parse(body["emotion"] as? String)
+        let intensity = SpeechActingIntensity.parse(body["actingIntensity"] as? String) ?? prefs.effectiveActingIntensity
+        let bluetoothOnly = body["bluetoothOnly"] as? Bool
+        return (turnId, speakerId, priority, lang, speed, emotion, intensity, bluetoothOnly)
+    }
+
     func handle(_ command: String, body: [String: Any]) async throws -> [String: Any] {
         guard let cmd = StreamingTtsCommandName(rawValue: command) else {
             throw CompanionError.message("不支持的流式语音命令。")
@@ -266,28 +274,16 @@ final class StreamingTtsBridgeHandler {
         let pipe = activePipeline()
         switch cmd {
         case .streamStart:
-            let turnId = (body["turnId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            let speakerId = (body["speakerId"] as? String) ?? (body["voiceID"] as? String) ?? ""
-            let priority = StreamingTtsPriority.parse(body["priority"] as? String)
-            let lang = (body["language"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? prefs.language
-            let rawSpeed = Float((body["speed"] as? NSNumber)?.doubleValue ?? Double(prefs.speed))
-            let speed = max(0.7, min(1.3, rawSpeed.isFinite ? rawSpeed : 1.0))
-            let emotion = SpeechEmotion.parse(body["emotion"] as? String)
-            let intensity = SpeechActingIntensity.parse(body["actingIntensity"] as? String) ?? prefs.effectiveActingIntensity
+            speech.stopLegacyForExternalStream()
+            let opt = parseTurnOptions(body, prefs: prefs, defaultPriority: "userReply")
             let interruptExisting = body["interruptExisting"] as? Bool ?? false
-            let bluetoothOnly = body["bluetoothOnly"] as? Bool
             let epoch = await pipe.streamStart(
-                turnId: turnId,
-                speakerId: speakerId,
-                priority: priority,
-                language: lang,
-                speed: speed,
-                emotion: emotion,
-                actingIntensity: intensity,
-                interruptExisting: interruptExisting,
-                bluetoothOnly: bluetoothOnly
+                turnId: opt.turnId, speakerId: opt.speakerId, priority: opt.priority,
+                language: opt.language, speed: opt.speed, emotion: opt.emotion,
+                actingIntensity: opt.intensity, interruptExisting: interruptExisting,
+                bluetoothOnly: opt.bluetoothOnly
             )
-            return ["ok": true, "schema": StreamingTtsContract.schema, "turnId": turnId, "generationEpoch": Int(epoch)]
+            return ["ok": true, "schema": StreamingTtsContract.schema, "turnId": opt.turnId, "generationEpoch": Int(epoch)]
 
         case .streamAppend:
             let turnId = body["turnId"] as? String ?? ""
@@ -308,31 +304,26 @@ final class StreamingTtsBridgeHandler {
 
         case .bargeIn:
             let reason = StreamingTtsInterruptReason.parse(body["reason"] as? String)
-            let cancelMs = await pipe.bargeIn(reason: reason)
-            let epoch = await pipe.currentEpoch()
-            return ["ok": true, "cancelMs": CoreDiagnostics.round1(cancelMs), "generationEpoch": Int(epoch)]
+            let res = await pipe.bargeInWithStatus(reason: reason)
+            let hadLegacy = speech.cancelLegacyVoiceWork(reason: reason.rawValue)
+            let isIdle = res.idle && !hadLegacy
+            return [
+                "ok": true,
+                "idle": isIdle,
+                "cancelMs": CoreDiagnostics.round1(res.cancelMs),
+                "generationEpoch": Int(res.generationEpoch)
+            ]
 
         case .enqueueSpeakerTurn:
-            let turnId = (body["turnId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            let speakerId = (body["speakerId"] as? String) ?? (body["voiceID"] as? String) ?? ""
+            speech.stopLegacyForExternalStream()
+            let opt = parseTurnOptions(body, prefs: prefs, defaultPriority: "groupTurn")
             let text = body["text"] as? String ?? ""
-            let priority = StreamingTtsPriority.parse(body["priority"] as? String ?? "groupTurn")
-            let lang = (body["language"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? prefs.language
-            let rawSpeed = Float((body["speed"] as? NSNumber)?.doubleValue ?? Double(prefs.speed))
-            let speed = max(0.7, min(1.3, rawSpeed.isFinite ? rawSpeed : 1.0))
-            let emotion = SpeechEmotion.parse(body["emotion"] as? String)
-            let intensity = SpeechActingIntensity.parse(body["actingIntensity"] as? String) ?? prefs.effectiveActingIntensity
             let epoch = await pipe.enqueueSpeakerTurn(
-                turnId: turnId,
-                speakerId: speakerId,
-                text: text,
-                priority: priority,
-                language: lang,
-                speed: speed,
-                emotion: emotion,
-                actingIntensity: intensity
+                turnId: opt.turnId, speakerId: opt.speakerId, text: text, priority: opt.priority,
+                language: opt.language, speed: opt.speed, emotion: opt.emotion,
+                actingIntensity: opt.intensity, bluetoothOnly: opt.bluetoothOnly
             )
-            return ["ok": true, "turnId": turnId, "generationEpoch": Int(epoch)]
+            return ["ok": true, "turnId": opt.turnId, "generationEpoch": Int(epoch)]
         }
     }
 }

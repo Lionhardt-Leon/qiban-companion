@@ -203,7 +203,6 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         speechRevision=UUID()
         speechQueue=[]
         currentSpeechID=""
-        streamingTtsBridge?.stopIfInitialized()
         speech.stop()
         Task{try? await emit(["type":"stopWebSpeech"])}
     }

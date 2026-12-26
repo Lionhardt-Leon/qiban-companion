@@ -19,7 +19,7 @@ final class StreamingTtsClauseSplitter {
             int nextWeakFallbackChars,
             int nextHardLimitChars
     ) {
-        static final SplitConfig DEFAULT = new SplitConfig(8, 18, 22, 24, 48, 56, 64);
+        static final SplitConfig DEFAULT = new SplitConfig(6, 12, 16, 16, 28, 34, 40);
     }
 
     private final SplitConfig config;
