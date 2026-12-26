@@ -371,10 +371,8 @@ struct SettingsView: View {
     @State private var settings = APISettings()
     @State private var key = ""
     @State private var keyReady = false
-    @State private var exporting = false
     @State private var importing = false
-    @State private var backup = BackupDocument(data: Data())
-    @State private var pendingImport: Data?
+    @StateObject private var backupCoordinator = QibanBackupCoordinator()
     @State private var saved = false
     @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
     @AppStorage(QibanThemeTokens.accentDefaultsKey) private var uiAccentId = "champagne"
@@ -504,39 +502,31 @@ struct SettingsView: View {
             .onChange(of: key) { _ in saved = false }
             .onChange(of: settings.persona) { _ in saved = false }
             .onChange(of: settings.temperature) { _ in saved = false }
-            .fileExporter(isPresented: $exporting, document: backup, contentType: .json, defaultFilename: "companion-backup") { result in
-                backup = BackupDocument(data: Data())
-                if case .failure(let error) = result { store.error = error.localizedDescription }
+            .sheet(item: $backupCoordinator.exportItem, onDismiss: { backupCoordinator.finishExport() }) { item in
+                QibanBackupExportPicker(url: item.url) { backupCoordinator.finishExport() }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-                do {
-                    let url = try result.get()
-                    let granted = url.startAccessingSecurityScopedResource()
-                    defer { if granted { url.stopAccessingSecurityScopedResource() } }
-                    if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                        try LocalStore.checkBackupSize(size)
-                    }
-                    let file = try FileHandle(forReadingFrom: url)
-                    defer { try? file.close() }
-                    let data = try file.read(upToCount: LocalStore.backupByteLimit + 1) ?? Data()
-                    try LocalStore.checkBackupSize(data.count)
-                    pendingImport = data
-                } catch { store.error = error.localizedDescription }
+            .fileImporter(isPresented: $importing, allowedContentTypes: QibanBackupPolicy.importableContentTypes) { result in
+                backupCoordinator.stagePickedImport(result, store: store)
             }
-            .confirmationDialog("恢复将替换当前聊天、记忆、日记和设置。接口地址改变时会清除旧密钥，需重新填写。", isPresented: Binding(
-                get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } })) {
+            .confirmationDialog(
+                "恢复将替换当前本体存档、通讯消息与状态配置（不含密钥）。确认继续？",
+                isPresented: Binding(
+                    get: { backupCoordinator.pendingImportURL != nil },
+                    set: { if !$0 { backupCoordinator.cancelPendingImport() } }
+                )
+            ) {
                 Button("确认恢复", role: .destructive) {
-                    guard let data = pendingImport else { return }
-                    do {
-                        try store.restore(data)
+                    backupCoordinator.confirmRestore(store: store) { _ in
                         settings = store.archive.settings
-                        key = try store.mainKey()
                         saved = false
+                        Task {
+                            if let loadedKey = try? await store.loadMainKeyAsync() {
+                                key = loadedKey
+                            }
+                        }
                     }
-                    catch { store.error = error.localizedDescription }
-                    pendingImport = nil
                 }
-                Button("取消", role: .cancel) { pendingImport = nil }
+                Button("取消", role: .cancel) { backupCoordinator.cancelPendingImport() }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -630,13 +620,23 @@ struct SettingsView: View {
     @ViewBuilder
     private var backupSection: some View {
         Section {
-            Button("导出本地备份") {
-                do { backup = BackupDocument(data: try store.export()); exporting = true }
-                catch { store.error = error.localizedDescription }
-            }.disabled(!store.storageReady)
-            Button("从备份恢复") { importing = true }.disabled(store.busy || !store.storageReady)
+            Button("导出 .qbackup 完整备份") {
+                backupCoordinator.startExport(store: store)
+            }.disabled(backupCoordinator.busy || !store.storageReady)
+            Button("从 .qbackup / JSON 恢复") {
+                importing = true
+            }.disabled(backupCoordinator.busy || store.busy || !store.storageReady)
+            if backupCoordinator.busy {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(backupCoordinator.statusNotice.isEmpty ? "正在处理备份…" : backupCoordinator.statusNotice)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if !backupCoordinator.statusNotice.isEmpty {
+                Text(backupCoordinator.statusNotice).font(.caption).foregroundStyle(Color.mint)
+            }
         } header: { Text("数据") } footer: {
-            Text("备份包含聊天、记忆、日记、人设和接口地址，不含密钥。恢复前自动保留当前资料快照。备份文件为明文，请妥善保管。")
+            Text("流式 ZIP `.qbackup` v2 包含本体档案、通讯消息库、RPG/记忆状态与表情包，严格排除全部 9 项密钥与衍生索引，并 100% 兼容旧版 v1 JSON 恢复。")
         }
     }
 

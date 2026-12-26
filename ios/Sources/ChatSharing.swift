@@ -76,7 +76,12 @@ extension LocalStore {
             "temperature": archive.settings.temperature,
             "configured": !archive.settings.endpoint.isEmpty && !archive.settings.model.isEmpty,
             "searchEnabled": archive.settings.services?.search.enabled == true,
-            "activeId": archive.chatContactOrigins?[activeUUID] ?? "qiban_" + activeUUID
+            "activeId": archive.chatContactOrigins?[activeUUID] ?? "qiban_" + activeUUID,
+            "capabilities": [
+                "unifiedMemory": true,
+                "localMemoryApi": true,
+                "chatMessageStore": true
+            ]
         ]
     }
     func chatBootstrap() throws -> [String: Any] {

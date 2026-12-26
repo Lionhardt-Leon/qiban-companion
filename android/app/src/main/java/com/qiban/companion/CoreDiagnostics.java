@@ -403,6 +403,23 @@ final class CoreDiagnostics {
     }
 
     static JSONObject[] collectStorageAndHygiene(File archiveFile, File chatStateDir) {
+        return collectStorageAndHygiene(archiveFile, chatStateDir, null, null);
+    }
+
+    static JSONObject[] collectStorageAndHygiene(
+            File archiveFile,
+            File chatStateDir,
+            JSONObject unifiedMemoryMetrics
+    ) {
+        return collectStorageAndHygiene(archiveFile, chatStateDir, unifiedMemoryMetrics, null);
+    }
+
+    static JSONObject[] collectStorageAndHygiene(
+            File archiveFile,
+            File chatStateDir,
+            JSONObject unifiedMemoryMetrics,
+            JSONObject chatStoreMetrics
+    ) {
         JSONObject storage = new JSONObject();
         JSONObject hygiene = new JSONObject();
         try {
@@ -457,11 +474,18 @@ final class CoreDiagnostics {
             storage.put("chatStateTotalBytes", chatTotalBytes);
             storage.put("chatStateKeyCount", keySizes.size());
             storage.put("topChatStateKeys", top5);
-            storage.put("unifiedMemoryIndex", new JSONObject()
-                    .put("supported", false)
-                    .put("dbBytes", 0)
-                    .put("walBytes", 0)
-                    .put("entryCount", 0));
+            storage.put(
+                    "unifiedMemoryIndex",
+                    unifiedMemoryMetrics != null
+                            ? unifiedMemoryMetrics
+                            : UnifiedMemoryWalPolicy.buildDiagnosticsJson(null, null)
+            );
+            storage.put(
+                    "chatMessageStore",
+                    chatStoreMetrics != null
+                            ? chatStoreMetrics
+                            : ChatMessageStoreModels.StoreMetrics.notExists().toJson(null)
+            );
             storage.put("legacyDeadWeight", new JSONObject()
                     .put("totalBytes", legacyTotal)
                     .put("keys", legacyByKey));
@@ -503,7 +527,11 @@ final class CoreDiagnostics {
 
         File archiveFile = activity.store != null ? activity.store.activeFile() : null;
         File chatStateDir = activity.packs != null ? activity.packs.stateDir() : null;
-        JSONObject[] sh = collectStorageAndHygiene(archiveFile, chatStateDir);
+        JSONObject memoryMetrics = activity.memoryIndex != null
+                ? activity.memoryIndex.snapshotDiagnosticsJson()
+                : null;
+        JSONObject chatStoreMetrics = AndroidChatStoreHostBridge.snapshotDiagnosticsJson(activity);
+        JSONObject[] sh = collectStorageAndHygiene(archiveFile, chatStateDir, memoryMetrics, chatStoreMetrics);
 
         JSONObject mem = memoryProbe(activity);
         JSONObject mt = mainThreadProbe();

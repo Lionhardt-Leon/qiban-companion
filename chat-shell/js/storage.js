@@ -6,6 +6,24 @@ export const STORAGE_KEY = 'fritia_next_chat_store';
 export const STORE_UPDATED_EVENT = 'fritia-next-chat-store-updated';
 
 const storeListeners = new Set();
+let chatStoreBackend = null;
+
+export function setChatStoreBackend(backend) {
+  chatStoreBackend = backend && typeof backend === 'object' ? backend : null;
+}
+
+export function isChatStoreBackendActive(storage = globalThis.localStorage) {
+  return Boolean(chatStoreBackend?.isActiveFor?.(storage));
+}
+
+export function notifyStoreListeners(normalized) {
+  for (const fn of storeListeners) {
+    try {
+      fn(normalized);
+    } catch {}
+  }
+}
+
 export function onStoreUpdated(fn) {
   if (typeof fn === 'function') storeListeners.add(fn);
   return () => storeListeners.delete(fn);
@@ -149,15 +167,26 @@ export function normalizeAppStore(raw = {}) {
 }
 
 export function loadAppStore(storage = globalThis.localStorage) {
+  if (chatStoreBackend?.isActiveFor?.(storage)) {
+    try {
+      return normalizeAppStore(chatStoreBackend.load(storage));
+    } catch {
+      return normalizeAppStore({});
+    }
+  }
   try { return normalizeAppStore(JSON.parse(storage?.getItem?.(STORAGE_KEY) || '{}')); } catch { return normalizeAppStore({}); }
 }
 
-export function saveAppStore(store, storage = globalThis.localStorage) {
+export function saveAppStore(store, storage = globalThis.localStorage, opts = null) {
   const native = globalThis.window?.QibanNative;
   const normalized = normalizeAppStore({ ...(native?.reconcileStore ? native.reconcileStore(store) : store), updatedAt: now() });
   if (native?.saveDraftStore?.(store, normalized)) return normalized;
-  storage?.setItem?.(STORAGE_KEY, JSON.stringify(normalized));
-  for (const fn of storeListeners) { try { fn(normalized); } catch {} }
+  if (chatStoreBackend?.isActiveFor?.(storage)) {
+    chatStoreBackend.save(normalized, opts || {});
+  } else {
+    storage?.setItem?.(STORAGE_KEY, JSON.stringify(normalized));
+  }
+  notifyStoreListeners(normalized);
   return normalized;
 }
 

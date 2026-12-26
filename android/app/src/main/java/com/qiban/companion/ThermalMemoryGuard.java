@@ -77,7 +77,13 @@ final class ThermalMemoryGuard implements AutoCloseable {
                         "reload", reloadOnTierChange
                 ));
             }
-            @Override public void onClearArchiveCache() { app.clearHomeArchiveCache(); }
+            @Override public void onClearArchiveCache() {
+                app.clearHomeArchiveCache();
+                if (app.memoryIndex != null) {
+                    app.memoryIndex.scheduleTruncateCheckpoint();
+                }
+                AndroidChatStoreHostBridge.scheduleTruncateCheckpoint(app);
+            }
             @Override public void onClearInactiveStageCache() { clearInactiveWebViewCaches(app); }
             @Override public void onReleaseSpeechMemory() {
                 if (app.speech != null) {

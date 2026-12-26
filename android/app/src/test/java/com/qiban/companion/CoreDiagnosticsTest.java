@@ -284,4 +284,48 @@ public class CoreDiagnosticsTest {
             ArchiveStore.timingSink = CoreDiagnostics::recordTiming;
         }
     }
+
+    @Test public void chatMessageStoreDiagnosticsFieldsAndMarkdownParity() throws Exception {
+        File root = folder.newFolder();
+        ArchiveStore store = new ArchiveStore(root);
+        PackLibrary packs = new PackLibrary(new File(root, "libraries"));
+
+        UnifiedMemoryWalPolicy.CheckpointResult ckpt = UnifiedMemoryWalPolicy.CheckpointResult.fromPragmaRow(
+                UnifiedMemoryWalPolicy.Mode.TRUNCATE, false, 0, 14, 14);
+        JSONObject chatMetrics = new ChatMessageStoreModels.StoreMetrics(
+                true, 1, 256 * 1024L, 16 * 1024L, 32 * 1024L,
+                4, 128, 3, true, "2026-12-25T15:00:00.000Z", "a".repeat(64), true
+        ).toJson(ckpt);
+
+        JSONObject[] sh = CoreDiagnostics.collectStorageAndHygiene(store.activeFile(), packs.stateDir(), null, chatMetrics);
+        JSONObject cms = sh[0].getJSONObject("chatMessageStore");
+        assertTrue(cms.getBoolean("exists"));
+        assertTrue(cms.getBoolean("migrated"));
+        assertEquals(4, cms.getInt("conversationCount"));
+        assertEquals(128, cms.getInt("messageCount"));
+        assertEquals(3, cms.getInt("characterCount"));
+        assertEquals(256 * 1024L, cms.getLong("dbBytes"));
+        assertEquals(16 * 1024L, cms.getLong("walBytes"));
+        assertEquals(32 * 1024L, cms.getLong("shmBytes"));
+        assertEquals(304 * 1024L, cms.getLong("totalBytes"));
+        assertEquals(0.06, cms.getDouble("walToDbRatio"), 0.001);
+        assertEquals("TRUNCATE", cms.getJSONObject("lastCheckpoint").getString("mode"));
+
+        String md = CoreDiagnostics.renderMarkdown(new JSONObject().put("storage", sh[0]));
+        assertTrue(md.contains("ChatMessageStore: exists=true · migrated=true"));
+        assertTrue(md.contains("会话=4 · 消息=128"));
+        assertTrue(md.contains("最近Checkpoint=TRUNCATE(busy=false, log=14, moved=14)"));
+    }
+
+    @Test public void chatStoreDbPathFollowsPackLibraryActiveGenerationSiblingToChatState() throws Exception {
+        File root = folder.newFolder();
+        File libraries = new File(root, "libraries");
+        PackLibrary packs = new PackLibrary(libraries);
+        assertEquals(new File(libraries, "chat-store.sqlite3"), AndroidChatStoreHostBridge.resolveDbFile(packs));
+
+        File gen = new File(root, "storage-11111111-1111-1111-1111-111111111111");
+        new File(gen, "chat-state").mkdirs();
+        packs.useState(gen);
+        assertEquals(new File(gen, "chat-store.sqlite3"), AndroidChatStoreHostBridge.resolveDbFile(packs));
+    }
 }

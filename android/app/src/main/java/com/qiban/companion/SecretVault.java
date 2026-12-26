@@ -19,10 +19,7 @@ final class SecretVault {
     private static final String DEFAULT_MANAGED_BASE = "https://qiban.app/v1";
     private static final Set<String> SENSITIVE=Set.of("apikey","api_key","api-key","x-api-key","password","authorization","webdavpassword");
     // Keys used by the shipped Fritia module, followed by older mobile aliases and group pools.
-    static final Set<String> SETTING_KEYS = Set.of(
-            "fritia-settings", "fritia_archive_sync", "fritia_mcp_tool_config",
-            "fritia_settings", "fritia_archive_config", "fritia_mcp_config", "fritia_tool_config",
-            "fritia_qiban_group_tts_v1", "fritia_qiban_group_pool_v1");
+    static final Set<String> SETTING_KEYS = QibanBackupPolicy.PROTECTED_VAULT_KEYS;
     static final Set<String> BACKUP_EXCLUDED_KEYS = Set.of("fritia_qiban_group_pool_v1", "fritia_qiban_group_tts_v1", "fritia_qiban_native_archive");
     static boolean isExcludedFromBackup(String key) { return key != null && BACKUP_EXCLUDED_KEYS.contains(key); }
     static Set<String> protectedKeys() { return SETTING_KEYS; }

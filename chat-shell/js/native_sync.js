@@ -6,6 +6,8 @@ import { pullProactiveMessages } from '../adapter/kv-cache.js';
 import { createThread } from '../adapter/session-ops.js';
 import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { loadAppStore, saveAppStore, normalizeCharacterRecord, onStoreUpdated } from './storage.js';
+import { flushChatStoreSync } from './chat_store_sync.js';
+import { filterMirrorRemovedIds, mergeMirrorIds, pullNativeSessionMessages, shouldAllowMirrorSlimming, shouldSkipUnloadedNativeSync, slimLoadedMirrorsMap } from './chat_store_mirror.js';
 import { getSettings, readRawSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
@@ -92,7 +94,7 @@ export function installSafeNativeHooks(callbacks = {}) {
     if (hooks.onOpenThreads) { hooks.onOpenThreads(); return store; }
     toast('请在左上角抽屉切换历史对话。'); return store;
   };
-  api.flush = async () => { clearTimeout(syncTimer); if (api.available) { await synchronize(); if (dirty) await synchronize(); } await api.flushStorage?.(); };
+  api.flush = async () => { clearTimeout(syncTimer); await flushChatStoreSync().catch(() => {}); if (api.available) { await synchronize(); if (dirty) await synchronize(); } await api.flushStorage?.(); };
 }
 
 export function configureManagedProviders(profile = {}, storage = globalThis.localStorage) {
@@ -182,13 +184,14 @@ async function syncPass() {
     if (!card) continue;
     if (!conv.qibanSessionId) conv.qibanSessionId = crypto.randomUUID();
     const list = store.messages[conv.id] || [], valid = list.filter(m => ['user', 'assistant'].includes(m.role) && m.status !== 'typing' && m.status !== 'error');
+    if (shouldSkipUnloadedNativeSync(conv.id, list)) continue;
     const allIds = new Set(list.map(m => m.id)), validIdSet = new Set(valid.map(m => m.id)), old = mirrors[conv.id] || {};
-    const removed = [...new Set([...(old.ids || []).filter(id => !allIds.has(id)), ...(old.pendingRemovedIDs || [])])];
+    const removed = filterMirrorRemovedIds(conv.id, old, allIds);
     const changed = valid.filter(m => isMessageMirrorChanged(m, old));
     const edits = computeMirrorFieldEdits(old, card, profile);
     const { prompt, examples, scenario, promptHash, examplesHash, scenarioHash, promptEdited, examplesEdited, scenarioEdited } = edits;
     if (!changed.length && !removed.length && card.name === old.name && old.active === (store.activeConversationId === conv.id) && old.sessionTitle === conv.qibanThreadTitle && !promptEdited && !examplesEdited && !scenarioEdited && old.qibanId) {
-      if (needsMirrorSlimming(old, validIdSet)) {
+      if (shouldAllowMirrorSlimming(conv.id) && needsMirrorSlimming(old, validIdSet)) {
         const newest = readJson(MIRROR_KEY, {});
         newest[conv.id] = buildSlimMirrorEntry(newest[conv.id] || old, { promptHash, examplesHash, scenarioHash, ids: valid.map(m => m.id), sigHashes: migrateSigHashes(old, validIdSet) }, validIdSet);
         localStorage.setItem(MIRROR_KEY, JSON.stringify(newest));
@@ -205,7 +208,7 @@ async function syncPass() {
       const sigHashes = migrateSigHashes(old, validIdSet), nativeIDs = pruneMapByIds(old.nativeIDs, validIdSet);
       for (const m of batch) { sigHashes[m.id] = hashMessageSignature(m); if (linked.messageIDs?.[m.id]) nativeIDs[m.id] = linked.messageIDs[m.id]; }
       const newest = readJson(MIRROR_KEY, {});
-      newest[conv.id] = buildSlimMirrorEntry(newest[conv.id], { qibanId: linked.qibanId, cardID: card.id, sessionID: linked.sessionID || conv.qibanSessionId, active: store.activeConversationId === conv.id, sessionTitle: conv.qibanThreadTitle, resetToken: old.resetToken || '0', promptHash, examplesHash, scenarioHash, name: card.name, ids: valid.map(m => m.id), sigHashes, nativeIDs, pendingRemovedIDs: (newest[conv.id]?.pendingRemovedIDs || []).filter(id => !removed.includes(id)) }, validIdSet);
+      newest[conv.id] = buildSlimMirrorEntry(newest[conv.id], { qibanId: linked.qibanId, cardID: card.id, sessionID: linked.sessionID || conv.qibanSessionId, active: store.activeConversationId === conv.id, sessionTitle: conv.qibanThreadTitle, resetToken: old.resetToken || '0', promptHash, examplesHash, scenarioHash, name: card.name, ids: mergeMirrorIds(conv.id, old.ids, valid, removed), sigHashes, nativeIDs, pendingRemovedIDs: (newest[conv.id]?.pendingRemovedIDs || []).filter(id => !removed.includes(id)) }, validIdSet);
       localStorage.setItem(MIRROR_KEY, JSON.stringify(newest));
     }
   }
@@ -267,24 +270,15 @@ export async function initNativeSync(callbacks = {}) {
         store.conversations.unshift(conv); store.messages[cid] = [];
       }
       conv.qibanSessionId = ses.id;
+      if (shouldSkipUnloadedNativeSync(conv.id, store.messages[conv.id])) continue;
       const rec = await reconcileMessages(store.messages[conv.id] || [], card.id, mirrors[conv.id]);
-      const list = rec.messages, byId = new Map(list.map(m => [m.id, m])), byNat = new Map(list.filter(m => m.meta?.qibanNativeId).map(m => [m.meta.qibanNativeId, m]));
-      const delSet = new Set(mirrors[conv.id]?.deletedNativeIDs || []);
-      for (let offset = 0; ;) {
-        const res = await api.call('messages', { id: contact.qibanId, sessionID: ses.id, offset });
-        for (const m of res.messages || []) {
-          if (delSet.has(m.id) || byId.has(m.id) || byNat.has(m.id)) continue;
-          const ins = { ...m, meta: { ...m.meta, qibanNativeId: m.id } }; list.push(ins); byId.set(ins.id, ins); byNat.set(m.id, ins);
-        }
-        if (!res.more || typeof res.next !== 'number' || res.next <= offset) break;
-        offset = res.next;
-      }
+      const list = await pullNativeSessionMessages(api, contact, ses, conv.id, rec.messages, mirrors[conv.id]);
       list.sort((a, b) => a.createdAt - b.createdAt); store.messages[conv.id] = list;
       const validIds = new Set(list.map(m => m.id));
-      mirrors[conv.id] = buildSlimMirrorEntry(mirrors[conv.id], { qibanId: contact.qibanId, cardID: card.id, sessionID: ses.id, sessionTitle: conv.qibanThreadTitle, resetToken: ses.resetToken || contact.resetToken || '0', promptHash: hashMirrorText(contact.prompt || ''), examplesHash: hashMirrorText(card.examples || ''), scenarioHash: hashMirrorText(card.scenario || ''), name: contact.name, ids: list.map(m => m.id), sigHashes: migrateSigHashes(mirrors[conv.id], validIds), nativeIDs: rec.nativeIDs }, validIds);
+      mirrors[conv.id] = buildSlimMirrorEntry(mirrors[conv.id], { qibanId: contact.qibanId, cardID: card.id, sessionID: ses.id, sessionTitle: conv.qibanThreadTitle, resetToken: ses.resetToken || contact.resetToken || '0', promptHash: hashMirrorText(contact.prompt || ''), examplesHash: hashMirrorText(card.examples || ''), scenarioHash: hashMirrorText(card.scenario || ''), name: contact.name, ids: mergeMirrorIds(conv.id, mirrors[conv.id]?.ids, list, []), sigHashes: migrateSigHashes(mirrors[conv.id], validIds), nativeIDs: rec.nativeIDs }, validIds);
     }
   }
-  mirrors = slimMirrorsMap(mirrors, store.messages);
+  mirrors = slimLoadedMirrorsMap(mirrors, store.messages, slimMirrorsMap);
   store.activeConversationId = store.conversations.some(c => c.id === prevActive) ? prevActive : (store.conversations.find(c => c.mode !== 'rpg' && c.memberIds?.[0] === profile.activeId)?.id || store.conversations[0]?.id || '');
   localStorage.setItem(MIRROR_KEY, JSON.stringify(mirrors));
   configureManagedProviders(profile);

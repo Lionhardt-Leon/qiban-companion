@@ -263,4 +263,33 @@ public class CoreDiagnosticsRuntimeTest {
         assertFalse(md.contains("drawCalls=true"));
         assertFalse(md.contains("fps=false"));
     }
+
+    @Test
+    public void coreDiagnosticsRendersUnifiedMemoryIndexEngineSizesAndLastCheckpoint() throws Exception {
+        UnifiedMemoryWalPolicy.CheckpointResult ckpt = UnifiedMemoryWalPolicy.CheckpointResult.fromPragmaRow(
+                UnifiedMemoryWalPolicy.Mode.TRUNCATE, false, 0, 12, 12);
+        JSONObject memDiag = UnifiedMemoryWalPolicy.buildDiagnosticsJson(
+                new UnifiedMemoryCore.StorageMetrics(
+                        true, UnifiedMemoryCore.SearchEngine.FTS5, 320 * 1024L, 0L, 32 * 1024L, 42),
+                ckpt
+        );
+        JSONObject[] sh = CoreDiagnostics.collectStorageAndHygiene(null, null, memDiag);
+        JSONObject idx = sh[0].getJSONObject("unifiedMemoryIndex");
+        assertTrue(idx.getBoolean("supported"));
+        assertEquals("fts5", idx.getString("engine"));
+        assertEquals(42, idx.getInt("entryCount"));
+        assertEquals(32 * 1024L, idx.getLong("shmBytes"));
+
+        String md = CoreDiagnostics.renderMarkdown(new JSONObject()
+                .put("schema", CoreDiagnostics.SCHEMA)
+                .put("platform", "android")
+                .put("storage", sh[0])
+                .put("hygiene", sh[1]));
+        assertTrue(md.contains("UnifiedMemoryIndex: engine=`fts5`"));
+        assertTrue(md.contains("主库 DB=320.0 KB"));
+        assertTrue(md.contains("WAL=0.0 KB"));
+        assertTrue(md.contains("SHM=32.0 KB"));
+        assertTrue(md.contains("条目数=42"));
+        assertTrue(md.contains("最近Checkpoint=TRUNCATE(busy=false, log=12, moved=12)"));
+    }
 }

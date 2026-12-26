@@ -120,6 +120,18 @@ final class PackLibrary {
         }
         return SecretVault.resolveDefaultBase(settingsMap);
     }
+    synchronized String readChatStateValue(String key) {
+        try {
+            File f = recordFile(state, key);
+            if (!f.isFile() || f.length() > 2L * FilesSupport.CHAT_RECORD_LIMIT + 2048) {
+                return null;
+            }
+            JSONObject row = FilesSupport.json(f, 2 * FilesSupport.CHAT_RECORD_LIMIT + 2048);
+            return row.has("value") && !row.isNull("value") ? row.optString("value", null) : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
     synchronized String game()throws Exception {
         return game.isFile()?FilesSupport.text(game,FilesSupport.GAME_LIMIT):null;
     }

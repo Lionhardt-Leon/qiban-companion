@@ -3,6 +3,7 @@
 import { getMediaDataUrl, isMediaRef, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages, normalizeCharacterRecord, now, saveAppStore } from './storage.js';
+import { getConversationPagingState } from './chat_store_paging.js';
 import { flushNativeSettings } from './settings.js';
 import { listThreads, threadTitle } from './message_actions.js';
 import { buildContactsDirectory } from './contacts_directory.js';
@@ -36,7 +37,9 @@ export function renderConversationList(listEl, { store, searchQuery = '', convCh
   listEl.innerHTML = filtered.length ? '' : `<p class="hint-text" style="padding:12px">${q ? '没有匹配的会话' : '点击右上角 ＋ 新建角色开始对话'}</p>`;
   for (const conv of filtered) {
     const ch = convChar(conv), last = getConversationMessages(store, conv.id).at(-1);
-    const preview = last?.text || (last?.attachments?.length ? '[图片/附件]' : (conv.type === 'group' ? `圆桌群聊 · ${(conv.memberIds || []).length} 位成员` : '暂无消息'));
+    const paging = getConversationPagingState(conv.id);
+    const emptyText = !last && paging?.hasMore && paging.totalCount > 0 ? `${paging.totalCount} 条历史消息` : '暂无消息';
+    const preview = last?.text || (last?.attachments?.length ? '[图片/附件]' : (conv.type === 'group' ? `圆桌群聊 · ${(conv.memberIds || []).length} 位成员` : emptyText));
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = `conv-item ${conv.id === store.activeConversationId ? 'is-active' : ''}`; btn.setAttribute('role', 'listitem');
     const av = document.createElement('div'); av.className = 'avatar'; setAvatar(av, ch?.avatar || conv.avatar, ch?.name || conv.title);
@@ -142,7 +145,7 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
       return `<div class="provider-item thread-item ${t.id === conv.id ? 'is-active' : ''}">
         <div class="thread-main" data-pick-t="${id}">
           <div class="row-inline"><strong class="thread-title">${escapeHtml(threadTitle(store, t))}</strong>${t.id === conv.id ? '<span class="mode-badge">当前</span>' : ''}${isBranch ? '<span class="conv-item-badge">分支</span>' : ''}${hasSummary ? '<span class="conv-item-badge">已压缩摘要</span>' : ''}</div>
-          <div class="hint-text">${t.messageCount} 条消息 · ${escapeHtml(formatTime(t.updatedAt))} · ${escapeHtml(String(t.preview || '').slice(0, 32))}</div>
+          <div class="hint-text">${Math.max(t.messageCount, getConversationPagingState(t.id)?.totalCount || 0)} 条消息 · ${escapeHtml(formatTime(t.updatedAt))} · ${escapeHtml(String(t.preview || '').slice(0, 32))}</div>
         </div>
         <div class="row-inline">
           ${memToggle}

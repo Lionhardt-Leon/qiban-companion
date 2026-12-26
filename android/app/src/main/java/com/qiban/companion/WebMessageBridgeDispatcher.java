@@ -30,7 +30,8 @@ final class WebMessageBridgeDispatcher {
             "speak", "previewVoice", "previewEmotionRef",
             "testService", "summarize", "localVision",
             "hostRequest", "nearbyRequest", "request",
-            "getCoreDiagnostics", "abort", "stopSpeech"
+            "getCoreDiagnostics", "abort", "stopSpeech",
+            "localMemoryApi", "localChatStoreApi"
     );
 
     interface ReplySink {

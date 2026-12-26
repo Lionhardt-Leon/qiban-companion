@@ -1,9 +1,10 @@
 /* Segmented message list (50/page), incremental single-bubble updates & delegated quiet-bubble actions. */
 
 import { getConversationMessages } from './storage.js';
+import { getConversationPagingState } from './chat_store_paging.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationSummaryInfo } from './context_summary.js';
-import { buildActionBarEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
+import { buildActionBarEl, buildLoadMoreBtnEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
 import { maskStreamingState } from './state_card.js';
 import { maskStreamingRpgBlocks } from './rpg_state.js';
 import { renderStreamingRpHtml } from './rp_typography.js';
@@ -11,6 +12,12 @@ import { renderStreamingRpHtml } from './rp_typography.js';
 export const MESSAGE_PAGE_SIZE = 50;
 const visibleLimitByConv = new Map();
 let activeMenuMsgId = '';
+
+export function bumpVisibleMessageLimit(convId, delta = MESSAGE_PAGE_SIZE) {
+  if (!convId) return;
+  const cur = visibleLimitByConv.get(convId) || MESSAGE_PAGE_SIZE;
+  visibleLimitByConv.set(convId, cur + Math.max(1, Math.floor(Number(delta) || MESSAGE_PAGE_SIZE)));
+}
 
 const escCss = id => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/"/g, '\\"'));
 
@@ -46,6 +53,8 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
   const sumInfo = conv.type === 'private' ? getConversationSummaryInfo(conv, msgs) : null;
   const scenarioSig = !isAssistant && !isRpg && character?.scenario?.trim() ? character.scenario.trim().slice(0, 120) : '';
   const summarySig = sumInfo?.hasSummary ? `${sumInfo.compressedCount}:${sumInfo.updatedAt}` : '';
+  const paging = getConversationPagingState(conv.id);
+  const pagingSig = paging ? `${paging.hasMore ? 1 : 0}:${paging.loading ? 1 : 0}:${paging.totalCount}` : '';
   const prev = box._renderMeta;
   if (prev && prev.convId !== conv.id) visibleLimitByConv.delete(prev.convId);
   if (prev && prev.convId === conv.id && msgs.length > prev.totalCount && prev.startIdx > 0) {
@@ -58,7 +67,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
 
   // Incremental DOM patch: avoid full list teardown when same conversation only appends/updates tail bubbles.
   const canPatch = !forceFull && prev && prev.convId === conv.id && prev.mode === conv.mode &&
-    prev.scenarioSig === scenarioSig && prev.summarySig === summarySig &&
+    prev.scenarioSig === scenarioSig && prev.summarySig === summarySig && prev.pagingSig === pagingSig &&
     prev.startIdx === startIdx && windowMsgs.length >= prev.sigs.length && prev.sigs.length > 0;
 
   if (canPatch) {
@@ -86,7 +95,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
           box.appendChild(buildMessageRow(m, rowOpts));
         }
       }
-      box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, startIdx, totalCount: msgs.length, ids: newIds, sigs: newSigs };
+      box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids: newIds, sigs: newSigs };
       if (!preserveScroll && (wasNearBottom || windowMsgs.length > oldLen)) box.scrollTop = box.scrollHeight;
       return;
     }
@@ -110,19 +119,19 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
     box.appendChild(sb);
   }
   if (!msgs.length) {
-    box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, startIdx: 0, totalCount: 0, ids: [], sigs: [] };
+    box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx: 0, totalCount: 0, ids: [], sigs: [] };
+    if (paging && (paging.loading || paging.hasMore)) {
+      box.innerHTML += '<div class="empty-state"><p>正在加载历史消息…</p></div>';
+      return;
+    }
     const membersText = conv.type === 'group'
       ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群通话与群设置。`
       : (isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : (isRpg ? 'RPG 剧本模式：独立世界账本与状态追踪已就绪，输入行动或对白开启冒险。' : '发送第一条消息开始对话。'));
     box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(isRpg ? conv.title : (character?.name || conv.title))}</h2><p>${escapeHtml(membersText)}</p></div>`;
     return;
   }
-  if (startIdx > 0) {
-    const moreBtn = document.createElement('button');
-    moreBtn.type = 'button'; moreBtn.className = 'load-more-btn'; moreBtn.dataset.loadEarlier = '1';
-    moreBtn.textContent = `加载更早消息（还有 ${startIdx} 条，每次 +${MESSAGE_PAGE_SIZE} 条）`;
-    box.appendChild(moreBtn);
-  }
+  const moreBtn = buildLoadMoreBtnEl({ startIdx, loadedCount: msgs.length, paging, pageSize: MESSAGE_PAGE_SIZE });
+  if (moreBtn) box.appendChild(moreBtn);
   const frag = document.createDocumentFragment();
   const ids = [], sigs = [];
   for (const m of windowMsgs) {
@@ -131,7 +140,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
     frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia }));
   }
   box.appendChild(frag);
-  box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, startIdx, totalCount: msgs.length, ids, sigs };
+  box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids, sigs };
   if (!preserveScroll) box.scrollTop = box.scrollHeight;
 }
 
@@ -204,10 +213,40 @@ export function updateLiveMessageDelta(mid, delta, listEl) {
   if (!liveRafId) liveRafId = requestAnimationFrame(flushLiveDeltas);
 }
 
-export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, onOpenSummary } = {}) {
+export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, onOpenSummary, onLoadEarlier } = {}) {
   if (!listEl) return;
-  let lpTimer = 0, lpStartX = 0, lpStartY = 0, lpFired = false;
+  let lpTimer = 0, lpStartX = 0, lpStartY = 0, lpFired = false, lastScrollTop = 0;
   const clearLp = () => { clearTimeout(lpTimer); lpTimer = 0; };
+  const triggerLoadEarlier = () => {
+    const ctx = listEl._lastCtx;
+    if (!ctx?.conv) return;
+    const msgs = getConversationMessages(ctx.store, ctx.conv.id);
+    const curLim = visibleLimitByConv.get(ctx.conv.id) || MESSAGE_PAGE_SIZE;
+    if (msgs.length > curLim) {
+      const prevH = listEl.scrollHeight, prevTop = listEl.scrollTop;
+      visibleLimitByConv.set(ctx.conv.id, curLim + MESSAGE_PAGE_SIZE);
+      renderMessageList(listEl, { ...ctx, forceFull: true, preserveScroll: true });
+      listEl.scrollTop = prevTop + (listEl.scrollHeight - prevH);
+      return;
+    }
+    const paging = getConversationPagingState(ctx.conv.id);
+    if (paging?.hasMore && !paging.loading && typeof onLoadEarlier === 'function') {
+      const btn = listEl.querySelector('[data-load-earlier]');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '正在加载更早消息…';
+      }
+      void onLoadEarlier(ctx.conv.id);
+    }
+  };
+  listEl.addEventListener('scroll', () => {
+    const top = listEl.scrollTop;
+    const movingUp = top < lastScrollTop;
+    lastScrollTop = top;
+    if (movingUp && top <= 80 && listEl.scrollHeight > listEl.clientHeight + 40) {
+      triggerLoadEarlier();
+    }
+  }, { passive: true });
   listEl.addEventListener('touchstart', e => {
     const row = e.target.closest?.('article.message-row[data-message-id]');
     if (!row || e.target.closest?.('button,a,summary')) return;
@@ -228,11 +267,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
     if (lpFired) { lpFired = false; return; }
     if (e.target.closest?.('[data-open-summary]')) { onOpenSummary?.(); return; }
     if (e.target.closest?.('[data-load-earlier]')) {
-      const ctx = listEl._lastCtx; if (!ctx?.conv) return;
-      const prevH = listEl.scrollHeight, prevTop = listEl.scrollTop;
-      visibleLimitByConv.set(ctx.conv.id, (visibleLimitByConv.get(ctx.conv.id) || MESSAGE_PAGE_SIZE) + MESSAGE_PAGE_SIZE);
-      renderMessageList(listEl, { ...ctx, forceFull: true, preserveScroll: true });
-      listEl.scrollTop = prevTop + (listEl.scrollHeight - prevH);
+      triggerLoadEarlier();
       return;
     }
     const copyBtn = e.target.closest?.('[data-copy-code]');

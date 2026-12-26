@@ -36,6 +36,7 @@ import { openWebDavModal } from './ui_webdav.js';
 import { openSummaryModal } from './ui_summary.js';
 import { openDiagnosticsModal } from './ui_diagnostics.js';
 import { createRpgUiBridge } from './ui_rpg_drawer.js';
+import { createChatStoreUiBridge } from './ui_chat_store.js';
 
 const state = { store: null, sidebarTab: 'chats', searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -50,18 +51,6 @@ function showToast(msg) {
 const activeConv = () => (state.store?.conversations || []).find(c => c.id === state.store?.activeConversationId) || null;
 const convChar = c => (c?.type === 'private' ? (state.store?.characters || []).find(x => x.id === c.memberIds?.[0]) || null : null);
 const groupMembers = c => (c?.type === 'group' ? (c.memberIds || []).map(id => (state.store?.characters || []).find(x => x.id === id)).filter(Boolean) : []);
-let drawerPersistTimer = 0;
-function flushPendingDrawerSave() {
-  if (!drawerPersistTimer) return;
-  clearTimeout(drawerPersistTimer);
-  drawerPersistTimer = 0;
-  if (state.store) state.store = saveAppStore(state.store);
-}
-function scheduleStoreSaveAfterMotion(nextStore) {
-  state.store = nextStore;
-  clearTimeout(drawerPersistTimer);
-  drawerPersistTimer = setTimeout(() => { drawerPersistTimer = 0; state.store = saveAppStore(state.store); }, 240);
-}
 const toggleDrawer = open => {
   $('sidebar')?.classList.toggle('is-open', open);
   const bd = $('drawer-backdrop');
@@ -94,8 +83,7 @@ function renderSidebar() {
   const commitConvSwitch = nextStore => {
     const animating = drawerOpen();
     toggleDrawer(false); mentionPicker?.hide(); setControlsPopoverOpen(false); hideProColdSwitchBar();
-    if (animating) scheduleStoreSaveAfterMotion(nextStore);
-    else { clearTimeout(drawerPersistTimer); drawerPersistTimer = 0; state.store = saveAppStore(nextStore); }
+    chatStoreUi.commitConversationSwitch(nextStore, { animating });
     renderAll();
   };
   const selectConv = id => commitConvSwitch({ ...state.store, activeConversationId: id });
@@ -122,7 +110,7 @@ const renderAll = () => {
 const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('message-list'));
 
 async function dispatchUserMessage(text, atts = [], extraMeta = null) {
-  flushPendingDrawerSave();
+  chatStoreUi.flushPendingDrawerSave();
   const conv = activeConv();
   if (!conv) return showToast('请先新建或选择一个角色会话');
   if (!text && !atts.length && !(conv.type === 'group' && conv.groupSettings?.idleTalk)) return;
@@ -194,7 +182,7 @@ const openInspectorSheet = () => openInspectorModal($('inspector-modal'), { show
 const openDiagSheet = () => openDiagnosticsModal($('diag-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), showToast });
 const openPromptsSheet = () => openSystemPromptsModal($('prompts-modal'), { onUpdated: renderAll, showToast });
 const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenPrompts: openPromptsSheet, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet });
-const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onStore: s => { state.store = s; renderAll(); }, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
+const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onStore: s => { state.store = s; renderAll(); }, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); chatStoreUi.onConversationActivated(id); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
 const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getStore: () => state.store, getActiveConv: activeConv, onStore: s => { state.store = s; renderAll(); }, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
 const startNewThread = () => {
   const c = activeConv(); if (!c) return showToast('请先选择一个角色会话');
@@ -213,6 +201,10 @@ const openContactSheet = (existing = null) => openContactModal($('contact-modal'
   }
 });
 const rpgUi = createRpgUiBridge({ getStore: () => state.store, setStore: s => { state.store = s; }, activeConv, convChar, getModal: () => $('rpg-modal'), getHudBar: () => $('rpg-hud-bar'), isBusy: () => state.busy, sendText: t => dispatchUserMessage(t, []), toggleDrawer, renderAll, showToast });
+const chatStoreUi = createChatStoreUiBridge({
+  getStore: () => state.store, setStore: s => { state.store = s; }, getListEl: () => $('message-list'),
+  activeConv, convChar, hydrateMedia, renderAll, showToast
+});
 const openMoreDrawer = () => createMoreDrawerOpener({
   moreModal: $('more-modal'), kbModal: $('kb-memory-modal'), getStore: () => state.store, getActiveConv: activeConv,
   getCharacter: () => convChar(activeConv()), onStore: s => { state.store = s; renderAll(); }, showToast,
@@ -261,7 +253,8 @@ function bindEvents() {
   bindMessageListEvents($('message-list'), {
     onCopyCode: async (code, btn) => { try { await navigator.clipboard.writeText(code); btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); } catch { showToast('复制失败'); } },
     onSwipe: (mid, delta) => { const c = activeConv(); if (!c || state.busy) return; state.store = saveAppStore(switchMessageSwipe(state.store, c.id, mid, delta, { relative: true })); renderAll(); },
-    onAction: handleMessageAction, onOpenSummary: openSummarySheet
+    onAction: handleMessageAction, onOpenSummary: openSummarySheet,
+    onLoadEarlier: cid => chatStoreUi.onLoadEarlier(cid)
   });
   const syncVvh = () => document.documentElement.style.setProperty('--vvh', `${Math.round(window.visualViewport?.height || window.innerHeight)}px`);
   syncVvh(); window.visualViewport?.addEventListener('resize', syncVvh); window.visualViewport?.addEventListener('scroll', syncVvh); window.addEventListener('resize', syncVvh);
@@ -274,7 +267,7 @@ export async function initApp() {
     onOpenThreads: openThreadsSheet, onOpenGal: openGal, onOpenSmartKB: () => openKbSheet('kb'), onOpenSmartMemory: () => openKbSheet('memory'),
     onOpenGroupPool: openPoolSheet, onOpenGroupCall: openGroupCall, onOpenGroupTts: openGroupTtsSheet,
     onPresentationChanged: reloadGalCatalog, onPlayGalExpression: playGalExpression,
-    onSuspend: () => { flushPendingDrawerSave(); state.abortCtrl?.abort(); suspendGroupCall(); }
+    onSuspend: () => { chatStoreUi.flushPendingDrawerSave(); state.abortCtrl?.abort(); suspendGroupCall(); }
   });
   state.store = loadAppStore();
   if (!state.store.conversations.length) {
@@ -284,6 +277,6 @@ export async function initApp() {
     state.store.activeConversationId = conv.id;
     state.store = saveAppStore(state.store);
   }
-  bindEvents(); await applyTheme(); renderAll();
+  bindEvents(); await applyTheme(); chatStoreUi.onConversationActivated(state.store.activeConversationId); renderAll();
   onStoreUpdated(next => { state.store = next; });
 }

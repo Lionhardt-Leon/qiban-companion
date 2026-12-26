@@ -101,7 +101,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 root: siteRoot,
                 presentationRoot: PortraitLibrary().directory,
                 stickerRoot: CharacterStickerLibrary().directory,
-                asyncPostHandler: UnifiedMemoryLoopback.makeAsyncHandler()
+                asyncPostHandler: ChatMessageLoopback.composeAsyncHandlers(chatLibrary: library)
             )
             self.server = server
             try await server.start()

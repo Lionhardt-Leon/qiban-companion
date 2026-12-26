@@ -27,8 +27,39 @@ struct ChatModuleLibrary: Sendable {
         self.directory = directory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent(AppIdentity.storageNamespace).appendingPathComponent("ChatModule",isDirectory:true)
     }
-    private var stateDirectory:URL {directory.appendingPathComponent("state",isDirectory:true)}
+    var stateDirectory:URL {directory.appendingPathComponent("state",isDirectory:true)}
     private struct StateRecord: Codable { let key: String; let value: String }
+
+    static func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return try body()
+    }
+
+    static func stateRecordFilename(forKey key: String) -> String {
+        SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".json"
+    }
+
+    func stateRecordURL(forKey key: String) -> URL {
+        stateDirectory.appendingPathComponent(Self.stateRecordFilename(forKey: key))
+    }
+
+    /// Read a single raw key value from `ChatModule/state` under `stateLock` without scanning other keys.
+    /// Does not modify or delete any file on disk.
+    func readRawValue(forKey key: String) throws -> String? {
+        Self.stateLock.lock()
+        defer { Self.stateLock.unlock() }
+        let file = stateRecordURL(forKey: key)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= 6 * 64 * 1024 * 1024 + 4096 else {
+            throw CapacityError()
+        }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let record = try JSONDecoder().decode(StateRecord.self, from: data)
+        guard record.key == key else { return nil }
+        return record.value
+    }
 
     private func filesAndBytes() throws -> (files: [URL], bytes: Int, sizesByName: [String: Int]) {
         let fm = FileManager.default

@@ -21,7 +21,7 @@ import {
 import { replaceChatUnifiedMemoryItems } from '../adapter/kv-cache.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { getSettings, resolveBackgroundLightProvider } from './settings.js';
-import { STORAGE_KEY, loadAppStore, saveAppStore } from './storage.js';
+import { STORAGE_KEY, isChatStoreBackendActive, loadAppStore, saveAppStore } from './storage.js';
 import { isParallelThread, isSoulConversation, personaIdOf, recordMemoryTombstone } from './soul_store.js';
 
 export {
@@ -40,7 +40,7 @@ const LEGACY_GRAPH_MEM_KEY = 'fritia_long_term_memory';
 export const isLockedMemory = item => Boolean(item && (item.source === 'manual' || item.source === 'user-edit'));
 
 export function markActiveMemoryEpochStale({ storage = globalThis.localStorage, deletedItem = null, clearedAll = false } = {}) {
-  if (!storage?.getItem?.(STORAGE_KEY)) return false;
+  if (!isChatStoreBackendActive(storage) && !storage?.getItem?.(STORAGE_KEY)) return false;
   const store = loadAppStore(storage);
   const conv = (store.conversations || []).find(c => c.id === store.activeConversationId);
   if (!isSoulConversation(conv) || !conv.qibanMemEpoch || typeof conv.qibanMemEpoch !== 'object') return false;

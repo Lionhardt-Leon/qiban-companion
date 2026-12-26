@@ -122,6 +122,11 @@ targets:
             UTTypeConformsTo: [public.data, public.json]
             UTTypeTagSpecification:
               public.filename-extension: [qmotion]
+          - UTTypeIdentifier: com.qiban.backup
+            UTTypeDescription: 栖伴完整备份包
+            UTTypeConformsTo: [public.data, public.zip-archive]
+            UTTypeTagSpecification:
+              public.filename-extension: [qbackup]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
   QibanCompanionTests:
     type: bundle.unit-test

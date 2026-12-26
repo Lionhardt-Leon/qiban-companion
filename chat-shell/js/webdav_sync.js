@@ -1,7 +1,7 @@
 /* Clean WebDAV backup & sync engine (vault key fritia_archive_sync; strictly strips API keys & fritia_settings). */
 
 import { bytesToBase64 } from './pdf_service.js';
-import { STORAGE_KEY, loadAppStore, normalizeAppStore, saveAppStore } from './storage.js';
+import { STORAGE_KEY, isChatStoreBackendActive, loadAppStore, normalizeAppStore, saveAppStore } from './storage.js';
 import { ADVANCED_SETTINGS_KEY, THEME_KEY } from './settings.js';
 import { KB_STORAGE_KEY, MEM_STORAGE_KEY } from './kb_memory_service.js';
 import { REGEX_STORAGE_KEY } from './regex_engine.js';
@@ -114,6 +114,10 @@ export function buildWebDavSnapshot(storage = globalThis.localStorage) {
   const data = {};
   for (const key of WEBDAV_ALLOWED_KEYS) {
     if (WEBDAV_FORBIDDEN_KEYS.includes(key)) continue;
+    if (key === STORAGE_KEY && isChatStoreBackendActive(storage)) {
+      data[key] = sanitizeSnapshotValue(loadAppStore(storage));
+      continue;
+    }
     const raw = storage?.getItem?.(key);
     if (raw == null || raw === '') continue;
     try { data[key] = sanitizeSnapshotValue(JSON.parse(raw)); }
@@ -246,7 +250,7 @@ export function applyWebDavSnapshot(snapshot, { mode = 'merge', storage = global
     const incoming = sanitizeSnapshotValue(snapshot.data[key]);
     if (key === STORAGE_KEY) {
       const nextStore = safeMode === 'overwrite' ? normalizeAppStore(incoming) : mergeChatStores(loadAppStore(storage), incoming);
-      saveAppStore(nextStore, storage);
+      saveAppStore(nextStore, storage, safeMode === 'overwrite' ? { fullReplace: true } : undefined);
       restoredKeys.push(key);
       continue;
     }
