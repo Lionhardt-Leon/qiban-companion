@@ -220,11 +220,11 @@ extension ChatMessageStore {
                 "oldestSeq": NSNull(), "newestSeq": NSNull(),
                 "nextBeforeSeq": NSNull(), "hasMore": false, "totalCount": 0
             ]
-            return try JSONSerialization.data(withJSONObject: empty)
+            return try JSONSerialization.data(withJSONObject: empty, options: [.sortedKeys])
         }
         let db = try openIfNeededLocked()
         let dict = try fetchMessagesPageDictLocked(db, convId: convId, beforeSeq: beforeSeq, limit: limit)
-        return try JSONSerialization.data(withJSONObject: dict)
+        return try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
     }
 
     func deleteMessages(

@@ -23,7 +23,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     init(
         sampleRate: Int = StreamingTtsContract.canonicalSampleRate,
         notificationCenter: NotificationCenter = .default,
-        routeChecker: @escaping @Sendable () -> Bool = StreamingPcmAudioSession.isBluetoothOrHeadphonesConnected
+        routeChecker: @escaping @Sendable () -> Bool = { StreamingPcmAudioSession.isBluetoothOrHeadphonesConnected() }
     ) {
         let safeRate = max(8000, sampleRate)
         self.canonicalRate = safeRate
