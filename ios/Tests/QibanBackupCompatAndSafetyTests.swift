@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 @testable import QibanCompanion
 
@@ -293,5 +294,29 @@ final class QibanBackupCompatAndSafetyTests: XCTestCase {
         _ = try await QibanBackupRestorer.restoreAsync(from: smuggledURL, store: sb.store, environment: sb.env)
         let postSmuggleState = try sb.chatLibrary.state()
         XCTAssertNil(postSmuggleState["fritia_settings"], "Forged Vault key inside v2 backup must NEVER be written into sandbox")
+    }
+
+    func testImportableContentTypesIncludesUniversalItemAndSnifferRejectsNonBackupFile() throws {
+        XCTAssertTrue(
+            QibanBackupPolicy.importableContentTypes.contains(.item),
+            "Backup import picker must accept UTType.item to avoid iCloud Drive / sideload UTI mismatches"
+        )
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qbackup-invalid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pngURL = dir.appendingPathComponent("not-a-backup.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: pngURL)
+        do {
+            _ = try QibanBackupPolicy.detectFormat(at: pngURL)
+            XCTFail("Non-backup binary header must be rejected by detectFormat")
+        } catch let err as QibanBackupError {
+            if case .unsupportedFormat = err {
+                // Expected safe rejection before touching any live data.
+            } else {
+                XCTFail("Expected unsupportedFormat, got \(err)")
+            }
+        }
     }
 }

@@ -371,7 +371,6 @@ struct SettingsView: View {
     @State private var settings = APISettings()
     @State private var key = ""
     @State private var keyReady = false
-    @State private var importing = false
     @StateObject private var backupCoordinator = QibanBackupCoordinator()
     @State private var saved = false
     @AppStorage("uiThemeMode") private var uiThemeMode = "obsidian"
@@ -505,15 +504,13 @@ struct SettingsView: View {
             .sheet(item: $backupCoordinator.exportItem, onDismiss: { backupCoordinator.finishExport() }) { item in
                 QibanBackupExportPicker(url: item.url) { backupCoordinator.finishExport() }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: QibanBackupPolicy.importableContentTypes) { result in
-                backupCoordinator.stagePickedImport(result, store: store)
-            }
             .confirmationDialog(
-                "恢复将替换当前本体存档、通讯消息与状态配置（不含密钥）。确认继续？",
+                backupCoordinator.pendingImportPrompt,
                 isPresented: Binding(
                     get: { backupCoordinator.pendingImportURL != nil },
                     set: { if !$0 { backupCoordinator.cancelPendingImport() } }
-                )
+                ),
+                titleVisibility: .visible
             ) {
                 Button("确认恢复", role: .destructive) {
                     backupCoordinator.confirmRestore(store: store) { _ in
@@ -624,7 +621,7 @@ struct SettingsView: View {
                 backupCoordinator.startExport(store: store)
             }.disabled(backupCoordinator.busy || !store.storageReady)
             Button("从 .qbackup / JSON 恢复") {
-                importing = true
+                backupCoordinator.presentImportPicker(store: store)
             }.disabled(backupCoordinator.busy || store.busy || !store.storageReady)
             if backupCoordinator.busy {
                 HStack(spacing: 8) {
@@ -632,6 +629,8 @@ struct SettingsView: View {
                     Text(backupCoordinator.statusNotice.isEmpty ? "正在处理备份…" : backupCoordinator.statusNotice)
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            } else if !backupCoordinator.errorNotice.isEmpty {
+                Text(backupCoordinator.errorNotice).font(.caption).foregroundStyle(.red)
             } else if !backupCoordinator.statusNotice.isEmpty {
                 Text(backupCoordinator.statusNotice).font(.caption).foregroundStyle(Color.mint)
             }

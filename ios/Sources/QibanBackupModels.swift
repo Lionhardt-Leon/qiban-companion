@@ -120,8 +120,10 @@ enum QibanBackupPolicy {
     }
 
     static var importableContentTypes: [UTType] {
-        [qbackupUTType, .zip, .json, .data]
+        [.item]
     }
+
+    static let didRestoreNotification = Notification.Name("QibanBackupDidRestore")
 
     static func defaultExportFilename(appVersion: String = currentAppVersion(), date: Date = Date()) -> String {
         let f = DateFormatter()

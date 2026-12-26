@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 import WebKit
@@ -151,6 +152,8 @@ final class ChatWebLifecycleCoordinator {
     private var reloadHandler: (@MainActor () async -> Void)?
     private var statusHandler: (@MainActor (String) -> Void)?
     private var errorHandler: (@MainActor (String?) -> Void)?
+    private var backupRestoreCancellable: AnyCancellable?
+    private var pendingReloadAfterRestore = false
 
     var isForegroundVisible: Bool {
         surfaceVisible && !suspended
@@ -170,6 +173,14 @@ final class ChatWebLifecycleCoordinator {
         reloadHandler = onReload
         statusHandler = onStatus
         errorHandler = onError
+        backupRestoreCancellable = NotificationCenter.default
+            .publisher(for: QibanBackupPolicy.didRestoreNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleBackupRestored()
+                }
+            }
     }
 
     func markPageReady(webView: WKWebView?) {
@@ -183,6 +194,7 @@ final class ChatWebLifecycleCoordinator {
     func resetForDispose() {
         recovery.reset()
         contentProcessTerminated = false
+        pendingReloadAfterRestore = false
     }
 
     func beginManualReload() {
@@ -208,6 +220,14 @@ final class ChatWebLifecycleCoordinator {
         onVisibleSync: @escaping @MainActor () async -> Void
     ) {
         surfaceVisible = true
+        if pendingReloadAfterRestore {
+            pendingReloadAfterRestore = false
+            recovery.reset()
+            Task { @MainActor [weak self] in
+                await self?.reloadHandler?()
+            }
+            return
+        }
         if recovery.needsReloadOnForeground {
             triggerRecovery(terminated: false)
             return
@@ -238,6 +258,14 @@ final class ChatWebLifecycleCoordinator {
             }
             return
         }
+        if surfaceVisible, pendingReloadAfterRestore {
+            pendingReloadAfterRestore = false
+            recovery.reset()
+            Task { @MainActor [weak self] in
+                await self?.reloadHandler?()
+            }
+            return
+        }
         if surfaceVisible, recovery.needsReloadOnForeground {
             triggerRecovery(terminated: false)
             return
@@ -254,6 +282,19 @@ final class ChatWebLifecycleCoordinator {
     func handleProcessTerminated() {
         contentProcessTerminated = true
         triggerRecovery(terminated: true)
+    }
+
+    private func handleBackupRestored() {
+        guard reloadHandler != nil else { return }
+        if suspended {
+            pendingReloadAfterRestore = true
+            return
+        }
+        pendingReloadAfterRestore = false
+        recovery.reset()
+        Task { @MainActor [weak self] in
+            await self?.reloadHandler?()
+        }
     }
 
     private func triggerRecovery(terminated: Bool) {
