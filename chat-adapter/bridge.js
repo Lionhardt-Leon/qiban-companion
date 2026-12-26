@@ -5,6 +5,7 @@
   const handler = window.webkit?.messageHandlers?.qibanChat;
   const available = Boolean(handler);
   const streams = new Map(), pending = new Map(), failures = new Map();
+  const streamingTtsListeners = new Set();
   let profile = null, speechState = { busy: false, id: '' };
   let speechTicket=0,speechAbort=new AbortController();
   function stopWebSpeech(){speechTicket++;speechAbort.abort();speechAbort=new AbortController();document.dispatchEvent(new CustomEvent('qiban-stop-web-speech'));}
@@ -140,11 +141,22 @@
       window.QibanNative?.resumeSurface?.();
       return;
     }
-    if (event.type==='speech') {
+    if(event.type==='speech') {
       document.dispatchEvent(new CustomEvent('qiban-speech-state',{detail:event}));
       speechState=event;
       if(event.status?.startsWith('语音失败'))notice(event.status);
       document.querySelectorAll('.voice-bubble').forEach(node=>node.classList.toggle('is-playing',event.busy && node.dataset.voiceMessageId===event.id));
+      return;
+    }
+    if (event.type === 'streamingTts') {
+      if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('qiban-streaming-tts', { detail: event }));
+      }
+      for (const listener of [...streamingTtsListeners]) {
+        try {
+          listener(event);
+        } catch {}
+      }
       return;
     }
     if(event.type==='refresh') return;
@@ -178,7 +190,47 @@
     if(result.spokenJapanese || typeof result.spokenChinese==='string') document.dispatchEvent(new CustomEvent('qiban-speech-translated',{detail:{...fields,spokenJapanese:result.spokenJapanese,spokenChinese:result.spokenChinese}}));
     return result;
   }
+  function supportsStreamingTts() {
+    const caps = window.QibanProfile?.capabilities || profile?.capabilities;
+    return Boolean(available && caps?.streamingTts === true);
+  }
+  async function callStreamingTts(command, fields = {}) {
+    if (!supportsStreamingTts()) return { ok: false, unsupported: true };
+    try {
+      const res = await call(command, fields);
+      return res && typeof res === 'object' ? res : { ok: false };
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error) };
+    }
+  }
+  const objFields = v => (v && typeof v === 'object' ? { ...v } : {});
   window.QibanNative={available,call,receive,saveBlob,speak,notice,
+    supportsStreamingTts,
+    streamStart: (opts = {}) => callStreamingTts('streamStart', objFields(opts)),
+    streamAppend: (turnId, textDelta = '') => callStreamingTts(
+      'streamAppend',
+      turnId && typeof turnId === 'object'
+        ? { turnId: String(turnId.turnId || ''), textDelta: String(turnId.textDelta ?? turnId.text ?? '') }
+        : { turnId: String(turnId || ''), textDelta: String(textDelta ?? '') }
+    ),
+    streamFinish: turnId => callStreamingTts('streamFinish', {
+      turnId: turnId && typeof turnId === 'object' ? String(turnId.turnId || '') : String(turnId || '')
+    }),
+    streamCancel: (turnId, reason = 'cancel_turn') => callStreamingTts(
+      'streamCancel',
+      turnId && typeof turnId === 'object'
+        ? { turnId: String(turnId.turnId || ''), reason: String(turnId.reason || 'cancel_turn') }
+        : { turnId: String(turnId || ''), reason: String(reason || 'cancel_turn') }
+    ),
+    bargeIn: (reason = 'user_barge_in') => callStreamingTts('bargeIn', {
+      reason: reason && typeof reason === 'object' ? String(reason.reason || 'user_barge_in') : String(reason || 'user_barge_in')
+    }),
+    enqueueSpeakerTurn: (opts = {}) => callStreamingTts('enqueueSpeakerTurn', objFields(opts)),
+    onStreamingTtsEvent(listener) {
+      if (typeof listener !== 'function') return () => {};
+      streamingTtsListeners.add(listener);
+      return () => streamingTtsListeners.delete(listener);
+    },
     ttsEnabled(){return available && profile?.speechEnabled!==false;},
     speechTicket(){return speechTicket;},
     ttsSignal(){return speechAbort.signal;},

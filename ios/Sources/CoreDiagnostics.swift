@@ -123,6 +123,7 @@ final class CoreDiagnostics: @unchecked Sendable {
     private var runLoopObserver: CFRunLoopObserver?
     private var runLoopTickStart: TimeInterval = 0
     private var ttsHistory: [CoreTtsSynthRecord] = []
+    let streamingTtsTelemetry = StreamingTtsTelemetryStore()
     private var webViewTerminations: [String: TerminationStat] = [
         "snowbreak": TerminationStat(),
         "portrait": TerminationStat(),
@@ -325,6 +326,7 @@ final class CoreDiagnostics: @unchecked Sendable {
         ttsHistory.append(rec)
         if ttsHistory.count > 16 { ttsHistory.removeFirst(ttsHistory.count - 16) }
         lock.unlock()
+        streamingTtsTelemetry.recordOneshotSynthesis(elapsedMs: elapsedMs)
     }
 
     func recordWebViewTerminated(_ surface: String) {
@@ -588,11 +590,7 @@ final class CoreDiagnostics: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        let sleepCheck = lastRafSleepCheck
-        let synthSnap = ttsHistory.map { $0.toDictionary() }
-        let terms = webViewTerminations
-        lock.unlock()
+        let (sleepCheck, synthSnap, terms) = readRuntimeSnapshotLocked()
 
         var stageDict: [String: Any] = [
             "activeEngine": activeEngine,
@@ -622,7 +620,7 @@ final class CoreDiagnostics: @unchecked Sendable {
         }
         let hqPoolDict: [String: Any] = ["resident": pool.hqResident, "limit": pool.hqLimit, "keys": pool.hqKeys]
         let fastPoolDict: [String: Any] = ["resident": pool.fastResident, "limit": pool.fastLimit, "keys": pool.fastKeys]
-        let ttsOnnx: [String: Any] = [
+        var ttsOnnx: [String: Any] = [
             "breadcrumb": crumbDict,
             "sharedBertResident": SharedBertSessionCache.shared.isResident,
             "hqPool": hqPoolDict,
@@ -634,6 +632,9 @@ final class CoreDiagnostics: @unchecked Sendable {
             "skipChineseBert": speechPrefs.isSkipChineseBertEnabled,
             "recentSyntheses": synthSnap
         ]
+        for (k, v) in streamingTtsTelemetry.snapshotFields() {
+            ttsOnnx[k] = v
+        }
 
         // WebViews, recovery state, archive cache & ChatModuleServer telemetry
         let snowArchiveCached = snowbreak?.hasCachedArchive ?? false
@@ -724,6 +725,18 @@ final class CoreDiagnostics: @unchecked Sendable {
         return (Self.redactValue(raw) as? [String: Any]) ?? raw
     }
 
+    private func readRuntimeSnapshotLocked() -> (CoreRafSleepCheck?, [[String: Any]], [String: TerminationStat]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastRafSleepCheck, ttsHistory.map { $0.toDictionary() }, webViewTerminations)
+    }
+
+    private func readAttachedSurfacesLocked() -> (Bool, SnowbreakStage?, PortraitStage?, CompanionStage?, String, Bool, Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (hostSurfacesAttached, hostSnowbreak, hostPortrait, hostNativeStage, hostActiveEngine, hostChatVisible, hostGameVisible)
+    }
+
     @MainActor
     func collectFromBridge(
         store: LocalStore,
@@ -731,15 +744,7 @@ final class CoreDiagnostics: @unchecked Sendable {
         chatController: ChatModuleController,
         includeMarkdown: Bool = false
     ) async -> [String: Any] {
-        lock.lock()
-        let attached = hostSurfacesAttached
-        let sb = hostSnowbreak
-        let pt = hostPortrait
-        let ns = hostNativeStage
-        let eng = hostActiveEngine
-        let chatVis = hostChatVisible
-        let gameVis = hostGameVisible
-        lock.unlock()
+        let (attached, sb, pt, ns, eng, chatVis, gameVis) = readAttachedSurfacesLocked()
         var snap = await collectSnapshot(
             store: store,
             speech: speech,

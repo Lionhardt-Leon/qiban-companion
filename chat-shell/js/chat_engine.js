@@ -28,6 +28,7 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { computeDiceFallbackPatch } from './rpg_dice.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
+import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
 
@@ -184,12 +185,14 @@ export async function completePrivateMessageReply({
   let nextStore = appendMessage(store, conversation.id, typingMsg);
   onStore?.(nextStore, { phase: 'typing' });
   const turnStart = Date.now();
+  const streamTurnId = beginReplyStreamingTts({ turnId: typingId, conversation, character, storage });
   try {
     let lastTick = 0, sawText = false, turnTelem = null;
     const result = await requestCharacterReply({
       store: nextStore, conversation, character, userText: text || userMessage?.text || '',
       userMessage, chatSettings, reasoningEffort, signal, fetchImpl, storage, onTelemetry: t => { turnTelem = t; },
       onDelta: delta => {
+        if (streamTurnId && delta?.text) feedStreamingTtsAccumulated(streamTurnId, delta.text);
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;
         const hasToolUpdate = Boolean(delta.toolCalls?.length);
@@ -250,6 +253,11 @@ export async function completePrivateMessageReply({
       if (cardOn && stateRes.patch) deriveStateCard(targetConv, getConversationMessages(mergedStore, conversation.id));
       if (conversation.qibanMemEpoch) targetConv.qibanMemEpoch = conversation.qibanMemEpoch;
     }
+    if (streamTurnId) {
+      await finishStreamingTts(streamTurnId, {
+        rawReply, finalText: replyText, message: { id: typingId, text: replyText }, conversation, character, storage
+      }).catch(() => {});
+    }
     nextStore = saveAppStore(mergedStore, storage);
     onStore?.(nextStore, { phase: 'final' });
     if (isCompanion && galRes.expressionId) globalThis.window?.QibanNative?.playGalExpression?.(galRes.expressionId);
@@ -267,6 +275,7 @@ export async function completePrivateMessageReply({
     return finalText;
   } catch (error) {
     const isAbort = error?.name === 'AbortError';
+    if (streamTurnId) void cancelStreamingTts(streamTurnId, isAbort ? 'stream_abort' : 'stream_error');
     recordDiagEvent({ kind: 'chat', ok: false, totalMs: Date.now() - turnStart, error: isAbort ? 'aborted' : String(error?.message || error) });
     const loaded = loadAppStore(storage);
     const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;

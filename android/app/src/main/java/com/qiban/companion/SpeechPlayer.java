@@ -10,19 +10,19 @@ import java.util.concurrent.atomic.*;
 import org.json.*;
 
 final class SpeechPlayer implements AutoCloseable {
-    private final Context context;private final NetworkBroker.StoreSupplier storeSupplier;private final PackLibrary packs;private final NetworkBroker network;final VoiceEmotionRefStore emotionRefStore;
+    final Context context;private final NetworkBroker.StoreSupplier storeSupplier;private final PackLibrary packs;private final NetworkBroker network;final VoiceEmotionRefStore emotionRefStore;
     private final java.util.function.Consumer<JSONObject> events;private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());private final AtomicInteger generation=new AtomicInteger();private volatile AtomicBoolean cancellation=new AtomicBoolean();
     private final Object playbackLock=new Object();
     private AudioTrack track;private MediaPlayer media;private final TextToSpeech system;private final CountDownLatch systemReady=new CountDownLatch(1);private volatile int systemStatus=-1;
     static final int LOCAL_POOL_LIMIT = 3;
-    private final VoiceEnginePool<NeuralVoice> localVoicePool = new VoiceEnginePool<>(
+    final VoiceEnginePool<NeuralVoice> localVoicePool = new VoiceEnginePool<>(
             LOCAL_POOL_LIMIT,
             VoiceEnginePool.DEFAULT_IDLE_TIMEOUT_MS,
             this::isBusy,
             NeuralVoice::releaseSharedBert
     );
-    private final Semaphore localSynthGate = new Semaphore(2);
+    final Semaphore localSynthGate = new Semaphore(2);
     private final Map<String, String> japanese = new ConcurrentHashMap<>();
     private record VoiceTarget(File packDir,String voiceID,String language,String voiceDir){}
     private VoiceTarget resolveLocalVoice(String selId,String fallbackLanguage)throws IOException {
@@ -127,7 +127,13 @@ final class SpeechPlayer implements AutoCloseable {
         return speak(req,()->{},draft);
     }
     private volatile boolean active=false;
-    private final AtomicInteger synthInFlight = new AtomicInteger();
+    volatile boolean streamingBusy = false;
+    volatile Runnable streamingStopHook = null;
+    final AtomicInteger synthInFlight = new AtomicInteger();
+
+    NeuralVoice acquireVoiceForStreaming(String cleanId, String language, String computeMode) throws Exception {
+        return acquireLocalVoice(resolveLocalVoice(cleanId, language), computeMode, localInferenceThreads());
+    }
 
     static int localInferenceThreads() {
         return localInferenceThreads(Runtime.getRuntime().availableProcessors());
@@ -138,7 +144,7 @@ final class SpeechPlayer implements AutoCloseable {
     }
 
     boolean isBusy() {
-        return active || synthInFlight.get() > 0;
+        return active || streamingBusy || synthInFlight.get() > 0;
     }
     JSONObject poolSnapshot() {
         JSONObject out = new JSONObject();
@@ -160,7 +166,7 @@ final class SpeechPlayer implements AutoCloseable {
     SpeechPlayer(Context context,NetworkBroker.StoreSupplier storeSupplier,PackLibrary packs,NetworkBroker network,java.util.function.Consumer<JSONObject> events){
         this.context=context;this.storeSupplier=storeSupplier;this.packs=packs;this.network=network;this.emotionRefStore=new VoiceEmotionRefStore(packs.emotionRefs);this.events=events;system=new TextToSpeech(context,status->{systemStatus=status;systemReady.countDown();});
     }
-    private ArchiveStore store() throws Exception {
+    ArchiveStore store() throws Exception {
         ArchiveStore s = storeSupplier == null ? null : storeSupplier.get();
         if (s == null) {
             throw new IOException("本地资料尚未就绪。");
@@ -369,6 +375,10 @@ final class SpeechPlayer implements AutoCloseable {
         active = false;
         generation.incrementAndGet();
         cancellation.set(true);
+        Runnable stopHook = streamingStopHook;
+        if (stopHook != null) {
+            stopHook.run();
+        }
         try {
             system.stop();
         } catch (Exception ignored) {

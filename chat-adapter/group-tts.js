@@ -268,9 +268,11 @@ class AsyncSemaphore {
 }
 
 export class GroupTtsEngine {
-  constructor({ synthesizeMimo = null, getTtsProvider = null } = {}) {
+  constructor({ synthesizeMimo = null, getTtsProvider = null, streamDelegate = null } = {}) {
     this.synthesizeMimo = synthesizeMimo;
     this.getTtsProvider = getTtsProvider;
+    this.streamDelegate = streamDelegate;
+    this._lastChainKind = 'none';
     this.audioCtx = null;
     this.nativeVoices = null;
     this.generation = 0;
@@ -284,9 +286,14 @@ export class GroupTtsEngine {
     this.stats = { synthesizing: 0, playing: 0, totalSynthesized: 0, maxConcurrentObserved: 0 };
   }
 
+  setStreamDelegate(delegate) {
+    this.streamDelegate = delegate || null;
+  }
+
   setOutputBlocked(blocked) {
     this.outputBlocked = Boolean(blocked);
     if (this.outputBlocked) {
+      this.streamDelegate?.onOutputBlocked?.();
       // Immediately mute/stop active audio so disconnecting headphones never blasts out of speaker!
       for (const track of [...this.activeTracks.values()]) {
         track.stop?.();
@@ -511,19 +518,31 @@ export class GroupTtsEngine {
    * Immediately start synthesizing audio in parallel AND schedule playback
    * according to playbackMode ('pipeline' or 'simultaneous').
    */
-  enqueueSpeech({
-    id,
-    character,
-    speakerIndex = 0,
-    totalSpeakers = 1,
-    text = '',
-    onSynthStart = null,
-    onPlayStart = null,
-    onLevel = null,
-    onPlayEnd = null
-  }) {
+  enqueueSpeech(opts) {
+    const {
+      id, character, speakerIndex = 0, totalSpeakers = 1, text = '',
+      onSynthStart = null, onPlayStart = null, onLevel = null, onPlayEnd = null,
+      _skipStreamDelegate = false, _bypassPrevChain = false
+    } = opts || {};
     const ticket = this.generation;
     const config = loadGroupTtsConfig();
+    const cleanText = cleanSpokenCallLine(text);
+    const resolved = !_skipStreamDelegate && cleanText ? this.resolveSpeakerVoice(character, speakerIndex, config) : null;
+    if (resolved && this.streamDelegate?.canHandle?.({ voice: resolved, nativeVoices: this.nativeVoices, config })) {
+      const prevChain = this.playbackChain;
+      const prevKind = this._lastChainKind;
+      let releaseNext = null;
+      this.playbackChain = new Promise(resolve => { releaseNext = resolve; });
+      this._lastChainKind = 'native';
+      return this.streamDelegate.enqueueTurn({
+        id, character, speakerIndex, totalSpeakers, text: cleanText, rawText: text, voice: resolved,
+        config, nativeVoices: this.nativeVoices, ticket, prevChain, prevKind,
+        isCurrent: () => ticket === this.generation && !this.outputBlocked,
+        releaseNext: () => releaseNext?.(),
+        fallback: () => this.enqueueSpeech({ ...opts, _skipStreamDelegate: true, _bypassPrevChain: true }),
+        onSynthStart, onPlayStart, onLevel, onPlayEnd
+      });
+    }
     const controller = new AbortController();
     const entry = { id, ticket, controller, cancelled: false };
     this.pendingItems.add(entry);
@@ -572,10 +591,13 @@ export class GroupTtsEngine {
     }
 
     // Parallel pre-synthesis + seamless pipelined playback (with optional natural overlap)
-    const prevChain = this.playbackChain;
+    const prevChain = _bypassPrevChain ? Promise.resolve() : this.playbackChain;
     let releaseNext = null;
     const nextReady = new Promise(resolve => { releaseNext = resolve; });
-    this.playbackChain = nextReady;
+    if (!_bypassPrevChain) {
+      this.playbackChain = nextReady;
+      this._lastChainKind = 'web';
+    }
 
     const p = (async () => {
       let overlapTimer = 0;
@@ -808,6 +830,8 @@ export class GroupTtsEngine {
 
   stopAll() {
     this.generation += 1;
+    this.streamDelegate?.stopAll?.();
+    this._lastChainKind = 'none';
     for (const item of [...this.pendingItems]) {
       item.cancelled = true;
       try { item.controller.abort(); } catch {}

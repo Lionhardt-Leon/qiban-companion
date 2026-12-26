@@ -339,6 +339,7 @@ final class FastVoiceEngine {
         session.resetMetrics()
 
         var (ids, tones) = try textToPhonesAndTones(text)
+        try cancellation.check()
         guard !ids.isEmpty else {
             throw CompanionError.message("极速语音音素为空，请检查台词或词典。")
         }

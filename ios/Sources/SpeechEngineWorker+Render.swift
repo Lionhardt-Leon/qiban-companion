@@ -237,4 +237,80 @@ extension SpeechEngineWorker {
             return SpeechWAV.encode(all, rate: 32000, leadSilenceMs: 80)
         }
     }
+
+    /// Streaming PCM path (HQ GPT-SoVITS): returns raw 32kHz Float32 samples without WAV encode/decode overhead.
+    func renderHqPcmChunk(
+        root: URL,
+        voice: VoiceManifest.Voice,
+        text: String,
+        speed: Float,
+        emotion: SpeechEmotion = .neutral,
+        actingIntensity: SpeechActingIntensity = .delicate,
+        computeMode: VoiceComputeMode,
+        residentCache: Bool,
+        skipChineseBert: Bool,
+        cancellation: SpeechCancellation,
+        isFirst: Bool
+    ) async throws -> (samples: [Float], sampleRate: Int, diagnostics: String) {
+        let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
+        return try await runSynthesisAsync(on: queue, key: key, voiceID: voice.id, cancellation: cancellation) {
+            let started = ProcessInfo.processInfo.systemUptime
+            let engine = try self.acquireHqEngine(
+                key: key,
+                root: root,
+                voice: voice,
+                computeMode: computeMode,
+                residentCache: residentCache,
+                skipChineseBert: skipChineseBert
+            )
+            try cancellation.check()
+            let samples = try autoreleasepool {
+                try engine.synthesize(
+                    text,
+                    speed: speed,
+                    emotion: emotion,
+                    actingIntensity: actingIntensity,
+                    cancellation: cancellation
+                )
+            }
+            try cancellation.check()
+            let prefix = isFirst
+                ? String(format: "流式 PCM 首块合成耗时 %.2fs\n", ProcessInfo.processInfo.systemUptime - started)
+                : ""
+            return (samples, 32000, prefix + engine.diagnostics)
+        }
+    }
+
+    /// Streaming PCM path (FastVoice VITS-Lite): returns raw Float32 samples directly without WAV encode overhead.
+    func renderFastPcmChunk(
+        root: URL,
+        sharedResourcesRoot: URL?,
+        voice: FastVoiceManifest.Voice,
+        text: String,
+        speed: Float,
+        computeMode: VoiceComputeMode,
+        cancellation: SpeechCancellation,
+        isFirst: Bool
+    ) async throws -> (samples: [Float], sampleRate: Int, diagnostics: String) {
+        let key = SpeechPoolPolicy.fastPoolKey(voiceID: voice.id)
+        return try await runSynthesisAsync(on: queue, key: key, voiceID: voice.id, cancellation: cancellation) {
+            let started = ProcessInfo.processInfo.systemUptime
+            let engine = try self.acquireFastEngine(
+                key: key,
+                root: root,
+                sharedResourcesRoot: sharedResourcesRoot,
+                voice: voice,
+                computeMode: computeMode
+            )
+            try cancellation.check()
+            let samples = try autoreleasepool {
+                try engine.synthesize(text, speed: speed, cancellation: cancellation)
+            }
+            try cancellation.check()
+            let prefix = isFirst
+                ? String(format: "流式 PCM 首块合成耗时 %.2fs（极速引擎）\n", ProcessInfo.processInfo.systemUptime - started)
+                : ""
+            return (samples, engine.sampleRate, prefix + engine.diagnostics)
+        }
+    }
 }

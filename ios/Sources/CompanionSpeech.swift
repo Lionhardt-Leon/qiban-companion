@@ -45,7 +45,7 @@ enum SpeechWAV {
     let library:VoicePackageLibrary
     let fastLibrary:FastVoicePackageLibrary
     let emotionRefStore=VoiceEmotionRefStore()
-    private let worker=SpeechEngineWorker()
+    let worker=SpeechEngineWorker()
     private var cancellation:SpeechCancellation?
     private var player:AVAudioPlayer?
     private var system:AVSpeechSynthesizer?
@@ -66,6 +66,8 @@ enum SpeechWAV {
     private var streamInCall=false
     private var streamUsesSystem=false
     private var systemUtterances:[AVSpeechUtterance]=[]
+    var streamingBusy=false
+    weak var managedStreamingPipeline:StreamingTtsPipeline?
     var playbackProgress:(elapsed:TimeInterval,total:TimeInterval) {
         let cur=player?.currentTime ?? 0,curDur=player?.duration ?? 0
         let elapsed=completedDuration+cur
@@ -199,6 +201,12 @@ enum SpeechWAV {
         return fastVoices.first(where:{$0.language==preferences.language})
     }
     func stop() {
+        if let pipe = managedStreamingPipeline {
+            Task {
+                _ = await pipe.bargeIn(reason: .explicitStop)
+            }
+        }
+        streamingBusy = false
         guard busy || player != nil || remoteTask != nil || cancellation != nil || systemUtterance != nil || !queued.isEmpty || completion != nil || !status.isEmpty || mouthLevel != 0 || streamContinuation != nil else { return }
         let pendingCompletion = completion
         let hadActiveSynthesis = cancellation != nil
@@ -242,6 +250,20 @@ enum SpeechWAV {
     }
     func unload() async {stop();await worker.unload()}
     func poolSnapshot() -> (hqResident:Int,hqLimit:Int,hqKeys:[String],fastResident:Int,fastLimit:Int,fastKeys:[String]) { worker.poolSnapshot() }
+    func updateStreamingMouthLevel(_ level: Float) {
+        mouthLevel = level
+    }
+    func applyStreamingBusyState(_ active: Bool) {
+        streamingBusy = active
+        if active {
+            busy = true
+            lifecycle?.notePlaybackState(busy: true, inCall: false)
+        } else if player == nil && remoteTask == nil && cancellation == nil && systemUtterance == nil {
+            busy = false
+            mouthLevel = 0
+            lifecycle?.notePlaybackState(busy: false, inCall: false)
+        }
+    }
     func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
         worker.invalidateEmotionRefs(voiceID:voiceID,emotion:emotion)
     }

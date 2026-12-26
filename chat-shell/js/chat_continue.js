@@ -15,6 +15,7 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { buildRpgSettlementTail } from './rpg_prompt.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
+import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export async function buildContinueContext({
   conversation, character, history = [], historyLimit = 80, kbBuilder = buildStructuredPromptBlock,
@@ -69,6 +70,7 @@ export async function continuePrivateMessageReply({
     conversation, character, history: list, historyLimit: getAdvancedSettings(storage).historyLimit, kbBuilder, storage
   });
   let lastTick = 0, sawText = false, extraReasoning = '';
+  const streamTurnId = beginReplyStreamingTts({ turnId: `${target.id}_cont_${Date.now()}`, conversation, character, storage });
   try {
     const rawExtra = await requestLlmCompletion({
       settings, provider, messages, reasoningEffort: effEffort,
@@ -78,6 +80,7 @@ export async function continuePrivateMessageReply({
         stream: settings.stream !== false, ...(lengthCfg.maxTokens > 0 ? { max_tokens: lengthCfg.maxTokens } : {}), __qibanDepth0: isCompanion, __qibanProOverride: proApplied
       },
       onDelta: delta => {
+        if (streamTurnId && delta?.text) feedStreamingTtsAccumulated(streamTurnId, delta.text);
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const firstText = Boolean(delta.text) && !sawText;
         if (!firstText && t - lastTick < 40) return;
@@ -111,10 +114,16 @@ export async function continuePrivateMessageReply({
         conversations: (merged.conversations || []).map(c => (c.id === conversation.id ? { ...c, qibanMemEpoch: conversation.qibanMemEpoch } : c))
       };
     }
+    if (streamTurnId) {
+      await finishStreamingTts(streamTurnId, {
+        rawReply: String(rawExtra || ''), finalText: rpgRes.text, message: { id: target.id, text: rpgRes.text }, conversation, character, storage
+      }).catch(() => {});
+    }
     const updated = saveAppStore(merged, storage);
     onStore?.(updated, { phase: 'final' });
     return getConversationMessages(updated, conversation.id).find(m => m.id === target.id)?.text || baseText;
   } catch (error) {
+    if (streamTurnId) void cancelStreamingTts(streamTurnId, error?.name === 'AbortError' ? 'stream_abort' : 'stream_error');
     if (error?.name !== 'AbortError') throw error;
     return baseText;
   }

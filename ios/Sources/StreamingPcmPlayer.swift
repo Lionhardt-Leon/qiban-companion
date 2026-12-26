@@ -1,0 +1,302 @@
+import Foundation
+import AVFoundation
+
+/// Off-main AVAudioEngine + AVAudioPlayerNode gapless Float32 PCM player.
+/// Preserves Bluetooth-only privacy protection and voice-call audio session coexistence.
+final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
+    private let audioQueue = DispatchQueue(label: "qiban.streaming-tts.pcm", qos: .userInteractive)
+    private let syncState = StreamingPcmSyncBox()
+    private let canonicalRate: Int
+    private let canonicalFormat: AVAudioFormat
+    private let notificationCenter: NotificationCenter
+    private let routeChecker: @Sendable () -> Bool
+
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var engineColdStarted = true
+    private var observers: [NSObjectProtocol] = []
+
+    var onMouthLevel: (@Sendable (Float) -> Void)?
+    var onRouteBlocked: (@Sendable () -> Void)?
+    var onSessionInterrupted: (@Sendable () -> Void)?
+
+    init(
+        sampleRate: Int = StreamingTtsContract.canonicalSampleRate,
+        notificationCenter: NotificationCenter = .default,
+        routeChecker: @escaping @Sendable () -> Bool = StreamingPcmAudioSession.isBluetoothOrHeadphonesConnected
+    ) {
+        let safeRate = max(8000, sampleRate)
+        self.canonicalRate = safeRate
+        self.canonicalFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(safeRate),
+            channels: 1,
+            interleaved: false
+        )!
+        self.notificationCenter = notificationCenter
+        self.routeChecker = routeChecker
+        installAudioSessionObservers()
+    }
+
+    deinit {
+        for obs in observers {
+            notificationCenter.removeObserver(obs)
+        }
+        observers.removeAll()
+        for done in syncState.drainAll() {
+            done(false)
+        }
+    }
+
+    var isPlaying: Bool {
+        syncState.isPlaying
+    }
+
+    func updateBluetoothOnly(_ enabled: Bool) {
+        let active = syncState.setBluetoothOnly(enabled)
+        if enabled && active && !routeChecker() {
+            audioQueue.async { [weak self] in
+                self?.enforceRouteBlockOnAudioQueue()
+            }
+        }
+    }
+
+    func updateVolume(_ volume: Float) {
+        let clamped = max(0.0, min(1.0, volume.isFinite ? volume : 1.0))
+        syncState.setVolume(clamped)
+        audioQueue.async { [weak self] in
+            self?.playerNode?.volume = clamped
+        }
+    }
+
+    func playChunk(
+        _ chunk: StreamingPcmChunk,
+        onStart: @escaping @Sendable (TimeInterval) async -> Void
+    ) async -> Bool {
+        guard !chunk.samples.isEmpty else { return true }
+        return await withCheckedContinuation { continuation in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.scheduleChunkOnAudioQueue(chunk, onStart: onStart) { ok in
+                    continuation.resume(returning: ok)
+                }
+            }
+        }
+    }
+
+    func fadeOutAndStop(fadeMs: Int, reason: StreamingTtsInterruptReason) async -> Double {
+        let started = ProcessInfo.processInfo.systemUptime
+        let clampedFade = max(4, min(StreamingTtsContract.defaultFadeOutMs, fadeMs))
+        return await withCheckedContinuation { continuation in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: 0)
+                    return
+                }
+                self.stopWithFadeOnAudioQueue(fadeMs: clampedFade, startedAt: started) { elapsedMs in
+                    continuation.resume(returning: elapsedMs)
+                }
+            }
+        }
+    }
+
+    // MARK: - Audio Queue Internals (100% Off-Main)
+
+    private func scheduleChunkOnAudioQueue(
+        _ chunk: StreamingPcmChunk,
+        onStart: @escaping @Sendable (TimeInterval) async -> Void,
+        finish: @escaping (Bool) -> Void
+    ) {
+        let snapshot = syncState.readConfig()
+        if snapshot.bluetoothOnly && !routeChecker() {
+            onRouteBlocked?()
+            finish(false)
+            return
+        }
+
+        let leadMs = engineColdStarted ? 20 : 0
+        guard let prepared = StreamingPcmDsp.makeBuffer(
+            from: chunk.samples,
+            sourceRate: chunk.sampleRate,
+            targetFormat: canonicalFormat,
+            targetRate: canonicalRate,
+            prependLeadSilenceMs: leadMs
+        ) else {
+            finish(true)
+            return
+        }
+        engineColdStarted = false
+
+        guard let node = ensureEngineReadyOnAudioQueue() else {
+            finish(false)
+            return
+        }
+
+        let (epoch, token) = syncState.registerCompletion(finish)
+        node.volume = snapshot.volume
+        if !node.isPlaying {
+            node.play()
+        }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        onMouthLevel?(prepared.level)
+        let startTask = Task {
+            await onStart(startedAt)
+        }
+
+        node.scheduleBuffer(prepared.buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task {
+                await startTask.value
+                guard let self else { return }
+                self.audioQueue.async { [weak self] in
+                    self?.completeTokenOnAudioQueue(token: token, expectedEpoch: epoch)
+                }
+            }
+        }
+    }
+
+    private func completeTokenOnAudioQueue(token: UInt64, expectedEpoch: UInt64) {
+        let (callback, stillPlaying) = syncState.takeCompletion(token: token, expectedEpoch: expectedEpoch)
+        if !stillPlaying {
+            onMouthLevel?(0)
+            engine?.pause()
+            engineColdStarted = true
+        }
+        callback?(true)
+    }
+
+    private func stopWithFadeOnAudioQueue(
+        fadeMs: Int,
+        startedAt: TimeInterval,
+        done: @escaping (Double) -> Void
+    ) {
+        for callback in syncState.bumpEpochAndDrain() {
+            callback(false)
+        }
+        onMouthLevel?(0)
+
+        guard let node = playerNode, node.isPlaying else {
+            playerNode?.stop()
+            playerNode?.reset()
+            engine?.pause()
+            engineColdStarted = true
+            let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
+            done(elapsedMs)
+            return
+        }
+
+        let startVolume = node.volume
+        let steps = 4
+        let stepInterval = Double(fadeMs) / Double(steps) / 1000.0
+        for step in 1...steps {
+            let delay = stepInterval * Double(step)
+            audioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                let ratio = Float(steps - step) / Float(steps)
+                self.playerNode?.volume = startVolume * ratio
+                if step == steps {
+                    self.playerNode?.stop()
+                    self.playerNode?.reset()
+                    self.playerNode?.volume = self.syncState.readConfig().volume
+                    self.engine?.pause()
+                    self.engineColdStarted = true
+                    let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
+                    done(elapsedMs)
+                }
+            }
+        }
+    }
+
+    private func ensureEngineReadyOnAudioQueue() -> AVAudioPlayerNode? {
+        StreamingPcmAudioSession.activatePlaybackSessionIfNeeded()
+        if engine == nil {
+            let createdEngine = AVAudioEngine()
+            let createdNode = AVAudioPlayerNode()
+            createdEngine.attach(createdNode)
+            createdEngine.connect(createdNode, to: createdEngine.mainMixerNode, format: canonicalFormat)
+            createdEngine.prepare()
+            engine = createdEngine
+            playerNode = createdNode
+        }
+        guard let activeEngine = engine, let activeNode = playerNode else {
+            return nil
+        }
+        if !activeEngine.isRunning {
+            do {
+                try activeEngine.start()
+            } catch {
+                return nil
+            }
+        }
+        return activeNode
+    }
+
+    private func enforceRouteBlockOnAudioQueue() {
+        playerNode?.volume = 0
+        playerNode?.stop()
+        playerNode?.reset()
+        engine?.pause()
+        engineColdStarted = true
+        for callback in syncState.bumpEpochAndDrain() {
+            callback(false)
+        }
+        onMouthLevel?(0)
+        onRouteBlocked?()
+    }
+
+    private func installAudioSessionObservers() {
+        let routeObs = notificationCenter.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let cfg = self.syncState.readConfig()
+            if cfg.bluetoothOnly && !self.routeChecker() {
+                self.audioQueue.async { [weak self] in
+                    self?.enforceRouteBlockOnAudioQueue()
+                }
+            }
+        }
+        let intObs = notificationCenter.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                guard let self else { return }
+                self.audioQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.stopWithFadeOnAudioQueue(
+                        fadeMs: 8,
+                        startedAt: ProcessInfo.processInfo.systemUptime
+                    ) { _ in }
+                    self.onSessionInterrupted?()
+                }
+            }
+        }
+        let resetObs = notificationCenter.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async { [weak self] in
+                guard let self else { return }
+                for callback in self.syncState.bumpEpochAndDrain() {
+                    callback(false)
+                }
+                self.playerNode?.stop()
+                self.engine?.stop()
+                self.playerNode = nil
+                self.engine = nil
+                self.engineColdStarted = true
+                self.onMouthLevel?(0)
+            }
+        }
+        observers = [routeObs, intObs, resetObs]
+    }
+}

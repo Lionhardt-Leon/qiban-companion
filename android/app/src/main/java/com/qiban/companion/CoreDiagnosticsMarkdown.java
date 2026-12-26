@@ -214,6 +214,12 @@ final class CoreDiagnosticsMarkdown {
                 .append(formatScalar(pool.opt("limit"))).append("`\n");
         sb.append("- VoiceBreadcrumb: voice=`").append(formatScalar(crumb.opt("voice"))).append("` · stage=`")
                 .append(formatScalar(crumb.opt("stage"))).append("` · state=`").append(formatScalar(crumb.opt("state"))).append("`\n");
+        sb.append("- 流式 TTS 指标: mode=`").append(formatScalar(tts.opt("lastPipelineMode")))
+                .append("` · lastTtfaMs=").append(formatScalar(tts.opt("lastTtfaMs")))
+                .append(" · firstChunkChars=").append(formatScalar(tts.opt("lastFirstChunkChars")))
+                .append(" · chunks=").append(formatScalar(tts.opt("lastChunkCount")))
+                .append(" · bargeInCancelMs=").append(formatScalar(tts.opt("lastBargeInCancelMs")))
+                .append("\n");
         JSONArray recents = tts.optJSONArray("recentSyntheses");
         if (recents != null && recents.length() > 0) {
             sb.append("\n| 时间 | 引擎 | 音色 | 后端 | 回退 | 耗时ms | 音频s | RTF |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n");

@@ -4,13 +4,6 @@ import AVFoundation
 import OnnxRuntimeBindings
 import QibanG2P
 
-final class SpeechCancellation:@unchecked Sendable {
-    private let lock=NSLock();private var stopped=false
-    var isCancelled:Bool {lock.lock();defer{lock.unlock()};return stopped}
-    func cancel(){lock.lock();stopped=true;lock.unlock()}
-    func check() throws {if isCancelled {throw CancellationError()}}
-}
-
 struct VoiceConditioning:Codable {
     let referencePhones:[Int64]
     let referenceText:String
@@ -354,6 +347,7 @@ final class OfflineVoiceEngine {
         guard count<=512,let counts=parsed.word2ph,counts.count==encoded.characterTokens.count,counts.allSatisfy({(0...12).contains($0)}),counts.reduce(0,+)==ids.count else {throw CompanionError.message("文字与音素无法对齐，请换一种表述。")}
         return try stage("bert",cancellation:cancellation) {bert in
         let output=try run(bert,["input_ids":Self.tensor(encoded.ids,[1,count]),"attention_mask":Self.tensor(Array(repeating:Int64(1),count:count),[1,count]),"token_type_ids":Self.tensor(Array(repeating:Int64(0),count:count),[1,count])],["hidden_states"])
+        try cancellation.check()
         guard let hidden=output["hidden_states"] else {throw CompanionError.message("文字语义模型没有输出。")}
         let values=try Self.floats(hidden.tensorData() as Data);guard values.count==count*1024 else {throw CompanionError.message("文字语义特征维度不兼容。")}
         var result=Array(repeating:Float(0),count:1024*ids.count);var position=0

@@ -8,6 +8,7 @@ import { getSettings } from './settings.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
 import { acquireMobileCameraStream, buildCameraConstraints, buildEphemeralVideoAttachment, captureVideoFrame, registerMediaStream, stopRegisteredStreams } from './call_camera.js';
 import { recordDiagEvent } from './diag_logger.js';
+import { createGroupStreamCoordinator } from './tts_group_stream.js';
 
 export { buildCameraConstraints, captureVideoFrame, cleanSpokenCallLine, loadGroupTtsConfig, matchLocalVoiceForCharacter, registerMediaStream, saveGroupTtsConfig };
 
@@ -23,6 +24,10 @@ export function truncateBargeInText(text, elapsedSec, totalSec) {
 
 // Direct adapter/group-tts.js driver without legacy MiMO clone dependency.
 const ttsEngine = new GroupTtsEngine({ synthesizeMimo: null, getTtsProvider: () => null });
+const groupStream = createGroupStreamCoordinator({
+  onRouteBlocked: () => handleAudioRouteEvent({ connected: false, routeName: '' })
+});
+ttsEngine.setStreamDelegate(groupStream);
 const listeners = new Set(), activePlayback = new Map();
 let seenCallMsgIds = new Set(), callTicket = 0, cameraTicket = 0, activeAbortCtrl = null, recStopper = null, noticeHook = null, videoFrameProvider = null;
 
@@ -40,6 +45,7 @@ export const setGroupCallNoticeHook = fn => { noticeHook = typeof fn === 'functi
 export const setActiveRecStopper = fn => { recStopper = typeof fn === 'function' ? fn : null; };
 export const setVideoFrameProvider = fn => { videoFrameProvider = typeof fn === 'function' ? fn : null; };
 export const getGroupTtsEngine = () => ttsEngine;
+export const handleGroupCallSpeechLevel = value => groupStream.handleSpeechLevel(value);
 export const isGroupCallActiveFor = convId => Boolean(callState.active && callState.conversationId === convId);
 export const resumeAudioGesture = () => ttsEngine.ensureAudioContext();
 export const trackActivePlayback = entry => { if (entry?.msgId) activePlayback.set(entry.msgId, entry); };
@@ -142,6 +148,7 @@ export function bargeIn({ store = null, onStore = null, nowMs = (typeof performa
   try { activeAbortCtrl?.abort(); } catch {}
   activeAbortCtrl = null;
   if (callState.conversationId) preemptRoundtable(callState.conversationId);
+  void groupStream.bargeIn('user_barge_in');
   ttsEngine.stopAll();
   for (const m of callState.members) callState.tiles[m.id] = { ...(callState.tiles[m.id] || {}), status: '在线', level: 0 };
   emit();

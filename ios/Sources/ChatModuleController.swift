@@ -1,6 +1,7 @@
 import Foundation
 import WebKit
 import SwiftUI
+import UIKit
 import Combine
 import AVFoundation
 import PDFKit
@@ -65,6 +66,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var speechQueue:[QueuedSpeech]=[]
     private var currentSpeechID=""
     private var speechRevision=UUID()
+    private var streamingTtsBridge: StreamingTtsBridgeHandler?
     private var japaneseCache:[String:String]=[:]
     private lazy var httpSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -197,7 +199,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
     }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
-    func stopSpeech(){speechRevision=UUID();speechQueue=[];currentSpeechID="";speech.stop();Task{try? await emit(["type":"stopWebSpeech"])}}
+    func stopSpeech(){
+        speechRevision=UUID()
+        speechQueue=[]
+        currentSpeechID=""
+        streamingTtsBridge?.stopIfInitialized()
+        speech.stop()
+        Task{try? await emit(["type":"stopWebSpeech"])}
+    }
     func setSpeechEnabled(_ enabled:Bool){do{try store.setSpeechEnabled(enabled);speechEnabled=enabled;if !enabled{stopSpeech()}}catch{self.error=error.localizedDescription}}
     func close() {
         guard !closing else { return }
@@ -423,6 +432,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return ["mode": mode]
         case "speechText":return ["text":try dialogueText(body)]
         case "stopSpeech":stopSpeech();return ["stopped":true]
+        case _ where StreamingTtsBridgeHandler.handlesCommand(command):
+            return try await activeStreamingTtsBridge().handle(command, body: body)
         case "open":
             selectedCardID=(body["card"] as? String).flatMap(UUID.init(uuidString:));cancelRequests();stopSpeech()
             pane=ChatNativePane(rawValue:body["pane"] as? String ?? "persona");return ["opened":true]
@@ -477,6 +488,22 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private func emit(_ event:[String:Any]) async throws {
         guard let view=webView else{throw CancellationError()}
         _=try await view.callAsyncJavaScript("return await window.QibanNative?.receive(event)",arguments:["event":event],in:nil,contentWorld:.page)
+    }
+    private func activeStreamingTtsBridge() -> StreamingTtsBridgeHandler {
+        if let existing = streamingTtsBridge {
+            return existing
+        }
+        let handler = StreamingTtsBridgeHandler(
+            speech: speech,
+            preferencesProvider: { [weak self] in
+                self?.store.archive.settings.speech ?? SpeechPreferences()
+            },
+            emitEvent: { [weak self] event in
+                try? await self?.emit(event)
+            }
+        )
+        streamingTtsBridge = handler
+        return handler
     }
     private func sendData(_ data:Data,id:String,status:Int=200,headers:[String:String]=["content-type":"application/json"]) async throws {
         try await emit(["type":"fetchHeaders","id":id,"status":status,"headers":headers])
