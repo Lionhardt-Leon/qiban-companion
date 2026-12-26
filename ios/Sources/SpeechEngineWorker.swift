@@ -9,7 +9,7 @@ final class SpeechEngineWorker: @unchecked Sendable {
     )
     private let poolLock = NSLock()
     let fastConcurrencyGate = DispatchSemaphore(value: SpeechPoolPolicy.maxFastResident())
-    let hqConcurrencyGate = DispatchSemaphore(value: SpeechPoolPolicy.maxHqResident())
+    let hqInferenceGate = DispatchSemaphore(value: 1)
     private let poolGroup = DispatchGroup()
     private let hqPool = SpeechVoiceEnginePool<OfflineVoiceEngine, HqVoiceEngineConfig>(
         maxResident: SpeechPoolPolicy.maxHqResident()
@@ -90,14 +90,7 @@ final class SpeechEngineWorker: @unchecked Sendable {
     }
 
     private func finishBreadcrumb(voiceID: String, error: Error?) {
-        let state: String
-        if error == nil {
-            state = "complete"
-        } else if error is CancellationError {
-            state = "cancelled"
-        } else {
-            state = "failed"
-        }
+        let state = error == nil ? "complete" : (error is CancellationError ? "cancelled" : "failed")
         VoiceBreadcrumb.record(voice: voiceID, stage: "finished", state: state)
     }
 
@@ -179,6 +172,11 @@ final class SpeechEngineWorker: @unchecked Sendable {
                 self.endSynthesisActivity()
                 self.poolGroup.leave()
             }
+            if cancellation.isCancelled {
+                self.finishBreadcrumb(voiceID: voiceID, error: CancellationError())
+                finish(.failure(CancellationError()))
+                return
+            }
             if let gate {
                 gate.wait()
             }
@@ -227,6 +225,8 @@ final class SpeechEngineWorker: @unchecked Sendable {
                 self.endSynthesisActivity()
                 self.poolGroup.leave()
             }
+            self.hqInferenceGate.wait()
+            defer { self.hqInferenceGate.signal() }
             let key = SpeechPoolPolicy.hqPoolKey(voiceID: voice.id)
             let vLock = self.lockForVoice(key)
             vLock.lock()
@@ -271,7 +271,7 @@ final class SpeechEngineWorker: @unchecked Sendable {
                 self.fastConcurrencyGate.signal()
             }
             for entry in hqEntries.prefix(self.hqPool.maxResident) {
-                self.hqConcurrencyGate.wait()
+                self.hqInferenceGate.wait()
                 let key = SpeechPoolPolicy.hqPoolKey(voiceID: entry.voice.id)
                 let vLock = self.lockForVoice(key)
                 vLock.lock()
@@ -279,7 +279,7 @@ final class SpeechEngineWorker: @unchecked Sendable {
                     eng.prewarm()
                 }
                 vLock.unlock()
-                self.hqConcurrencyGate.signal()
+                self.hqInferenceGate.signal()
             }
         }
     }

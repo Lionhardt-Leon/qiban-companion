@@ -3,6 +3,7 @@
 import { canStartNativeCall } from './gal_service.js';
 import { iconSvg } from './ui_icons.js';
 import { setAvatar } from './ui_sessions.js';
+import { interruptStreamingTts } from './tts_stream_service.js';
 
 let ttsEnabledState = true;
 const $ = id => (typeof document === 'undefined' ? null : document.getElementById(id));
@@ -74,6 +75,7 @@ export function bindHeaderEvents({ onOpenDrawer, onGroupVoice, onOpenMore, showT
       try {
         const res = await window.QibanNative?.toggleGlobalTtsMute?.();
         const enabled = res?.enabled !== undefined ? Boolean(res.enabled) : !ttsEnabledState;
+        if (!enabled) void interruptStreamingTts('explicit_stop');
         syncHeaderTtsMute(enabled);
         showToast?.(enabled ? '已开启全局 TTS 语音' : '已静音全局 TTS 语音');
       } catch (e) {

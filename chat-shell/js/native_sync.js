@@ -12,6 +12,8 @@ import { getSettings, readRawSettings, saveSettings } from './settings.js';
 import { applySpeechRegex } from './regex_engine.js';
 import { canStartNativeCall, getGalSystemContext, isGalActiveFor } from './gal_service.js';
 import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
+import { attachStreamingTtsHooks, isHandledByStreamingTts } from './tts_stream_service.js';
+import { speakGroupAutoMessageOrFallback } from './tts_group_stream.js';
 import { buildSlimMirrorEntry, computeMirrorFieldEdits, hashMessageSignature, hashMirrorText, isMessageMirrorChanged, migrateSigHashes, needsMirrorSlimming, pruneMapByIds, slimMirrorsMap } from './mirror_hash.js';
 
 const MIRROR_KEY = 'fritia_qiban_mirrors';
@@ -153,7 +155,7 @@ function handleStoreUpdated(storeOrEvent) {
     const activeMatch = !store.activeConversationId || cid === store.activeConversationId;
     for (const m of list || []) {
       const fresh = !m.createdAt || (nowMs - Number(m.createdAt)) < 30_000;
-      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && conv?.qibanRpgMuteTts !== true && !isGalActiveFor(cid) && !isGroupCallActiveFor(cid) && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
+      if (!suppress && activeMatch && fresh && conv?.mode !== 'assistant' && conv?.qibanRpgMuteTts !== true && !isGalActiveFor(cid) && !isGroupCallActiveFor(cid) && !isHandledByStreamingTts(m.id) && api.appSpeechEnabled?.() && !seen.has(playKey(m)) && m.role === 'assistant' && m.status === 'sent' && !m.meta?.qibanRegenerating && m.text) toSpeak.push(m);
       if (m.status !== 'typing') seen.add(playKey(m));
     }
   }
@@ -161,8 +163,8 @@ function handleStoreUpdated(storeOrEvent) {
     const conv = (store.conversations || []).find(c => (store.messages?.[c.id] || []).some(item => item.id === m.id));
     const spoken = applySpeechRegex(m.text, { isAssistant: conv?.mode === 'assistant' });
     if (!spoken) continue;
-    const payload = buildSpeakPayload(m, { cleanedText: spoken, automatic: true, voiceID: api.resolveVoiceForMessage?.(m) || '' });
-    if (payload) speechQueue = speechQueue.then(() => api.speak(payload)).catch(() => {});
+    const payload = buildSpeakPayload(m, { cleanedText: spoken, automatic: true, voiceID: api.resolveVoiceForMessage?.(m, conv) || '' });
+    if (payload) speechQueue = speechQueue.then(() => speakGroupAutoMessageOrFallback({ msg: m, conv, store, spokenText: spoken, fallbackSpeak: () => api.speak(payload), api })).catch(() => {});
   }
   dirty = true;
   clearTimeout(syncTimer);
@@ -246,6 +248,7 @@ export async function initNativeSync(callbacks = {}) {
   cleanupLegacyNativeArchive();
   const api = globalThis.window?.QibanNative, profile = globalThis.window?.QibanProfile;
   if (!api?.available || !profile) return;
+  attachStreamingTtsHooks(api);
   const hidden = new Set(readJson(HIDDEN_KEY, []));
   api.reconcileStore = s => decorateIdentities(s, readJson(MIRROR_KEY, {}), profile.userName);
   api.markDeletedContact = id => { const s = new Set(readJson(HIDDEN_KEY, [])); s.add(id); localStorage.setItem(HIDDEN_KEY, JSON.stringify([...s])); };

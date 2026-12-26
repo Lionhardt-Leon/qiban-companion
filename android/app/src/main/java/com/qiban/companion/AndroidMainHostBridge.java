@@ -193,6 +193,9 @@ final class AndroidMainHostBridge {
         if (app.network != null) {
             app.network.cancelAll();
         }
+        if (app.streamingTts != null) {
+            app.streamingTts.close();
+        }
         if (app.speech != null) {
             app.speech.close();
         }

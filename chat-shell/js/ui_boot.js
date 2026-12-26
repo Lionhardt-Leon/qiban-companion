@@ -7,7 +7,7 @@ import { getThemeSettings, onSettingsUpdated, saveCompanionGlobalPrompt, saveThe
 import { pairedAccentForMode } from './theme_tokens.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
 import { reconcileUnifiedChatMemory } from './kb_memory_service.js';
-import { handleAudioRouteEvent } from './group_call_service.js';
+import { handleAudioRouteEvent, handleGroupCallSpeechLevel } from './group_call_service.js';
 import { handleGalSpeechLevel, handleGalSpeechState, handleGalTtsState } from './ui_gal.js';
 import {
   getGalLifecycleSnapshot,
@@ -20,6 +20,7 @@ import {
 import { syncHeaderTtsMute } from './ui_header.js';
 import { applyTheme } from './ui_settings.js';
 import { mountStateCard } from './ui_state_card.js';
+import { interruptStreamingTts, refreshStreamingNativeVoices } from './tts_stream_service.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
 onStoreUpdated(detail => {
@@ -34,6 +35,7 @@ function applyChatVisible(visible) {
   const next = Boolean(visible);
   setChatHostVisible(next);
   if (!next) {
+    void interruptStreamingTts('backgrounded');
     void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
   }
   return getGalLifecycleSnapshot();
@@ -41,6 +43,7 @@ function applyChatVisible(visible) {
 
 function onHostSuspend() {
   setChatHostVisible(false);
+  void interruptStreamingTts('backgrounded');
   void flushChatStoreSync().catch(() => {});
   handleSuspend();
 }
@@ -89,10 +92,15 @@ document.addEventListener('qiban-chat-visibility', ev => {
   applyChatVisible(Boolean(ev.detail?.visible));
 });
 document.addEventListener('qiban-call-turn', ev => handleCallTurnDetail(ev.detail || {}));
-document.addEventListener('qiban-speech-level', ev => handleGalSpeechLevel(ev.detail?.value));
+document.addEventListener('qiban-speech-level', ev => {
+  handleGalSpeechLevel(ev.detail?.value);
+  handleGroupCallSpeechLevel(ev.detail?.value);
+});
 document.addEventListener('qiban-speech-state', ev => handleGalSpeechState(ev.detail || {}));
 document.addEventListener('qiban-tts-state', ev => {
   const on = Boolean(ev.detail?.enabled);
+  if (!on) void interruptStreamingTts('explicit_stop');
+  void refreshStreamingNativeVoices();
   handleGalTtsState(on);
   syncHeaderTtsMute(on);
 });

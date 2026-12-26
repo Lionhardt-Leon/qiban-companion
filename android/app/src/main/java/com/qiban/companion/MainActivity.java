@@ -21,7 +21,7 @@ import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
     final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),ttsPool=Executors.newFixedThreadPool(2);
-    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","localMemoryApi","localChatStoreApi");
+    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","streamStart","streamAppend","streamFinish","streamCancel","bargeIn","enqueueSpeakerTurn","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","localMemoryApi","localChatStoreApi");
     private static final Set<String> GAME_COMMANDS=Set.of("bootstrap","ready","pageError","persist","catalog","importArt","import","returnToCompanion","hostRoom","phoneInfo","stopPhoneHost","hostRequest","discoverRooms","stopDiscovery","nearbyRequest","request","stopSpeech","copyText","clipboard","openURL");
     private final Map<String,WebView> views=new ConcurrentHashMap<>();final Map<String,CompletableFuture<Void>> acknowledgements=new ConcurrentHashMap<>();
     FileTransferBridge fileBridge;
@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     TapticAudioEngine taptic;private EdgeQuickRailView edgeRail;
     private static final PathInterpolator MOTION_EASE=new PathInterpolator(0.22f,1f,0.36f,1f);
     volatile ArchiveStore store;ArchiveSessionCoordinator archiveCoordinator;WebMessageBridgeDispatcher bridgeDispatcher;UnifiedMemoryIndex memoryIndex;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
+    AndroidStreamingTtsBridge streamingTts;
     volatile ChatMessageStore chatMessageStore;
     LocalOrigin homeOrigin;
     private String stagedModel = "";
@@ -49,6 +50,7 @@ public final class MainActivity extends Activity {
         try{ArchiveStore.timingSink=CoreDiagnostics::recordTiming;packs=new PackLibrary(new File(privateRoot,"libraries"));
             chatMessageStore = AndroidChatStoreHostBridge.attach(this, packs);
             vault=new SecretVault(this);archiveCoordinator=AndroidMainHostBridge.attachArchive(this,privateRoot);bridgeDispatcher=AndroidMainHostBridge.attachWebMessages(this,io,ttsPool);network=NetworkBroker.withStoreSupplier(this::requireStore,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,this::requireStore,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
+            streamingTts = AndroidStreamingTtsBridge.attach(this);
             taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
             String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
             getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
@@ -349,6 +351,9 @@ public final class MainActivity extends Activity {
         if(command.equals("audioRoute"))return configureAudioRoute(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));
         if(command.equals("stopSpeech")){speech.stop();return new JSONObject().put("stopped",true);}
+        if (AndroidStreamingTtsBridge.handlesCommand(command)) {
+            return streamingTts.handleCommand(command, b);
+        }
         if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return json("enabled",b.optBoolean("enabled"),"muted",!b.optBoolean("enabled"));}
         if(command.equals("toggleGlobalTtsMute")){boolean cur=archiveCoordinator.isTtsEnabled();boolean next=b.has("muted")?!b.optBoolean("muted"):(b.has("enabled")?b.optBoolean("enabled"):!cur);setTTS(next);return json("enabled",next,"muted",!next);}
         if(command.equals("getGlobalTtsState")){boolean en=archiveCoordinator.isTtsEnabled();return json("enabled",en,"muted",!en);}
@@ -615,6 +620,9 @@ public final class MainActivity extends Activity {
                     am.setMode(android.media.AudioManager.MODE_NORMAL);
                 }
             }catch(Exception ignored){}
+        }
+        if (streamingTts != null) {
+            streamingTts.updateBluetoothOnly(active && bluetoothOnly);
         }
         return json("connected",connected,"routeName",routeName,"blocked",bluetoothOnly&&!connected);
     }

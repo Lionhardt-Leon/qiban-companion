@@ -23,7 +23,7 @@ const VOICE_NAME_ALIASES = [
   ['芙提雅', 'fritia'],
   ['琴诺', 'cherno'],
   ['里芙', 'lyfe'],
-  ['凯茜娅', '凯西娅', 'katya'],
+  ['凯茜娅', '凯西娅', '克罗瑞娜', 'katya'],
   ['苔丝', 'tess'],
   ['辰星', 'chenxing'],
   ['安卡希雅', 'acacia'],
@@ -120,6 +120,15 @@ export function findCharacterVoiceBinding(character = null, config = loadGroupTt
   return null;
 }
 
+function normalizeLocalVoiceId(rawId, nativeInfo) {
+  const s = String(rawId || '').trim();
+  if (!s || /^(?:hq|fast|qwen3|system\.|cloud:|remote:)/i.test(s)) return s;
+  const match = (list, prefix) => (list || []).find(v => v && (v.id === s || v.id === `${prefix}${s}`));
+  if (match(nativeInfo?.voices, 'hq:')) return `hq:${s}`;
+  if (match(nativeInfo?.fastVoices, 'fast:')) return `fast:${s}`;
+  return s;
+}
+
 export function resolveChatVoiceForCharacter(character = null, nativeInfo = null, { speakerIndex = 0, isGroup = false, config = loadGroupTtsConfig() } = {}) {
   const bound = findCharacterVoiceBinding(character, config);
   const info = nativeInfo || { fastVoices: [], voices: [], language: 'zh' };
@@ -135,7 +144,7 @@ export function resolveChatVoiceForCharacter(character = null, nativeInfo = null
 
   // 1) Explicit user-assigned voice binding ALWAYS wins in BOTH group chat and private chat!
   if (bound && bound.voiceId && (bound.source === 'native' || bound.source === 'auto')) {
-    return bound.voiceId;
+    return normalizeLocalVoiceId(bound.voiceId, info);
   }
 
   // 2) Auto-match by character name when in group chat OR explicitly set to native/auto-match
@@ -268,9 +277,11 @@ class AsyncSemaphore {
 }
 
 export class GroupTtsEngine {
-  constructor({ synthesizeMimo = null, getTtsProvider = null } = {}) {
+  constructor({ synthesizeMimo = null, getTtsProvider = null, streamDelegate = null } = {}) {
     this.synthesizeMimo = synthesizeMimo;
     this.getTtsProvider = getTtsProvider;
+    this.streamDelegate = streamDelegate;
+    this._lastChainKind = 'none';
     this.audioCtx = null;
     this.nativeVoices = null;
     this.generation = 0;
@@ -284,9 +295,18 @@ export class GroupTtsEngine {
     this.stats = { synthesizing: 0, playing: 0, totalSynthesized: 0, maxConcurrentObserved: 0 };
   }
 
-  setOutputBlocked(blocked) {
-    this.outputBlocked = Boolean(blocked);
+  setStreamDelegate(delegate) {
+    this.streamDelegate = delegate || null;
+  }
+
+  setOutputBlocked(blocked, { fromStreamEvent = false } = {}) {
+    const next = Boolean(blocked);
+    const changed = next !== this.outputBlocked;
+    this.outputBlocked = next;
     if (this.outputBlocked) {
+      if (changed && !fromStreamEvent) {
+        this.streamDelegate?.onOutputBlocked?.();
+      }
       // Immediately mute/stop active audio so disconnecting headphones never blasts out of speaker!
       for (const track of [...this.activeTracks.values()]) {
         track.stop?.();
@@ -321,6 +341,7 @@ export class GroupTtsEngine {
     }
     try {
       this.nativeVoices = await window.QibanNative.call('listVoices');
+      if (this.nativeVoices) window.QibanNative.cachedVoices = this.nativeVoices;
     } catch {
       this.nativeVoices = { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
     }
@@ -330,7 +351,7 @@ export class GroupTtsEngine {
   resolveSpeakerVoice(character, speakerIndex, config = loadGroupTtsConfig()) {
     const bound = findCharacterVoiceBinding(character, config) || { source: 'auto', voiceId: '', pitch: 1, rate: 1 };
     const extraEndpoints = parseExtraTtsEndpoints(config.extraTtsEndpointsText);
-    const nativeInfo = this.nativeVoices || { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
+    const nativeInfo = this.nativeVoices || window.QibanNative?.cachedVoices || { remoteEnabled: false, fastVoices: [], voices: [], language: 'zh' };
     const preferredLang = String(nativeInfo.language || 'zh').toLowerCase();
     const hqLangVoices = (nativeInfo.voices || []).filter(v => String(v.language || '').toLowerCase() === preferredLang);
     const hqPool = hqLangVoices.length ? hqLangVoices : (nativeInfo.voices || []);
@@ -376,9 +397,10 @@ export class GroupTtsEngine {
       const ep = extraEndpoints[speakerIndex % extraEndpoints.length];
       return { kind: 'cloud', endpoint: ep, voiceId: bound.voiceId || ep.voice };
     }
+    const normalizedBoundId = normalizeLocalVoiceId(bound.voiceId, nativeInfo);
     if (bound.source === 'native' && window.QibanNative?.available) {
       const matched = pickBestNative();
-      return { kind: 'native', voiceId: bound.voiceId || matched?.id || '', voiceTitle: matched?.title || '' };
+      return { kind: 'native', voiceId: normalizedBoundId || matched?.id || '', voiceTitle: matched?.title || '' };
     }
 
     // Auto priority:
@@ -399,7 +421,7 @@ export class GroupTtsEngine {
       const matched = pickBestNative();
       return {
         kind: 'native',
-        voiceId: bound.voiceId || matched?.id || '',
+        voiceId: normalizedBoundId || matched?.id || '',
         voiceTitle: matched?.title || ''
       };
     }
@@ -511,19 +533,31 @@ export class GroupTtsEngine {
    * Immediately start synthesizing audio in parallel AND schedule playback
    * according to playbackMode ('pipeline' or 'simultaneous').
    */
-  enqueueSpeech({
-    id,
-    character,
-    speakerIndex = 0,
-    totalSpeakers = 1,
-    text = '',
-    onSynthStart = null,
-    onPlayStart = null,
-    onLevel = null,
-    onPlayEnd = null
-  }) {
+  enqueueSpeech(opts) {
+    const {
+      id, character, speakerIndex = 0, totalSpeakers = 1, text = '',
+      onSynthStart = null, onPlayStart = null, onLevel = null, onPlayEnd = null,
+      _skipStreamDelegate = false, _bypassPrevChain = false
+    } = opts || {};
     const ticket = this.generation;
     const config = loadGroupTtsConfig();
+    const cleanText = cleanSpokenCallLine(text);
+    const resolved = !_skipStreamDelegate && cleanText ? this.resolveSpeakerVoice(character, speakerIndex, config) : null;
+    if (resolved && this.streamDelegate?.canHandle?.({ voice: resolved, nativeVoices: this.nativeVoices, config })) {
+      const prevChain = this.playbackChain;
+      const prevKind = this._lastChainKind;
+      let releaseNext = null;
+      this.playbackChain = new Promise(resolve => { releaseNext = resolve; });
+      this._lastChainKind = 'native';
+      return this.streamDelegate.enqueueTurn({
+        id, character, speakerIndex, totalSpeakers, text: cleanText, rawText: text, voice: resolved,
+        config, nativeVoices: this.nativeVoices, ticket, prevChain, prevKind,
+        isCurrent: () => ticket === this.generation && !this.outputBlocked,
+        releaseNext: () => releaseNext?.(),
+        fallback: () => this.enqueueSpeech({ ...opts, _skipStreamDelegate: true, _bypassPrevChain: true }),
+        onSynthStart, onPlayStart, onLevel, onPlayEnd
+      });
+    }
     const controller = new AbortController();
     const entry = { id, ticket, controller, cancelled: false };
     this.pendingItems.add(entry);
@@ -572,10 +606,13 @@ export class GroupTtsEngine {
     }
 
     // Parallel pre-synthesis + seamless pipelined playback (with optional natural overlap)
-    const prevChain = this.playbackChain;
+    const prevChain = _bypassPrevChain ? Promise.resolve() : this.playbackChain;
     let releaseNext = null;
     const nextReady = new Promise(resolve => { releaseNext = resolve; });
-    this.playbackChain = nextReady;
+    if (!_bypassPrevChain) {
+      this.playbackChain = nextReady;
+      this._lastChainKind = 'web';
+    }
 
     const p = (async () => {
       let overlapTimer = 0;
@@ -808,6 +845,8 @@ export class GroupTtsEngine {
 
   stopAll() {
     this.generation += 1;
+    this.streamDelegate?.stopAll?.();
+    this._lastChainKind = 'none';
     for (const item of [...this.pendingItems]) {
       item.cancelled = true;
       try { item.controller.abort(); } catch {}

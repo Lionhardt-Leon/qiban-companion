@@ -49,6 +49,7 @@ final class WebMessageBridgeDispatcher {
     private final Executor mainExecutor;
     private final ExecutorService ioPool;
     private final ExecutorService ttsPool;
+    private final ExecutorService streamingTtsQueue;
     private final int maxMessageChars;
     private final Map<String, ExecutorService> surfaceQueues = new ConcurrentHashMap<>();
     private final Semaphore largePayloadGate = new Semaphore(1, true);
@@ -75,6 +76,9 @@ final class WebMessageBridgeDispatcher {
         this.mainExecutor = mainExecutor;
         this.ioPool = ioPool;
         this.ttsPool = ttsPool;
+        this.streamingTtsQueue = Executors.newSingleThreadExecutor(
+                new NamedThreadFactory("qiban-bridge-stream-tts-", threadCounter)
+        );
         this.maxMessageChars = maxMessageChars;
     }
 
@@ -142,6 +146,14 @@ final class WebMessageBridgeDispatcher {
             envelope = null;
             String cmd = body.optString("command", "");
 
+            if (StreamingTtsContract.COMMAND_NAMES.contains(cmd)) {
+                if (acquiredLarge) {
+                    largePayloadGate.release();
+                    acquiredLarge = false;
+                }
+                dispatchConcurrent(streamingTtsQueue, surface, webToken, channel, id, body, reply);
+                return;
+            }
             if ("synthesizeVoice".equals(cmd)) {
                 if (acquiredLarge) {
                     largePayloadGate.release();
@@ -280,6 +292,7 @@ final class WebMessageBridgeDispatcher {
 
     void shutdownNow() {
         shutdown = true;
+        streamingTtsQueue.shutdownNow();
         for (ExecutorService queue : surfaceQueues.values()) {
             queue.shutdownNow();
         }

@@ -8,6 +8,7 @@ import { getSettings } from './settings.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
 import { acquireMobileCameraStream, buildCameraConstraints, buildEphemeralVideoAttachment, captureVideoFrame, registerMediaStream, stopRegisteredStreams } from './call_camera.js';
 import { recordDiagEvent } from './diag_logger.js';
+import { createGroupStreamCoordinator } from './tts_group_stream.js';
 
 export { buildCameraConstraints, captureVideoFrame, cleanSpokenCallLine, loadGroupTtsConfig, matchLocalVoiceForCharacter, registerMediaStream, saveGroupTtsConfig };
 
@@ -23,6 +24,10 @@ export function truncateBargeInText(text, elapsedSec, totalSec) {
 
 // Direct adapter/group-tts.js driver without legacy MiMO clone dependency.
 const ttsEngine = new GroupTtsEngine({ synthesizeMimo: null, getTtsProvider: () => null });
+const groupStream = createGroupStreamCoordinator({
+  onRouteBlocked: () => handleAudioRouteEvent({ connected: false, routeName: '', fromStreamEvent: true })
+});
+ttsEngine.setStreamDelegate(groupStream);
 const listeners = new Set(), activePlayback = new Map();
 let seenCallMsgIds = new Set(), callTicket = 0, cameraTicket = 0, activeAbortCtrl = null, recStopper = null, noticeHook = null, videoFrameProvider = null;
 
@@ -40,6 +45,7 @@ export const setGroupCallNoticeHook = fn => { noticeHook = typeof fn === 'functi
 export const setActiveRecStopper = fn => { recStopper = typeof fn === 'function' ? fn : null; };
 export const setVideoFrameProvider = fn => { videoFrameProvider = typeof fn === 'function' ? fn : null; };
 export const getGroupTtsEngine = () => ttsEngine;
+export const handleGroupCallSpeechLevel = value => groupStream.handleSpeechLevel(value);
 export const isGroupCallActiveFor = convId => Boolean(callState.active && callState.conversationId === convId);
 export const resumeAudioGesture = () => ttsEngine.ensureAudioContext();
 export const trackActivePlayback = entry => { if (entry?.msgId) activePlayback.set(entry.msgId, entry); };
@@ -119,7 +125,7 @@ export function handleAudioRouteEvent(detail = {}, storage = globalThis.localSto
   const btOnly = loadGroupTtsConfig(storage).audioOutputMode !== 'speaker', wasBlocked = callState.audioRoute.blocked;
   const connected = Boolean(detail?.connected);
   callState.audioRoute = { connected, routeName: String(detail?.routeName || ''), blocked: Boolean(globalThis.window?.QibanNative?.available && btOnly && !connected) };
-  ttsEngine.setOutputBlocked(callState.audioRoute.blocked); emit();
+  ttsEngine.setOutputBlocked(callState.audioRoute.blocked, { fromStreamEvent: Boolean(detail?.fromStreamEvent) }); emit();
   if (callState.audioRoute.blocked && !wasBlocked) noticeHook?.('🎧 耳机/蓝牙已断开，已立即静音防外放（点顶部按钮可手动切外放）。');
 }
 
@@ -142,6 +148,7 @@ export function bargeIn({ store = null, onStore = null, nowMs = (typeof performa
   try { activeAbortCtrl?.abort(); } catch {}
   activeAbortCtrl = null;
   if (callState.conversationId) preemptRoundtable(callState.conversationId);
+  void groupStream.bargeIn('user_barge_in');
   ttsEngine.stopAll();
   for (const m of callState.members) callState.tiles[m.id] = { ...(callState.tiles[m.id] || {}), status: '在线', level: 0 };
   emit();
@@ -166,9 +173,8 @@ export async function startGroupCall({ store = loadAppStore(), conversation, mod
   ttsEngine.onStats = stats => { callState.ttsStats = { ...stats }; emit(); };
   emit();
 
-  await globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
-  if (ticket !== callTicket) return getGroupCallState();
   if (typeof globalThis.window !== 'undefined') await ttsEngine.refreshNativeVoices();
+  await globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
   if (ticket !== callTicket) return getGroupCallState();
   if (globalThis.window?.QibanNative?.available) {
     const cfg = loadGroupTtsConfig(storage);
@@ -210,6 +216,7 @@ export async function sendGroupCallTurn({
     const prevLine = cleanSpokenCallLine(lastBot?.text || '').slice(0, 100);
     triggerText = prevLine ? `（通话实时场景：刚听到 ${lastBot?.speakerName || '大家'} 说「${prevLine}」，请自然接话互动！）` : '（通话实时场景：大家正在群语音通话，请自然聊聊轻松话题。）';
   }
+  if (typeof globalThis.window !== 'undefined' && !ttsEngine.nativeVoices) await ttsEngine.refreshNativeVoices();
   const ticket = callTicket, ctrl = new AbortController();
   activeAbortCtrl = ctrl;
   for (const m of callState.members) callState.tiles[m.id] = { ...(callState.tiles[m.id] || {}), status: '思考中…' };

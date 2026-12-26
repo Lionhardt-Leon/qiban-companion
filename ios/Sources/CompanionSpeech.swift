@@ -45,7 +45,7 @@ enum SpeechWAV {
     let library:VoicePackageLibrary
     let fastLibrary:FastVoicePackageLibrary
     let emotionRefStore=VoiceEmotionRefStore()
-    private let worker=SpeechEngineWorker()
+    let worker=SpeechEngineWorker()
     private var cancellation:SpeechCancellation?
     private var player:AVAudioPlayer?
     private var system:AVSpeechSynthesizer?
@@ -66,6 +66,9 @@ enum SpeechWAV {
     private var streamInCall=false
     private var streamUsesSystem=false
     private var systemUtterances:[AVSpeechUtterance]=[]
+    var streamingBusy=false
+    weak var managedStreamingPipeline:StreamingTtsPipeline?
+    lazy var nativeStreamingHost = CompanionSpeechStreamingHost(speech: self)
     var playbackProgress:(elapsed:TimeInterval,total:TimeInterval) {
         let cur=player?.currentTime ?? 0,curDur=player?.duration ?? 0
         let elapsed=completedDuration+cur
@@ -199,6 +202,16 @@ enum SpeechWAV {
         return fastVoices.first(where:{$0.language==preferences.language})
     }
     func stop() {
+        nativeStreamingHost.stop(reason: .explicitStop)
+        if let pipe = managedStreamingPipeline {
+            Task {
+                _ = await pipe.bargeIn(reason: .explicitStop)
+            }
+        }
+        if worker.hasActiveSynthesis() {
+            worker.cancelAllActive(reason: "stopped")
+        }
+        streamingBusy = false
         guard busy || player != nil || remoteTask != nil || cancellation != nil || systemUtterance != nil || !queued.isEmpty || completion != nil || !status.isEmpty || mouthLevel != 0 || streamContinuation != nil else { return }
         let pendingCompletion = completion
         let hadActiveSynthesis = cancellation != nil
@@ -242,6 +255,53 @@ enum SpeechWAV {
     }
     func unload() async {stop();await worker.unload()}
     func poolSnapshot() -> (hqResident:Int,hqLimit:Int,hqKeys:[String],fastResident:Int,fastLimit:Int,fastKeys:[String]) { worker.poolSnapshot() }
+    var hasLegacyPlaybackActive: Bool {
+        player != nil || remoteTask != nil || cancellation != nil || systemUtterance != nil
+    }
+    func updateStreamingMouthLevel(_ level: Float) {
+        mouthLevel = level
+    }
+    func updateStreamingDiagnostics(_ text: String) {
+        if !text.isEmpty { diagnostics = text }
+    }
+    func updateStreamingStatus(_ text: String) {
+        status = text
+    }
+    func prepareStreamingHostStart(status text: String, inCall: Bool) {
+        busy = true
+        status = text
+        lifecycle?.notePlaybackState(busy: true, inCall: inCall)
+    }
+    func markStreamingPlaybackStarted(messageID: UUID) {
+        speakingMessageID = messageID
+        startedGeneration = generation
+        playbackStarted = SpeechPlaybackStart(messageID: messageID)
+        status = "离线语音正在播放…"
+    }
+    func completeStreamingHostTurn(success: Bool, errorMessage: String?) {
+        mouthLevel = 0
+        if let err = errorMessage, !err.isEmpty {
+            error = err
+            status = "语音失败：" + err
+        } else if success {
+            status = ""
+        }
+        if !hasLegacyPlaybackActive {
+            busy = false
+            lifecycle?.notePlaybackState(busy: false, inCall: false)
+        }
+    }
+    func applyStreamingBusyState(_ active: Bool, inCall: Bool = false) {
+        streamingBusy = active
+        if active {
+            busy = true
+            lifecycle?.notePlaybackState(busy: true, inCall: inCall)
+        } else if !hasLegacyPlaybackActive && !nativeStreamingHost.isActive {
+            busy = false
+            mouthLevel = 0
+            lifecycle?.notePlaybackState(busy: false, inCall: false)
+        }
+    }
     func invalidateEmotionRefs(voiceID:String,emotion:SpeechEmotion? = nil) {
         worker.invalidateEmotionRefs(voiceID:voiceID,emotion:emotion)
     }
@@ -452,32 +512,21 @@ enum SpeechWAV {
                 utterance.voice=AVSpeechSynthesisVoice(language:preferences.language=="ja" ? "ja-JP":"zh-CN");utterance.rate=0.48*preferences.speed;utterance.volume=preferences.volume
             if system==nil {system=AVSpeechSynthesizer();system?.delegate=self};systemUtterance=utterance;system?.speak(utterance);startMeter();return
             }
-            let safeComputeMode:VoiceComputeMode = UIApplication.shared.applicationState == .active ? preferences.acceleration : .cpu
-            if let fastVoice=resolvedFastVoice(preferences:preferences,inCall:inCall) {
-                let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="极速引擎正在合成 \(fastVoice.title)…"
-                worker.renderFast(root:fastLibrary.current,sharedResourcesRoot:library.sharedResourcesRoot(),voice:fastVoice,parts:sentenceList,speed:preferences.speed,computeMode:safeComputeMode,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
-                    DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()}
-                },finish:{[weak self] failure in
-                    DispatchQueue.main.async {
-                        guard let self=self,self.generation==ticket else{return}
-                        if let failure=failure {if !(failure is CancellationError){self.fail(failure)};return}
-                        self.generationFinished=true;if self.player==nil && self.queued.isEmpty {self.finish()}
-                    }
-                })
+            let dominantEmotion = emotion != .neutral ? emotion : (resolvedSegments.first(where: { $0.emotion != .neutral })?.emotion ?? .neutral)
+            let fullOfflineText = sentenceList.joined(separator: " ")
+            if let fastVoice = resolvedFastVoice(preferences: preferences, inCall: inCall) {
+                self.completion = nil
+                nativeStreamingHost.speakOffline(messageID: message.id, speakerId: "fast:\(fastVoice.id)", title: fastVoice.title, isFast: true, text: fullOfflineText, preferences: preferences, inCall: inCall, bluetoothOnly: bluetoothOnly, emotion: dominantEmotion, completion: completion)
                 return
             }
-            let cleanVoiceID=Self.stripVoicePrefixes(preferences.voiceID)
-            guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")}
-            let token=SpeechCancellation(),ticket=generation,gate=SpeechBackpressure();self.gate=gate;cancellation=token;status="正在本机合成 \(voice.title)…"
-            worker.renderSegments(root:library.rootForVoice(voice.id),voice:voice,segments:resolvedSegments,speed:preferences.speed,actingIntensity:intensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,gate:gate,chunk:{[weak self] data,metrics in
-                DispatchQueue.main.async {guard let self=self,self.generation==ticket else{gate.release();return};self.diagnostics=metrics;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()}
-            },finish:{[weak self] failure in
-                DispatchQueue.main.async {
-                    guard let self=self,self.generation==ticket else{return}
-                    if let failure=failure {if !(failure is CancellationError){self.fail(failure)};return}
-                    self.generationFinished=true;if self.player==nil && self.queued.isEmpty {self.finish()}
-                }
-            })
+            let cleanVoiceID = Self.stripVoicePrefixes(preferences.voiceID)
+            guard let voice = voices.first(where: { $0.id == preferences.voiceID && $0.language == preferences.language })
+                ?? voices.first(where: { $0.id == cleanVoiceID && $0.language == preferences.language })
+                ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where: { $0.id == cleanVoiceID }) ?? voices.first(where: { $0.language == preferences.language })) : nil) else {
+                throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")
+            }
+            self.completion = nil
+            nativeStreamingHost.speakOffline(messageID: message.id, speakerId: "hq:\(voice.id)", title: voice.title, isFast: false, text: fullOfflineText, preferences: preferences, inCall: inCall, bluetoothOnly: bluetoothOnly, emotion: dominantEmotion, completion: completion)
         }catch {fail(error,completion:completion)}
     }
     @discardableResult
@@ -525,7 +574,7 @@ enum SpeechWAV {
             let hqVoice:VoiceManifest.Voice?
             if !useRemote && !useSystem && fastVoice == nil {
                 let cleanVoiceID=Self.stripVoicePrefixes(preferences.voiceID)
-                guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {
+                guard let voice=voices.first(where:{$0.id==preferences.voiceID && $0.language==preferences.language}) ?? voices.first(where:{$0.id==cleanVoiceID && $0.language==preferences.language}) ?? (preferences.voiceID.hasPrefix("qwen3:") ? (voices.first(where:{$0.id==cleanVoiceID}) ?? voices.first(where:{$0.language==preferences.language})) : nil) else {
                     throw CompanionError.message("所选训练音色尚未导入，请到设置 → 离线语音导入语音包。")
                 }
                 hqVoice=voice
@@ -543,19 +592,25 @@ enum SpeechWAV {
                 if system==nil {system=AVSpeechSynthesizer();system?.delegate=self}
                 return true
             }
+            if !useRemote && !useSystem {
+                self.completion = nil
+                let sid = fastVoice.map { "fast:\($0.id)" } ?? "hq:\(hqVoice?.id ?? "")"
+                let title = fastVoice?.title ?? hqVoice?.title ?? ""
+                nativeStreamingHost.beginOfflineStream(
+                    messageID: messageID, speakerId: sid, title: title, isFast: fastVoice != nil,
+                    preferences: preferences, inCall: inCall, bluetoothOnly: bluetoothOnly,
+                    emotion: emotion, completion: completion
+                )
+                return true
+            }
             let ticket=generation
             let token=SpeechCancellation();self.cancellation=token
-            let safeComputeMode:VoiceComputeMode = UIApplication.shared.applicationState == .active ? preferences.acceleration : .cpu
             var capturedContinuation:AsyncStream<String>.Continuation?
             let sentenceStream=AsyncStream<String> { capturedContinuation = $0 }
             self.streamContinuation=capturedContinuation
             if useRemote, let remote = remote {
                 remotePlayback=true;playerRate=remote.apiProtocol == .deepSeekTTS ? preferences.speed:1
                 status="正在流式调用独立 TTS 接口…"
-            } else if let fv = fastVoice {
-                status="极速引擎正在流式合成 \(fv.title)…"
-            } else if let hv = hqVoice {
-                status="正在本机流式合成 \(hv.title)…"
             }
             remoteTask=Task { [weak self] in
                 guard let self=self else{return}
@@ -565,28 +620,18 @@ enum SpeechWAV {
                     if self.generation==ticket {self.remoteTask=nil}
                 }
                 do {
-                    var partIndex=0
                     for await rawSentence in sentenceStream {
                         try Task.checkCancellation();guard self.generation==ticket else{return}
-                        let subParts = useRemote ? ServiceClient.speechParts(rawSentence) : [rawSentence]
+                        let subParts = ServiceClient.speechParts(rawSentence)
                         for part in subParts {
                             while self.queued.count >= 2 {try await Task.sleep(nanoseconds:50_000_000)}
                             try Task.checkCancellation();guard self.generation==ticket else{return}
+                            guard useRemote, let remote = remote, let rSession = remoteSession else { continue }
                             let data:Data
-                            if useRemote, let remote = remote, let rSession = remoteSession {
-                                if let synthesize=self.remoteSynthesizer {data=try await synthesize(remote,resolvedRemoteKey,part,preferences.speed)}
-                                else {data=try await ServiceClient.speech(remote,key:resolvedRemoteKey,text:part,speed:preferences.speed,session:rSession)}
-                            } else if let fv = fastVoice {
-                                let (wav,metrics)=try await self.worker.renderFastSentence(root:self.fastLibrary.current,sharedResourcesRoot:self.library.sharedResourcesRoot(),voice:fv,text:part,speed:preferences.speed,computeMode:safeComputeMode,cancellation:token,isFirst:partIndex==0)
-                                self.diagnostics=metrics;data=wav
-                            } else if let hv = hqVoice {
-                                let (wav,metrics)=try await self.worker.renderHqSentence(root:self.library.rootForVoice(hv.id),voice:hv,text:part,speed:preferences.speed,emotion:emotion,actingIntensity:preferences.effectiveActingIntensity,computeMode:safeComputeMode,residentCache:preferences.isResidentCacheEnabled,skipChineseBert:preferences.isSkipChineseBertEnabled,cancellation:token,isFirst:partIndex==0)
-                                self.diagnostics=metrics;data=wav
-                            } else {
-                                continue
-                            }
+                            if let synthesize=self.remoteSynthesizer {data=try await synthesize(remote,resolvedRemoteKey,part,preferences.speed)}
+                            else {data=try await ServiceClient.speech(remote,key:resolvedRemoteKey,text:part,speed:preferences.speed,session:rSession)}
                             try Task.checkCancellation();guard self.generation==ticket else{return}
-                            partIndex+=1;self.receivedChunksCount+=1;self.queued.append(data);self.playNext()
+                            self.receivedChunksCount+=1;self.queued.append(data);self.playNext()
                         }
                     }
                     guard self.generation==ticket else{return}
@@ -616,6 +661,8 @@ enum SpeechWAV {
             systemUtterances.append(utterance)
             if systemUtterance==nil {systemUtterance=utterance}
             system?.speak(utterance);startMeter()
+        } else if nativeStreamingHost.isActive {
+            nativeStreamingHost.appendDelta(cleaned)
         } else {
             streamContinuation?.yield(cleaned)
         }
@@ -626,6 +673,8 @@ enum SpeechWAV {
         if streamUsesSystem {
             generationFinished=true
             if systemUtterances.isEmpty {finish()}
+        } else if nativeStreamingHost.isActive {
+            nativeStreamingHost.finishStream()
         } else {
             streamContinuation?.finish()
             streamContinuation=nil

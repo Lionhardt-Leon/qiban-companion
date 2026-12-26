@@ -128,4 +128,52 @@ public class VoiceEnginePoolTest {
             pool.shutdown(null);
         }
     }
+
+    @Test
+    public void stageSessionCacheReusesPerVoiceSessionsAndDefersCloseUntilInFlightFinishes() throws Exception {
+        AtomicInteger openCount = new AtomicInteger();
+        AtomicInteger closeCount = new AtomicInteger();
+        NeuralVoiceSessionHolder.StageSessionCache<AutoCloseable> cache =
+                new NeuralVoiceSessionHolder.StageSessionCache<>((stage, cancelled) -> {
+                    openCount.incrementAndGet();
+                    return closeCount::incrementAndGet;
+                });
+
+        // Multiple runs on the same stage lazily open ONCE and reuse the cached session.
+        assertEquals("run1", cache.runStage("sovits", () -> false, s -> "run1"));
+        assertEquals("run2", cache.runStage("sovits", () -> false, s -> "run2"));
+        assertEquals("enc1", cache.runStage("encoder", () -> false, s -> "enc1"));
+        assertEquals(2, openCount.get());
+        assertEquals(2, cache.cachedCount());
+        assertEquals(0, closeCount.get());
+
+        // Closing while a stage is in flight defers native session.close() until the stage exits!
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try {
+                cache.runStage("step", () -> false, s -> {
+                    entered.countDown();
+                    release.await(5, TimeUnit.SECONDS);
+                    return "done";
+                });
+            } catch (Exception ignored) {
+            }
+        });
+        worker.start();
+        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        assertEquals(3, openCount.get());
+
+        cache.close();
+        assertTrue(cache.isClosed());
+        assertEquals("Must not close cached sessions while stage is still executing", 0, closeCount.get());
+
+        release.countDown();
+        worker.join(2000L);
+        assertEquals("All 3 cached stage sessions must close once activeCalls reaches 0", 3, closeCount.get());
+        assertEquals(0, cache.cachedCount());
+
+        // Subsequent runs after close must immediately fail with InterruptedException.
+        assertThrows(InterruptedException.class, () -> cache.runStage("encoder", () -> false, s -> "nope"));
+    }
 }

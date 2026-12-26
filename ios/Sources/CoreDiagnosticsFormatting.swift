@@ -280,7 +280,8 @@ enum CoreDiagnosticsFormatting {
             "",
             "## 5. 离线语音与 ONNX 池（ttsOnnx）",
             "- SharedBertSessionCache 常驻: `\(formatScalar(tts["sharedBertResident"]))` · hqPool: `\(formatScalar(hqPool["resident"]))/\(formatScalar(hqPool["limit"]))` · fastPool: `\(formatScalar(fastPool["resident"]))/\(formatScalar(fastPool["limit"]))`",
-            "- VoiceBreadcrumb: voice=`\(formatScalar(crumb["voice"]))` · stage=`\(formatScalar(crumb["stage"]))` · state=`\(formatScalar(crumb["state"]))` · warning=`\(formatScalar(crumb["incompleteWarning"]))`"
+            "- VoiceBreadcrumb: voice=`\(formatScalar(crumb["voice"]))` · stage=`\(formatScalar(crumb["stage"]))` · state=`\(formatScalar(crumb["state"]))` · warning=`\(formatScalar(crumb["incompleteWarning"]))`",
+            StreamingTtsTelemetryStore.markdownSummaryLine(from: tts)
         ]
         if let recents = tts["recentSyntheses"] as? [[String: Any]], !recents.isEmpty {
             lines += ["", "| 时间 | 引擎 | 音色 | 后端 | 回退 | 耗时ms | 音频s | RTF |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]

@@ -80,7 +80,8 @@ extension LocalStore {
             "capabilities": [
                 "unifiedMemory": true,
                 "localMemoryApi": true,
-                "chatMessageStore": true
+                "chatMessageStore": true,
+                "streamingTts": true
             ]
         ]
     }

@@ -292,4 +292,42 @@ public class CoreDiagnosticsRuntimeTest {
         assertTrue(md.contains("条目数=42"));
         assertTrue(md.contains("最近Checkpoint=TRUNCATE(busy=false, log=12, moved=12)"));
     }
+
+    @Test
+    public void coreDiagnosticsTtsOnnxExposesAllFiveStreamingMetricsAndRendersMarkdown() throws Exception {
+        CoreDiagnostics.STREAMING_TTS_TELEMETRY.reset();
+        try {
+            CoreDiagnostics.STREAMING_TTS_TELEMETRY.recordPlaybackStarted(
+                    412.6, 11, StreamingTtsContract.PipelineMode.STREAMING
+            );
+            CoreDiagnostics.STREAMING_TTS_TELEMETRY.recordTurnFinished(
+                    3, StreamingTtsContract.PipelineMode.STREAMING
+            );
+            CoreDiagnostics.STREAMING_TTS_TELEMETRY.recordBargeIn(14.3);
+
+            JSONObject ttsOnnx = new JSONObject()
+                    .put("sharedBertResident", true)
+                    .put("localVoicePool", new JSONObject().put("resident", 1).put("limit", 3))
+                    .put("breadcrumb", new JSONObject().put("voice", "hq:enya").put("stage", "finished").put("state", "complete"));
+            CoreDiagnostics.STREAMING_TTS_TELEMETRY.putInto(ttsOnnx);
+
+            assertEquals(412.6, ttsOnnx.getDouble("lastTtfaMs"), 0.01);
+            assertEquals(11, ttsOnnx.getInt("lastFirstChunkChars"));
+            assertEquals(3, ttsOnnx.getInt("lastChunkCount"));
+            assertEquals(14.3, ttsOnnx.getDouble("lastBargeInCancelMs"), 0.01);
+            assertEquals("streaming", ttsOnnx.getString("lastPipelineMode"));
+
+            String md = CoreDiagnostics.renderMarkdown(new JSONObject()
+                    .put("schema", CoreDiagnostics.SCHEMA)
+                    .put("platform", "android")
+                    .put("ttsOnnx", ttsOnnx));
+            assertTrue(md.contains("mode=`streaming`"));
+            assertTrue(md.contains("lastTtfaMs=412.6"));
+            assertTrue(md.contains("firstChunkChars=11"));
+            assertTrue(md.contains("chunks=3"));
+            assertTrue(md.contains("bargeInCancelMs=14.3"));
+        } finally {
+            CoreDiagnostics.STREAMING_TTS_TELEMETRY.reset();
+        }
+    }
 }

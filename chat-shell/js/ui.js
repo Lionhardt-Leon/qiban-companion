@@ -37,6 +37,7 @@ import { openSummaryModal } from './ui_summary.js';
 import { openDiagnosticsModal } from './ui_diagnostics.js';
 import { createRpgUiBridge } from './ui_rpg_drawer.js';
 import { createChatStoreUiBridge } from './ui_chat_store.js';
+import { interruptStreamingTts } from './tts_stream_service.js';
 
 const state = { store: null, sidebarTab: 'chats', searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -81,6 +82,7 @@ function renderSidebar() {
   syncSidebarTabs();
   const drawerOpen = () => $('sidebar')?.classList.contains('is-open');
   const commitConvSwitch = nextStore => {
+    interruptStreamingTts('explicit_stop');
     const animating = drawerOpen();
     toggleDrawer(false); mentionPicker?.hide(); setControlsPopoverOpen(false); hideProColdSwitchBar();
     chatStoreUi.commitConversationSwitch(nextStore, { animating });
@@ -110,6 +112,7 @@ const renderAll = () => {
 const onLiveDelta = (mid, delta) => updateLiveMessageDelta(mid, delta, $('message-list'));
 
 async function dispatchUserMessage(text, atts = [], extraMeta = null) {
+  interruptStreamingTts('user_barge_in');
   chatStoreUi.flushPendingDrawerSave();
   const conv = activeConv();
   if (!conv) return showToast('请先新建或选择一个角色会话');
@@ -143,7 +146,12 @@ async function dispatchUserMessage(text, atts = [], extraMeta = null) {
 }
 
 async function sendCurrentInput() {
-  if (state.busy) { state.abortCtrl?.abort(); if (activeConv()?.type === 'group') preemptRoundtable(activeConv().id); return; }
+  if (state.busy) {
+    interruptStreamingTts('explicit_stop');
+    state.abortCtrl?.abort();
+    if (activeConv()?.type === 'group') preemptRoundtable(activeConv().id);
+    return;
+  }
   mentionPicker?.hide();
   const input = $('composer-input'), rawText = input.value.trim();
   const dice = activeConv()?.mode === 'rpg' ? rpgUi.consumePendingDice(activeConv()?.id) : null;

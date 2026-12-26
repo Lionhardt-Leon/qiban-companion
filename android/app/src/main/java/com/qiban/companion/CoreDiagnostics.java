@@ -56,6 +56,7 @@ final class CoreDiagnostics {
     private static Window.OnFrameMetricsAvailableListener frameMetricsListener = null;
     private static WeakReference<Window> attachedWindow = null;
 
+    static final StreamingTtsTelemetryStore STREAMING_TTS_TELEMETRY = new StreamingTtsTelemetryStore();
     private static final ArrayDeque<JSONObject> TTS_HISTORY = new ArrayDeque<>();
     private static final Map<String, TerminationStat> TERMINATIONS = new LinkedHashMap<>();
     private static JSONObject lastStageSnapshot = null;
@@ -265,6 +266,11 @@ final class CoreDiagnostics {
 
     static void recordTtsSynthesis(String engine, String voiceID, String backend, boolean fallback,
                                    double elapsedMs, double audioSec, boolean ok, String error) {
+        recordTtsSynthesis(engine, voiceID, backend, fallback, elapsedMs, audioSec, ok, error, false);
+    }
+
+    static void recordTtsSynthesis(String engine, String voiceID, String backend, boolean fallback,
+                                   double elapsedMs, double audioSec, boolean ok, String error, boolean streaming) {
         double safeAudio = Math.max(0.0, audioSec);
         double rtf = safeAudio > 0.001 ? (Math.max(0.0, elapsedMs) / 1000.0) / safeAudio : 0.0;
         JSONObject row = new JSONObject();
@@ -283,6 +289,9 @@ final class CoreDiagnostics {
         synchronized (LOCK) {
             TTS_HISTORY.addLast(row);
             while (TTS_HISTORY.size() > 16) TTS_HISTORY.removeFirst();
+        }
+        if (ok && !streaming) {
+            STREAMING_TTS_TELEMETRY.recordOneshotSynthesis(elapsedMs, 1);
         }
     }
 
@@ -588,6 +597,7 @@ final class CoreDiagnostics {
             ttsOnnx.put("localVoicePool", pool);
             ttsOnnx.put("computeMode", computeMode);
             ttsOnnx.put("recentSyntheses", recents);
+            STREAMING_TTS_TELEMETRY.putInto(ttsOnnx);
         } catch (JSONException ignored) {}
 
         JSONObject webviews = new JSONObject();

@@ -1,7 +1,6 @@
 /* Message action controller for copy, edit, speak, fork, continue & swipe regenerate (zero fetch/localStorage). */
 
 import { dispatchAssistantActions, stripAssistantTags } from '../adapter/kv-cache.js';
-import { buildSpeakPayload } from '../adapter/tts-director.js';
 import { getConversationMessages, loadAppStore, saveAppStore } from './storage.js';
 import { setProOnceArmed } from './settings.js';
 import { requestCharacterReply } from './chat_engine.js';
@@ -18,6 +17,10 @@ import {
   commitRegenerateSwipe, deleteMessage, editMessageWithSwipe, forkConversationAt,
   prepareRegenerateSwipe, rollbackRegenerateSwipe
 } from './message_actions.js';
+import {
+  beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated,
+  finishStreamingTts, interruptStreamingTts, speakMessageStreamingOrFallback
+} from './tts_stream_service.js';
 
 export function createMessageActionHandler({
   state, activeConv, convChar, onLiveDelta, onContinue, onOpenSettings, renderAll, showToast
@@ -44,17 +47,14 @@ export function createMessageActionHandler({
       if (!cleaned) return showToast('清洗后无可朗读正文');
       const toneRaw = action.startsWith('speak:') ? action.slice(6) : '';
       const emotionOverride = toneRaw && toneRaw !== 'auto' ? toneRaw : '';
-      const speakerId = msg.speakerId || convChar(conv)?.id || '';
-      const speakerName = msg.speakerName || convChar(conv)?.name || '';
-      const voiceID = window.QibanNative?.resolveVoiceForMessage?.({ id: msg.id, speakerId, speakerName }) || '';
-      const payload = buildSpeakPayload(msg, { cleanedText: cleaned, emotionOverride, voiceID, speakerId, speakerName, automatic: false });
-      if (!payload) return showToast('清洗后无可朗读台词');
-      if (typeof window.QibanNative?.speak === 'function') {
-        try {
-          const res = await window.QibanNative.speak(payload);
-          if (res?.skipped) showToast('语音朗读未开启，请在 App 设置中启用');
-        } catch (e) { showToast(e?.message || '朗读失败'); }
-      } else showToast('朗读需在栖伴移动端容器中使用');
+      try {
+        const res = await speakMessageStreamingOrFallback({
+          msg, conv, character: convChar(conv), cleanedText: cleaned, emotionOverride
+        });
+        if (res?.empty) showToast('清洗后无可朗读台词');
+        else if (res?.unavailable) showToast('朗读需在栖伴移动端容器中使用');
+        else if (res?.skipped) showToast('语音朗读未开启，请在 App 设置中启用');
+      } catch (e) { showToast(e?.message || '朗读失败'); }
       return;
     }
     if (conv.type !== 'private') return;
@@ -68,13 +68,23 @@ export function createMessageActionHandler({
       if (state.busy) return showToast('请等待当前回复完成');
       const runRegen = async (proOnce = null) => {
         if (state.busy) return showToast('请等待当前回复完成');
+        interruptStreamingTts('explicit_stop');
         let prep = null;
+        let regenStreamId = '';
         try {
           const ch = convChar(conv), isAssist = conv.mode === 'assistant', isRpg = conv.mode === 'rpg', isComp = !isAssist && !isRpg;
           prep = prepareRegenerateSwipe(state.store, conv.id, mid, ch);
           const trimmed = { ...state.store, messages: { ...state.store.messages, [conv.id]: prep.plan.history } };
           state.store = saveAppStore(prep.nextStore); state.busy = true; state.abortCtrl = new AbortController(); renderAll();
-          const res = await requestCharacterReply({ store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, userText: prep.plan.user?.text || '', proOnce, signal: state.abortCtrl.signal, onDelta: d => onLiveDelta(prep.typingId, d) });
+          regenStreamId = beginReplyStreamingTts({ turnId: prep.typingId, conversation: conv, character: ch });
+          const res = await requestCharacterReply({
+            store: trimmed, conversation: conv, character: ch, userMessage: prep.plan.user, userText: prep.plan.user?.text || '',
+            proOnce, signal: state.abortCtrl.signal,
+            onDelta: d => {
+              if (regenStreamId && d?.text) feedStreamingTtsAccumulated(regenStreamId, d.text);
+              onLiveDelta(prep.typingId, d);
+            }
+          });
           const raw = String(res.text || '').trim();
           const afterAct = isComp ? stripAssistantTags(raw) : raw;
           const prefs = isSoulConversation(conv) ? loadSoulPrefs() : null;
@@ -92,6 +102,11 @@ export function createMessageActionHandler({
           const galRes = extractActiveGalExpression(rpgRes.text, ch, { isAssistant: !isComp });
           const stkRes = applyCharacterStickerReply(galRes.text, ch, { isAssistant: !isComp });
           if (isComp) void dispatchAssistantActions({ text: raw, personaId: ch?.qibanId || ch?.id || '', characterName: ch?.name || '' });
+          if (regenStreamId) {
+            await finishStreamingTts(regenStreamId, {
+              rawReply: raw, finalText: stkRes.text, message: { id: prep.typingId, text: stkRes.text }, conversation: conv, character: ch
+            }).catch(() => {});
+          }
           state.store = saveAppStore(commitRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, {
             text: stkRes.text, reasoning: res.reasoning, model: res.model, proOverride: Boolean(res.proApplied),
             ...(cardOn ? { statePatch: stateRes.patch } : {}),
@@ -99,6 +114,7 @@ export function createMessageActionHandler({
             ...(conv.qibanMemEpoch ? { memEpoch: conv.qibanMemEpoch } : {})
           }));
         } catch (e) {
+          if (regenStreamId) void cancelStreamingTts(regenStreamId, e?.name === 'AbortError' ? 'stream_abort' : 'stream_error');
           if (prep) state.store = saveAppStore(rollbackRegenerateSwipe(loadAppStore(), conv.id, prep.typingId, prep.backupSwipes, prep.backupIndex, e?.name === 'AbortError' ? '已停止生成。' : `重生成失败：${e?.message || e}`));
           if (e?.name !== 'AbortError') showToast(e?.message || '重生成失败');
         } finally { setProOnceArmed(false); state.busy = false; state.abortCtrl = null; renderAll(); }
