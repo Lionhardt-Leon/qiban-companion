@@ -30,18 +30,28 @@ final class ChatMessageStoreTests: XCTestCase {
     private func makeFixtureStoreObject() -> [String: Any] {
         var convAMsgs: [[String: Any]] = []
         for idx in 1...8 {
-            convAMsgs.append([
+            let att: [String: Any] = [
+                "id": "att_1", "type": "image", "name": "tea.png",
+                "dataRef": "idb-media:tea_1", "dataUrl": "", "mime": "image/png", "size": 1024
+            ]
+            let attachments: [Any] = idx == 2 ? [att] : []
+            let richMeta: [String: Any] = [
+                "qibanSpokenChinese": "海边咖啡", "qibanRevision": 1, "qibanSwipes": [["text": "变体A"]]
+            ]
+            let meta: [String: Any] = idx == 2 ? richMeta : [:]
+            let msg: [String: Any] = [
                 "id": "msg_a_\(idx)",
                 "role": idx % 2 == 1 ? "user" : "assistant",
                 "speakerId": idx % 2 == 1 ? "player" : "qiban_enya",
                 "speakerName": idx % 2 == 1 ? "你" : "恩雅",
                 "text": "私聊第\(idx)条：海边咖啡与星光",
-                "attachments": idx == 2 ? [["id": "att_1", "type": "image", "name": "tea.png", "dataRef": "idb-media:tea_1", "dataUrl": "", "mime": "image/png", "size": 1024]] : ([] as [Any]),
+                "attachments": attachments,
                 "createdAt": 1_735_000_000_000 + idx * 1000,
                 "status": "sent",
-                "meta": idx == 2 ? ["qibanSpokenChinese": "海边咖啡", "qibanRevision": 1, "qibanSwipes": [["text": "变体A"]]] : [String: Any](),
+                "meta": meta,
                 "extraMsgField": "keep-msg-\(idx)"
-            ])
+            ]
+            convAMsgs.append(msg)
         }
         let convBMsgs: [[String: Any]] = [
             [
