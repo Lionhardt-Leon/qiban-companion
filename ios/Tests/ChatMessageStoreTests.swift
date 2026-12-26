@@ -118,9 +118,13 @@ final class ChatMessageStoreTests: XCTestCase {
         ]
     }
 
+    private static func currentIsMainThread() -> Bool {
+        Thread.isMainThread
+    }
+
     @MainActor
     func testLazyCreationOffMainExecutionAndClosePreventsResurrection() async throws {
-        XCTAssertTrue(Thread.isMainThread, "Test driver must start on @MainActor")
+        XCTAssertTrue(Self.currentIsMainThread(), "Test driver must start on @MainActor")
         let dir = try makeTempDir("chat-store-offmain")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -201,7 +205,7 @@ final class ChatMessageStoreTests: XCTestCase {
         XCTAssertFalse(afterCloseMetrics.exists)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dbURL.path), "Closed store must never recreate DB file")
 
-        XCTAssertTrue(Thread.isMainThread, "Caller must resume on @MainActor")
+        XCTAssertTrue(Self.currentIsMainThread(), "Caller must resume on @MainActor")
         let records = audit.snapshot()
         XCTAssertFalse(records.isEmpty)
         XCTAssertTrue(records.allSatisfy { !$0.isMain }, "Every async SQLite operation must run off main thread")

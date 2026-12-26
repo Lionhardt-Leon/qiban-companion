@@ -40,7 +40,7 @@ enum QibanBackupRestorer {
         }
 
         let detected = try await Task.detached(priority: .userInitiated) {
-            onStage?("restore.detect", Thread.isMainThread)
+            onStage?("restore.detect", QibanBackupPolicy.currentIsMainThread())
             return try QibanBackupPolicy.detectFormat(at: backupFileURL)
         }.value
 
@@ -85,7 +85,7 @@ enum QibanBackupRestorer {
         // Stage 1 & 2: Full extraction, SHA-256 verification, Vault re-filtering, and staged SQLite build off-main.
         // Live user sandbox is 100% UNTOUCHED if anything fails here.
         let staged: StagedV2Payload = try await Task.detached(priority: .userInitiated) {
-            onStage?("restore.v2.stage", Thread.isMainThread)
+            onStage?("restore.v2.stage", QibanBackupPolicy.currentIsMainThread())
             return try stageAndVerifyV2Zip(
                 backupFileURL: backupFileURL,
                 stagingRoot: stagingRoot,
@@ -108,7 +108,7 @@ enum QibanBackupRestorer {
             let archiveBox = staged.archiveBox
             let chatLibrary = environment.chatLibrary
             await Task.detached(priority: .utility) {
-                onStage?("restore.v2.memoryRebuild", Thread.isMainThread)
+                onStage?("restore.v2.memoryRebuild", QibanBackupPolicy.currentIsMainThread())
                 let chatState = (try? chatLibrary.state()) ?? [:]
                 memoryIndex.enqueueRebuild(archive: archiveBox.archive, chatState: chatState)
             }.value
@@ -256,7 +256,7 @@ enum QibanBackupRestorer {
         environment: QibanBackupEnvironment,
         onStage: (@Sendable (String, Bool) -> Void)?
     ) async throws {
-        onStage?("restore.v2.commit", Thread.isMainThread)
+        onStage?("restore.v2.commit", QibanBackupPolicy.currentIsMainThread())
         let shouldReplaceStickers = staged.restoredMediaFiles > 0 || staged.manifest.mediaCoverage.nativeStickers
 
         // Apply archive-v1.json first? No: swap chat-state/stickers/DB with rollback backups so archive commit

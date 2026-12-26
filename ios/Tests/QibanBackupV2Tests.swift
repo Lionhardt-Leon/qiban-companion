@@ -119,7 +119,7 @@ final class QibanBackupV2Tests: XCTestCase {
 
     @MainActor
     func testV2StreamingExportAndRestoreRoundTripWithVaultIsolationAndOffMainExecution() async throws {
-        XCTAssertTrue(Thread.isMainThread)
+        XCTAssertTrue(QibanBackupPolicy.currentIsMainThread())
         let src = try makeSandbox("qbackup-v2-src")
         let dst = try makeSandbox("qbackup-v2-dst")
         defer {

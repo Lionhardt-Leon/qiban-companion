@@ -135,6 +135,11 @@ enum QibanBackupPolicy {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.49.0"
     }
 
+    /// Synchronous nonisolated probe so `async` backup stages can report main-thread status without Swift 6 warnings.
+    static func currentIsMainThread() -> Bool {
+        Thread.isMainThread
+    }
+
     /// Reuses `ChatModuleVault.protectedKeys` (identical source of truth used by `CoreDiagnostics`).
     static var excludedVaultKeysSorted: [String] {
         ChatModuleVault.protectedKeys.sorted()

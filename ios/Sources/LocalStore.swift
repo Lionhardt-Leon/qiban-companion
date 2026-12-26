@@ -538,9 +538,9 @@ enum APIKeyStore {
             UnifiedMemoryIndex.shared.enqueueDeleteIDs(removedIDs.map { "diary:\($0)" })
         }
     }
-    static let backupByteLimit = 100 * 1024 * 1024
+    nonisolated static let backupByteLimit = 100 * 1024 * 1024
 
-    static func checkBackupSize(_ bytes: Int) throws {
+    nonisolated static func checkBackupSize(_ bytes: Int) throws {
         guard bytes <= backupByteLimit else {
             throw CompanionError.message("备份超过 100 MiB。")
         }

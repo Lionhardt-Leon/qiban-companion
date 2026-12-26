@@ -76,7 +76,7 @@ enum QibanBackupV1Restorer {
         defer { try? FileManager.default.removeItem(at: stagingRoot) }
 
         let parsed: ParsedV1Payload = try await Task.detached(priority: .userInitiated) {
-            onStage?("restore.v1.parse", Thread.isMainThread)
+            onStage?("restore.v1.parse", QibanBackupPolicy.currentIsMainThread())
             return try parseAndStageV1(backupFileURL: backupFileURL, stagingRoot: stagingRoot)
         }.value
 
@@ -130,7 +130,7 @@ enum QibanBackupV1Restorer {
             let archiveBox = parsed.archiveBox
             let chatLibrary = environment.chatLibrary
             await Task.detached(priority: .utility) {
-                onStage?("restore.v1.memoryRebuild", Thread.isMainThread)
+                onStage?("restore.v1.memoryRebuild", QibanBackupPolicy.currentIsMainThread())
                 let chatState = (try? chatLibrary.state()) ?? [:]
                 memoryIndex.enqueueRebuild(archive: archiveBox.archive, chatState: chatState)
             }.value

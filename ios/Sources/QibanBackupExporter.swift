@@ -53,7 +53,7 @@ enum QibanBackupExporter {
         onStage: (@Sendable (String, Bool) -> Void)? = nil
     ) async throws -> QibanBackupExportResult {
         try await Task.detached(priority: .userInitiated) {
-            onStage?("export.start", Thread.isMainThread)
+            onStage?("export.start", QibanBackupPolicy.currentIsMainThread())
             let fm = FileManager.default
             let parentDir = destinationURL.deletingLastPathComponent()
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -78,7 +78,7 @@ enum QibanBackupExporter {
             }
 
             // 1. Stream archive-v1.json (validated LocalArchive, zero API keys).
-            onStage?("export.archive", Thread.isMainThread)
+            onStage?("export.archive", QibanBackupPolicy.currentIsMainThread())
             switch archiveSource {
             case .file(let url):
                 record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, fromFileURL: url))
@@ -87,7 +87,7 @@ enum QibanBackupExporter {
             }
 
             // 2. Stream authoritative ChatMessageStore (or automatic legacy JSON fallback).
-            onStage?("export.chatStore", Thread.isMainThread)
+            onStage?("export.chatStore", QibanBackupPolicy.currentIsMainThread())
             let (chatCounts, chatEntries) = try await writeChatStoreEntries(
                 writer: writer,
                 environment: environment
@@ -97,7 +97,7 @@ enum QibanBackupExporter {
             }
 
             // 3. Stream filtered ChatModule/state/ (0 Vault keys, 0 fritia_next_chat_store, 0 native archive dup).
-            onStage?("export.chatState", Thread.isMainThread)
+            onStage?("export.chatState", QibanBackupPolicy.currentIsMainThread())
             let stateCount = try writeChatStateEntries(
                 writer: writer,
                 chatLibrary: environment.chatLibrary,
@@ -105,7 +105,7 @@ enum QibanBackupExporter {
             )
 
             // 4. Stream native CharacterStickerLibrary under media/stickers/ (images in STORE mode).
-            onStage?("export.media", Thread.isMainThread)
+            onStage?("export.media", QibanBackupPolicy.currentIsMainThread())
             let mediaCount = try QibanBackupExportSections.writeStickerMediaEntries(
                 writer: writer,
                 stickerLibrary: environment.stickerLibrary,
@@ -151,7 +151,7 @@ enum QibanBackupExporter {
             committed = true
 
             let finalBytes = UInt64((try? destinationURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            onStage?("export.done", Thread.isMainThread)
+            onStage?("export.done", QibanBackupPolicy.currentIsMainThread())
             return QibanBackupExportResult(fileURL: destinationURL, fileBytes: finalBytes, manifest: manifest)
         }.value
     }
