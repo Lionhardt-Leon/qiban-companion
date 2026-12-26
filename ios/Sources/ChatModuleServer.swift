@@ -58,6 +58,7 @@ final class ChatModuleServer: @unchecked Sendable {
     private var state = RuntimeState()
     private var listener: NWListener?
     private var clients: [UUID: NWConnection] = [:]
+    private var buffers: [UUID: Data] = [:]
     private var restartWork: DispatchWorkItem?
     private var activeStartAttempt: StartAttempt?
     private let root: URL
@@ -125,6 +126,7 @@ final class ChatModuleServer: @unchecked Sendable {
         if includeClients {
             clients.values.forEach { $0.cancel() }
             clients.removeAll()
+            buffers.removeAll()
         }
     }
 
@@ -279,29 +281,54 @@ final class ChatModuleServer: @unchecked Sendable {
     private func accept(_ client:NWConnection) {
         guard clients.count < 32 else { client.cancel(); return }
         let id=UUID();clients[id]=client;client.start(queue:queue)
+        buffers[id] = Data()
         queue.asyncAfter(deadline:.now()+15){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
-        read(client,id:id,header:Data())
+        read(client, id: id)
     }
-    private func read(_ client:NWConnection,id:UUID,header:Data) {
-        client.receive(minimumIncompleteLength:1,maximumLength:16384){[weak self] data,_,complete,error in
-            guard let self=self else{return};var buffer=header;if let data=data{buffer.append(data)}
-            guard buffer.count<=540_672,error==nil else{self.close(client,id);return}
-            if let sep=buffer.range(of:Data("\r\n\r\n".utf8)) {
-                guard sep.lowerBound<=16384 else{self.close(client,id);return}
-                let headData=buffer.subdata(in:0..<sep.lowerBound)
-                let headText=String(decoding:headData,as:UTF8.self)
-                let contentLength=headText.components(separatedBy:"\r\n").first(where:{$0.lowercased().hasPrefix("content-length:")})
-                    .flatMap{Int($0.dropFirst(15).trimmingCharacters(in:.whitespaces))} ?? 0
-                guard contentLength>=0,contentLength<=524_288 else{self.close(client,id);return}
-                let bodyStart=sep.upperBound
-                if buffer.count-bodyStart >= contentLength {
-                    let reqBody=contentLength>0 ? buffer.subdata(in:bodyStart..<(bodyStart+contentLength)) : Data()
-                    self.dispatchRequest(client,id:id,header:headData,reqBody:reqBody)
-                } else if complete {self.close(client,id)} else {self.read(client,id:id,header:buffer)}
-            } else if buffer.count>16384 || complete {self.close(client,id)} else {self.read(client,id:id,header:buffer)}
+    private func maxBodyBytes(forHeader headText: String) -> Int {
+        let req = (headText.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
+        let path = req.count == 3 ? String(req[1]).components(separatedBy: "?").first?.removingPercentEncoding : nil
+        return path?.hasPrefix("/\(token)/api/chat-store/") == true ? 16 * 1024 * 1024 : 524_288
+    }
+    private func read(_ client: NWConnection, id: UUID) {
+        client.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
+            guard let self, error == nil, var buffer = self.buffers.removeValue(forKey: id) else {
+                self?.close(client, id)
+                return
+            }
+            if let data { buffer.append(data) }
+            if let sep = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let headData = buffer.subdata(in: 0..<min(sep.lowerBound, 16_385))
+                let headText = String(decoding: headData, as: UTF8.self)
+                let maxBody = self.maxBodyBytes(forHeader: headText)
+                let contentLength = headText.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("content-length:") })
+                    .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+                let bodyBytes = buffer.count - sep.upperBound
+                if sep.lowerBound > 16_384 || contentLength < 0 || (contentLength <= maxBody && (bodyBytes > maxBody || (bodyBytes < contentLength && complete))) {
+                    self.close(client, id)
+                } else if contentLength > maxBody {
+                    let resp = Self.formatHTTP(status: "413 Payload Too Large", mime: "application/json; charset=utf-8", body: Data(#"{"ok":false,"error":"request body exceeds limit"}"#.utf8))
+                    self.sendResponse(resp, to: client, id: id)
+                } else if bodyBytes >= contentLength {
+                    let reqBody = contentLength > 0 ? buffer.subdata(in: sep.upperBound..<(sep.upperBound + contentLength)) : Data()
+                    self.dispatchRequest(client, id: id, header: headData, reqBody: reqBody)
+                } else {
+                    self.buffers[id] = buffer
+                    self.read(client, id: id)
+                }
+            } else if buffer.count <= 16_384 && !complete {
+                self.buffers[id] = buffer
+                self.read(client, id: id)
+            } else {
+                self.close(client, id)
+            }
         }
     }
-    private func close(_ client:NWConnection,_ id:UUID){client.cancel();clients.removeValue(forKey:id)}
+    private func close(_ client: NWConnection, _ id: UUID) {
+        client.cancel()
+        clients.removeValue(forKey: id)
+        buffers.removeValue(forKey: id)
+    }
 
     private func sendResponse(_ response: Data, to client: NWConnection, id: UUID) {
         queue.async { [weak self] in

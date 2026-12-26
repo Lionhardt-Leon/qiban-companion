@@ -208,6 +208,10 @@ final class ChatModuleLibraryTests: XCTestCase {
         let bootstrap = try store.chatBootstrap()
         XCTAssertEqual(bootstrap["userDescription"] as? String, "喜欢深夜听雨的工程师")
         XCTAssertNil(bootstrap["nativeArchive"])
+        let capabilities = try XCTUnwrap(bootstrap["capabilities"] as? [String: Any])
+        XCTAssertEqual(capabilities["chatMessageStore"] as? Bool, true)
+        XCTAssertEqual(capabilities["unifiedMemory"] as? Bool, true)
+        XCTAssertEqual(capabilities["localMemoryApi"] as? Bool, true)
     }
 
     func testCoreDiagnosticsReportCompletenessAndZeroSecretRedaction() throws {

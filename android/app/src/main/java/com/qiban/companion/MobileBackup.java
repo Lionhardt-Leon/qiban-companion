@@ -11,7 +11,7 @@ import org.json.*;
 /** Each generation owns all three mutable stores. Only the small pointer selects a generation. */
 final class MobileBackup {
     static final String SCHEMA = "qiban-mobile-backup/1";
-    private static final String POINTER = "active-storage";
+    static final String POINTER = QibanBackupPolicy.ACTIVE_STORAGE_POINTER;
 
     static File active(File root)throws Exception {
         File pointer=new File(root,POINTER);

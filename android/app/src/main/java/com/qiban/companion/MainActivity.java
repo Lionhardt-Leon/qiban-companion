@@ -4,11 +4,9 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.content.pm.*;
-import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.*;
-import android.provider.OpenableColumns;
 import android.view.*;
 import android.view.animation.PathInterpolator;
 import android.view.inputmethod.InputMethodManager;
@@ -22,20 +20,19 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
-    private final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),ttsPool=Executors.newFixedThreadPool(2);
-    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile");
+    final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),ttsPool=Executors.newFixedThreadPool(2);
+    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","localMemoryApi","localChatStoreApi");
     private static final Set<String> GAME_COMMANDS=Set.of("bootstrap","ready","pageError","persist","catalog","importArt","import","returnToCompanion","hostRoom","phoneInfo","stopPhoneHost","hostRequest","discoverRooms","stopDiscovery","nearbyRequest","request","stopSpeech","copyText","clipboard","openURL");
     private final Map<String,WebView> views=new ConcurrentHashMap<>();final Map<String,CompletableFuture<Void>> acknowledgements=new ConcurrentHashMap<>();
-    private final Map<String,Write> writes=new ConcurrentHashMap<>();private final Map<Integer,ValueCallback<Uri[]>> pickers=new HashMap<>();
-    private FrameLayout root,content;private PortNavigationBar toolbar;TextView ttsButton;private TextView toolbarTitle;private volatile String surface="home";private int nextPicker=1000;
-    private TapticAudioEngine taptic;private EdgeQuickRailView edgeRail;
+    FileTransferBridge fileBridge;
+    private FrameLayout root,content;private PortNavigationBar toolbar;TextView ttsButton;private TextView toolbarTitle;private volatile String surface="home";
+    TapticAudioEngine taptic;private EdgeQuickRailView edgeRail;
     private static final PathInterpolator MOTION_EASE=new PathInterpolator(0.22f,1f,0.36f,1f);
-    volatile ArchiveStore store;ArchiveSessionCoordinator archiveCoordinator;private WebMessageBridgeDispatcher bridgeDispatcher;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
-    private LocalOrigin homeOrigin;
-    private File exportFile;private CompletableFuture<JSONObject> exportResult;private String stagedModel="";private volatile String modelNonce="";
-    private record PendingEmotionPick(String voiceID,String emotion,String kind,CompletableFuture<JSONObject> future){}
-    private volatile PendingEmotionPick pendingEmotionPick;
-    private static final int IMPORT_EMOTION_REF=103;
+    volatile ArchiveStore store;ArchiveSessionCoordinator archiveCoordinator;WebMessageBridgeDispatcher bridgeDispatcher;UnifiedMemoryIndex memoryIndex;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
+    volatile ChatMessageStore chatMessageStore;
+    LocalOrigin homeOrigin;
+    private String stagedModel = "";
+    private volatile String modelNonce = "";
     private final Object modelSelectionLock = new Object();private volatile JSONObject bodyState=new JSONObject();private volatile JSONArray availableActions=new JSONArray();
     volatile long modelRevision=0;private String modelLabel="本地伙伴";
     private PermissionRequest pendingMediaPermission;
@@ -44,11 +41,14 @@ public final class MainActivity extends Activity {
     private volatile boolean requireModelChoice;
     WebViewRecoveryHost recoveryHost;
     ThermalMemoryGuard thermalGuard;
-    private final ScheduledExecutorService interactionQueue=Executors.newSingleThreadScheduledExecutor();private final ArrayDeque<JSONObject> pendingTouches=new ArrayDeque<>();
-    private File oversizedArchive;
-    private static final int EXPORT_OVERSIZED = 704, IMPORT_RECOVERED = 705;
+    final ScheduledExecutorService interactionQueue=Executors.newSingleThreadScheduledExecutor();private final ArrayDeque<JSONObject> pendingTouches=new ArrayDeque<>();
     @Override public void onCreate(Bundle state){super.onCreate(state);getWindow().setDecorFitsSystemWindows(false);if(Build.VERSION.SDK_INT>=33)getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::handleBack);getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);getWindow().setStatusBarColor(Color.rgb(35,29,45));getWindow().setNavigationBarColor(Color.rgb(25,21,33));
-        try{ArchiveStore.timingSink=CoreDiagnostics::recordTiming;File privateRoot=new File(getFilesDir(),"QibanCompanion");packs=new PackLibrary(new File(privateRoot,"libraries"));vault=new SecretVault(this);archiveCoordinator=AndroidMainHostBridge.attachArchive(this,privateRoot);bridgeDispatcher=AndroidMainHostBridge.attachWebMessages(this,io,ttsPool);network=NetworkBroker.withStoreSupplier(this::requireStore,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,this::requireStore,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
+        fileBridge = new FileTransferBridge(this, io, streams);
+        File privateRoot = new File(getFilesDir(), "QibanCompanion");
+        memoryIndex = AndroidMemoryHostBridge.attach(this, privateRoot);
+        try{ArchiveStore.timingSink=CoreDiagnostics::recordTiming;packs=new PackLibrary(new File(privateRoot,"libraries"));
+            chatMessageStore = AndroidChatStoreHostBridge.attach(this, packs);
+            vault=new SecretVault(this);archiveCoordinator=AndroidMainHostBridge.attachArchive(this,privateRoot);bridgeDispatcher=AndroidMainHostBridge.attachWebMessages(this,io,ttsPool);network=NetworkBroker.withStoreSupplier(this::requireStore,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,this::requireStore,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
             taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
             String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
             getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
@@ -65,58 +65,23 @@ public final class MainActivity extends Activity {
     }
     ArchiveStore requireStore() throws Exception {
         ArchiveStore loaded = archiveCoordinator != null ? archiveCoordinator.awaitFlushedStore() : store;
-        if (loaded == null) throw new IOException("本地资料尚未就绪。");
+        if (loaded == null) {
+            throw new IOException("本地资料尚未就绪。");
+        }
         this.store = loaded;
         return loaded;
     }
-    void offerArchiveRecovery(TextView message){
-        try {
-            File privateRoot=new File(getFilesDir(),"QibanCompanion");
-            File archive=new File(MobileBackup.active(privateRoot),"archive.json");
-            if(!archive.isFile()||archive.length()<=FilesSupport.ARCHIVE_LIMIT)return;
-            oversizedArchive=archive;
-            LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
-            ((ViewGroup)message.getParent()).removeView(message);
-            setContentView(layout);
-            layout.addView(message);
-            message.setText("旧版资料超过当前可安全打开的容量。请先导出原件，整理至 100 MiB 内，再导入恢复副本。原件将保留。");
-            Button save=new Button(this);save.setText("导出旧版原件");
-            save.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json").putExtra(Intent.EXTRA_TITLE,"qiban-legacy-archive.json"),EXPORT_OVERSIZED));
-            layout.addView(save);
-            Button load=new Button(this);load.setText("导入整理后的副本");
-            load.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),IMPORT_RECOVERED));
-            layout.addView(load);
-        } catch(Exception e){notice(cleanError(e));}
+
+    FileTransferBridge fileBridge() {
+        if (fileBridge == null) {
+            fileBridge = new FileTransferBridge(this, io, streams);
+        }
+        return fileBridge;
     }
-    private void recoverOversized(int request,Uri uri){
-        io.execute(()->{
-            File temp=null, scratch=null;
-            try {
-                if(request==EXPORT_OVERSIZED){
-                    try(InputStream in=new FileInputStream(oversizedArchive);OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
-                        if(out==null)throw new IOException("无法打开目标文件。");
-                        byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);
-                    }
-                    notice("旧版原件已导出。");return;
-                }
-                File root=new File(getFilesDir(),"QibanCompanion"),active=MobileBackup.active(root);
-                temp=File.createTempFile("recovery-",".json",getCacheDir());
-                try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(temp)){
-                    if(in==null)throw new IOException("无法打开恢复文件。");
-                    byte[] bytes=new byte[65536];int n;long count=0;
-                    while((n=in.read(bytes))!=-1){if((count+=n)>FilesSupport.ARCHIVE_LIMIT)throw new IOException("整理后的副本仍超过100 MiB。");out.write(bytes,0,n);}
-                }
-                JSONObject data=MobileBackup.read(temp);
-                scratch=java.nio.file.Files.createTempDirectory(getCacheDir().toPath(),"archive-recovery-").toFile();
-                ArchiveStore recovered=new ArchiveStore(root,scratch);
-                PackLibrary libraries=new PackLibrary(new File(root,"libraries"));
-                if(!active.equals(root))libraries.useState(active);
-                SecretVault recVault=new SecretVault(this);
-                MobileBackup.restore(data,recovered,libraries,(k,v)->"fritia_qiban_group_pool_v1".equals(k)?recVault.setting(k,v,libraries.readDefaultBase()):recVault.setting(k,v));
-                runOnUiThread(this::recreate);
-            }catch(Exception e){notice("恢复操作未完成："+cleanError(e));}
-            finally{if(temp!=null)temp.delete();if(scratch!=null)try{FilesSupport.deleteTree(scratch,getCacheDir());}catch(Exception ignored){}}
-        });
+
+    void stageImportedModel(String fileName) {
+        stagedModel = fileName;
+        homeEvent(json("type", "loadModel", "file", fileName));
     }
     private interface Action {void run()throws Exception;}
     private void safe(Action action){try{action.run();}catch(Exception e){notice(e.getMessage());}}
@@ -239,7 +204,11 @@ public final class MainActivity extends Activity {
                 return recoveryHost == null || recoveryHost.handleRenderProcessGone(name, v, detail);
             }
         });
-        view.setWebChromeClient(new WebChromeClient(){@Override public boolean onShowFileChooser(WebView web,ValueCallback<Uri[]> result,FileChooserParams params){int id=nextPicker++;pickers.put(id,result);Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE);try{startActivityForResult(intent,id);return true;}catch(ActivityNotFoundException e){pickers.remove(id);result.onReceiveValue(null);notice("系统未安装文件选择器。");return false;}}
+        view.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> result, FileChooserParams params) {
+                return fileBridge().openWebFileChooser(result, params);
+            }
             @Override public void onPermissionRequest(PermissionRequest request){runOnUiThread(()->{
                 if(!name.equals("chat")||!surface.equals("chat")||!"https".equals(request.getOrigin().getScheme())||!Objects.equals(request.getOrigin().getHost(),"chat.qiban.local")||pendingMediaPermission!=null){request.deny();return;}
                 ArrayList<String> missing=new ArrayList<>();for(String resource:request.getResources()){String permission=resource.equals(PermissionRequest.RESOURCE_AUDIO_CAPTURE)?Manifest.permission.RECORD_AUDIO:resource.equals(PermissionRequest.RESOURCE_VIDEO_CAPTURE)?Manifest.permission.CAMERA:null;if(permission==null){request.deny();return;}if(checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED)missing.add(permission);}
@@ -331,8 +300,10 @@ public final class MainActivity extends Activity {
     void notice(String text){String safe=text==null?"操作未完成。":text;runOnUiThread(()->{if(!destroyed)Toast.makeText(this,safe,Toast.LENGTH_LONG).show();});try{homeEvent(new JSONObject().put("type","notice").put("message",safe));}catch(JSONException ignored){}}
     private void emitChat(JSONObject event)throws Exception {if(destroyed||suspended||!surface.equals("chat"))throw new InterruptedException();String ack=UUID.randomUUID().toString();CompletableFuture<Void> done=new CompletableFuture<>();acknowledgements.put(ack,done);try{script("chat","window.__qibanEmit("+event+","+JSONObject.quote(ack)+")");done.get(35,TimeUnit.SECONDS);}finally{acknowledgements.remove(ack);}}
     void speechEvent(JSONObject event){if(event.optString("type").equals("speech")&&sensors!=null)sensors.speechChanged();if(event.optString("type").equals("level")){script("home","window.QibanHome?.stage({type:'speechLevel',value:"+event.optDouble("value")+"})");if(surface.equals("chat"))script("chat","window.QibanNative?.receive("+event+")");return;}homeEvent(event);if(surface.equals("chat"))script("chat","window.QibanNative?.receive("+event+")");}
-    private String protectChatSetting(String key,String value)throws Exception {
-        return "fritia_qiban_group_pool_v1".equals(key)?vault.setting(key,value,packs.readDefaultBase()):vault.setting(key,value);
+    String protectChatSetting(String key, String value) throws Exception {
+        return "fritia_qiban_group_pool_v1".equals(key)
+                ? vault.setting(key, value, packs.readDefaultBase())
+                : vault.setting(key, value);
     }
     JSONObject command(String from,String channel,JSONObject b)throws Exception {
         String command=b.optString("command");if(channel.equals("snowbreak")){modelEvent(b);return new JSONObject().put("ok",true);}
@@ -342,7 +313,9 @@ public final class MainActivity extends Activity {
         if(command.equals("importPortraits")){runOnUiThread(this::pickImport);return new JSONObject().put("opened",true);}
         if(command.equals("bootstrap")){
             if(from.equals("game")){ArchiveStore s=requireStore();JSONObject c=packs.catalog();String gameState=packs.game();JSONArray personas=new JSONArray();JSONObject lib=s.settings().getJSONObject("personas");Set<String> names=new LinkedHashSet<>();names.add(lib.optString("userName"));for(int i=0;i<lib.getJSONArray("cards").length();i++)names.add(lib.getJSONArray("cards").getJSONObject(i).optString("userName"));for(String n:names)if(!n.isEmpty())personas.put(new JSONObject().put("name",n));return c.put("state",gameState==null?JSONObject.NULL:gameState).put("personas",personas).put("phoneHosting",true).put("hostInfo",rooms.info());}
-            if(from.equals("chat")){long bs0=System.nanoTime();String tm=activeChatThemeMode();JSONObject prof=requireStore().profile().put("storage",packs.storage(this::protectChatSetting)).put("appearance",ThemeTokens.isLight(tm)?"light":"dark").put("themeMode",tm);CoreDiagnostics.recordTiming("chatBootstrapMs",(System.nanoTime()-bs0)/1_000_000.0);return prof;}
+            if ("chat".equals(from)) {
+                return AndroidMemoryHostBridge.chatBootstrap(this, activeChatThemeMode());
+            }
             return homeBootstrap();
         }
         if(command.equals("ready")){
@@ -358,7 +331,15 @@ public final class MainActivity extends Activity {
         if(command.equals("messages"))return requireStore().messages(b.optString("id"),b.optString("sessionID"),b.optInt("offset"));
         if(command.equals("syncContact")){if(conversation.busy())throw new IOException("本体正在回复，请稍后同步。");ArchiveStore s=requireStore();JSONObject res=s.sync(b.getJSONObject("contact"),b.optBoolean("active"));AndroidMainHostBridge.syncAfterStoreWrite(this,s,false);return res;}
         if(command.equals("nativeArchive"))return new JSONObject().put("archive",requireStore().snapshot().toString());
-        if(command.equals("restoreNativeArchive")){if(conversation.busy())throw new IOException("请先停止当前回复。");ArchiveStore s=requireStore();JSONObject next=new JSONObject(b.getString("archive"));ArchiveStore.prepare(next);s.save(next);AndroidMainHostBridge.syncAfterStoreWrite(this,s,true);return new JSONObject().put("restored",true);}
+        if ("restoreNativeArchive".equals(command)) {
+            return AndroidMemoryHostBridge.restoreNativeArchive(this, b);
+        }
+        if ("localMemoryApi".equals(command)) {
+            return AndroidMemoryHostBridge.handleLocalMemoryApi(this, b);
+        }
+        if ("localChatStoreApi".equals(command)) {
+            return AndroidChatStoreHostBridge.handleLocalChatStoreApi(this, b);
+        }
         if(command.equals("fetch")){if(suspended)throw new IOException("App 已挂起。");streams.execute(()->{try{network.fetch(b,this::emitChat);}catch(Exception e){try{emitChat(new JSONObject().put("type","fetchError").put("id",b.optString("id")).put("error",cleanError(e)));}catch(Exception ignored){}}});return new JSONObject().put("started",true);}
         if(command.equals("abort")){network.abort(b.optString("id"));return new JSONObject().put("cancelled",true);}
         if(command.equals("speak"))return speech.speak(b,()->{});
@@ -392,10 +373,9 @@ public final class MainActivity extends Activity {
         if(command.equals("stopDiscovery")){runOnUiThread(()->discovery.stop());return new JSONObject().put("stopped",true);}
         if(command.equals("nearbyRequest"))return discovery.request(b.getString("id"),b.getJSONObject("body"));
         if(command.equals("request"))return PhoneRooms.request(b.getString("url"),b.optString("key"),b.getJSONObject("body"));
-        if(command.equals("beginFile")){long size=b.getLong("size");if(size<0||size>300L*1024*1024||writes.size()>=2)throw new IOException("文件过大或有其他保存任务。");String id=UUID.randomUUID().toString();File file=File.createTempFile("qiban-export-",".tmp",getCacheDir());writes.put(id,new Write(file,new FileOutputStream(file),b.optString("name","export.zip"),size));return new JSONObject().put("id",id);}
-        if(command.equals("fileChunk")){Write write=writes.get(b.getString("id"));if(write==null)throw new IOException("文件任务已取消。");synchronized(write){byte[] data=android.util.Base64.decode(b.getString("data"),0);if(data.length>65536||b.getLong("offset")!=write.bytes||write.bytes+data.length>write.size)throw new IOException("文件分片顺序无效。");write.out.write(data);write.bytes+=data.length;}return new JSONObject().put("written",write.bytes);}
-        if(command.equals("finishFile")){Write write=writes.remove(b.getString("id"));if(write==null)throw new IOException("文件任务不存在。");try{write.out.close();}catch(IOException ignored){}if(write.bytes!=write.size){write.file.delete();throw new IOException("文件不完整。");}return export(write.file,write.name,b.optString("mime","application/octet-stream"));}
-        if(command.equals("cancelFile")){Write write=writes.remove(b.getString("id"));if(write!=null){write.out.close();write.file.delete();}return new JSONObject().put("cancelled",true);}
+        if (FileTransferBridge.isTransferCommand(command)) {
+            return fileBridge().handleTransferCommand(command, b);
+        }
         if(!from.equals("home"))throw new IOException("请使用远程 HTTP MCP，本机不运行 stdio / npx。");
         return homeCommand(command,b);
     }
@@ -469,6 +449,10 @@ public final class MainActivity extends Activity {
         return json("archive",requireStore().snapshot(),"portraits",portraits,"models",models,"pendingModel",stagedModel,"requireModelChoice",requireModelChoice,"selectedModel",getPreferences(0).getString("model",""),"paused",suspended||!surface.equals("home"),"voices",voices,"voicePackageName",voiceName,"chatInstalled",true,"hasUniversalMotions",packs.hasUniversalMotions(),"universalMotions",universal==null?JSONObject.NULL:universal,"arState",ar==null?new JSONObject():ar.stateJson(),"version",BuildConfig.VERSION_NAME,"device",Build.MANUFACTURER+" "+Build.MODEL,"renderer",getPreferences(0).getString("renderQuality","balanced"),"touchAI",getPreferences(0).getBoolean("touchAI",true),"preferences",preferences());
     }
     private JSONObject homeCommand(String command,JSONObject b)throws Exception {
+        JSONObject fileResult = fileBridge().tryHandleHomeCommand(command, b);
+        if (fileResult != null) {
+            return fileResult;
+        }
         switch(command){
             case "manualAction":modelRevision++;return new JSONObject();
             case "homePage":runOnUiThread(()->{boolean open=b.optBoolean("open");if(open)sensors.pause();else if(!suspended&&surface.equals("home"))sensors.resume();if(edgeRail!=null)edgeRail.setRailEnabled(!open&&surface.equals("home"));});return new JSONObject();
@@ -479,14 +463,9 @@ public final class MainActivity extends Activity {
             case "localVision":{JSONObject image=b.optJSONObject("image");String encoded=image==null?null:image.optString("dataURL");if((encoded==null||encoded.isEmpty())&&ar!=null&&ar.isActive()){Sensors.Snapshot snap=ar.snapshot();if(snap!=null)encoded="data:image/jpeg;base64,"+snap.base64;}return json("text",sensors.localVision(encoded));}
             case "testService":return testService(b);
             case "promptPreview":return json("text",PersonaPrompt.character(b.getJSONObject("library"),b.getString("cardID"))+"\n\n"+PersonaPrompt.application(availableActions,bodyState,false));
-            case "exportPersonas":{JSONObject library=b.getJSONObject("library");JSONObject candidate=requireStore().snapshot();candidate.getJSONObject("settings").put("personas",library);ArchiveStore.validate(candidate);File file=File.createTempFile("qiban-personas-",".json",getCacheDir());FilesSupport.atomic(file,json("format","qiban-personas/1","library",library).toString());return export(file,"qiban-personas.json","application/json");}
-            case "nativeBackup":{File file=File.createTempFile("companion-backup-",".json",getCacheDir());FilesSupport.atomic(file,requireStore().snapshot().toString());return export(file,"companion-backup.json","application/json");}
-            case "addDiary":{String text=b.getString("text").trim();if(text.isEmpty()||text.length()>100000)throw new IOException("日记内容为空或过长。");
-                ArchiveStore s = requireStore();
-                synchronized (s) {
-                    JSONObject a=s.snapshot();JSONArray next=new JSONArray().put(json("id",ArchiveStore.uuid(),"text",text,"createdAt",ArchiveStore.now())),old=a.getJSONArray("diary");for(int i=0;i<old.length();i++)next.put(old.get(i));a.put("diary",next);s.save(a);
-                }
-                return homeBootstrap();}
+            case "addDiary":
+                AndroidMemoryHostBridge.addDiary(this, b);
+                return homeBootstrap();
             case "insertGreeting":{
                 ArchiveStore s = requireStore();
                 synchronized (s) {
@@ -495,7 +474,6 @@ public final class MainActivity extends Activity {
                 return homeBootstrap();}
             case "previewVoice":{JSONObject a=requireStore().snapshot(),draft=b.getJSONObject("preferences");a.getJSONObject("settings").put("speech",draft);ArchiveStore.validate(a);return speech.preview(b,draft);}
             case "listEmotionRefs":{String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));if(vid.isEmpty()||vid.startsWith("system."))return json("voiceID",vid,"slots",new JSONArray());return json("voiceID",vid,"slots",speech.emotionRefStore.allStatusesJson(vid,speech.modelRootForVoice(vid)));}
-            case "importEmotionRef":return handleImportEmotionRef(b);
             case "deleteEmotionRef":{String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));String emo=VoiceEmotionRefStore.requireNonNeutralEmotion(b.optString("emotion",""));JSONObject res=speech.emotionRefStore.deleteSlot(vid,speech.modelRootForVoice(vid),emo);speech.invalidateEmotionRefs(vid,emo);return res;}
             case "previewEmotionRef":{if(b.has("preferences")){JSONObject a=requireStore().snapshot();a.getJSONObject("settings").put("speech",b.getJSONObject("preferences"));ArchiveStore.validate(a);}return speech.previewEmotionRef(b);}
             case "retry":return conversation.retry(availableActions,bodyState,sensors);
@@ -528,12 +506,9 @@ public final class MainActivity extends Activity {
             case "editMessage":case "deleteMessage":return conversation.edit(b,command.equals("deleteMessage"));
             case "refreshMessage":return conversation.regenerate(b,availableActions,bodyState,sensors);
             case "summarize":return conversation.summarize();
-            case "saveMemory":{
-                ArchiveStore s = requireStore();
-                synchronized (s) {
-                    JSONObject a=s.snapshot();a.put("memories",b.getString("text"));s.save(a);
-                }
-                return homeBootstrap();}
+            case "saveMemory":
+                AndroidMemoryHostBridge.saveMemory(this, b);
+                return homeBootstrap();
             case "portraitReady": synchronized (modelSelectionLock) {
                 if (!modelNonce.equals(b.getString("nonce"))) return json("ready", false);
                 availableActions=b.getJSONArray("animations");bodyState=json("lastResult","当前为官方2D剧情立绘，只支持素材已有的表情和动画，没有3D身体控制能力。","outfit","原作2D服饰");
@@ -564,6 +539,7 @@ public final class MainActivity extends Activity {
                 if (speech != null) {
                     speech.releaseMemory();
                 }
+                AndroidMemoryHostBridge.onReleaseMemory(this);
                 homeEvent(json("type", "releaseMemory"));
                 System.gc();
                 double afterMB = Debug.getNativeHeapAllocatedSize() / 1_048_576.0;
@@ -571,13 +547,11 @@ public final class MainActivity extends Activity {
                 return json("ok", true, "memory", CoreDiagnostics.memoryProbe(this));
             }
             case "reportStagePerf":{CoreDiagnostics.updateStageSnapshot(b.optJSONObject("stage"));return json("ok",true);}
-            case "exportCoreDiagnostics":{requireStore();JSONObject snap=CoreDiagnostics.collect(this,b);String md=CoreDiagnostics.renderMarkdown(snap);File file=File.createTempFile("qiban-core-diag-",".md",getCacheDir());FilesSupport.atomic(file,md);return export(file,CoreDiagnostics.defaultReportFilename(),"text/markdown");}
             case "listen":runOnUiThread(()->sensors.listen());return new JSONObject().put("started",true);
             case "hearing":runOnUiThread(()->sensors.toggleHearing());return new JSONObject();
             case "touchPolicy":getPreferences(0).edit().putBoolean("touchAI",b.optBoolean("enabled")).commit();clearTouches();return new JSONObject();
             case "editing":stageEditing=b.optBoolean("value");if(stageEditing){speech.stop();clearTouches();}return new JSONObject();
             case "stopListening":runOnUiThread(()->sensors.stopListening());return new JSONObject();
-            case "backup":{File file=File.createTempFile("qiban-backup-",".qbackup",getCacheDir());try{MobileBackup.exportTo(file,requireStore(),packs,this::protectChatSetting);return export(file,"Qiban-"+BuildConfig.VERSION_NAME+".qbackup","application/json");}finally{file.delete();}}
             case "renderQuality":{String prev=getPreferences(0).getString("renderQuality","balanced");String next=b.optString("value","balanced");if(!List.of("performance","balanced","powersave","automatic","economy").contains(next))next="balanced";if(next.equals("automatic"))next="balanced";if(next.equals("economy"))next="powersave";getPreferences(0).edit().putString("renderQuality",next).commit();applyHardwareBudget(!prev.equals(next));return json("value",next);}
             default:throw new IOException("此操作暂不可用。");
         }
@@ -653,73 +627,15 @@ public final class MainActivity extends Activity {
     private void refreshTTS() {
         AndroidMainHostBridge.refreshTtsButton(this);
     }
-    private void pickImport(){if(conversation.busy()){notice("请先停止或等待回复，再导入资料。");return;}startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),101);}
-    private JSONObject export(File file,String name,String mime)throws Exception {synchronized(this){if(exportResult!=null)throw new IOException("请先完成当前文件保存。");exportFile=file;exportResult=new CompletableFuture<>();}CompletableFuture<JSONObject> future=exportResult;runOnUiThread(()->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,name.replaceAll("[/\\\\]","_")),102));try{return future.get(10,TimeUnit.MINUTES);}finally{synchronized(this){exportResult=null;exportFile=null;}file.delete();}}
-    private JSONObject handleImportEmotionRef(JSONObject b)throws Exception {
-        String vid=VoiceEmotionRefStore.normalizeVoiceID(b.optString("voiceID",""));
-        if(vid.isEmpty()||vid.startsWith("system."))throw new IOException("请先选择已导入的高保真离线音色。");
-        String emo=VoiceEmotionRefStore.requireNonNeutralEmotion(b.optString("emotion",""));
-        String kind=b.optString("kind","wav");
-        if("text".equals(kind)){
-            JSONObject res=speech.emotionRefStore.saveReferenceText(b.optString("text",""),vid,speech.modelRootForVoice(vid),emo);
-            speech.invalidateEmotionRefs(vid,emo);
-            return res;
-        }
-        CompletableFuture<JSONObject> future=new CompletableFuture<>();
-        synchronized(this){
-            if(pendingEmotionPick!=null)throw new IOException("请先完成当前情绪参考文件的选择。");
-            pendingEmotionPick=new PendingEmotionPick(vid,emo,kind,future);
-        }
-        runOnUiThread(()->{
-            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("semantic".equals(kind)?"*/*":"audio/*");
-            if(!"semantic".equals(kind))intent.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"audio/wav","audio/x-wav","audio/*","application/octet-stream"});
-            try{startActivityForResult(intent,IMPORT_EMOTION_REF);}catch(ActivityNotFoundException e){
-                synchronized(this){if(pendingEmotionPick!=null&&pendingEmotionPick.future==future)pendingEmotionPick=null;}
-                future.completeExceptionally(new IOException("系统未安装文件选择器。"));
-            }
-        });
-        try{return future.get(10,TimeUnit.MINUTES);}finally{synchronized(this){if(pendingEmotionPick!=null&&pendingEmotionPick.future==future)pendingEmotionPick=null;}}
+    private void pickImport() {
+        fileBridge().pickImport();
     }
-    private void importEmotionRefUri(PendingEmotionPick pick,Uri uri){
-        File temp=null;
-        try{
-            File modelRoot=speech.modelRootForVoice(pick.voiceID);
-            if("semantic".equals(pick.kind)){
-                byte[] bytes;
-                try(InputStream in=getContentResolver().openInputStream(uri)){
-                    if(in==null)throw new IOException("无法读取所选语义文件。");
-                    bytes=FilesSupport.read(in,VoiceEmotionRefStore.MAX_PROMPT_BYTES+1);
-                }
-                JSONObject res=speech.emotionRefStore.importPromptSemantic(bytes,pick.voiceID,modelRoot,pick.emotion);
-                speech.invalidateEmotionRefs(pick.voiceID,pick.emotion);
-                pick.future.complete(res);
-                return;
-            }
-            temp=File.createTempFile("qiban-emo-ref-",".tmp",getCacheDir());
-            long total=0;
-            try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(temp)){
-                if(in==null)throw new IOException("无法读取所选音频文件。");
-                byte[] buf=new byte[65536];int n;
-                while((n=in.read(buf))!=-1){
-                    total+=n;
-                    if(total>VoiceEmotionRefStore.MAX_AUDIO_FILE_BYTES)throw new IOException("参考音频超过 64MB 上限。");
-                    out.write(buf,0,n);
-                }
-            }
-            JSONObject res=speech.emotionRefStore.importAudio(temp,pick.voiceID,modelRoot,pick.emotion);
-            speech.invalidateEmotionRefs(pick.voiceID,pick.emotion);
-            pick.future.complete(res);
-        }catch(Exception e){pick.future.completeExceptionally(e);}finally{if(temp!=null)temp.delete();}
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent intent) {
+        super.onActivityResult(request, result, intent);
+        fileBridge().onActivityResult(request, result, intent);
     }
-    @Override protected void onActivityResult(int request,int result,Intent intent){super.onActivityResult(request,result,intent);if(request==EXPORT_OVERSIZED||request==IMPORT_RECOVERED){if(oversizedArchive!=null&&result==RESULT_OK&&intent!=null&&intent.getData()!=null)recoverOversized(request,intent.getData());return;}if(request==IMPORT_EMOTION_REF){PendingEmotionPick pick;synchronized(this){pick=pendingEmotionPick;pendingEmotionPick=null;}if(pick==null)return;if(result!=RESULT_OK||intent==null||intent.getData()==null){pick.future.complete(json("cancelled",true));return;}Uri uri=intent.getData();io.execute(()->importEmotionRefUri(pick,uri));return;}if(pickers.containsKey(request)){ValueCallback<Uri[]> callback=pickers.remove(request);ArrayList<Uri> list=new ArrayList<>();if(result==RESULT_OK&&intent!=null){if(intent.getClipData()!=null)for(int i=0;i<intent.getClipData().getItemCount();i++)list.add(intent.getClipData().getItemAt(i).getUri());else if(intent.getData()!=null)list.add(intent.getData());}callback.onReceiveValue(list.isEmpty()?null:list.toArray(new Uri[0]));return;}
-        if(request==102){CompletableFuture<JSONObject> future=exportResult;File file=exportFile;if(future==null)return;if(result!=RESULT_OK||intent==null||intent.getData()==null){future.complete(json("saved",false,"cancelled",true));return;}Uri destination=intent.getData();streams.execute(()->{try(InputStream in=new FileInputStream(file);OutputStream out=getContentResolver().openOutputStream(destination,"wt")){if(out==null)throw new IOException("无法写入所选位置。");byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);future.complete(json("saved",true));}catch(Exception e){future.completeExceptionally(e);}});return;}
-        if(request==101&&result==RESULT_OK&&intent!=null&&intent.getData()!=null){Uri uri=intent.getData();io.execute(()->importUri(uri));}
-    }
-    private void importUri(Uri uri){File input=null;try{String name="";try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String rawName=c.getString(0);if(rawName!=null)name=rawName;}}input=File.createTempFile("qiban-import-",".tmp",getCacheDir());long total=0;try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(input)){if(in==null)throw new IOException("无法读取文件。");byte[] b=new byte[1024*1024];int n;while((n=in.read(b))!=-1){total+=n;if(total>4000L*1024*1024)throw new IOException("导入文件超过4GB。");out.write(b,0,n);}}homeEvent(json("type","notice","message","正在读取并校验："+name));
-            if(name.toLowerCase(Locale.ROOT).endsWith(".qbackup")||name.toLowerCase(Locale.ROOT).endsWith(".json")){JSONObject data=MobileBackup.read(input);if(data.has("characterPackageVersion")){if(input.length()>60*1024*1024)throw new IOException("角色包超过60MB。");stagedModel="staged-"+UUID.randomUUID()+".json";FilesSupport.atomic(new File(packs.models,stagedModel),java.nio.file.Files.readAllBytes(input.toPath()));homeEvent(json("type","loadModel","file",stagedModel));return;}conversation.cancel();speech.stop();ArchiveStore s=requireStore();MobileBackup.restore(data,s,packs,this::protectChatSetting);AndroidMainHostBridge.syncAfterStoreWrite(this,s,true);notice("备份已恢复；接口密钥需在本设备重新填写。");}
-            else {if(name.toLowerCase(Locale.ROOT).endsWith(".qvoice"))speech.invalidateVoice();JSONObject installed=packs.install(input,name,message->homeEvent(json("type","notice","message",message)));String type=installed.getString("type");if(type.equals("model")){if(homeOrigin!=null)homeOrigin.clearCache();stagedModel=installed.getString("staged");homeEvent(json("type","loadModel","file",stagedModel));}else if(type.equals("qmotion")){homeEvent(json("type","universalMotions","catalog",installed.getJSONObject("catalog")));notice("通用 3D / AR 动作包已导入，所有 3D 角色均可使用。");}else if(type.equals("art")){script("game","window.QibanCards?.reloadArt()");notice("立绘／原版视听包已导入，可以在牌桌选角中使用。");}else if(type.equals("portrait")){notice("官方2D立绘已导入，可在主页切换形象，或进入通讯的面对面。");script("chat","window.QibanNative?.presentationChanged?.()");}else if(type.equals("voice")){speech.invalidateVoice();notice("中日离线配音已导入，可在配音设置中选择。");}else notice("素材包已导入。");}
-            homeEvent(json("type","refresh"));if(views.containsKey("chat")&&surface.equals("chat"))script("chat","location.reload()");
-        }catch(Exception e){notice("导入未完成："+cleanError(e));}finally{if(input!=null)input.delete();}}
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==304&&ar!=null){ar.onPermissionResult(grants);return;}if(request==303&&pendingMediaPermission!=null){PermissionRequest media=pendingMediaPermission;pendingMediaPermission=null;boolean allowed=surface.equals("chat")&&!destroyed&&grants.length>0;for(int grant:grants)allowed&=grant==PackageManager.PERMISSION_GRANTED;if(allowed)media.grant(media.getResources());else media.deny();}else if(sensors!=null)sensors.permissions(request,grants);}
     private void handleBack(){if(!surface.equals("home")){show("home");return;}script("home","window.QibanHome?.back()");}
     // Android 8–12 dispatch the legacy callback; Android 13+ use OnBackInvokedDispatcher.
@@ -734,9 +650,22 @@ public final class MainActivity extends Activity {
             thermalGuard.onTrimMemory(level);
         }
     }
-    @Override protected void onStop(){super.onStop();suspended=true;resumedInForeground=false;if(archiveCoordinator!=null)archiveCoordinator.flushAsync();clearHomeArchiveCache();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();if(speech!=null)speech.stop();if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();for(var e:views.entrySet()){if(recoveryHost!=null)recoveryHost.markHidden(e.getKey());script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{})");e.getValue().onPause();}}
+    @Override
+    protected void onStop() {
+        super.onStop();
+        AndroidMemoryHostBridge.onHostStop(this);
+        suspended=true;resumedInForeground=false;clearHomeArchiveCache();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();if(speech!=null)speech.stop();if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();for(var e:views.entrySet()){if(recoveryHost!=null)recoveryHost.markHidden(e.getKey());script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{})");e.getValue().onPause();}
+    }
     @Override protected void onStart(){super.onStart();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready){resumedInForeground=true;if(recoveryHost==null||!recoveryHost.handleForegroundResume(surface))show(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");if(ready)applyHardwareBudget();}}
     @Override protected void onResume(){super.onResume();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready&&recoveryHost!=null){recoveryHost.handleForegroundResume(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
-    @Override protected void onDestroy(){destroyed=true;if(bridgeDispatcher!=null)bridgeDispatcher.shutdownNow();if(archiveCoordinator!=null)archiveCoordinator.close();if(thermalGuard!=null)thermalGuard.close();if(recoveryHost!=null)recoveryHost.close();CoreDiagnostics.uninstallMainThreadMonitor(this);if(pendingMediaPermission!=null)pendingMediaPermission.deny();synchronized(this){if(pendingEmotionPick!=null){pendingEmotionPick.future.cancel(true);pendingEmotionPick=null;}}interactionQueue.shutdownNow();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);if(taptic!=null)taptic.close();if(conversation!=null)conversation.close();if(ar!=null)ar.close();if(sensors!=null)sensors.close();if(homeOrigin!=null)homeOrigin.clearCache();if(network!=null)network.cancelAll();if(speech!=null)speech.close();if(discovery!=null)discovery.close();if(rooms!=null)rooms.close();stopService(new Intent(this,RoomHostService.class));for(WebView w:views.values())w.destroy();for(Write w:writes.values())try{w.out.close();w.file.delete();}catch(IOException ignored){}io.shutdownNow();streams.shutdownNow();ttsPool.shutdownNow();super.onDestroy();}
-    private static final class Write {final File file;final FileOutputStream out;final String name;final long size;long bytes;Write(File f,FileOutputStream o,String n,long s){file=f;out=o;name=n;size=s;}}
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        CoreDiagnostics.uninstallMainThreadMonitor(this);
+        if (pendingMediaPermission != null) {
+            pendingMediaPermission.deny();
+        }
+        AndroidMainHostBridge.destroyHost(this);
+        super.onDestroy();
+    }
 }

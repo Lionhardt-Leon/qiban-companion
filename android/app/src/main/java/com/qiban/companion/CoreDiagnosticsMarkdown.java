@@ -148,6 +148,42 @@ final class CoreDiagnosticsMarkdown {
                 .append(fmtBytes(sto.optLong("archiveBytes", 0))).append("\n");
         sb.append("- 通讯状态目录 (`chat-state`): ").append(fmtBytes(sto.optLong("chatStateTotalBytes", 0)))
                 .append("（共 ").append(sto.optInt("chatStateKeyCount", 0)).append(" 键）\n");
+        JSONObject idx = sto.optJSONObject("unifiedMemoryIndex");
+        if (idx != null) {
+            sb.append("- UnifiedMemoryIndex: engine=`").append(formatScalar(idx.opt("engine")))
+                    .append("` · 主库 DB=").append(fmtBytes(idx.optLong("dbBytes", 0)))
+                    .append(" · WAL=").append(fmtBytes(idx.optLong("walBytes", 0)))
+                    .append(" · SHM=").append(fmtBytes(idx.optLong("shmBytes", 0)))
+                    .append(" · 总计=").append(fmtBytes(idx.optLong("totalBytes", 0)))
+                    .append(" · WAL/DB=").append(formatScalar(idx.opt("walToDbRatio")))
+                    .append("x · 条目数=").append(formatScalar(idx.opt("entryCount")));
+            JSONObject ckpt = idx.optJSONObject("lastCheckpoint");
+            if (ckpt != null) {
+                sb.append(" · 最近Checkpoint=").append(formatScalar(ckpt.opt("mode")))
+                        .append("(busy=").append(formatScalar(ckpt.opt("busy")))
+                        .append(", log=").append(formatScalar(ckpt.opt("logFrames")))
+                        .append(", moved=").append(formatScalar(ckpt.opt("checkpointedFrames"))).append(")");
+            }
+            sb.append("\n");
+        }
+        JSONObject cms = sto.optJSONObject("chatMessageStore");
+        if (cms != null) {
+            sb.append("- ChatMessageStore: exists=").append(formatScalar(cms.opt("exists")))
+                    .append(" · migrated=").append(formatScalar(cms.opt("migrated")))
+                    .append(" · DB=").append(fmtBytes(cms.optLong("dbBytes", 0)))
+                    .append(" · WAL=").append(fmtBytes(cms.optLong("walBytes", 0)))
+                    .append(" · SHM=").append(fmtBytes(cms.optLong("shmBytes", 0)))
+                    .append(" · 会话=").append(formatScalar(cms.opt("conversationCount")))
+                    .append(" · 消息=").append(formatScalar(cms.opt("messageCount")));
+            JSONObject ckpt = cms.optJSONObject("lastCheckpoint");
+            if (ckpt != null) {
+                sb.append(" · 最近Checkpoint=").append(formatScalar(ckpt.opt("mode")))
+                        .append("(busy=").append(formatScalar(ckpt.opt("busy")))
+                        .append(", log=").append(formatScalar(ckpt.opt("logFrames")))
+                        .append(", moved=").append(formatScalar(ckpt.opt("checkpointedFrames"))).append(")");
+            }
+            sb.append("\n");
+        }
         JSONObject dead = sto.optJSONObject("legacyDeadWeight");
         if (dead != null) {
             sb.append("- 遗留死重键总占用: ").append(fmtBytes(dead.optLong("totalBytes", 0)))

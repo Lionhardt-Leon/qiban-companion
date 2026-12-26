@@ -1,6 +1,8 @@
 /* CSP-safe UI host bootstrap: wire document event bridge & lifecycle hooks, then mount UI. */
 
 import { onStoreUpdated, STORE_UPDATED_EVENT } from './storage.js';
+import { hydrateChatStore } from './chat_store_hydrate.js';
+import { flushChatStoreSync } from './chat_store_sync.js';
 import { getThemeSettings, onSettingsUpdated, saveCompanionGlobalPrompt, saveThemeSettings, SETTINGS_UPDATED_EVENT } from './settings.js';
 import { pairedAccentForMode } from './theme_tokens.js';
 import { handleBecameVisible, handleCallTurnDetail, handleSuspend } from './native_sync.js';
@@ -39,6 +41,7 @@ function applyChatVisible(visible) {
 
 function onHostSuspend() {
   setChatHostVisible(false);
+  void flushChatStoreSync().catch(() => {});
   handleSuspend();
 }
 
@@ -120,12 +123,14 @@ document.addEventListener('visibilitychange', () => {
   setGalDocumentHidden(hidden);
   if (hidden) {
     void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    void flushChatStoreSync().catch(() => {});
     void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
   }
   if (document.visibilityState === 'visible') handleBecameVisible();
 });
 window.addEventListener('pagehide', () => {
   setGalPageHidden(true);
+  void flushChatStoreSync().catch(() => {});
   void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
 });
 window.addEventListener('pageshow', () => {
@@ -136,6 +141,7 @@ window.addEventListener('pageshow', () => {
 try {
   if (window.QibanNative?.initialize) await window.QibanNative.initialize();
   attachGalBridgeEntries();
+  await hydrateChatStore();
   const { initApp } = await import('./ui.js');
   await initApp();
   void reconcileUnifiedChatMemory();

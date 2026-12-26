@@ -126,10 +126,10 @@ enum APIKeyStore {
     @Published private(set) var replyForSpeech:Message?
     @Published private(set) var replyEmotion:SpeechEmotion = .neutral
     @Published private(set) var conversationID = UUID()
-    private let directory: URL
+    let directory: URL
     private let file: URL
     var archiveFileURL: URL { file }
-    private let usesSharedMemoryIndex: Bool
+    let usesSharedMemoryIndex: Bool
     private var requestTask: Task<Void, Never>?
     private var requestID: UUID?
     private var availableActions: [String] = []
@@ -538,9 +538,9 @@ enum APIKeyStore {
             UnifiedMemoryIndex.shared.enqueueDeleteIDs(removedIDs.map { "diary:\($0)" })
         }
     }
-    static let backupByteLimit = 100 * 1024 * 1024
+    nonisolated static let backupByteLimit = 100 * 1024 * 1024
 
-    static func checkBackupSize(_ bytes: Int) throws {
+    nonisolated static func checkBackupSize(_ bytes: Int) throws {
         guard bytes <= backupByteLimit else {
             throw CompanionError.message("备份超过 100 MiB。")
         }
@@ -578,7 +578,7 @@ enum APIKeyStore {
             throw error
         }
     }
-    private func pruneRestoreSnapshots(keep: Int) {
+    func pruneRestoreSnapshots(keep: Int) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey]) else { return }
         let snaps = files

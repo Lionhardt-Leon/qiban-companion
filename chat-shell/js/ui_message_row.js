@@ -185,3 +185,23 @@ export function renderAttachmentChips(wrap, attachments = [], onRemove = null) {
     wrap.appendChild(chip);
   }
 }
+
+export function buildLoadMoreBtnEl({ startIdx = 0, loadedCount = 0, paging = null, pageSize = 50 } = {}) {
+  const remoteHasMore = Boolean(paging?.hasMore);
+  if (startIdx <= 0 && !remoteHasMore) return null;
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'load-more-btn';
+  moreBtn.dataset.loadEarlier = '1';
+  const remoteRemain = remoteHasMore ? Math.max(0, (paging.totalCount || 0) - loadedCount) : 0;
+  const totalRemain = startIdx + remoteRemain;
+  if (paging?.loading) {
+    moreBtn.disabled = true;
+    moreBtn.textContent = '正在加载更早消息…';
+  } else {
+    moreBtn.textContent = totalRemain > 0
+      ? `加载更早消息（还有 ${totalRemain} 条，每次 +${pageSize} 条）`
+      : '加载更早消息';
+  }
+  return moreBtn;
+}

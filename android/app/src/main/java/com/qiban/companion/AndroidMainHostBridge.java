@@ -1,5 +1,10 @@
 package com.qiban.companion;
 
+import android.content.Intent;
+import android.view.ViewGroup;
+import android.webkit.WebView;
+import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
 import java.util.concurrent.CompletableFuture;
@@ -25,7 +30,9 @@ final class AndroidMainHostBridge {
                     if (!active.equals(privateRoot)) {
                         app.packs.useState(active);
                     }
+                    AndroidChatStoreHostBridge.rebindIfChanged(app);
                     app.store = loaded;
+                    AndroidMemoryHostBridge.enqueueEnsureBuilt(app, loaded);
                     return loaded;
                 },
                 snap -> onArchiveReady(app, snap),
@@ -114,7 +121,94 @@ final class AndroidMainHostBridge {
         failure.setPadding(app.dp(24), app.dp(48), app.dp(24), app.dp(24));
         failure.setText("本地资料未能打开，原文件已保留。\n" + MainActivity.cleanError(error));
         app.setContentView(failure);
-        app.offerArchiveRecovery(failure);
+        offerArchiveRecovery(app, failure);
+    }
+
+    static void offerArchiveRecovery(MainActivity app, TextView message) {
+        try {
+            File privateRoot = new File(app.getFilesDir(), "QibanCompanion");
+            File archive = new File(MobileBackup.active(privateRoot), "archive.json");
+            if (!archive.isFile() || archive.length() <= FilesSupport.ARCHIVE_LIMIT) {
+                return;
+            }
+            app.fileBridge().setOversizedArchive(archive);
+            LinearLayout layout = new LinearLayout(app);
+            layout.setOrientation(LinearLayout.VERTICAL);
+            ((ViewGroup) message.getParent()).removeView(message);
+            app.setContentView(layout);
+            layout.addView(message);
+            message.setText("旧版资料超过当前可安全打开的容量。请先导出原件，整理至 100 MiB 内，再导入恢复副本。原件将保留。");
+            Button save = new Button(app);
+            save.setText("导出旧版原件");
+            save.setOnClickListener(v -> app.fileBridge().launchOversizedRecovery(true));
+            layout.addView(save);
+            Button load = new Button(app);
+            load.setText("导入整理后的副本");
+            load.setOnClickListener(v -> app.fileBridge().launchOversizedRecovery(false));
+            layout.addView(load);
+        } catch (Exception e) {
+            app.notice(MainActivity.cleanError(e));
+        }
+    }
+
+    static void destroyHost(MainActivity app) {
+        if (app.bridgeDispatcher != null) {
+            app.bridgeDispatcher.shutdownNow();
+        }
+        if (app.memoryIndex != null) {
+            app.memoryIndex.closeAsync();
+        }
+        AndroidChatStoreHostBridge.closeAsync(app);
+        if (app.fileBridge != null) {
+            app.fileBridge.close();
+        }
+        if (app.archiveCoordinator != null) {
+            app.archiveCoordinator.close();
+        }
+        if (app.thermalGuard != null) {
+            app.thermalGuard.close();
+        }
+        if (app.recoveryHost != null) {
+            app.recoveryHost.close();
+        }
+        app.interactionQueue.shutdownNow();
+        for (CompletableFuture<Void> f : app.acknowledgements.values()) {
+            f.cancel(true);
+        }
+        if (app.taptic != null) {
+            app.taptic.close();
+        }
+        if (app.conversation != null) {
+            app.conversation.close();
+        }
+        if (app.ar != null) {
+            app.ar.close();
+        }
+        if (app.sensors != null) {
+            app.sensors.close();
+        }
+        if (app.homeOrigin != null) {
+            app.homeOrigin.clearCache();
+        }
+        if (app.network != null) {
+            app.network.cancelAll();
+        }
+        if (app.speech != null) {
+            app.speech.close();
+        }
+        if (app.discovery != null) {
+            app.discovery.close();
+        }
+        if (app.rooms != null) {
+            app.rooms.close();
+        }
+        app.stopService(new Intent(app, RoomHostService.class));
+        for (WebView w : app.surfaceViews().values()) {
+            w.destroy();
+        }
+        app.io.shutdownNow();
+        app.streams.shutdownNow();
+        app.ttsPool.shutdownNow();
     }
 
     private static void onArchiveReady(MainActivity app, ArchiveUiSnapshot snap) {

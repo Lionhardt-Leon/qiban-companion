@@ -256,6 +256,13 @@ enum CoreDiagnosticsFormatting {
             }
             lines.append(idxLine)
         }
+        if let cms = sto["chatMessageStore"] as? [String: Any] {
+            var cmsLine = "- ChatMessageStore: exists=\(formatScalar(cms["exists"])) · migrated=\(formatScalar(cms["migrated"])) · DB=\(formatBytes(cms["dbBytes"])) · WAL=\(formatBytes(cms["walBytes"])) · SHM=\(formatBytes(cms["shmBytes"])) · 会话=\(formatScalar(cms["conversationCount"])) · 消息=\(formatScalar(cms["messageCount"]))"
+            if let ckpt = cms["lastCheckpoint"] as? [String: Any] {
+                cmsLine += " · 最近Checkpoint=\(formatScalar(ckpt["mode"]))(busy=\(formatScalar(ckpt["busy"])), log=\(formatScalar(ckpt["logFrames"])), moved=\(formatScalar(ckpt["checkpointedFrames"])))"
+            }
+            lines.append(cmsLine)
+        }
         if let dead = sto["legacyDeadWeight"] as? [String: Any] {
             lines.append("- 遗留死重键总占用: \(formatBytes(dead["totalBytes"])) · 明细: `\(formatScalar(dead["keys"]))`")
         }

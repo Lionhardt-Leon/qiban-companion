@@ -433,7 +433,9 @@ final class CoreDiagnostics: @unchecked Sendable {
         archiveURL: URL,
         chatLibrary: ChatModuleLibrary = ChatModuleLibrary(),
         memoryIndex: UnifiedMemoryIndex = UnifiedMemoryIndex.shared,
-        memoryMetrics: UnifiedMemoryStorageMetrics? = nil
+        memoryMetrics: UnifiedMemoryStorageMetrics? = nil,
+        chatMessageStore: ChatMessageStore = ChatMessageStore.shared,
+        chatMessageStoreMetrics: ChatMessageStoreMetrics? = nil
     ) -> (storage: [String: Any], hygiene: [String: Any]) {
         let fm = FileManager.default
         let archiveBytes = (try? archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -481,6 +483,7 @@ final class CoreDiagnostics: @unchecked Sendable {
             "totalBytes": legacyTotal,
             "keys": legacyByKey
         ]
+        let chatStoreDict = (chatMessageStoreMetrics ?? chatMessageStore.metrics()).toDictionary()
         let storage: [String: Any] = [
             "archiveFile": archiveURL.lastPathComponent,
             "archiveBytes": archiveBytes,
@@ -489,6 +492,7 @@ final class CoreDiagnostics: @unchecked Sendable {
             "chatStateKeyCount": chatAudit.keyCount,
             "topChatStateKeys": top5,
             "unifiedMemoryIndex": idxDict,
+            "chatMessageStore": chatStoreDict,
             "legacyDeadWeight": legacyDict
         ]
 
@@ -531,9 +535,16 @@ final class CoreDiagnostics: @unchecked Sendable {
         runSleepVerify: Bool = true
     ) async -> [String: Any] {
         let archiveURL = store.archiveFileURL
-        let memMetrics = await UnifiedMemoryIndex.shared.storageMetricsAsync()
+        async let memMetricsTask = UnifiedMemoryIndex.shared.storageMetricsAsync()
+        async let chatStoreMetricsTask = ChatMessageStore.shared.metricsAsync()
+        let memMetrics = await memMetricsTask
+        let chatStoreMetrics = await chatStoreMetricsTask
         let disk = await Task.detached(priority: .utility) {
-            Self.collectStorageAndHygiene(archiveURL: archiveURL, memoryMetrics: memMetrics)
+            Self.collectStorageAndHygiene(
+                archiveURL: archiveURL,
+                memoryMetrics: memMetrics,
+                chatMessageStoreMetrics: chatStoreMetrics
+            )
         }.value
 
         // Stage telemetry (3D Snowbreak + 2D Spine + Chat GAL 2D + SceneKit + rAF sleep verification).
