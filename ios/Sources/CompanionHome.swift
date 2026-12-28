@@ -33,9 +33,30 @@ struct CompanionHome: View {
     @State private var captionExpanded = false
     @State private var showingStageSheet = false
     @State private var showingPartnerSheet = false
+    @State private var stageSheetPresented = false
+    @State private var partnerSheetPresented = false
     @State private var cachedHasNativeCharacter = false
     @State private var hotChatController: ChatModuleController?
     @State private var chatVisible = false
+    private var hudVisibility: HomeStageHudVisibility {
+        HomeStageHudVisibility(
+            chatVisible: chatVisible,
+            cleanDeskMode: cleanDeskMode,
+            hudHidden: hudHidden,
+            arPlacing: isSnowbreak && ar.active && (!ar.placed || arPlacementMode),
+            partnerSheetPresented: partnerSheetPresented,
+            stageSheetPresented: stageSheetPresented,
+            isStageSwitchingOrLoading: HomeStageHudVisibility.isStageLoading(
+                engine: engine,
+                portraitReady: portrait.ready,
+                portraitHasModels: !portrait.models.isEmpty,
+                portraitHasError: portrait.error != nil,
+                snowbreakReady: snowbreak.ready,
+                snowbreakHasError: snowbreak.error != nil,
+                nativeLoading: stage.loading
+            )
+        )
+    }
     private var activePalette: QibanThemePalette {
         QibanThemeTokens.palette(for: uiThemeMode, accentId: uiAccentId, customHex: uiCustomAccentHex)
     }
@@ -120,6 +141,9 @@ struct CompanionHome: View {
         pauseHomeRenderers()
         sheet = nil
         showingStageSheet = false
+        showingPartnerSheet = false
+        stageSheetPresented = false
+        partnerSheetPresented = false
         if let existing = hotChatController {
             existing.prepareForegroundShow(appearance: appearanceText)
         } else {
@@ -128,15 +152,11 @@ struct CompanionHome: View {
             controller.onClose = { closeHotChat() }
             hotChatController = controller
         }
-        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
-            chatVisible = true
-        }
+        chatVisible = true
     }
     private func closeHotChat() {
         hotChatController?.prepareBackgroundHide()
-        withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
-            chatVisible = false
-        }
+        chatVisible = false
         resumeStage()
     }
     private func handleRailSlot(_ slot: EdgeQuickRailSlot) {
@@ -210,10 +230,11 @@ struct CompanionHome: View {
     private var stageAndHudView: some View {
         let palette = activePalette
         let hudPalette = stageHudPalette
+        let visibility = hudVisibility
         ZStack {
             (chatVisible ? palette.canvas : hudPalette.canvas).ignoresSafeArea()
 
-            // Home 3D / 2D Stage Layer (upper half 100% pure character — zero floating top circles)
+            // Layer 1: Constant full-screen 3D / 2D Stage Surface (100% decoupled from Home HUD & Chat bounds)
             ZStack {
                 if isSnowbreak && ar.active {
                     SnowbreakARCameraView(controller: ar).ignoresSafeArea()
@@ -223,7 +244,12 @@ struct CompanionHome: View {
                         .onTapGesture { toggleHudVisibility() }
                 }
                 if isPortrait {
-                    PortraitCharacterView(stage: portrait).ignoresSafeArea().accessibilityIdentifier("portraitScene")
+                    PortraitCharacterView(stage: portrait)
+                        .transaction { $0.animation = nil }
+                        .ignoresSafeArea()
+                        .opacity(portrait.ready ? 1.0 : 0.0)
+                        .animation(.easeOut(duration: 0.18), value: portrait.ready)
+                        .accessibilityIdentifier("portraitScene")
                     if let error = portrait.error {
                         VStack { Text(error); Button("重新载入") { portrait.select(portrait.selectedID) } }
                             .padding(20).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
@@ -231,9 +257,16 @@ struct CompanionHome: View {
                         VStack(spacing: 16) { Text("导入官方2D动态立绘素材"); Button("选择 .qstage 素材包") { sheet = .portraits } }
                     } else if !portrait.ready {
                         ProgressView("正在加载官方2D角色…")
+                            .transition(.opacity)
                     }
                 } else if isSnowbreak {
-                    SnowbreakCharacterView(stage: snowbreak).id("snowbreak-renderer").ignoresSafeArea().accessibilityIdentifier("snowbreakScene")
+                    SnowbreakCharacterView(stage: snowbreak)
+                        .id("snowbreak-renderer")
+                        .transaction { $0.animation = nil }
+                        .ignoresSafeArea()
+                        .opacity(snowbreak.ready ? 1.0 : 0.0)
+                        .animation(.easeOut(duration: 0.16), value: snowbreak.ready)
+                        .accessibilityIdentifier("snowbreakScene")
                     if ar.active && (!ar.placed || arPlacementMode) {
                         arPlacementOverlay.ignoresSafeArea()
                     }
@@ -241,7 +274,9 @@ struct CompanionHome: View {
                         VStack { Text(error); Button("返回原伙伴") { engine = "native" } }
                             .padding(24).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                     } else if !snowbreak.ready {
-                        ProgressView("正在加载本地角色…").accessibilityIdentifier("snowbreakLoading")
+                        ProgressView("正在加载本地角色…")
+                            .transition(.opacity)
+                            .accessibilityIdentifier("snowbreakLoading")
                     }
                 } else if let scene = stage.scene {
                     ImmersiveCharacterView(
@@ -263,68 +298,49 @@ struct CompanionHome: View {
                         }
                     }.foregroundStyle(hudPalette.primaryText).padding(32)
                 }
-
-                if cleanDeskMode {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Button {
-                                cleanDeskMode = false
-                            } label: {
-                                Image(systemName: "eye.slash").font(.system(size: 16))
-                                    .foregroundStyle(hudPalette.primaryText.opacity(0.85))
-                                    .frame(width: 38, height: 38)
-                                    .background(hudPalette.hudGlass, in: Circle())
-                            }.accessibilityLabel("显示界面").padding(.trailing, 16).padding(.top, 10)
-                        }
-                        Spacer()
-                    }
-                } else if isSnowbreak && ar.active {
-                    arTopHUD
-                } else if camera.enabled, let session = camera.session {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            VStack(spacing: 6) {
-                                RearCameraPreview(session: session).frame(width: 112, height: 164)
-                                    .background(.black).clipShape(RoundedRectangle(cornerRadius: 18))
-                                    .overlay(alignment: .topLeading) {
-                                        Text("后置主摄 · 1×").font(.system(size: 9)).padding(5)
-                                            .background(.black.opacity(0.5), in: Capsule()).padding(5)
-                                    }
-                                    .accessibilityLabel("后置主摄实时预览").accessibilityIdentifier("rearCameraPreview")
-                                Button("看看镜头") { send("看看镜头里的内容，告诉我你看到了什么。") }
-                                    .font(.caption).padding(7).background(hudPalette.hudGlass, in: Capsule())
-                                    .foregroundStyle(hudPalette.primaryText)
-                                    .disabled(store.busy || preparingSend).accessibilityIdentifier("analyzeCameraFrame")
-                            }.padding(.trailing, 16).padding(.top, 10)
-                        }
-                        Spacer()
-                    }
-                }
             }
-            .scaleEffect(chatVisible ? 0.97 : 1.0)
-            .opacity(chatVisible ? 0.0 : 1.0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
             .allowsHitTesting(!chatVisible)
+            .accessibilityHidden(chatVisible)
+            .zIndex(10)
 
-            // 0ms Hot-Keepalive Communications Container (never destroyed on Home <-> Chat switch)
+            // Layer 2: Home Top & Bottom HUD Overlay (pure sibling — never alters Stage or Chat bounds)
+            HomeHudOverlayView(
+                palette: hudPalette,
+                visibility: visibility,
+                chatVisible: chatVisible,
+                cleanDeskMode: cleanDeskMode,
+                arActive: isSnowbreak && ar.active,
+                cameraSession: camera.enabled ? camera.session : nil,
+                cameraAnalysisDisabled: store.busy || preparingSend,
+                onExitCleanDesk: { cleanDeskMode = false },
+                onAnalyzeCamera: { send("看看镜头里的内容，告诉我你看到了什么。") },
+                onToggleHud: { toggleHudVisibility() },
+                arTopHUD: { arTopHUD },
+                composer: { composer }
+            )
+            .zIndex(15)
+
+            // Layer 3: 0ms Hot-Keepalive Communications Container (constant full-screen bounds, GPU-only transition)
             if let chatCtrl = hotChatController {
                 ChatModuleView(controller: chatCtrl, isVisible: chatVisible, disposeOnDisappear: false)
-                    .offset(x: chatVisible ? 0 : 48)
+                    .offset(x: chatVisible ? 0 : 28)
                     .opacity(chatVisible ? 1.0 : 0.0)
                     .allowsHitTesting(chatVisible)
+                    .accessibilityHidden(!chatVisible)
+                    .animation(.easeOut(duration: 0.20), value: chatVisible)
                     .zIndex(20)
             }
 
-            // Independent Edge Quick Rail Overlay (<=26pt edge hot zone, 100% zero 3D conflict)
+            // Layer 4: Independent Edge Quick Rail Overlay (<=26pt edge hot zone, 100% zero 3D conflict)
             EdgeQuickRailView(
                 palette: hudPalette,
-                enabled: sheet == nil && !showingPartnerSheet && !showingStageSheet && !chatVisible && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)),
+                enabled: visibility.showsEdgeQuickRail(hasModalSheet: sheet != nil),
                 onSelect: handleRailSlot
             )
             .zIndex(30)
         }
-        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: chatVisible)
         .preferredColorScheme(chatVisible ? palette.colorScheme : .dark)
         .tint(chatVisible ? palette.accent : hudPalette.accent)
     }
@@ -352,7 +368,7 @@ struct CompanionHome: View {
                 }catch{store.error = error.localizedDescription}
             }
         }
-        .sheet(isPresented: $showingPartnerSheet) {
+        .sheet(isPresented: $showingPartnerSheet, onDismiss: { partnerSheetPresented = false }) {
             PartnerHubSheetView(
                 palette: activePalette,
                 currentName: store.currentCard?.name ?? modelLabel,
@@ -386,7 +402,7 @@ struct CompanionHome: View {
                 cachedHasNativeCharacter = await Task.detached(priority: .utility) { CharacterLibrary().hasCurrent }.value
             }
         }
-        .sheet(isPresented: $showingStageSheet) {
+        .sheet(isPresented: $showingStageSheet, onDismiss: { stageSheetPresented = false }) {
             HomeStageSheetView(
                 palette: activePalette,
                 isPortrait: isPortrait,
@@ -448,25 +464,11 @@ struct CompanionHome: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !chatVisible && !cleanDeskMode && !hudHidden && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) {
-                composer
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if !chatVisible && !cleanDeskMode && hudHidden && !(isSnowbreak && ar.active && (!ar.placed || arPlacementMode)) {
-                Button {
-                    toggleHudVisibility()
-                } label: {
-                    Capsule()
-                        .fill(stageHudPalette.accent.opacity(0.45))
-                        .frame(width: 44, height: 4)
-                        .padding(.vertical, 12)
-                        .padding(.horizontal, 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("显示底部控制栏")
-                .transition(.opacity)
-            }
+        .onChange(of: showingPartnerSheet) { _, presented in
+            if presented { partnerSheetPresented = true }
+        }
+        .onChange(of: showingStageSheet) { _, presented in
+            if presented { stageSheetPresented = true }
         }
         .fullScreenCover(item: $sheet, onDismiss: {
             depth0Slot = Depth0Store.activeSlot(); depth0Label = Depth0Store.activeLabel()

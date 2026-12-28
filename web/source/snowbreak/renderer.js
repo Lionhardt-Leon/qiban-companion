@@ -1,7 +1,7 @@
 import {planTextureBudget} from './texture-budget.js';
 import {MAX_STAGE3D_DPR,clampStagePixelRatio,createRenderBudget,normalizeRenderMode} from '../../render-budget.js';
 import {disposeStageInstance} from '../../stage3d-dispose.js';
-import {applyBudgetToStagePipeline,bindStageVisibility,buildStage3DPerformance,createLoopController,createStageProbeTracker} from '../../stage3d-runtime.js';
+import {applyBudgetToStagePipeline,bindStageVisibility,buildStage3DPerformance,createLoopController,createStageProbeTracker,shouldDeferStageResize,syncStageResumeFrame} from '../../stage3d-runtime.js';
 import {createSceneInteractions} from './scene-interactions.js';
 import {createSenses} from './senses.js';
 import {createEmbodiedActions} from '../../embodied-actions.js';
@@ -49,7 +49,7 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
   }
   let textureBudget=null,loop=null,unbindVisibility=null;let senses,sceneInteractions;let root,faceRoot,localScene,surfaceOverlay,framingBounds=null,sceneEnvelope=null,framingEvidence=null,activeFramingHash=null,disposed=false,onFrame=null,sampleTime=0;const bindings=[],skeletons=[],geometries=new Set(),materials=new Set(),textures=new Set(),maps=new Map(),normalMaps=new Map(),ormMaps=new Map(),extraMaps=new Map(),states=new Map();
   const bodyBoneSet=new Set(),framingByClip=new Map();const rootLock=runtime.getAsset('rootMotionPolicy')?.data;
-  let lastSkeletonUpdates=0,surfaceSequence=0,resizeCount=0,fitCount=0;let viewport=null,cachedBounds=null;
+  let lastSkeletonUpdates=0,surfaceSequence=0,resizeCount=0,fitCount=0;let viewport=null,cachedBounds=null,viewportDirty=false;
   let arActive=false,arRoomHidden=true,arSavedRoom=null,arSavedScene=null,arSavedLighting=null,arSmoothExp=1.06,arSmoothWarmth=0.5,arBaseOffsetY=0;
   const shadowCatcherGeo=new THREE.PlaneGeometry(8,8);shadowCatcherGeo.rotateX(-Math.PI/2);
   const shadowCatcherMat=new THREE.ShadowMaterial({opacity:0.34,depthWrite:false});
@@ -114,7 +114,19 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
       extraSkeletons:skeletons
     });
   }
-  function fit(){if(disposed||!root)return;fitCount++;const w=canvas.clientWidth||innerWidth,h=canvas.clientHeight||innerHeight,dpr=clampStagePixelRatio(globalThis.devicePixelRatio||1),ratio=Math.min(MAX_STAGE3D_DPR,budget.ratio(w,h,dpr));
+  function fit() {
+    if (disposed || !root) return;
+    const w = canvas.clientWidth || innerWidth;
+    const h = canvas.clientHeight || innerHeight;
+    if (shouldDeferStageResize({ width: w, height: h, paused: Boolean(loop?.isEffectivePaused()), hasViewport: Boolean(viewport) })) {
+      viewportDirty = true;
+      return;
+    }
+    fitCount++;
+    viewportDirty = false;
+    const dpr = clampStagePixelRatio(globalThis.devicePixelRatio || 1);
+    const ratio = Math.min(MAX_STAGE3D_DPR,budget.ratio(w,h,dpr));
+    budgetRatio = ratio;
     if(!viewport||viewport.w!==w||viewport.h!==h||viewport.ratio!==ratio){renderer.setPixelRatio(ratio);renderer.setSize(w,h,false);viewport={w,h,ratio};resizeCount++;}
     group.updateMatrixWorld(true);
     if(!framingBounds&&!cachedBounds){root.traverse(m=>{if(m.isSkinnedMesh){m.skeleton.update();m.computeBoundingBox();}});cachedBounds=new THREE.Box3().setFromObject(root).applyMatrix4(group.matrixWorld.clone().invert());}
@@ -349,7 +361,16 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
       const prop=chibi.state();
       return {active:arActive,roomHidden:arRoomHidden,shadowCatcher:shadowCatcher.visible,groundOffsetY:arBaseOffsetY,proportionMode:prop.mode,chibiBlend:prop.blend};
     };
-    const renderLoop=()=>{if(disposed||loop.isEffectivePaused()){loop.sync();return;}if(!budget.begin())return;const dpr=clampStagePixelRatio(globalThis.devicePixelRatio||1),ratio=Math.min(MAX_STAGE3D_DPR,budget.ratio(canvas.clientWidth||innerWidth,canvas.clientHeight||innerHeight,dpr));if(Math.abs(ratio-budgetRatio)>.02){budgetRatio=ratio;fit();}restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);totalFrames++;};
+    function renderFrameNow() {
+      const dpr = clampStagePixelRatio(globalThis.devicePixelRatio || 1);
+      const ratio = Math.min(MAX_STAGE3D_DPR,budget.ratio(canvas.clientWidth || innerWidth, canvas.clientHeight || innerHeight, dpr));
+      if (viewportDirty || Math.abs(ratio - budgetRatio) > .02) fit();
+      restoreChibi();embodiment.restore();sceneInteractions.restore();senses.restore();onFrame?.();embodiment.tick();sceneInteractions.tick();senses.tick();if(arActive&&arGroundDirty)regroundAR();applyChibi();surfaceOverlay.update();postFx.render(scene,camera);totalFrames++;
+    }
+    const renderLoop = () => {
+      if (disposed || loop.isEffectivePaused()) return loop.sync();
+      if (budget.begin()) renderFrameNow();
+    };
     loop=createLoopController({
       initialPaused:canvas.dataset.snowbreakPaused==='true',
       isDisposed:()=>disposed,
@@ -357,10 +378,14 @@ export async function createSnowbreakRenderer(canvas,runtime,{isCurrent=()=>true
       onStop:()=>{budget.resetClock();renderer.setAnimationLoop(null);},
       onPauseTransition:()=>{probe.rebase(totalFrames);}
     });
-    function setPaused(flag){
-      if(disposed)return;
-      canvas.dataset.snowbreakPaused=flag?'true':'false';
+    function setPaused(flag) {
+      if (disposed) return;
+      const wasPaused = loop.isEffectivePaused();
+      canvas.dataset.snowbreakPaused = flag ? 'true' : 'false';
       loop.setPaused(Boolean(flag));
+      if (!flag && root) {
+        syncStageResumeFrame({ wasPaused, isEffectivePaused: loop.isEffectivePaused(), viewportDirty, viewport, width: canvas.clientWidth || innerWidth, height: canvas.clientHeight || innerHeight, onFit: fit, onRender: renderFrameNow });
+      }
     }
     function pauseLoop(){
       setPaused(true);

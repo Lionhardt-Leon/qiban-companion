@@ -329,16 +329,17 @@ struct PortraitCharacterView: UIViewRepresentable {
         Coordinator()
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> NonAnimatedWebViewContainer {
         context.coordinator.stage = stage
-        return stage.makeView()
+        return NonAnimatedWebViewContainer(webView: stage.makeView(), backgroundColor: .clear)
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {
+    func updateUIView(_ container: NonAnimatedWebViewContainer, context: Context) {
         context.coordinator.stage = stage
     }
 
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+    static func dismantleUIView(_ container: NonAnimatedWebViewContainer, coordinator: Coordinator) {
+        let view = container.webView
         if let stage = coordinator.stage {
             stage.detach(view)
         } else {

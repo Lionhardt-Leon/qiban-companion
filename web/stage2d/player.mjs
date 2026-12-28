@@ -54,6 +54,7 @@ export class PortraitPlayer {
     this._disposed = false;
     this._hostPaused = false;
     this._pageHidden = false;
+    this._viewportDirty = false;
     this._lastReportedFrames = 0;
     this.lastDrawCalls = 0;
     this.pixelRatio = clamp2dDpr();
@@ -116,6 +117,9 @@ export class PortraitPlayer {
     this.lastTime = 0;
     this._fpsWinStart = 0;
     this._fpsWinFrames = 0;
+    if (this.gpu && this.skeleton) {
+      this.size({ force: true, skipDraw: true });
+    }
     if (!this.frame && this.gpu && this.skeleton) {
       this.tick(now);
     }
@@ -172,7 +176,7 @@ export class PortraitPlayer {
       this.bounds=Number.isFinite(minX)?[minX,minY,maxX,maxY]:[data.skeleton.x,data.skeleton.y,data.skeleton.x+data.skeleton.width,data.skeleton.y+data.skeleton.height];
       if(this.bounds.some(x=>!Number.isFinite(x))||this.bounds[2]-this.bounds[0]<1||this.bounds[3]-this.bounds[1]<1)throw Error('2D 模型边界无效。');
       this.initGPU();
-      this.size();
+      this.size({ force: true });
       this.onStatus('');
       this.onReady({id:model.id,animations:[...skeleton.animations.keys()],bounds:this.bounds,renderer:this.renderer});
       this.syncLoopState(performance.now());
@@ -214,20 +218,34 @@ export class PortraitPlayer {
     }
   }
 
-  size() {
+  size({ force = false, skipDraw = false } = {}) {
     if (this._disposed) return;
     const ratio = clamp2dDpr();
     this.pixelRatio = ratio;
-    const w = Math.max(1, Math.round((this.canvas.clientWidth || this.canvas.width || 1) * ratio));
-    const h = Math.max(1, Math.round((this.canvas.clientHeight || this.canvas.height || 1) * ratio));
+    const cssW = Number(this.canvas?.clientWidth) || 0;
+    const cssH = Number(this.canvas?.clientHeight) || 0;
+    const hasSizedBuffer = (this.canvas?.width || 0) >= 32 && (this.canvas?.height || 0) >= 32;
+    if ((cssW < 32 || cssH < 32) && hasSizedBuffer) {
+      this._viewportDirty = true;
+      return;
+    }
+    if (this.isEffectivePaused() && !force && (this.canvas?.width || 0) > 0 && (this.canvas?.height || 0) > 0) {
+      this._viewportDirty = true;
+      return;
+    }
+    const baseW = cssW > 0 ? cssW : (this.canvas?.width || 1);
+    const baseH = cssH > 0 ? cssH : (this.canvas?.height || 1);
+    const w = cssW > 0 ? Math.max(1, Math.round(baseW * ratio)) : Math.max(1, Math.round(baseW));
+    const h = cssH > 0 ? Math.max(1, Math.round(baseH * ratio)) : Math.max(1, Math.round(baseH));
+    this._viewportDirty = false;
     const changed = this.canvas.width !== w || this.canvas.height !== h;
     if (changed) {
       this.canvas.width = w;
       this.canvas.height = h;
     }
     if (this.gpu) {
-      this.gpu.viewport(0, 0, w, h);
-      if (changed && this.skeleton && !this.isEffectivePaused()) {
+      this.gpu.viewport?.(0, 0, w, h);
+      if (!skipDraw && changed && this.skeleton && !this.isEffectivePaused()) {
         this.draw();
       }
     }
@@ -284,7 +302,9 @@ export class PortraitPlayer {
   }
 
   draw(){
-    const gl=this.gpu;gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(this.program);
+    const gl=this.gpu;
+    gl.viewport?.(0,0,this.canvas.width,this.canvas.height);
+    gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(this.program);
     const [x0,y0,x1,y1]=this.bounds,w=x1-x0,h=y1-y0,fit=this.model.fit||{},zoom=Math.max(.5,Math.min(2,fit.zoom||1));
     const scale=Math.min(this.canvas.width/(w*1.04),this.canvas.height/(h*1.04))*zoom,centerX=(x0+x1)/2+(fit.x||0)*w,centerY=(y0+y1)/2+(fit.y||0)*h;
     gl.uniform4f(this.uniforms.camera,centerX,centerY,2*scale/this.canvas.width,2*scale/this.canvas.height);
