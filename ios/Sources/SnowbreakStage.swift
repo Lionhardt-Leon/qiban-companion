@@ -179,9 +179,12 @@ struct SnowbreakTouchEvent {
         configuration.allowsInlineMediaPlayback = true
         // User-initiated native menu actions should be able to play local original WAVs.
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        let view = WKWebView(frame:.zero,configuration:configuration)
-        view.navigationDelegate = self;view.isOpaque = false;view.backgroundColor = .clear
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = self
+        view.isOpaque = false
+        view.backgroundColor = .clear
         view.scrollView.isScrollEnabled = false
+        view.scrollView.contentInsetAdjustmentBehavior = .never
         webView = view
         pageReady = false
         ready = false
@@ -634,22 +637,35 @@ struct SnowbreakTouchEvent {
     }
 }
 
-struct SnowbreakCharacterView:UIViewRepresentable {
-    @ObservedObject var stage:SnowbreakStage
-    final class Coordinator { weak var stage:SnowbreakStage? }
-    func makeCoordinator()->Coordinator { Coordinator() }
-    func makeUIView(context:Context)->WKWebView {
-        context.coordinator.stage = stage
-        return stage.makeView()
+struct SnowbreakCharacterView: UIViewRepresentable {
+    @ObservedObject var stage: SnowbreakStage
+
+    final class Coordinator {
+        weak var stage: SnowbreakStage?
     }
-    func updateUIView(_ view:WKWebView,context:Context) { context.coordinator.stage = stage }
-    static func dismantleUIView(_ view:WKWebView,coordinator:Coordinator) {
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> NonAnimatedWebViewContainer {
+        context.coordinator.stage = stage
+        return NonAnimatedWebViewContainer(webView: stage.makeView(), backgroundColor: .clear)
+    }
+
+    func updateUIView(_ container: NonAnimatedWebViewContainer, context: Context) {
+        context.coordinator.stage = stage
+    }
+
+    static func dismantleUIView(_ container: NonAnimatedWebViewContainer, coordinator: Coordinator) {
+        let view = container.webView
         if let stage = coordinator.stage {
             stage.detach(view)
         } else {
-            view.evaluateJavaScript("window.SnowbreakHost?.receive({type:'dispose'})",completionHandler:nil)
-            view.stopLoading();view.navigationDelegate = nil
-            view.configuration.userContentController.removeScriptMessageHandler(forName:"snowbreak")
+            view.evaluateJavaScript("window.SnowbreakHost?.receive({type:'dispose'})", completionHandler: nil)
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "snowbreak")
         }
     }
 }

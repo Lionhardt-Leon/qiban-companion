@@ -176,3 +176,37 @@ export function applyBudgetToStagePipeline(budget, value, { lighting, postFx, di
   postFx?.setEnabled?.(!disablePostFx && snap.mode !== 'battery');
   return snap;
 }
+
+export function shouldDeferStageResize({
+  width,
+  height,
+  paused = false,
+  hasViewport = false,
+  minSize = 32
+} = {}) {
+  const safeW = finiteNumber(width, 0);
+  const safeH = finiteNumber(height, 0);
+  if (safeW < minSize || safeH < minSize) return true;
+  if (paused && hasViewport) return true;
+  return false;
+}
+
+export function syncStageResumeFrame({
+  wasPaused = false,
+  isEffectivePaused = false,
+  viewportDirty = false,
+  viewport = null,
+  width = 0,
+  height = 0,
+  onFit = () => {},
+  onRender = () => {}
+} = {}) {
+  if (!wasPaused || isEffectivePaused) return false;
+  const safeW = finiteNumber(width, 0);
+  const safeH = finiteNumber(height, 0);
+  if (viewportDirty || !viewport || viewport.w !== safeW || viewport.h !== safeH) {
+    onFit();
+  }
+  onRender();
+  return true;
+}

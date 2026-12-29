@@ -32,26 +32,29 @@ import WebKit
             palette.canvas.ignoresSafeArea()
             if controller.ready, let view = controller.webView {
                 ChatWebSurface(view: view, canvasColor: palette.uiCanvas)
+                    .transaction { $0.animation = nil }
                     .ignoresSafeArea(.container, edges: .top)
             } else {
                 landing(palette: palette)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if !controller.status.isEmpty { ProgressView(controller.status).font(.caption).padding(10) }
-                if let error = controller.error {
-                    VStack(spacing: 8) {
-                        Text(error).font(.footnote).foregroundStyle(.red)
-                        HStack(spacing: 16) {
-                            Button("返回陪伴") { controller.close() }
-                            Button("重新打开") {
-                                controller.error = nil
-                                if controller.webView != nil { controller.refresh() } else { controller.reopen() }
+            if !controller.status.isEmpty || controller.error != nil {
+                VStack(spacing: 0) {
+                    if !controller.status.isEmpty { ProgressView(controller.status).font(.caption).padding(10) }
+                    if let error = controller.error {
+                        VStack(spacing: 8) {
+                            Text(error).font(.footnote).foregroundStyle(.red)
+                            HStack(spacing: 16) {
+                                Button("返回陪伴") { controller.close() }
+                                Button("重新打开") {
+                                    controller.error = nil
+                                    if controller.webView != nil { controller.refresh() } else { controller.reopen() }
+                                }
+                                if controller.canRecoverState { Button("导出恢复副本") { controller.exportRecoveryCopy() } }
                             }
-                            if controller.canRecoverState { Button("导出恢复副本") { controller.exportRecoveryCopy() } }
-                        }
-                    }.padding(12).frame(maxWidth: .infinity).background(palette.surface)
+                        }.padding(12).frame(maxWidth: .infinity).background(palette.surface)
+                    }
                 }
             }
         }
@@ -144,16 +147,17 @@ import WebKit
 private struct ChatWebSurface: UIViewRepresentable {
     let view: WKWebView
     let canvasColor: UIColor
-    func makeUIView(context: Context) -> WKWebView {
-        view.isOpaque = false
-        view.backgroundColor = canvasColor
-        view.scrollView.backgroundColor = canvasColor
-        return view
+
+    func makeUIView(context: Context) -> NonAnimatedWebViewContainer {
+        let container = NonAnimatedWebViewContainer(webView: view, backgroundColor: canvasColor)
+        container.updateBackground(canvasColor)
+        return container
     }
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+
+    func updateUIView(_ uiView: NonAnimatedWebViewContainer, context: Context) {
         uiView.isOpaque = false
-        uiView.backgroundColor = canvasColor
-        uiView.scrollView.backgroundColor = canvasColor
+        uiView.attach(view)
+        uiView.updateBackground(canvasColor)
     }
 }
 

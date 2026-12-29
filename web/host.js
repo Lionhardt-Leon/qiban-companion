@@ -199,6 +199,7 @@ async function command(value){
     const wasPaused=paused;
     paused=true;
     canvas.dataset.snowbreakPaused='true';
+    display?.pauseLoop?.();
     voices?.stop?.();
     modelEditor?.close();
     danceControls.close();
@@ -214,7 +215,6 @@ async function command(value){
       learned=null;
       adapter.stop('background');
     }
-    display?.pauseLoop?.();
     return;
   }
   if(value.type==='resume'){
@@ -222,11 +222,15 @@ async function command(value){
     paused=false;
     canvas.dataset.snowbreakPaused='false';
     last=performance.now();
-    display?.kickLoop?.();
     if(adapter&&(wasPaused||adapter.snapshot().status==='stopped')){
-      if(pausedScene){adapter.enterScene(pausedScene.id,pausedScene.time);pausedScene=null;}
-      else adapter.enterStandby();
+      if(pausedScene){
+        adapter.enterScene(pausedScene.id,pausedScene.time);
+        pausedScene=null;
+      }else{
+        adapter.enterStandby();
+      }
     }
+    display?.kickLoop?.();
     return;
   }
   if(value.type==='dispose'){generation++;cleanup();return;}
