@@ -662,6 +662,19 @@ struct CompanionHome: View {
             }
         }
         .overlay { if sheet == nil && !chatVisible { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
+        .onAppear {
+            if let sid = CompanionAppDelegate.consumePendingAssistantSessionId() {
+                openHotChat()
+                hotChatController?.openAssistantSession(sid)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CompanionAppDelegate.openAssistantSessionNotification)) { note in
+            let sid = CompanionAppDelegate.consumePendingAssistantSessionId() ?? (note.userInfo?["sessionId"] as? String)
+            if let sid, !sid.isEmpty {
+                openHotChat()
+                hotChatController?.openAssistantSession(sid)
+            }
+        }
     }
 
     private func analyzeLocally(){

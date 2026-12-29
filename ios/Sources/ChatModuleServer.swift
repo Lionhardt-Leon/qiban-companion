@@ -68,6 +68,7 @@ final class ChatModuleServer: @unchecked Sendable {
     private let stickerRoot: URL?
     private let postHandler: (@Sendable (String, Data) -> (String, Data)?)?
     private let asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)?
+    private let asyncGetHandler: (@Sendable (String, String?) async -> (String, String, Data)?)?
     let token = UUID().uuidString
     static let port:UInt16=49157
 
@@ -81,7 +82,8 @@ final class ChatModuleServer: @unchecked Sendable {
     init(root: URL, port: UInt16 = ChatModuleServer.port, artRoot: URL? = nil,
          presentationRoot: URL? = nil, stickerRoot: URL? = nil,
          postHandler: (@Sendable (String, Data) -> (String, Data)?)? = nil,
-         asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)? = nil) {
+         asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)? = nil,
+         asyncGetHandler: (@Sendable (String, String?) async -> (String, String, Data)?)? = nil) {
         self.root = root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort = port
         self.artRoot = artRoot?.resolvingSymlinksInPath().standardizedFileURL
@@ -89,6 +91,7 @@ final class ChatModuleServer: @unchecked Sendable {
         self.stickerRoot = stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.postHandler = postHandler
         self.asyncPostHandler = asyncPostHandler
+        self.asyncGetHandler = asyncGetHandler
     }
 
     deinit {
@@ -282,13 +285,16 @@ final class ChatModuleServer: @unchecked Sendable {
         guard clients.count < 32 else { client.cancel(); return }
         let id=UUID();clients[id]=client;client.start(queue:queue)
         buffers[id] = Data()
-        queue.asyncAfter(deadline:.now()+15){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
+        queue.asyncAfter(deadline:.now()+45){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
         read(client, id: id)
     }
     private func maxBodyBytes(forHeader headText: String) -> Int {
         let req = (headText.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
         let path = req.count == 3 ? String(req[1]).components(separatedBy: "?").first?.removingPercentEncoding : nil
-        return path?.hasPrefix("/\(token)/api/chat-store/") == true ? 16 * 1024 * 1024 : 524_288
+        if path == "/\(token)/api/assistant-kb/import" { return 32 * 1024 * 1024 }
+        if path?.hasPrefix("/\(token)/api/assistant-kb/") == true { return 8 * 1024 * 1024 }
+        if path?.hasPrefix("/\(token)/api/chat-store/") == true { return 16 * 1024 * 1024 }
+        return path?.hasPrefix("/\(token)/api/tools/") == true ? 8 * 1024 * 1024 : 524_288
     }
     private func read(_ client: NWConnection, id: UUID) {
         client.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
@@ -342,13 +348,24 @@ final class ChatModuleServer: @unchecked Sendable {
         let isHead = (request.first == "HEAD")
         guard request.count == 3,
               lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(bindPort)" }),
-              let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding,
-              path.hasPrefix("/" + token + "/") else {
+              let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
             return
         }
         let method = String(request[0])
-        let relative = String(path.dropFirst(token.count + 2))
+        let relative: String
+        if path.hasPrefix("/" + token + "/") {
+            let rawRelative = String(path.dropFirst(token.count + 2))
+            let isMediaSubpath = ["GET", "HEAD"].contains(method)
+                && !rawRelative.contains("..")
+                && rawRelative.hasSuffix("/api/tools/media-cache")
+            relative = isMediaSubpath ? "api/tools/media-cache" : rawRelative
+        } else if ["GET", "HEAD"].contains(method), path == "/api/tools/media-cache" {
+            relative = "api/tools/media-cache"
+        } else {
+            sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
+            return
+        }
         if method == "POST", let asyncHandler = asyncPostHandler {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
@@ -360,6 +377,20 @@ final class ChatModuleServer: @unchecked Sendable {
             ioQueue.async { [weak self] in
                 guard let self else { return }
                 self.sendResponse(Self.jsonOrNotFound(syncHandler(relative, reqBody)), to: client, id: id)
+            }
+            return
+        }
+        if ["GET", "HEAD"].contains(method), relative.hasPrefix("api/"), let asyncGet = asyncGetHandler {
+            let queryString = String(request[1]).split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                let resp: Data
+                if let res = await asyncGet(relative, queryString) {
+                    resp = Self.formatHTTP(status: res.0, mime: res.1, body: res.2, isHead: isHead)
+                } else {
+                    resp = Self.formatHTTP(isHead: isHead)
+                }
+                self.sendResponse(resp, to: client, id: id)
             }
             return
         }

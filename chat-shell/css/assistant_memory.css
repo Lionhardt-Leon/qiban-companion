@@ -1,0 +1,281 @@
+/* Wave 4B Isolated Assistant Core Memory Sheet & Cross-Session Recall Capsules (Obsidian/Paper CSS vars). */
+
+.am-sheet {
+  max-width: 560px;
+  width: 100%;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.am-head-title {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.am-isolation-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.am-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.am-meter-card {
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.am-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.am-meter-label {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.am-meter-count {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-meter-count.is-warn {
+  color: var(--warning);
+}
+
+.am-meter-count.is-full {
+  color: var(--danger);
+}
+
+.am-meter-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.am-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.am-meter-fill.is-warn {
+  background: var(--warning);
+}
+
+.am-meter-fill.is-full {
+  background: var(--danger);
+}
+
+.am-meter-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.am-status-banner {
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.am-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.am-form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.am-select {
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.am-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  font-family: inherit;
+}
+
+.am-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.am-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.am-empty {
+  padding: 20px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  border-radius: 12px;
+  border: 1px dashed var(--border-hairline);
+}
+
+.am-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.am-card.is-editing {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.am-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.am-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.am-cat-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.am-meta-text {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.am-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.am-mini-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.am-card-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.am-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.am-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.am-clear-btn.is-armed {
+  background: var(--danger);
+  color: var(--accent-ink);
+  border-color: var(--danger);
+}
+
+.am-recall-capsules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+.am-recall-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.am-recall-pill:hover {
+  opacity: 0.9;
+  transform: translate3d(0, -1px, 0);
+}

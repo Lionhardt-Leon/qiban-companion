@@ -1,8 +1,7 @@
 /* Kelivo minimalist mobile-first UI coordinator (Phase 4.5: Contacts tab, 44px header, More 9-grid, auto-summary). */
 
 import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, normalizeCharacterRecord, now, onStoreUpdated, saveAppStore } from './storage.js';
-import { flushNativeSettings, getDefaultChatProvider, getSettings, getThemeSettings, saveThemeSettings, setProOnceArmed } from './settings.js';
-import { pairedAccentForMode } from './theme_tokens.js';
+import { getDefaultChatProvider, getSettings, setProOnceArmed } from './settings.js';
 import { completePrivateMessageReply, continuePrivateMessageReply } from './chat_engine.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
 import { isGroupCallActiveFor, suspendGroupCall } from './group_call_service.js';
@@ -16,7 +15,7 @@ import { iconSvg, mountChromeIcons } from './ui_icons.js';
 import { bindHeaderEvents, renderHeaderBar } from './ui_header.js';
 import { bindComposerControls, hideProColdSwitchBar, renderComposerControls, setControlsPopoverOpen } from './ui_composer_controls.js';
 import { createMoreDrawerOpener } from './ui_more_sheet.js';
-import { applyTheme, openSettingsModal } from './ui_settings.js';
+import { applyTheme, openSettingsModal, toggleQuickTheme } from './ui_settings.js';
 import { openSystemPromptsModal } from './ui_prompts.js';
 import { bindMessageListEvents, renderMessageList, updateLiveMessageDelta } from './ui_messages.js';
 import { renderAttachmentChips } from './ui_message_row.js';
@@ -38,6 +37,7 @@ import { openDiagnosticsModal } from './ui_diagnostics.js';
 import { createRpgUiBridge } from './ui_rpg_drawer.js';
 import { createChatStoreUiBridge } from './ui_chat_store.js';
 import { interruptStreamingTts } from './tts_stream_service.js';
+import { createAssistantUiBridge } from './ui_assistant_dock.js';
 
 const state = { store: null, sidebarTab: 'chats', searchQuery: '', pendingAttachments: [], busy: false, abortCtrl: null };
 let mentionPicker = null;
@@ -105,7 +105,7 @@ function renderSidebar() {
 const renderAll = () => {
   renderSidebar(); renderHeaderAndToolbar();
   const conv = activeConv();
-  renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia });
+  renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia, onOpenAssistTasks: assistUi.openTasks, onJumpSession: assistUi.openSessionById, showToast });
   rpgUi.renderHud(); renderAttachments(); refreshGalStage();
 };
 
@@ -189,7 +189,7 @@ const openRegexSheet = () => openRegexModal($('regex-modal'), { onUpdated: rende
 const openInspectorSheet = () => openInspectorModal($('inspector-modal'), { showToast });
 const openDiagSheet = () => openDiagnosticsModal($('diag-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), showToast });
 const openPromptsSheet = () => openSystemPromptsModal($('prompts-modal'), { onUpdated: renderAll, showToast });
-const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenPrompts: openPromptsSheet, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet });
+const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenPrompts: openPromptsSheet, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet, onOpenAssistTasks: assistUi.openTasks, onOpenAssistMemory: assistUi.openMemory });
 const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onStore: s => { state.store = s; renderAll(); }, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); chatStoreUi.onConversationActivated(id); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
 const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getStore: () => state.store, getActiveConv: activeConv, onStore: s => { state.store = s; renderAll(); }, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
 const startNewThread = () => {
@@ -213,18 +213,23 @@ const chatStoreUi = createChatStoreUiBridge({
   getStore: () => state.store, setStore: s => { state.store = s; }, getListEl: () => $('message-list'),
   activeConv, convChar, hydrateMedia, renderAll, showToast
 });
+const assistUi = createAssistantUiBridge({
+  getStore: () => state.store, activeConv, getTasksModal: () => $('assistant-tasks-modal'), getMemoryModal: () => $('assistant-memory-modal'),
+  commitSwitch: (next, opts) => chatStoreUi.commitConversationSwitch(next, opts), renderHeaderAndToolbar, renderAll, showToast
+});
+export const openAssistantSessionById = sid => assistUi.openSessionById(sid);
 const openMoreDrawer = () => createMoreDrawerOpener({
   moreModal: $('more-modal'), kbModal: $('kb-memory-modal'), getStore: () => state.store, getActiveConv: activeConv,
   getCharacter: () => convChar(activeConv()), onStore: s => { state.store = s; renderAll(); }, showToast,
   openKb: openKbSheet, openGal, openThreads: openThreadsSheet, onNewThread: startNewThread, openSummary: openSummarySheet,
   openRegex: openRegexSheet, openStickers: openStickersSheet, openMcp: openMcpSheet, openInspector: openInspectorSheet,
   openWebDav: openWebDavSheet, openSettings: openSet, openGroupCall, openGroupPool: openPoolSheet,
-  openGroupTts: openGroupTtsSheet, openGroupSheet, openContactSheet, ...rpgUi.moreActions
+  openGroupTts: openGroupTtsSheet, openGroupSheet, openContactSheet, ...assistUi.moreActions, ...rpgUi.moreActions
 })();
 
 function bindEvents() {
   mountChromeIcons();
-  bindHeaderEvents({ onOpenDrawer: () => toggleDrawer(true), onGroupVoice: () => openGroupCall('voice'), onOpenMore: openMoreDrawer, showToast });
+  bindHeaderEvents({ onOpenDrawer: () => toggleDrawer(true), onGroupVoice: () => openGroupCall('voice'), onOpenMore: openMoreDrawer, ...assistUi.headerActions, showToast });
   $('drawer-backdrop').onclick = () => toggleDrawer(false);
   $('tab-chats').onclick = () => { state.sidebarTab = 'chats'; renderSidebar(); };
   $('tab-contacts').onclick = () => { state.sidebarTab = 'contacts'; renderSidebar(); };
@@ -232,14 +237,7 @@ function bindEvents() {
   $('btn-new-group').onclick = () => openGroupSheet(null); $('btn-new-contact').onclick = () => openContactSheet(null);
   $('btn-stickers').onclick = openStickersSheet;
   $('btn-sidebar-settings').onclick = () => { toggleDrawer(false); openSet(); };
-  $('btn-sidebar-theme').onclick = () => {
-    const cur = getThemeSettings();
-    const nextMode = cur.mode === 'obsidian' ? 'paper' : 'obsidian';
-    const saved = saveThemeSettings({ mode: nextMode, accentId: pairedAccentForMode(cur.accentId, nextMode) });
-    flushNativeSettings();
-    void applyTheme(saved);
-    showToast(nextMode === 'paper' ? '已切换至暖调宣纸（Paper）' : '已切换至暗夜丝绒（Obsidian）');
-  };
+  $('btn-sidebar-theme').onclick = () => toggleQuickTheme(showToast);
   $('conv-search').oninput = e => { state.searchQuery = e.target.value; renderSidebar(); };
   bindComposerControls({
     getStore: () => state.store, setStore: next => { state.store = next; }, getActiveConv: activeConv,

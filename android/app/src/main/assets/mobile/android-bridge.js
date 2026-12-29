@@ -47,6 +47,43 @@
     'api/chat-store/meta/patch',
     'api/chat-store/migrate'
   ]);
+  const localToolPostRoutes = new Set([
+    'api/tools/search',
+    'api/tools/fetch',
+    'api/tools/media-cache',
+    'api/tools/weather'
+  ]);
+  const localAssistantTasksRoutes = new Set([
+    'api/assistant-tasks/list',
+    'api/assistant-tasks/create',
+    'api/assistant-tasks/update',
+    'api/assistant-tasks/delete',
+    'api/assistant-tasks/sync-calendar'
+  ]);
+  const localAssistantMemoryRoutes = new Set([
+    'api/assistant-memory/profile/list',
+    'api/assistant-memory/profile/save',
+    'api/assistant-memory/profile/delete',
+    'api/assistant-memory/profile/clear',
+    'api/assistant-memory/recall'
+  ]);
+  const localAssistantKbRoutes = new Set([
+    'api/assistant-kb/import',
+    'api/assistant-kb/list',
+    'api/assistant-kb/tree',
+    'api/assistant-kb/read-range',
+    'api/assistant-kb/write-file',
+    'api/assistant-kb/search',
+    'api/assistant-kb/delete'
+  ]);
+  const decodeBase64Bytes = b64 => {
+    const bin = atob(b64 || '');
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  };
   const decodeBodyValue = rawBody => {
     if (typeof rawBody === 'string') {
       return rawBody;
@@ -61,21 +98,40 @@
     window.fetch = async (input, init) => {
       let relPath = '';
       let bridgeCommand = '';
+      let reqMethod = 'GET';
+      let reqQuery = '';
       let isReq = false;
       try {
         isReq = typeof Request === 'function' && input instanceof Request;
         const rawUrl = isReq ? input.url : String(input ?? '');
-        const method = String((init && init.method) || (isReq ? input.method : 'GET') || 'GET').toUpperCase();
+        reqMethod = String((init && init.method) || (isReq ? input.method : 'GET') || 'GET').toUpperCase();
         const url = new URL(rawUrl, location.href);
         const candidate = url.pathname.replace(/^\/+/, '');
-        if (url.origin === location.origin && method === 'POST') {
-          if (localChatStoreRoutes.has(candidate)) {
+        const normalizedTool = (!candidate.includes('..') && /(?:^|\/)(api\/tools\/(?:search|fetch|media-cache|weather))$/.exec(candidate)?.[1]) || '';
+        reqQuery = url.search || '';
+        if (url.origin === location.origin && reqMethod === 'POST') {
+          if (localToolPostRoutes.has(normalizedTool)) {
+            relPath = normalizedTool;
+            bridgeCommand = 'localToolProxyApi';
+          } else if (localChatStoreRoutes.has(candidate)) {
             relPath = candidate;
             bridgeCommand = 'localChatStoreApi';
           } else if (localMemoryRoutes.has(candidate)) {
             relPath = candidate;
             bridgeCommand = 'localMemoryApi';
+          } else if (localAssistantTasksRoutes.has(candidate)) {
+            relPath = candidate;
+            bridgeCommand = 'localAssistantTasksApi';
+          } else if (localAssistantMemoryRoutes.has(candidate)) {
+            relPath = candidate;
+            bridgeCommand = 'localAssistantMemoryApi';
+          } else if (localAssistantKbRoutes.has(candidate)) {
+            relPath = candidate;
+            bridgeCommand = 'localAssistantKbApi';
           }
+        } else if (url.origin === location.origin && reqMethod === 'GET' && normalizedTool === 'api/tools/media-cache') {
+          relPath = normalizedTool;
+          bridgeCommand = 'localToolProxyApi';
         }
       } catch {
         relPath = '';
@@ -89,14 +145,19 @@
         throw new DOMException('Aborted', 'AbortError');
       }
       let bodyText = '{}';
-      if (init && init.body !== undefined && init.body !== null) {
-        bodyText = decodeBodyValue(init.body);
-      } else if (isReq) {
-        const clonedText = await input.clone().text();
-        bodyText = clonedText === '' ? '{}' : clonedText;
+      if (reqMethod !== 'GET') {
+        if (init && init.body !== undefined && init.body !== null) {
+          bodyText = decodeBodyValue(init.body);
+        } else if (isReq) {
+          const clonedText = await input.clone().text();
+          bodyText = clonedText === '' ? '{}' : clonedText;
+        }
       }
       try {
-        const pending = call('qibanChat', { command: bridgeCommand, path: relPath, body: bodyText });
+        const msg = bridgeCommand === 'localToolProxyApi'
+          ? { command: bridgeCommand, method: reqMethod, path: relPath, query: reqQuery, body: bodyText }
+          : { command: bridgeCommand, path: relPath, body: bodyText };
+        const pending = call('qibanChat', msg);
         const result = signal
           ? await new Promise((resolve, reject) => {
               const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
@@ -118,6 +179,19 @@
             })
           : await pending;
         const status = Number.isInteger(result?.status) ? result.status : 200;
+        if (result && result.isBinary && typeof result.bodyBase64 === 'string') {
+          const wantDataUrl = /(?:^|[?&])format=dataUrl(?:&|$)/i.test(reqQuery);
+          if (wantDataUrl && typeof result.dataUrl === 'string') {
+            return new Response(JSON.stringify({ ok: true, mime: result.mime || 'image/png', dataUrl: result.dataUrl }), {
+              status,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' }
+            });
+          }
+          return new Response(decodeBase64Bytes(result.bodyBase64), {
+            status,
+            headers: { 'Content-Type': result.mime || 'application/octet-stream' }
+          });
+        }
         const payload = result && Object.prototype.hasOwnProperty.call(result, 'body') ? result.body : {};
         return new Response(typeof payload === 'string' ? payload : JSON.stringify(payload), {
           status,
@@ -127,8 +201,8 @@
         if (err && err.name === 'AbortError') {
           throw err;
         }
-        const errorBody = bridgeCommand === 'localChatStoreApi'
-          ? { ok: false, error: err?.message || 'localChatStoreApi failed' }
+        const errorBody = (bridgeCommand === 'localChatStoreApi' || bridgeCommand === 'localToolProxyApi' || bridgeCommand === 'localAssistantTasksApi' || bridgeCommand === 'localAssistantMemoryApi' || bridgeCommand === 'localAssistantKbApi')
+          ? { ok: false, error: err?.message || `${bridgeCommand} failed` }
           : { error: err?.message || 'localMemoryApi failed' };
         return new Response(JSON.stringify(errorBody), {
           status: 500,

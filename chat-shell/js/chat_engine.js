@@ -23,6 +23,7 @@ import {
 } from './state_card.js';
 import { buildMemDeltaBlock, buildThreadNotesBlock, ensureMemEpoch, getEpochPromptText } from './memory_epoch.js';
 import { buildRecallLocalTools } from './memory_recall.js';
+import { buildAssistantCoreTools, buildNativeRichTools } from './tool_fanout_orchestrator.js';
 import { buildRpgDynamicTail } from './rpg_prompt.js';
 import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
@@ -158,12 +159,15 @@ export async function requestCharacterReply({
     userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, onTelemetry, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
-  const localTools = isCompanion && isSoulConversation(conversation)
+  const recallTools = isCompanion && isSoulConversation(conversation)
     ? buildRecallLocalTools({ conversation, character, storage, searchUnified: searchMemory })
-    : null;
+    : [];
+  const richTools = buildNativeRichTools({ conversation, storage, fetchImpl });
+  const assistTools = buildAssistantCoreTools({ conversation, store, storage, fetchImpl });
+  const localTools = [...recallTools, ...richTools, ...assistTools];
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: effEffort,
-    depth0Config, isAssistant: !isCompanion, proApplied, maxTokens: lengthCfg.maxTokens, conversation, mcpConfig, localTools: localTools?.length ? localTools : null,
+    depth0Config, isAssistant: !isCompanion, proApplied, maxTokens: lengthCfg.maxTokens, conversation, mcpConfig, localTools: localTools.length ? localTools : null,
     signal, onDelta, fetchImpl, storage
   });
 }

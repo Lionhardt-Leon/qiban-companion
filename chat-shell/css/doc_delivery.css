@@ -1,0 +1,246 @@
+/* Wave 4B Local True .docx / Formula .xlsx Delivery Card & Preview: Dual-theme 120Hz CSS. */
+
+.qiban-doc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: 16px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-soft);
+  color: var(--text-primary);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 152px;
+}
+.qiban-doc-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.qiban-doc-icon {
+  width: 48px;
+  height: 52px;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline);
+}
+.qiban-doc-icon.is-docx,
+.qiban-doc-badge.is-docx {
+  background: color-mix(in srgb, #2563EB 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, #3B82F6 36%, var(--border-hairline));
+  color: #60A5FA;
+}
+.qiban-doc-icon.is-xlsx,
+.qiban-doc-badge.is-xlsx {
+  background: color-mix(in srgb, #16A34A 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, #22C55E 36%, var(--border-hairline));
+  color: #4ADE80;
+}
+:root[data-theme="paper"] .qiban-doc-icon.is-docx,
+:root[data-theme="light"] .qiban-doc-icon.is-docx,
+:root[data-theme="paper"] .qiban-doc-badge.is-docx,
+:root[data-theme="light"] .qiban-doc-badge.is-docx { color: #1D4ED8; }
+:root[data-theme="paper"] .qiban-doc-icon.is-xlsx,
+:root[data-theme="light"] .qiban-doc-icon.is-xlsx,
+:root[data-theme="paper"] .qiban-doc-badge.is-xlsx,
+:root[data-theme="light"] .qiban-doc-badge.is-xlsx { color: #15803D; }
+.qiban-doc-ext { font-size: 11px; font-weight: 800; letter-spacing: 0.04em; line-height: 1.1; }
+.qiban-doc-kind { font-size: 10px; font-weight: 600; opacity: 0.86; }
+.qiban-doc-info {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.qiban-doc-filename,
+.qiban-doc-title,
+.qiban-doc-preview-name,
+.qiban-doc-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qiban-doc-filename { margin: 0; font-size: 14px; font-weight: 700; line-height: 1.3; color: var(--text-primary); }
+.qiban-doc-title { font-size: 12px; color: var(--text-secondary); }
+.qiban-doc-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.qiban-doc-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.qiban-doc-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 100%;
+}
+.qiban-doc-chip.is-formula {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-hairline));
+  color: var(--accent);
+}
+.qiban-doc-actions { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
+.qiban-doc-btn {
+  flex: 1 1 0;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-hairline);
+  transition: background-color var(--motion-fast) var(--motion-ease),
+    border-color var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease),
+    opacity var(--motion-fast) var(--motion-ease);
+}
+.qiban-doc-btn.is-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.qiban-doc-btn.is-secondary { background: var(--surface-elevated); color: var(--text-primary); }
+.qiban-doc-btn.is-ghost { flex: 0 0 auto; background: transparent; color: var(--text-secondary); }
+.qiban-doc-btn:hover { opacity: 0.92; }
+
+/* In-app full-craft preview modal overlay (solid scrim, zero blur). */
+.qiban-doc-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--scrim-backdrop);
+  animation: qibanFadeIn var(--motion-fast) var(--motion-ease);
+}
+.qiban-doc-preview-sheet {
+  width: min(820px, 100%);
+  max-height: 86dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: var(--surface-sheet);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  overflow: hidden;
+  animation: qibanSheetSlideUp var(--motion-fast) var(--motion-ease);
+}
+.qiban-doc-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  flex-wrap: wrap;
+}
+.qiban-doc-preview-meta { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 200px; }
+.qiban-doc-badge { padding: 4px 8px; border-radius: 8px; font-size: 11px; font-weight: 800; letter-spacing: 0.04em; flex-shrink: 0; }
+.qiban-doc-preview-titles { min-width: 0; }
+.qiban-doc-preview-name { font-size: 13.5px; font-weight: 700; }
+.qiban-doc-preview-sub { font-size: 11.5px; color: var(--text-secondary); }
+.qiban-doc-preview-actions { display: inline-flex; align-items: center; gap: 6px; }
+.qiban-doc-preview-actions .qiban-doc-btn { flex: 0 0 auto; min-height: 32px; padding: 5px 11px; font-size: 12px; }
+.qiban-doc-preview-body { flex: 1 1 auto; overflow: auto; padding: 16px; background: var(--surface-canvas); }
+
+.qiban-doc-page {
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 20px 22px;
+  border-radius: 14px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-hairline);
+  line-height: 1.68;
+  font-size: 13.5px;
+}
+.qiban-doc-page-title { margin: 0 0 6px; font-size: 19px; font-weight: 800; }
+.qiban-doc-page-sub { margin: 0 0 14px; font-size: 12.5px; color: var(--text-secondary); }
+.qiban-doc-h1 { margin: 18px 0 8px; padding-bottom: 5px; border-bottom: 1px solid var(--border-hairline); font-size: 15.5px; font-weight: 700; }
+.qiban-doc-h2 { margin: 14px 0 6px; font-size: 14px; font-weight: 700; }
+.qiban-doc-h3 { margin: 12px 0 4px; font-size: 13px; font-weight: 700; color: var(--text-secondary); }
+.qiban-doc-p { margin: 0 0 10px; white-space: pre-wrap; }
+.qiban-doc-hl { padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--warning) 28%, transparent); color: inherit; }
+.qiban-doc-code { padding: 1px 5px; border-radius: 5px; background: var(--surface-elevated); border: 1px solid var(--border-hairline); font-size: 12px; }
+.qiban-doc-list { margin: 0 0 12px; padding-left: 20px; }
+.qiban-doc-li { margin-bottom: 4px; }
+.qiban-doc-callout { margin: 10px 0 12px; padding: 10px 12px; border-radius: 10px; background: var(--surface-elevated); border-left: 3px solid var(--accent); }
+.qiban-doc-callout-title { font-size: 12.5px; font-weight: 700; margin-bottom: 4px; }
+.qiban-doc-callout-body { margin: 0; font-size: 12.5px; }
+.qiban-doc-hr { border: none; border-top: 1px solid var(--border-hairline); margin: 14px 0; }
+
+.qiban-doc-table-wrap,
+.qiban-doc-sheet-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border-hairline); background: var(--surface-card); }
+.qiban-doc-table,
+.qiban-doc-sheet-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.qiban-doc-table th,
+.qiban-doc-table td,
+.qiban-doc-sheet-table th,
+.qiban-doc-sheet-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+  text-align: left;
+  white-space: nowrap;
+}
+.qiban-doc-table th,
+.qiban-doc-sheet-head .qiban-doc-head-cell { background: var(--surface-elevated); font-weight: 700; }
+.qiban-doc-xlsx-view { display: flex; flex-direction: column; gap: 10px; }
+.qiban-doc-sheet-tabs { display: flex; align-items: center; gap: 6px; overflow-x: auto; }
+.qiban-doc-sheet-tab {
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qiban-doc-sheet-tab.is-active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.qiban-doc-formula-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.qiban-doc-fx-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 800;
+  font-style: italic;
+}
+.qiban-doc-col-letter,
+.qiban-doc-row-idx { background: var(--surface-elevated); color: var(--text-secondary); font-size: 11px; font-weight: 700; text-align: center; }
+.qiban-doc-cell.is-num { text-align: right; }
+.qiban-doc-cell.is-date { text-align: center; }
+.qiban-doc-cell.is-formula { background: var(--accent-soft); cursor: pointer; }
+.qiban-doc-fx-expr { margin-left: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--accent); font-weight: 600; }

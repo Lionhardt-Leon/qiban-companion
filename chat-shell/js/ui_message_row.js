@@ -7,6 +7,9 @@ import { formatAttachmentChipLabel } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
 import { TTS_TONE_OPTIONS } from '../adapter/tts-director.js';
 import { parseDiceCheckTag } from './rpg_dice.js';
+import { hydrateRichBlocks } from './ui_rich_blocks.js';
+import { buildInlineTaskCardEl } from './ui_assistant_tasks.js';
+import { buildRecallCapsulesEl } from './ui_assistant_memory.js';
 
 export function renderUserMessageHtml(text = '') {
   const parsed = parseDiceCheckTag(text);
@@ -23,11 +26,34 @@ export function msgSignature(m, isLastAssistant) {
   ]);
 }
 
-export function buildToolCallsEl(toolCalls = []) {
+export function buildToolCallsEl(toolCalls = [], { onOpenAssistTasks, onJumpSession, showToast } = {}) {
   if (!Array.isArray(toolCalls) || !toolCalls.length) return null;
   const wrap = document.createElement('div');
   wrap.className = 'tool-call-list';
+  const seenUrls = new Set();
+  const sources = [];
   for (const tc of toolCalls) {
+    for (const s of (Array.isArray(tc?.sources) ? tc.sources : [])) {
+      const url = String(s?.url || '').trim();
+      if (!/^https?:\/\//i.test(url) || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      sources.push({ title: String(s.title || url).slice(0, 120), url, siteName: String(s.siteName || '').slice(0, 40) });
+    }
+  }
+  if (sources.length) {
+    const srcDet = document.createElement('details');
+    srcDet.className = 'qiban-sources-bar';
+    const itemsHtml = sources.slice(0, 12).map((s, idx) =>
+      `<div class="qiban-source-item"><span class="qiban-source-idx">[${idx + 1}]</span><a class="qiban-source-link" href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.title)}</a>${s.siteName ? `<span class="qiban-source-site">${escapeHtml(s.siteName)}</span>` : ''}</div>`
+    ).join('');
+    srcDet.innerHTML = `<summary class="qiban-sources-sum"><span>已检索 ${sources.length} 个来源</span><span>展开 ▾</span></summary><div class="qiban-sources-list">${itemsHtml}</div>`;
+    wrap.appendChild(srcDet);
+  }
+  for (const tc of toolCalls) {
+    if (tc?.taskCard) {
+      const taskEl = buildInlineTaskCardEl(tc.taskCard, { onOpenPanel: onOpenAssistTasks, showToast });
+      if (taskEl) wrap.appendChild(taskEl);
+    }
     const det = document.createElement('details');
     det.className = `tool-call-card ${tc.isError ? 'is-error' : ''}`;
     const stateLabel = tc.status === 'running' ? '调用中…' : (tc.isError ? '异常' : `${tc.durationMs || 0}ms`);
@@ -36,6 +62,8 @@ export function buildToolCallsEl(toolCalls = []) {
     det.innerHTML = `<summary><span>${escapeHtml(tc.serverName || 'MCP')} · ${escapeHtml(tc.toolName || 'tool')}</span><span class="tool-call-badge">${escapeHtml(stateLabel)}</span></summary><div class="tool-call-body"><div class="hint-text">入参</div><pre class="tool-call-pre">${escapeHtml(argsStr)}</pre>${resStr ? `<div class="hint-text">返回</div><pre class="tool-call-pre">${escapeHtml(resStr)}</pre>` : ''}</div>`;
     wrap.appendChild(det);
   }
+  const recallEl = buildRecallCapsulesEl(toolCalls, { onJumpSession });
+  if (recallEl) wrap.appendChild(recallEl);
   return wrap;
 }
 
@@ -98,7 +126,7 @@ export function buildSwipeBar(msg) {
   return bar;
 }
 
-export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia }) {
+export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }) {
   const row = document.createElement('article');
   const open = m.status !== 'typing' && menuOpen;
   row.className = `message-row ${m.role === 'user' ? 'is-user' : 'is-assistant'} ${m.status === 'error' ? 'is-error' : ''} ${open ? 'is-menu-open' : ''}`;
@@ -121,7 +149,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
 
   const bubble = document.createElement('div');
   bubble.className = 'msg-bubble';
-  const toolCards = buildToolCallsEl(m.meta?.toolCalls);
+  const toolCards = buildToolCallsEl(m.meta?.toolCalls, { onOpenAssistTasks, onJumpSession, showToast });
   if (toolCards) bubble.appendChild(toolCards);
   if (m.meta?.reasoning) {
     const det = document.createElement('details');
@@ -137,6 +165,9 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
     : (m.role === 'assistant'
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
       : renderUserMessageHtml(m.text || ''));
+  if (m.role === 'assistant' && m.text) {
+    hydrateRichBlocks(content);
+  }
   bubble.appendChild(content);
 
   const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');

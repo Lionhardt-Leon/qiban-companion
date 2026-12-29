@@ -10,6 +10,14 @@ import { getEpochPromptText } from './memory_epoch.js';
 import { RECALL_RULE } from './memory_recall.js';
 import { buildRpgSystemPrompt } from './rpg_prompt.js';
 import { getCompanionGlobalPrompt } from './settings.js';
+import {
+  ASSISTANT_CORE_STATIC_PROTOCOL,
+  RICH_TOOLS_STATIC_PROTOCOL,
+  shouldEnableAssistantCoreTools,
+  shouldEnableRichTools
+} from './tool_fanout_orchestrator.js';
+import { getFrozenAssistantMemoryPrompt } from './assistant_memory_client.js';
+import { getFrozenAssistantKbPrompt } from './assistant_kb_client.js';
 
 const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
@@ -51,9 +59,21 @@ export function buildSystemPrompt({
   galContextBuilder = getGalSystemContext,
   stateProtocolBuilder = buildStateProtocol,
   soulPrefs = null,
+  richToolsNative = null,
   storage = globalThis.localStorage
 } = {}) {
-  if (conversation?.mode === 'assistant') return String(character?.officePrompt || '').trim() || ASSISTANT_MODE_SYSTEM;
+  const richProto = shouldEnableRichTools({ conversation, storage, nativeAvailable: richToolsNative })
+    ? RICH_TOOLS_STATIC_PROTOCOL
+    : '';
+  if (conversation?.mode === 'assistant') {
+    const baseAssist = String(character?.officePrompt || '').trim() || ASSISTANT_MODE_SYSTEM;
+    const coreMem = getFrozenAssistantMemoryPrompt(conversation?.id, storage);
+    const mountedKb = getFrozenAssistantKbPrompt(conversation?.id, storage);
+    const coreProto = shouldEnableAssistantCoreTools({ conversation, nativeAvailable: richToolsNative })
+      ? ASSISTANT_CORE_STATIC_PROTOCOL
+      : '';
+    return [baseAssist, coreMem, mountedKb, coreProto, richProto].filter(Boolean).join('\n\n');
+  }
   if (conversation?.mode === 'rpg') return buildRpgSystemPrompt({ conversation, storage });
   const userName = globalThis.window?.QibanProfile?.userName || '你';
   const charName = character?.name || conversation?.title || '伙伴';
@@ -88,6 +108,6 @@ export function buildSystemPrompt({
     native?.nativeMemory?.(character, 'private') || '',
     globalHead, base, galCtx, scenario, examples,
     kbStatic, epochText,
-    stickerCtx, stateProto, recallRule, ASSISTANT_TAG_RULE
+    stickerCtx, stateProto, recallRule, richProto, ASSISTANT_TAG_RULE
   ].map(s => String(s || '').trim()).filter(Boolean).join('\n\n');
 }

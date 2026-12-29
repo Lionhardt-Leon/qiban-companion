@@ -1,0 +1,254 @@
+/* Wave 4B Assistant Tasks, Reminders & Memos panel + inline bubble confirmation card (Obsidian & Paper). */
+
+.qtask-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qtask-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qtask-chip {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.qtask-chip.is-active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+.qtask-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qtask-form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.qtask-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.qtask-empty {
+  text-align: center;
+  padding: 18px 8px;
+}
+
+.qtask-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.qtask-item.is-overdue {
+  border-left: 3px solid var(--danger);
+}
+
+.qtask-item.is-done {
+  opacity: 0.7;
+}
+
+.qtask-check-btn {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 1.8px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.qtask-item.is-done .qtask-check-btn,
+.qiban-task-inline-card.is-done .qtask-check-btn {
+  background: var(--success);
+  border-color: var(--success);
+  color: var(--accent-ink);
+}
+
+.qtask-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.qtask-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.qtask-item-title {
+  font-size: 13.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.qtask-item.is-done .qtask-item-title,
+.qiban-task-inline-card.is-done .qtask-inline-title {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+
+.qtask-kind-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.qtask-kind-pill.is-plan {
+  background: var(--parallel-bg);
+  color: var(--parallel-fg);
+}
+
+.qtask-kind-pill.is-memo {
+  background: var(--speech-bg);
+  color: var(--speech-fg);
+}
+
+.qtask-overdue-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.qtask-synced-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+}
+
+.qtask-item-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.qtask-item.is-overdue .qtask-item-meta,
+.qiban-task-inline-card.is-overdue .qtask-inline-meta {
+  color: var(--danger);
+}
+
+.qtask-item-notes {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.qtask-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.qtask-mini-btn {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+/* Lightweight in-bubble task confirmation card */
+.qiban-task-inline-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.qiban-task-inline-card.is-overdue {
+  border-left: 3px solid var(--danger);
+}
+
+.qiban-task-inline-card.is-done {
+  opacity: 0.74;
+}
+
+.qtask-inline-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.qtask-inline-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qtask-inline-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qtask-inline-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.qtask-open-btn {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}

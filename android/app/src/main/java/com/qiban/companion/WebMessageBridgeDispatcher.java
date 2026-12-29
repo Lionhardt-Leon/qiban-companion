@@ -24,14 +24,15 @@ final class WebMessageBridgeDispatcher {
     static final int LARGE_PAYLOAD_THRESHOLD_CHARS = 4 * 1024 * 1024;
 
     private static final Set<String> CONCURRENT_IO_COMMANDS = Set.of(
-            "finishFile", "exportPersonas", "nativeBackup", "backup",
+            "finishFile", "exportFile", "exportPersonas", "nativeBackup", "backup",
             "exportCoreDiagnostics", "importEmotionRef",
             "camera", "arStart", "clipboard",
             "speak", "previewVoice", "previewEmotionRef",
             "testService", "summarize", "localVision",
             "hostRequest", "nearbyRequest", "request",
             "getCoreDiagnostics", "abort", "stopSpeech",
-            "localMemoryApi", "localChatStoreApi"
+            "localMemoryApi", "localChatStoreApi", "localToolProxyApi",
+            "localAssistantTasksApi", "localAssistantMemoryApi", "localAssistantKbApi"
     );
 
     interface ReplySink {

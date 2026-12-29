@@ -1,0 +1,271 @@
+/* Wave 4C Folder KB Management Drawer, File Reader & Audiobook Bar (Obsidian/Paper CSS vars, 120Hz safe). */
+
+.kb-sheet {
+  max-width: 640px;
+  width: 100%;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.kb-head-title,
+.kb-body,
+.kb-list,
+.kb-card,
+.kb-card-head,
+.kb-prog-wrap,
+.kb-tree-panel,
+.kb-tree-group,
+.kb-tree-items {
+  display: flex;
+  flex-direction: column;
+}
+
+.kb-head-title,
+.kb-tree-items {
+  gap: 4px;
+  min-width: 0;
+}
+
+.kb-body { gap: 12px; }
+.kb-list { gap: 10px; }
+.kb-card-head,
+.kb-prog-wrap,
+.kb-tree-group { gap: 5px; }
+
+.kb-head-actions,
+.kb-import-bar,
+.kb-card-title-row,
+.kb-meta-row,
+.kb-prog-head,
+.kb-card-actions,
+.kb-tree-group-head,
+.kb-preview-meta,
+.kb-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-head-actions,
+.kb-import-bar,
+.kb-meta-row,
+.kb-card-actions,
+.kb-preview-meta {
+  flex-wrap: wrap;
+}
+
+.kb-import-bar,
+.kb-card-title-row,
+.kb-prog-head,
+.kb-tree-group-head,
+.kb-preview-meta,
+.kb-tree-entry {
+  justify-content: space-between;
+}
+
+.kb-badge,
+.kb-format-pill {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.kb-import-bar,
+.kb-card,
+.kb-reader-text {
+  padding: 12px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--border-hairline);
+}
+
+.kb-import-bar,
+.kb-card.is-mounted,
+.kb-reader-text {
+  background: var(--bg-elevated);
+}
+
+.kb-card {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-soft);
+  gap: 9px;
+}
+
+.kb-card.is-mounted {
+  border-color: var(--accent);
+}
+
+.kb-status-banner {
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.kb-status-banner.is-error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.kb-empty {
+  padding: 22px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  border-radius: 12px;
+  border: 1px dashed var(--border-hairline);
+}
+
+.kb-card-name {
+  font-size: 14px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.kb-meta-row,
+.kb-meta-text,
+.kb-tree-empty,
+.kb-entry-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.kb-prog-head,
+.kb-tree-group-head {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.kb-prog-count,
+.kb-entry-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-prog-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.kb-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.kb-prog-fill.is-done { background: var(--success); }
+.kb-prog-fill.is-warn { background: var(--warning); }
+.kb-entry-meta { flex-shrink: 0; }
+.kb-tree-empty { padding: 6px 9px; }
+.kb-edit-actions { justify-content: flex-end; }
+.kb-load-more-btn { align-self: center; }
+
+.kb-mini-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.kb-mount-btn.is-mounted {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.kb-del-btn.is-armed,
+.kb-audio-btn.is-playing {
+  background: var(--danger);
+  color: var(--accent-ink);
+  border-color: var(--danger);
+}
+
+.kb-tree-panel {
+  gap: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.kb-filter-input,
+.kb-editor {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-family: inherit;
+}
+
+.kb-filter-input {
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+
+.kb-tree-items {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.kb-tree-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.kb-tree-entry:hover {
+  opacity: 0.92;
+  transform: translate3d(2px, 0, 0);
+}
+
+.kb-entry-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-audio-hint {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.kb-reader-text {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.72;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 56vh;
+  overflow-y: auto;
+}
+
+.kb-editor {
+  padding: 10px 12px;
+  border-color: var(--accent);
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+}

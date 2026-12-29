@@ -1,63 +1,23 @@
 /* Pure zero-DOM table-driven incremental streaming text filter for qiban-stream-tts/1. */
 
 import { applySpeechRegex, loadRegexRules } from './regex_engine.js';
-
-const XML_BLOCK_TAGS = ['think', 'analysis', 'reasoning', 'state', 'rpg_state', 'rpg_choices'];
-const INLINE_TAG_PREFIXES = ['状态', 'sticker', 'expr', 'expression', 'action', 'mood', 'act', 'emo', '表情', '动作'];
-
-const ANGLE_OPEN_RE = /^<<<\s*(?:state|meta|status|rpg(?:_state|_choices)?)\s*>>>/i;
-const ANGLE_CLOSE_RE = /<<<\s*(?:\/?\s*(?:end(?:_[a-z_]+)?|state|meta|status|rpg(?:_state|_choices)?))\s*>>>/i;
-const XML_OPEN_RE = /^<(think|analysis|reasoning|state|rpg_state|rpg_choices)(?=[\s>/])[^>]*>/i;
-const STATUS_BLOCK_OPEN_RE = /^(?:\[状态\]|【状态】)/;
-const INLINE_TAG_OPEN_RE = /^(?:\[|【)\s*(?:状态\s*[:：\s]|(?:sticker|expr|expression|action|mood|act|emo|表情|动作)\s*[:：])/i;
-const URL_OPEN_RE = /^https?:\/\//i;
-const URL_END_RE = /[\s\u3000-\u303F\uFF00-\uFFEF\u4E00-\u9FFF<>)\]"']/;
-const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/;
-
-function isPossibleAnglePrefix(buf) {
-  if (buf === '<' || buf === '<<') return true;
-  if (!buf.startsWith('<<<') || buf.length >= 28 || buf.includes('>>>')) return false;
-  return /^<<<\s*[a-z_]*\s*>{0,2}$/i.test(buf);
-}
-
-function isPossibleXmlPrefix(buf) {
-  if (!buf.startsWith('<') || buf.length >= 48 || buf.includes('>')) return false;
-  const body = buf.slice(1).toLowerCase();
-  if (!body) return true;
-  const sep = body.search(/[\s/]/);
-  const head = sep < 0 ? body : body.slice(0, sep);
-  return sep < 0 ? XML_BLOCK_TAGS.some(t => t.startsWith(head)) : XML_BLOCK_TAGS.includes(head);
-}
-
-function isPossibleBracketPrefix(buf) {
-  if ((buf[0] !== '[' && buf[0] !== '【') || buf.length >= 20 || /[\]】\r\n]/.test(buf)) return false;
-  const inner = buf.slice(1).trimStart().toLowerCase();
-  if (!inner) return true;
-  const sep = inner.search(/[:：\s]/);
-  return sep < 0 ? INLINE_TAG_PREFIXES.some(p => p.startsWith(inner)) : INLINE_TAG_PREFIXES.includes(inner.slice(0, sep));
-}
-
-function isPossibleUrlPrefix(buf) {
-  if (buf.length >= 8) return false;
-  const low = buf.toLowerCase();
-  return 'https://'.startsWith(low) || 'http://'.startsWith(low);
-}
-
-function isTruncatedOpener(buf) {
-  if (!buf) return false;
-  if (buf === '`' || buf === '``') return true;
-  if (buf.startsWith('<')) return isPossibleAnglePrefix(buf) || isPossibleXmlPrefix(buf);
-  return (buf[0] === '[' || buf[0] === '【') && isPossibleBracketPrefix(buf);
-}
-
-function findNextTrigger(text, stripStages) {
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '<' || ch === '`' || ch === '[' || ch === '【' || ch === '*' || ch === 'h' || ch === 'H') return i;
-    if (stripStages && (ch === '（' || ch === '(')) return i;
-  }
-  return -1;
-}
+import {
+  ANGLE_CLOSE_RE,
+  ANGLE_OPEN_RE,
+  BLANK_LINE_RE,
+  IMG_TAG_OPEN_RE,
+  INLINE_TAG_OPEN_RE,
+  STATUS_BLOCK_OPEN_RE,
+  URL_END_RE,
+  URL_OPEN_RE,
+  XML_OPEN_RE,
+  findNextTrigger,
+  isPossibleAnglePrefix,
+  isPossibleBracketPrefix,
+  isPossibleUrlPrefix,
+  isPossibleXmlPrefix,
+  isTruncatedOpener
+} from './tts_stream_rules.js';
 
 function enterMode(state, mode, cutLen, out, patch = null) {
   state.buf = state.buf.slice(cutLen);
@@ -104,6 +64,8 @@ function stepNormal(state, final, stripStages) {
     if (final && (state.buf === '`' || state.buf === '``')) return dropPending(state, out);
     return enterMode(state, 'normal', 1, out);
   } else if (ch === '[' || ch === '【') {
+    const img = IMG_TAG_OPEN_RE.exec(state.buf);
+    if (img) return enterMode(state, 'img_tag', img[0].length, out, { inlineSkipped: 0 });
     const sb = STATUS_BLOCK_OPEN_RE.exec(state.buf);
     if (sb) {
       return enterMode(state, 'status_block', sb[0].length, out, {
@@ -197,6 +159,31 @@ function stepSkippingMode(state, final) {
   if (state.mode === 'code_fence') {
     const p = state.buf.indexOf('```');
     return skipUntil(state, final, p >= 0 ? p + 3 : -1, 2);
+  }
+  if (state.mode === 'img_tag') {
+    const cIdx = state.buf.indexOf(']]');
+    const nIdx = state.buf.indexOf('\n');
+    const hitNewline = nIdx >= 0 && (cIdx < 0 || nIdx < cIdx);
+    if (cIdx >= 0 && !hitNewline) {
+      state.buf = state.buf.slice(cIdx + 2);
+      state.inlineSkipped = 0;
+      state.mode = 'normal';
+      return true;
+    }
+    if (hitNewline) {
+      state.buf = state.buf.slice(nIdx);
+      state.inlineSkipped = 0;
+      state.mode = 'normal';
+      return true;
+    }
+    const keep = !final && state.buf.endsWith(']') ? 1 : 0;
+    state.inlineSkipped += Math.max(0, state.buf.length - keep);
+    state.buf = keep ? ']' : '';
+    if (state.inlineSkipped > 400) {
+      state.inlineSkipped = 0;
+      state.mode = 'normal';
+    }
+    return false;
   }
   if (state.mode === 'status_block') {
     const cp = state.buf.indexOf(state.statusClose);

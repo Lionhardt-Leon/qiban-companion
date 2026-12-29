@@ -1,4 +1,5 @@
 import UIKit
+import UserNotifications
 
 enum AppOrientationMode: String, CaseIterable, Identifiable {
     case auto
@@ -46,10 +47,54 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
     }
 }
 
-@MainActor final class CompanionAppDelegate: NSObject, UIApplicationDelegate {
+@MainActor final class CompanionAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    nonisolated static let openAssistantSessionNotification = Notification.Name("QibanOpenAssistantSession")
     static var orientation: UIInterfaceOrientationMask = AppOrientationMode.saved.mask
+    static var pendingAssistantSessionId: String?
+
+    static func consumePendingAssistantSessionId() -> String? {
+        let sid = pendingAssistantSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingAssistantSessionId = nil
+        return (sid?.isEmpty == false) ? sid : nil
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         Self.orientation
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        if let sid = AssistantTaskBridge.extractSessionId(fromNotificationUserInfo: userInfo) {
+            Task { @MainActor in
+                CompanionAppDelegate.pendingAssistantSessionId = sid
+                NotificationCenter.default.post(
+                    name: CompanionAppDelegate.openAssistantSessionNotification,
+                    object: nil,
+                    userInfo: ["sessionId": sid]
+                )
+            }
+        }
+        completionHandler()
     }
 }
 

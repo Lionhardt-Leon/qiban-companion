@@ -8,6 +8,7 @@ import { buildActionBarEl, buildLoadMoreBtnEl, buildMessageRow, buildToolCallsEl
 import { maskStreamingState } from './state_card.js';
 import { maskStreamingRpgBlocks } from './rpg_state.js';
 import { renderStreamingRpHtml } from './rp_typography.js';
+import { patchStreamingContentHtml, transferMountedRichBlocks } from './ui_rich_blocks.js';
 
 export const MESSAGE_PAGE_SIZE = 50;
 const visibleLimitByConv = new Map();
@@ -37,10 +38,10 @@ function toggleMessageMenu(listEl, mid) {
   row.appendChild(buildActionBarEl(msg, row.dataset.isLastAssistant === '1', ctx.conv.type === 'group'));
 }
 
-export function renderMessageList(box, { store, conv, character, hydrateMedia, forceFull = false, preserveScroll = false } = {}) {
+export function renderMessageList(box, { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast, forceFull = false, preserveScroll = false } = {}) {
   if (!box) return;
   cancelPendingLiveDeltas(box);
-  box._lastCtx = { store, conv, character, hydrateMedia };
+  box._lastCtx = { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
   if (!conv) {
     activeMenuMsgId = '';
     box._renderMeta = null;
@@ -84,12 +85,12 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
       for (let i = 0; i < windowMsgs.length; i++) {
         const m = windowMsgs[i], isLastA = m.id === lastMsg?.id && m.role === 'assistant', sig = msgSignature(m, isLastA);
         newIds.push(m.id); newSigs.push(sig);
-        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia };
+        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
         if (i < oldLen) {
           if (prev.ids[i] !== m.id || prev.sigs[i] !== sig) {
             const oldEl = box.querySelector(`article.message-row[data-message-id="${escCss(prev.ids[i])}"]`);
             const nextEl = buildMessageRow(m, rowOpts);
-            if (oldEl) oldEl.replaceWith(nextEl); else box.appendChild(nextEl);
+            if (oldEl) { transferMountedRichBlocks(oldEl, nextEl); oldEl.replaceWith(nextEl); } else box.appendChild(nextEl);
           }
         } else {
           box.appendChild(buildMessageRow(m, rowOpts));
@@ -137,7 +138,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
   for (const m of windowMsgs) {
     const isLastA = m.id === lastMsg?.id && m.role === 'assistant';
     ids.push(m.id); sigs.push(msgSignature(m, isLastA));
-    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia }));
+    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }));
   }
   box.appendChild(frag);
   box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids, sigs };
@@ -175,7 +176,11 @@ function flushLiveDeltas() {
     const bubble = row.querySelector('.msg-bubble'), content = row.querySelector('.message-content');
     if (!bubble || !content) continue;
     if (delta.toolCalls?.length) {
-      const oldTools = bubble.querySelector('.tool-call-list'), nextTools = buildToolCallsEl(delta.toolCalls);
+      const ctx = listEl?._lastCtx || {};
+      const oldTools = bubble.querySelector('.tool-call-list');
+      const nextTools = buildToolCallsEl(delta.toolCalls, {
+        onOpenAssistTasks: ctx.onOpenAssistTasks, onJumpSession: ctx.onJumpSession, showToast: ctx.showToast
+      });
       if (oldTools && nextTools) oldTools.replaceWith(nextTools);
       else if (nextTools) bubble.prepend(nextTools);
     }
@@ -197,7 +202,7 @@ function flushLiveDeltas() {
       const nextText = clean || masked;
       if (content._lastLiveRaw !== nextText) {
         content._lastLiveRaw = nextText;
-        content.innerHTML = renderStreamingRpHtml(nextText, { isAssistant: isAssist });
+        patchStreamingContentHtml(content, renderStreamingRpHtml(nextText, { isAssistant: isAssist }));
       }
     }
   }
@@ -249,7 +254,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
   }, { passive: true });
   listEl.addEventListener('touchstart', e => {
     const row = e.target.closest?.('article.message-row[data-message-id]');
-    if (!row || e.target.closest?.('button,a,summary')) return;
+    if (!row || e.target.closest?.('button,a,summary,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) return;
     const t = e.touches?.[0]; if (!t) return;
     lpStartX = t.clientX; lpStartY = t.clientY; lpFired = false;
     clearLp();
@@ -279,7 +284,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
     const menuBtn = e.target.closest?.('[data-msg-menu]');
     if (menuBtn) { toggleMessageMenu(listEl, menuBtn.dataset.msgMenu); return; }
     const bubble = e.target.closest?.('.msg-bubble');
-    if (bubble && !e.target.closest?.('a,button,summary,details')) {
+    if (bubble && !e.target.closest?.('a,button,summary,details,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) {
       if (!window.getSelection?.()?.toString()) {
         const row = bubble.closest('article.message-row[data-message-id]');
         if (row) toggleMessageMenu(listEl, row.dataset.messageId);

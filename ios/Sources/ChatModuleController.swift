@@ -67,6 +67,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var currentSpeechID=""
     private var speechRevision=UUID()
     private var streamingTtsBridge: StreamingTtsBridgeHandler?
+    private var toolProxyRouter: ToolProxyRouter?
+    private var assistantTaskBridge: AssistantTaskBridge?
     private var japaneseCache:[String:String]=[:]
     private lazy var httpSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -77,6 +79,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
     private var httpSessionCreated = false
+    private var pendingAssistantSessionId: String?
     private let temp=FileManager.default.temporaryDirectory.appendingPathComponent("qiban-chat-"+UUID().uuidString,isDirectory:true)
 
     init(store: LocalStore, speech: CompanionSpeech, appearance: String = "") {
@@ -99,11 +102,24 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
+            let toolRouter = toolProxyRouter ?? ToolProxyRouter.makeForController(store: store, chatLibrary: library)
+            self.toolProxyRouter = toolRouter
+            let taskBridge = assistantTaskBridge ?? AssistantTaskBridge.shared
+            self.assistantTaskBridge = taskBridge
+            let basePost = ToolProxyRouter.composePostHandlers(
+                existing: ChatMessageLoopback.composeAsyncHandlers(chatLibrary: library),
+                toolRouter: toolRouter
+            )
+            let assistantPost = AssistantMemoryStore.composePostHandlers(
+                existing: AssistantTaskBridge.composePostHandlers(existing: basePost, taskBridge: taskBridge),
+                memoryStore: .shared
+            )
             let server = ChatModuleServer(
                 root: siteRoot,
                 presentationRoot: PortraitLibrary().directory,
                 stickerRoot: CharacterStickerLibrary().directory,
-                asyncPostHandler: ChatMessageLoopback.composeAsyncHandlers(chatLibrary: library)
+                asyncPostHandler: AssistantKbBridge.composePostHandlers(existing: assistantPost, kbBridge: .shared),
+                asyncGetHandler: toolRouter.makeAsyncGetHandler()
             )
             self.server = server
             try await server.start()
@@ -304,6 +320,23 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func openGal(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openGal)throw Error('通讯页面尚未就绪，请重新打开');await window.QibanNative.openGal();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openSmartKB(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartKB)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartKB();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openSmartMemory(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartMemory)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartMemory();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func openAssistantSession(_ sessionId: String) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard ready, let view = webView else {
+            pendingAssistantSessionId = trimmed
+            return
+        }
+        pendingAssistantSessionId = nil
+        Task {
+            _ = try? await view.callAsyncJavaScript(
+                "window.QibanNative?.openAssistantSession?.(sid);",
+                arguments: ["sid": trimmed],
+                in: nil,
+                contentWorld: .page
+            )
+        }
+    }
     func conversationMenu(new:Bool){Task{do{stopSpeech();guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.conversationSessions)throw Error('通讯页面尚未就绪，请重新打开'); await window.QibanNative.conversationSessions(action);",arguments:["action":new ? "new":"history"],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openPane(_ value:ChatNativePane) {
         Task {
@@ -331,6 +364,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             status = ""
             error = nil
             webLifecycle.markPageReady(webView: webView)
+            if let sid = pendingAssistantSessionId ?? CompanionAppDelegate.consumePendingAssistantSessionId() {
+                openAssistantSession(sid)
+            }
             return ["ready": true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]
         case "bootstrap":
@@ -364,6 +400,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     catch { continuation.resume(throwing: error) }
                 }
             }
+            self.toolProxyRouter?.invalidateKeyCache(forPersistedKey: key)
             return ["saved":true,"value":saved as Any? ?? NSNull()]
         case "nativeArchive":return ["archive":String(decoding:try store.archiveData(),as:UTF8.self)]
         case "restoreNativeArchive":
@@ -439,6 +476,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "beginFile":return try beginFile(body)
         case "fileChunk":return try writeChunk(body)
         case "finishFile":return try await finishFile(body)
+        case "exportFile":
+            return try await ChatExportBridge.handleCommand(body, presenter: topPresenter())
         case "cancelFile":if let id=body["id"] as? String,let write=writes.removeValue(forKey:id){try? write.handle.close();try? FileManager.default.removeItem(at:write.url)};return ["cancelled":true]
         case "clipboard":return ["text":UIPasteboard.general.string ?? ""]
         case "analyzeSticker":return try await analyzeSticker(body)
@@ -941,13 +980,25 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         try write.handle.write(contentsOf:data);write.written+=data.count;writes[id]=write;return ["written":write.written]
     }
     private func finishFile(_ body:[String:Any]) async throws -> [String:Any] {
-        guard !recoveringState,exportFile==nil,exportContinuation==nil,let id=body["id"] as? String,let write=writes.removeValue(forKey:id) else{throw CompanionError.message("导出文件未完整写入。")}
+        guard !recoveringState,let id=body["id"] as? String,let write=writes.removeValue(forKey:id) else{throw CompanionError.message("导出文件未完整写入。")}
         guard write.written==write.expected else {
             try? write.handle.close()
             try? FileManager.default.removeItem(at:write.url.deletingLastPathComponent())
             throw CompanionError.message("导出文件未完整写入。")
         }
         try write.handle.close()
+        if body["stageOnly"] as? Bool == true {
+            let dir = AssistantKbImportGuard.defaultStagingRoot
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let staged = dir.appendingPathComponent("\(UUID().uuidString)_\(write.url.lastPathComponent)")
+            try FileManager.default.moveItem(at: write.url, to: staged)
+            try? FileManager.default.removeItem(at: write.url.deletingLastPathComponent())
+            return ["staged": true, "filePath": staged.path, "size": write.written]
+        }
+        guard exportFile==nil,exportContinuation==nil else {
+            try? FileManager.default.removeItem(at:write.url.deletingLastPathComponent())
+            throw CompanionError.message("导出文件未完整写入。")
+        }
         activeExportURL=write.url.deletingLastPathComponent()
         return try await withCheckedThrowingContinuation{continuation in exportContinuation=continuation;exportFile=ChatFileExport(url:write.url)}
     }
