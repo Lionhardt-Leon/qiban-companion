@@ -50,8 +50,8 @@ final class ToolWeatherService: @unchecked Sendable {
         switch parseRequestSpec(reqBody) {
         case .success(let value):
             spec = value
-        case .failure(let message):
-            return errorJSON("400 Bad Request", message)
+        case .failure(let err):
+            return errorJSON("400 Bad Request", err.message)
         }
 
         var lat = spec.lat
@@ -263,10 +263,10 @@ final class ToolWeatherService: @unchecked Sendable {
         return resp.data
     }
 
-    private func parseRequestSpec(_ reqBody: Data) -> Result<WeatherRequestSpec, String> {
+    private func parseRequestSpec(_ reqBody: Data) -> Result<WeatherRequestSpec, ToolRequestParseError> {
         let source = reqBody.isEmpty ? Data("{}".utf8) : reqBody
         guard let obj = (try? JSONSerialization.jsonObject(with: source)) as? [String: Any] else {
-            return .failure("invalid json body")
+            return .failure(ToolRequestParseError(message: "invalid json body"))
         }
         let city = (obj["city"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lat = ToolSearchFetchCodec.extractDouble(obj["lat"])

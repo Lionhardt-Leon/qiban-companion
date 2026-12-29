@@ -1,5 +1,10 @@
 import Foundation
 
+struct ToolRequestParseError: Error, LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 struct ToolImageCandidate: Sendable {
     let id: String
     let url: String

@@ -3,26 +3,26 @@ import Foundation
 /// Pure request parsing, DeepSeek search/fetch JSON decoding, rerank/authority ranking
 /// with non-empty floor backfill, and text/Markdown normalization helpers.
 enum ToolSearchFetchCodec {
-    static func parseSearchSpec(_ reqBody: Data) -> Result<ToolSearchRequestSpec, String> {
+    static func parseSearchSpec(_ reqBody: Data) -> Result<ToolSearchRequestSpec, ToolRequestParseError> {
         let source = reqBody.isEmpty ? Data("{}".utf8) : reqBody
         guard let obj = (try? JSONSerialization.jsonObject(with: source)) as? [String: Any] else {
-            return .failure("invalid json body")
+            return .failure(ToolRequestParseError(message: "invalid json body"))
         }
         let rawMode = (obj["mode"] as? String ?? "text")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard ["text", "text_to_image", "image_to_image"].contains(rawMode) else {
-            return .failure("unsupported search mode")
+            return .failure(ToolRequestParseError(message: "unsupported search mode"))
         }
         let queries = extractStringList(obj, arrayKey: "queries", singleKey: "query", maxCount: 4)
         let imageUrl = firstString(obj, keys: ["imageUrl", "image_url"])
         if rawMode == "image_to_image" {
-            guard !imageUrl.isEmpty else { return .failure("image_to_image requires imageUrl") }
+            guard !imageUrl.isEmpty else { return .failure(ToolRequestParseError(message: "image_to_image requires imageUrl")) }
             if case .failure(let err) = ToolUrlGuard.validatePublicHttpURL(imageUrl) {
-                return .failure(err.localizedDescription)
+                return .failure(ToolRequestParseError(message: err.localizedDescription))
             }
         } else if queries.isEmpty {
-            return .failure("missing query or queries")
+            return .failure(ToolRequestParseError(message: "missing query or queries"))
         }
         let lane = (obj["lane"] as? String) == ToolLane.laneA.rawValue ? ToolLane.laneA : ToolLane.laneB
         let count = max(1, min(20, extractInt(obj["count"]) ?? 8))
@@ -42,13 +42,13 @@ enum ToolSearchFetchCodec {
         ))
     }
 
-    static func parseFetchSpec(_ reqBody: Data) -> Result<ToolFetchRequestSpec, String> {
+    static func parseFetchSpec(_ reqBody: Data) -> Result<ToolFetchRequestSpec, ToolRequestParseError> {
         let source = reqBody.isEmpty ? Data("{}".utf8) : reqBody
         guard let obj = (try? JSONSerialization.jsonObject(with: source)) as? [String: Any] else {
-            return .failure("invalid json body")
+            return .failure(ToolRequestParseError(message: "invalid json body"))
         }
         let urls = extractStringList(obj, arrayKey: "urls", singleKey: "url", maxCount: 5)
-        guard !urls.isEmpty else { return .failure("missing url or urls") }
+        guard !urls.isEmpty else { return .failure(ToolRequestParseError(message: "missing url or urls")) }
         let lane = (obj["lane"] as? String) == ToolLane.laneA.rawValue ? ToolLane.laneA : ToolLane.laneB
         let maxChars = max(500, min(32_000, extractInt(obj["maxChars"]) ?? 8_000))
         let maxConc = max(1, min(8, extractInt(obj["maxConcurrency"]) ?? 5))

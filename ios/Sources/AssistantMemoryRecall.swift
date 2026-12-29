@@ -255,7 +255,7 @@ extension AssistantMemoryStore {
         for (doc, sc) in scored where seen.insert("\(doc.convId)\u{0000}\(normalizeKey(doc.text))").inserted {
             out.append(AssistantRecallHit(
                 sessionId: doc.convId, sessionTitle: doc.title, messageId: doc.msgId, role: doc.role,
-                createdAtMs: doc.createdAtMs, snippet: buildSnippet(doc.text, tokens: tokens),
+                snippet: buildSnippet(doc.text, tokens: tokens), createdAtMs: doc.createdAtMs,
                 score: (sc * 10_000.0).rounded() / 10_000.0
             ))
             if out.count >= limit { break }

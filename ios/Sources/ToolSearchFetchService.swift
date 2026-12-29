@@ -38,8 +38,8 @@ final class ToolSearchFetchService: @unchecked Sendable {
         switch ToolSearchFetchCodec.parseSearchSpec(reqBody) {
         case .success(let value):
             spec = value
-        case .failure(let message):
-            return errorJSON("400 Bad Request", message)
+        case .failure(let err):
+            return errorJSON("400 Bad Request", err.message)
         }
         guard keyPool.slotCount > 0 else {
             return errorJSON("503 Service Unavailable", "no DeepSeek API key configured in Vault")
@@ -124,8 +124,8 @@ final class ToolSearchFetchService: @unchecked Sendable {
         switch ToolSearchFetchCodec.parseFetchSpec(reqBody) {
         case .success(let value):
             spec = value
-        case .failure(let message):
-            return errorJSON("400 Bad Request", message)
+        case .failure(let err):
+            return errorJSON("400 Bad Request", err.message)
         }
 
         var validJobs: [(index: Int, url: URL)] = []
