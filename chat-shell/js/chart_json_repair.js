@@ -1,6 +1,6 @@
-/* Relaxed LLM JSON fault-tolerant repair & chart series evaluation helpers (zero DOM). */
+/* Relaxed LLM JSON fault-tolerant repair & weather/media helper utilities (zero DOM). */
 
-import { evalChartExpr } from './chart_expr_eval.js';
+export { evaluateChartData, extractAxisX, getInitialControlValues } from './chart_data_eval.js';
 
 export function sanitizeStr(v, maxLen = 120, fallback = '') {
   const s = String(v ?? '').replace(/\s+/g, ' ').trim();
@@ -123,80 +123,6 @@ export function parseRelaxedJson(raw) {
   }
 }
 
-export function getInitialControlValues(spec) {
-  const values = {};
-  for (const ctrl of spec?.controls || []) {
-    values[ctrl.id] = ctrl.default;
-  }
-  return values;
-}
-
-export function evaluateChartData(spec, controlValues = {}) {
-  const warnings = [];
-  const entityById = new Map((spec?.entities || []).map(e => [e.id, e]));
-  const rows = (spec?.series || []).map(s => {
-    const entity = entityById.get(s.entity) || { id: s.entity, name: s.entity, color: 'accent1', img: '' };
-    const values = (spec.labels || []).map((_, idx) => {
-      const expr = s.exprs?.[idx];
-      if (expr) {
-        const res = evalChartExpr(expr, controlValues);
-        if (res.warnings.length) warnings.push(...res.warnings);
-        return Math.round(res.value * 1000) / 1000;
-      }
-      return toFinite(s.values?.[idx], 0);
-    });
-    const total = Math.round(values.reduce((a, b) => a + b, 0) * 100) / 100;
-    return { entity, values, total };
-  });
-
-  const summaryItems = [];
-  if (spec?.summary && rows.length) {
-    const unit = spec.summary.unit || '';
-    const fmt = n => `${n >= 0 ? '+' : ''}${Number(n.toFixed(1))}${unit}`;
-    if (spec.summary.mode === 'delta' && rows.length >= 2) {
-      const dimDiffs = [];
-      for (let i = 0; i < spec.labels.length; i++) {
-        const ranked = rows.map(r => ({ entity: r.entity, v: r.values[i] })).sort((a, b) => b.v - a.v);
-        const diff = ranked[0].v - ranked[1].v;
-        if (Math.abs(diff) >= 0.05) {
-          dimDiffs.push({ entity: ranked[0].entity, label: spec.labels[i], diff });
-        }
-      }
-      const picked = [];
-      for (const r of rows) {
-        const best = dimDiffs.filter(d => d.entity.id === r.entity.id).sort((a, b) => b.diff - a.diff)[0];
-        if (best) {
-          picked.push({
-            entityId: best.entity.id,
-            color: best.entity.color,
-            text: `${best.entity.name} ${best.label} ${fmt(best.diff)}`
-          });
-        }
-      }
-      if (picked.length) {
-        summaryItems.push(...picked.slice(0, 4));
-      } else {
-        const byTot = [...rows].sort((a, b) => b.total - a.total);
-        const totDiff = byTot[0].total - byTot[1].total;
-        summaryItems.push({
-          entityId: byTot[0].entity.id,
-          color: byTot[0].entity.color,
-          text: Math.abs(totDiff) < 0.05 ? '各实体综合持平' : `${byTot[0].entity.name} 综合 ${fmt(totDiff)}`
-        });
-      }
-    } else {
-      for (const r of rows.slice(0, 4)) {
-        summaryItems.push({
-          entityId: r.entity.id,
-          color: r.entity.color,
-          text: `${r.entity.name} 合计 ${Number(r.total.toFixed(1))}${unit}`
-        });
-      }
-    }
-  }
-  return { rows, warnings: [...new Set(warnings)], summaryItems };
-}
-
 const WEEKDAY_CN = Object.freeze(['周日', '周一', '周二', '周三', '周四', '周五', '周六']);
 
 export function normalizeWeatherIcon(rawIcon, condition = '') {
@@ -282,4 +208,83 @@ export function extractChartMediaId(raw) {
   if (SHORT_MEDIA_ID_RE.test(s)) return s;
   const m = MEDIA_CACHE_URL_RE.exec(s);
   return m ? m[1] : '';
+}
+
+export function validateWidgetSpec(rawOrObj) {
+  const parsed = parseRelaxedJson(rawOrObj);
+  if (!parsed.ok) return { ok: false, spec: null, warnings: parsed.warnings, error: parsed.error };
+  const obj = parsed.value;
+  const warnings = [...parsed.warnings];
+  const schema = sanitizeStr(obj.schema, 40, 'qiban-widget/1');
+  if (!schema.startsWith('qiban-widget/')) {
+    return { ok: false, spec: null, warnings, error: `协议不匹配：期望 qiban-widget/1，实际 ${schema}` };
+  }
+  const kind = sanitizeStr(obj.kind, 32).toLowerCase();
+  if (kind !== 'weather') return { ok: false, spec: null, warnings, error: `暂不支持的组件类型：${kind || '未指定'}` };
+
+  const cur = obj.current && typeof obj.current === 'object' ? obj.current : {};
+  const cond = sanitizeStr(cur.condition, 32, '晴');
+  const hum = toFinite(cur.humidity, null);
+  const wind = toFinite(cur.windKmh ?? cur.wind, null);
+  const aqi = toFinite(cur.aqi, null);
+  const current = {
+    tempC: toFinite(cur.tempC ?? cur.temp, null),
+    feelsLikeC: toFinite(cur.feelsLikeC ?? cur.feelsLike, null),
+    condition: cond,
+    icon: normalizeWeatherIcon(cur.icon, cond),
+    humidity: hum === null ? null : Math.max(0, Math.min(100, Math.round(hum))),
+    windKmh: wind === null ? null : Math.max(0, Math.round(wind * 10) / 10),
+    aqi: aqi === null ? null : Math.max(0, Math.round(aqi))
+  };
+
+  const rawHourly = Array.isArray(obj.hourly) ? obj.hourly : (Array.isArray(obj.hourly24) ? obj.hourly24 : []);
+  const hourly = rawHourly.slice(0, 24).map((h, i) => {
+    const tempC = h && typeof h === 'object' ? toFinite(h.tempC ?? h.temp, null) : null;
+    if (tempC === null) return null;
+    return {
+      time: formatWeatherHour(h.time, i),
+      tempC,
+      pop: Math.max(0, Math.min(100, Math.round(toFinite(h.pop ?? h.precipProb, 0))))
+    };
+  }).filter(Boolean);
+
+  const daily = (Array.isArray(obj.daily) ? obj.daily : []).slice(0, 10).map((d, i) => {
+    if (!d || typeof d !== 'object') return null;
+    const rawMin = toFinite(d.minC ?? d.tempMinC ?? d.min, null);
+    const rawMax = toFinite(d.maxC ?? d.tempMaxC ?? d.max, null);
+    if (rawMin === null && rawMax === null) return null;
+    const lo = rawMin ?? rawMax;
+    const hi = rawMax ?? rawMin;
+    const dCond = sanitizeStr(d.condition, 24, '多云');
+    const date = sanitizeStr(d.date, 20);
+    return {
+      date,
+      weekday: formatWeatherWeekday(d.weekday, date, i),
+      minC: Math.min(lo, hi),
+      maxC: Math.max(lo, hi),
+      condition: dCond,
+      icon: normalizeWeatherIcon(d.icon, dCond),
+      pop: Math.max(0, Math.min(100, Math.round(toFinite(d.pop ?? d.precipProb, 0))))
+    };
+  }).filter(Boolean);
+
+  if (current.tempC === null && !hourly.length && !daily.length) {
+    return { ok: false, spec: null, warnings, error: '天气卡片缺少 current、hourly 与 daily 有效数据' };
+  }
+  return {
+    ok: true,
+    error: '',
+    warnings,
+    spec: {
+      schema: 'qiban-widget/1',
+      kind: 'weather',
+      location: normalizeWeatherLocation(obj.location),
+      updatedAt: formatWeatherUpdatedAt(obj.updatedAt || cur.observedAt),
+      source: normalizeWeatherSource(obj.source, obj.provider),
+      current,
+      hourly,
+      daily,
+      advice: sanitizeStr(obj.advice, 200)
+    }
+  };
 }

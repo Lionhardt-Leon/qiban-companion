@@ -2,7 +2,11 @@
 
 import { mountChartBlock } from './chart_block_renderer.js';
 import { mountWeatherWidget } from './widget_weather_renderer.js';
+import { mountChecklistWidget } from './widget_checklist_renderer.js';
+import { mountFlowWidget } from './widget_flow_renderer.js';
+import { mountInfoCardWidget } from './widget_info_card_renderer.js';
 import { mountDocCard } from './doc_card_renderer.js';
+import { parseRelaxedJson } from './chart_json_repair.js';
 import { hydrateChartEntityAvatars, hydrateMediaGalleries } from './media_gallery_renderer.js';
 
 const mountedEntries = new Map();
@@ -41,7 +45,7 @@ function ensureVisibilityObserver() {
         ctrl.releaseCanvas?.();
       }
     }
-  }, { rootMargin: '1200px 0px', threshold: 0 });
+  }, { rootMargin: '1800px 0px', threshold: 0 });
   return visibilityObserver;
 }
 
@@ -168,7 +172,23 @@ export function patchStreamingContentHtml(contentEl, nextHtml, options = {}) {
   return hydrateRichBlocks(contentEl, options);
 }
 
-export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl } = {}) {
+function mountWidgetByKind(host, rawText, { doc, onNotice, storage } = {}) {
+  const parsed = parseRelaxedJson(rawText);
+  const obj = parsed.ok ? parsed.value : null;
+  const kind = String(obj?.kind || '').trim().toLowerCase();
+  if (['checklist', 'todo', 'tasks', 'task-list'].includes(kind) || (!kind && Array.isArray(obj?.items) && !obj?.steps)) {
+    return mountChecklistWidget(host, rawText, { doc, onNotice, storage });
+  }
+  if (['flow', 'flowchart', 'architecture', 'process', 'diagram'].includes(kind) || (!kind && (Array.isArray(obj?.steps) || Array.isArray(obj?.nodes)))) {
+    return mountFlowWidget(host, rawText, { doc });
+  }
+  if (['info-card', 'infocard', 'info', 'comparison', 'summary-card', 'table-card', 'kpi'].includes(kind) || (!kind && (Array.isArray(obj?.columns) || Array.isArray(obj?.metrics)))) {
+    return mountInfoCardWidget(host, rawText, { doc });
+  }
+  return mountWeatherWidget(host, rawText, { doc });
+}
+
+export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl, storage } = {}) {
   if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return 0;
   const doc = rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
   if (!doc) return 0;
@@ -186,7 +206,7 @@ export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl } =
     if (type === 'qiban-chart') {
       ctrl = mountChartBlock(host, rawText, { doc, onNotice });
     } else if (type === 'qiban-widget') {
-      ctrl = mountWeatherWidget(host, rawText, { doc });
+      ctrl = mountWidgetByKind(host, rawText, { doc, onNotice, storage });
     } else if (type === 'qiban-file') {
       ctrl = mountDocCard(host, rawText, { doc, onNotice });
     }

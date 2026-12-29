@@ -166,7 +166,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
       : renderUserMessageHtml(m.text || ''));
   if (m.role === 'assistant' && m.text) {
-    hydrateRichBlocks(content);
+    hydrateRichBlocks(content, { onNotice: showToast });
   }
   bubble.appendChild(content);
 
@@ -235,4 +235,45 @@ export function buildLoadMoreBtnEl({ startIdx = 0, loadedCount = 0, paging = nul
       : '加载更早消息';
   }
   return moreBtn;
+}
+
+export function appendListPreamble(box, { conv, character, store, scenarioSig, sumInfo, isAssistant, isRpg, msgs, paging }) {
+  if (scenarioSig) {
+    const sc = character.scenario.trim().replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, k) => (
+      k.toLowerCase() === 'char' ? character.name : (window.QibanProfile?.userName || '你')
+    ));
+    const b = document.createElement('div');
+    b.className = 'scenario-banner';
+    b.innerHTML = `<strong>背景引子</strong>${escapeHtml(sc)}`;
+    box.appendChild(b);
+  }
+  if (sumInfo?.hasSummary) {
+    const sb = document.createElement('div');
+    sb.className = 'summary-banner';
+    const note = sumInfo.compressedCount > 0
+      ? `已将较早 ${sumInfo.compressedCount} 条消息压缩为摘要锚点发包（原消息完整保留）`
+      : '已启用手动上下文摘要锚点';
+    const txt = document.createElement('div');
+    txt.className = 'summary-banner-text';
+    txt.innerHTML = `<strong>上下文摘要</strong>${escapeHtml(note)}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn';
+    btn.dataset.openSummary = '1';
+    btn.textContent = '查看 / 编辑';
+    sb.append(txt, btn);
+    box.appendChild(sb);
+  }
+  if (msgs.length) return false;
+  if (paging && (paging.loading || paging.hasMore)) {
+    box.innerHTML += '<div class="empty-state"><p>正在加载历史消息…</p></div>';
+    return true;
+  }
+  const membersText = conv.type === 'group'
+    ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群通话与群设置。`
+    : (isAssistant
+      ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。'
+      : (isRpg ? 'RPG 剧本模式：独立世界账本与状态追踪已就绪，输入行动或对白开启冒险。' : '发送第一条消息开始对话。'));
+  box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(isRpg ? conv.title : (character?.name || conv.title))}</h2><p>${escapeHtml(membersText)}</p></div>`;
+  return true;
 }

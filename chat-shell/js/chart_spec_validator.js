@@ -3,20 +3,15 @@
 import { compileChartExpr } from './chart_expr_eval.js';
 import {
   evaluateChartData,
-  formatWeatherHour,
-  formatWeatherUpdatedAt,
-  formatWeatherWeekday,
   getInitialControlValues,
   isSafeChartImgRef,
-  normalizeWeatherIcon,
-  normalizeWeatherLocation,
-  normalizeWeatherSource,
   parseRelaxedJson,
   sanitizeStr,
-  toFinite
+  toFinite,
+  validateWidgetSpec
 } from './chart_json_repair.js';
 
-export { evaluateChartData, getInitialControlValues, parseRelaxedJson };
+export { evaluateChartData, getInitialControlValues, parseRelaxedJson, validateWidgetSpec };
 
 export const CHART_TYPES = Object.freeze(['radar', 'bar', 'line', 'pie', 'table']);
 export const ACCENT_SLOTS = Object.freeze(['accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6']);
@@ -34,36 +29,109 @@ const DEFAULT_VIEWS_MAP = Object.freeze({
 });
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 
+function normalizeIdentAlias(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return [];
+  const out = [];
+  const exact = s.replace(/[^\p{L}\p{N}_]/gu, '');
+  if (exact && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(exact)) out.push(exact);
+  const under = s.replace(/[^\p{L}\p{N}_]+/gu, '_').replace(/^_+|_+$/g, '');
+  if (under && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(under) && !out.includes(under)) out.push(under);
+  return out;
+}
+
+function collectControlAliases(raw, primaryId) {
+  const seen = new Set([primaryId]);
+  const out = [];
+  for (const field of [raw.id, raw.key, raw.name, raw.label]) {
+    for (const cand of normalizeIdentAlias(field)) {
+      if (!seen.has(cand)) {
+        seen.add(cand);
+        out.push(cand);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeOptionValue(rawVal, fallbackIdx) {
+  if (typeof rawVal === 'boolean') return rawVal ? 1 : 0;
+  const num = toFinite(rawVal, null);
+  if (num !== null) return num;
+  const s = sanitizeStr(rawVal, 40);
+  return s || fallbackIdx;
+}
+
 function normalizeControl(raw, idx) {
   if (!raw || typeof raw !== 'object') return null;
-  const id = sanitizeStr(raw.id || `ctrl_${idx + 1}`, 40).replace(/[^A-Za-z0-9_]/g, '_') || `ctrl_${idx + 1}`;
-  const label = sanitizeStr(raw.label || id, 40);
+  const rawKey = sanitizeStr(raw.id || raw.key || raw.name || `ctrl_${idx + 1}`, 40);
+  const id = rawKey.replace(/[^\p{L}\p{N}_]/gu, '_') || `ctrl_${idx + 1}`;
+  const label = sanitizeStr(raw.label || raw.name || id, 40);
+  const aliases = collectControlAliases(raw, id);
   const kind = String(raw.type || 'slider').toLowerCase();
   if (kind === 'toggle' || kind === 'switch') {
-    return { id, type: 'toggle', label, default: Boolean(raw.default) };
+    return { id, aliases, type: 'toggle', label, default: Boolean(raw.default) };
   }
   if (kind === 'segmented' || kind === 'select') {
     const rawOpts = Array.isArray(raw.options) ? raw.options : [];
     const rawVals = Array.isArray(raw.values) ? raw.values : null;
     const options = rawOpts.slice(0, 8).map((opt, oi) => {
       if (opt && typeof opt === 'object') {
-        return { label: sanitizeStr(opt.label ?? opt.value, 24, `项${oi + 1}`), value: toFinite(opt.value, oi) };
+        const val = opt.value !== undefined ? normalizeOptionValue(opt.value, oi) : oi;
+        return { label: sanitizeStr(opt.label ?? opt.value, 24, `项${oi + 1}`), value: val, index: oi };
       }
       const mapped = rawVals && oi < rawVals.length ? rawVals[oi] : opt;
-      const value = typeof mapped === 'boolean' ? (mapped ? 1 : 0) : toFinite(mapped, oi);
-      return { label: sanitizeStr(opt, 24, `项${oi + 1}`), value };
+      const value = normalizeOptionValue(mapped, oi);
+      return { label: sanitizeStr(opt, 24, `项${oi + 1}`), value, index: oi };
     });
     if (!options.length) return null;
-    const matched = options.find(o => o.value === raw.default || o.label === String(raw.default ?? ''));
-    const defVal = matched ? matched.value : toFinite(raw.default, options[0].value);
-    return { id, type: 'segmented', label, options, default: defVal };
+    const rawDef = raw.default;
+    const matched = options.find(
+      o => o.value === rawDef || String(o.value) === String(rawDef ?? '') || o.label === String(rawDef ?? '') || o.index === rawDef
+    );
+    const defVal = matched ? matched.value : options[0].value;
+    return { id, aliases, type: 'segmented', label, options, default: defVal };
   }
   const min = toFinite(raw.min, 0);
   const rawMax = toFinite(raw.max, 100);
   const max = rawMax > min ? rawMax : min + 10;
   const step = Math.max(0.0001, toFinite(raw.step, (max - min) >= 20 ? 1 : 0.1));
   const def = Math.min(max, Math.max(min, toFinite(raw.default, min)));
-  return { id, type: 'slider', label, min, max, step, default: def, unit: sanitizeStr(raw.unit, 16) };
+  return { id, aliases, type: 'slider', label, min, max, step, default: def, unit: sanitizeStr(raw.unit, 16) };
+}
+
+function measureValueMapLen(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 0;
+  return Math.max(0, ...Object.values(raw).map(v => (Array.isArray(v) ? v.length : 0)));
+}
+
+function measurePresetLen(obj) {
+  if (!obj || typeof obj !== 'object') return 0;
+  let max = 0;
+  const scan = node => {
+    if (Array.isArray(node)) {
+      if (node.length && typeof node[0] !== 'object') max = Math.max(max, node.length);
+      else for (const it of node) scan(it);
+    } else if (node && typeof node === 'object') {
+      for (const v of Object.values(node)) scan(v);
+    }
+  };
+  scan(obj);
+  return max;
+}
+
+function normalizeValueMap(raw, dimCount) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, arr] of Object.entries(raw)) {
+    if (!Array.isArray(arr)) continue;
+    const key = sanitizeStr(k, 40);
+    if (!key) continue;
+    out[key] = Array.from({ length: dimCount }, (_, i) => toFinite(arr[i], 0));
+    count++;
+  }
+  return count > 0 ? out : null;
 }
 
 export function validateChartSpec(rawOrObj) {
@@ -84,8 +152,11 @@ export function validateChartSpec(rawOrObj) {
   const rawLabels = Array.isArray(obj.labels) ? obj.labels : (Array.isArray(obj.xAxis) ? obj.xAxis : []);
   const maxLen = Math.max(
     rawLabels.length,
+    measurePresetLen(obj.datasetsByControl),
+    measurePresetLen(obj.presets),
     ...rawSeries.map(s => Math.max(
-      Array.isArray(s.values) ? s.values.length : (Array.isArray(s.data) ? s.data.length : 0),
+      Array.isArray(s.values) ? s.values.length : measureValueMapLen(s.values),
+      Array.isArray(s.data) ? s.data.length : measureValueMapLen(s.data),
       Array.isArray(s.exprs) ? s.exprs.length : 0
     ))
   );
@@ -112,17 +183,22 @@ export function validateChartSpec(rawOrObj) {
       entityMap.set(entityId, auto);
       entities.push(auto);
     }
-    const rawVals = Array.isArray(s.values) ? s.values : (Array.isArray(s.data) ? s.data : []);
-    const values = Array.from({ length: dimCount }, (_, i) => toFinite(rawVals[i], 0));
+    const rawVals = Array.isArray(s.values) ? s.values : (Array.isArray(s.data) ? s.data : null);
+    const hasStaticValues = Boolean(rawVals && rawVals.length > 0);
+    const values = Array.from({ length: dimCount }, (_, i) => toFinite(rawVals?.[i], 0));
+    const valueMap = normalizeValueMap(s.values, dimCount) || normalizeValueMap(s.data, dimCount);
     const exprs = Array.isArray(s.exprs)
       ? Array.from({ length: dimCount }, (_, i) => (s.exprs[i] != null && String(s.exprs[i]).trim() !== '' ? String(s.exprs[i]).trim() : ''))
       : null;
+    const singleExprRaw = s.expr ?? s.formula ?? '';
+    const expr = typeof singleExprRaw === 'string' && singleExprRaw.trim() ? singleExprRaw.trim() : '';
     if (exprs) {
       for (const ex of exprs) {
         if (ex) compileChartExpr(ex);
       }
     }
-    return { entity: entityId, values, exprs };
+    if (expr) compileChartExpr(expr);
+    return { entity: entityId, values, hasStaticValues, valueMap, exprs, expr };
   });
 
   const rawViews = Array.isArray(obj.views) && obj.views.length ? obj.views : DEFAULT_VIEWS_MAP[type];
@@ -131,6 +207,10 @@ export function validateChartSpec(rawOrObj) {
   const summary = obj.summary && typeof obj.summary === 'object'
     ? { mode: obj.summary.mode === 'total' ? 'total' : 'delta', unit: sanitizeStr(obj.summary.unit, 16), label: sanitizeStr(obj.summary.label, 32) }
     : null;
+  const datasetsByControl = obj.datasetsByControl && typeof obj.datasetsByControl === 'object' && !Array.isArray(obj.datasetsByControl)
+    ? obj.datasetsByControl : null;
+  const presets = obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)
+    ? obj.presets : null;
 
   return {
     ok: true,
@@ -147,86 +227,9 @@ export function validateChartSpec(rawOrObj) {
       entities,
       controls,
       series,
+      datasetsByControl,
+      presets,
       summary
-    }
-  };
-}
-
-export function validateWidgetSpec(rawOrObj) {
-  const parsed = parseRelaxedJson(rawOrObj);
-  if (!parsed.ok) return { ok: false, spec: null, warnings: parsed.warnings, error: parsed.error };
-  const obj = parsed.value;
-  const warnings = [...parsed.warnings];
-  const schema = sanitizeStr(obj.schema, 40, 'qiban-widget/1');
-  if (!schema.startsWith('qiban-widget/')) {
-    return { ok: false, spec: null, warnings, error: `协议不匹配：期望 qiban-widget/1，实际 ${schema}` };
-  }
-  const kind = sanitizeStr(obj.kind, 32).toLowerCase();
-  if (kind !== 'weather') return { ok: false, spec: null, warnings, error: `暂不支持的组件类型：${kind || '未指定'}` };
-
-  const cur = obj.current && typeof obj.current === 'object' ? obj.current : {};
-  const cond = sanitizeStr(cur.condition, 32, '晴');
-  const hum = toFinite(cur.humidity, null);
-  const wind = toFinite(cur.windKmh ?? cur.wind, null);
-  const aqi = toFinite(cur.aqi, null);
-  const current = {
-    tempC: toFinite(cur.tempC ?? cur.temp, null),
-    feelsLikeC: toFinite(cur.feelsLikeC ?? cur.feelsLike, null),
-    condition: cond,
-    icon: normalizeWeatherIcon(cur.icon, cond),
-    humidity: hum === null ? null : Math.max(0, Math.min(100, Math.round(hum))),
-    windKmh: wind === null ? null : Math.max(0, Math.round(wind * 10) / 10),
-    aqi: aqi === null ? null : Math.max(0, Math.round(aqi))
-  };
-
-  const rawHourly = Array.isArray(obj.hourly) ? obj.hourly : (Array.isArray(obj.hourly24) ? obj.hourly24 : []);
-  const hourly = rawHourly.slice(0, 24).map((h, i) => {
-    const tempC = h && typeof h === 'object' ? toFinite(h.tempC ?? h.temp, null) : null;
-    if (tempC === null) return null;
-    return {
-      time: formatWeatherHour(h.time, i),
-      tempC,
-      pop: Math.max(0, Math.min(100, Math.round(toFinite(h.pop ?? h.precipProb, 0))))
-    };
-  }).filter(Boolean);
-
-  const daily = (Array.isArray(obj.daily) ? obj.daily : []).slice(0, 10).map((d, i) => {
-    if (!d || typeof d !== 'object') return null;
-    const rawMin = toFinite(d.minC ?? d.tempMinC ?? d.min, null);
-    const rawMax = toFinite(d.maxC ?? d.tempMaxC ?? d.max, null);
-    if (rawMin === null && rawMax === null) return null;
-    const lo = rawMin ?? rawMax;
-    const hi = rawMax ?? rawMin;
-    const dCond = sanitizeStr(d.condition, 24, '多云');
-    const date = sanitizeStr(d.date, 20);
-    return {
-      date,
-      weekday: formatWeatherWeekday(d.weekday, date, i),
-      minC: Math.min(lo, hi),
-      maxC: Math.max(lo, hi),
-      condition: dCond,
-      icon: normalizeWeatherIcon(d.icon, dCond),
-      pop: Math.max(0, Math.min(100, Math.round(toFinite(d.pop ?? d.precipProb, 0))))
-    };
-  }).filter(Boolean);
-
-  if (current.tempC === null && !hourly.length && !daily.length) {
-    return { ok: false, spec: null, warnings, error: '天气卡片缺少 current、hourly 与 daily 有效数据' };
-  }
-  return {
-    ok: true,
-    error: '',
-    warnings,
-    spec: {
-      schema: 'qiban-widget/1',
-      kind: 'weather',
-      location: normalizeWeatherLocation(obj.location),
-      updatedAt: formatWeatherUpdatedAt(obj.updatedAt || cur.observedAt),
-      source: normalizeWeatherSource(obj.source, obj.provider),
-      current,
-      hourly,
-      daily,
-      advice: sanitizeStr(obj.advice, 200)
     }
   };
 }

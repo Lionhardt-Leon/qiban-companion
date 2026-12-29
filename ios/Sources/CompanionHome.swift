@@ -38,7 +38,9 @@ struct CompanionHome: View {
     @State private var cachedHasNativeCharacter = false
     @State private var hotChatController: ChatModuleController?
     @State private var chatVisible = false
+    @State private var stageCompositingHidden = false
     @State private var deferredStageResumeTask: Task<Void, Never>?
+    @State private var deferredStageHideTask: Task<Void, Never>?
     private var hudVisibility: HomeStageHudVisibility {
         HomeStageHudVisibility(
             chatVisible: chatVisible,
@@ -156,8 +158,17 @@ struct CompanionHome: View {
             hotChatController = controller
         }
         chatVisible = true
+        deferredStageHideTask?.cancel()
+        deferredStageHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            guard !Task.isCancelled, chatVisible else { return }
+            stageCompositingHidden = true
+        }
     }
     private func closeHotChat() {
+        deferredStageHideTask?.cancel()
+        deferredStageHideTask = nil
+        stageCompositingHidden = false
         hotChatController?.prepareBackgroundHide()
         chatVisible = false
         deferredStageResumeTask?.cancel()
@@ -309,6 +320,7 @@ struct CompanionHome: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
+            .opacity(stageCompositingHidden ? 0.0 : 1.0)
             .allowsHitTesting(!chatVisible)
             .accessibilityHidden(chatVisible)
             .zIndex(10)

@@ -90,7 +90,8 @@ export function buildControlsPanel(doc, spec, controlValues, onChange) {
         b.type = 'button';
         b.setAttribute('role', 'radio');
         const sync = () => {
-          const on = controlValues[ctrl.id] === opt.value;
+          const cur = controlValues[ctrl.id];
+          const on = cur === opt.value || String(cur) === String(opt.value);
           b.classList.toggle('is-active', on);
           b.setAttribute('aria-checked', String(on));
         };

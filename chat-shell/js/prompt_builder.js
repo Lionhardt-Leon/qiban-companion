@@ -16,6 +16,7 @@ import {
   shouldEnableAssistantCoreTools,
   shouldEnableRichTools
 } from './tool_fanout_orchestrator.js';
+import { ASSISTANT_VIZ_STATIC_PROTOCOL } from './assistant_tool_registry.js';
 import { getFrozenAssistantMemoryPrompt } from './assistant_memory_client.js';
 import { getFrozenAssistantKbPrompt } from './assistant_kb_client.js';
 
@@ -77,7 +78,7 @@ export function buildSystemPrompt({
     const coreProto = shouldEnableAssistantCoreTools({ conversation, nativeAvailable: richToolsNative })
       ? ASSISTANT_CORE_STATIC_PROTOCOL
       : '';
-    return [baseAssist, coreMem, mountedKb, coreProto, richProto].filter(Boolean).join('\n\n');
+    return [baseAssist, ASSISTANT_VIZ_STATIC_PROTOCOL, coreMem, mountedKb, coreProto, richProto].filter(Boolean).join('\n\n');
   }
   if (conversation?.mode === 'rpg') return buildRpgSystemPrompt({ conversation, storage });
   const userName = globalThis.window?.QibanProfile?.userName || '你';

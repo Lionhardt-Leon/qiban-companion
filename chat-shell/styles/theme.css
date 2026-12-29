@@ -50,7 +50,7 @@ body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg
 .empty-state h2 { margin: 0 0 6px; font-size: 18px; color: var(--text-primary); }
 .scenario-banner { padding: 10px 13px; border-radius: 12px; background: var(--bg-surface); border: 1px solid var(--border-hairline); font-size: 12.5px; line-height: 1.55; color: var(--text-secondary); }
 .scenario-banner strong { color: var(--accent); margin-right: 6px; }
-.message-row { display: flex; flex-direction: column; min-width: 0; max-width: min(86%, 720px); box-sizing: border-box; gap: 4px; content-visibility: auto; contain-intrinsic-size: auto 180px; }
+.message-row { display: flex; flex-direction: column; min-width: 0; max-width: min(86%, 720px); box-sizing: border-box; gap: 4px; }
 .message-row.is-user { align-self: flex-end; align-items: flex-end; }
 .message-row.is-assistant { align-self: flex-start; align-items: flex-start; max-width: min(94%, 760px); }
 .msg-meta { font-size: 11px; color: var(--text-secondary); padding: 0 4px; }

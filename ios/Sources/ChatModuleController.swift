@@ -141,9 +141,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
             config.allowsInlineMediaPlayback=true;config.mediaTypesRequiringUserActionForPlayback=[]
             let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.uiDelegate=self
-            view.scrollView.contentInsetAdjustmentBehavior = .never;view.isOpaque=false
+            view.scrollView.contentInsetAdjustmentBehavior = .never
+            view.isOpaque = true
             let canvasBG = QibanThemeTokens.uiCanvasColor(for: UserDefaults.standard.string(forKey: "uiThemeMode"))
-            view.backgroundColor = canvasBG;view.scrollView.backgroundColor = canvasBG
+            view.backgroundColor = canvasBG
+            view.scrollView.backgroundColor = canvasBG
+            if #available(iOS 15.0, *) { view.underPageBackgroundColor = canvasBG }
             webView=view
             observation=speech.$busy.combineLatest(speech.$status).sink{[weak self] busy,status in
                 Task{@MainActor [weak self] in try? await self?.emit(["type":"speech","busy":busy,"status":status,"id":self?.currentSpeechID ?? ""])}
@@ -283,9 +286,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func applyThemeToWebView(mode: String, accentId: String, customAccent: String = "") {
         let normalized = QibanThemeTokens.normalize(mode)
         let bg = QibanThemeTokens.uiCanvasColor(for: normalized)
-        webView?.isOpaque = false
+        webView?.isOpaque = true
         webView?.backgroundColor = bg
         webView?.scrollView.backgroundColor = bg
+        if #available(iOS 15.0, *) { webView?.underPageBackgroundColor = bg }
         guard ready else { return }
         var payload: [String: Any] = ["type": "themeSync", "mode": normalized, "accentId": accentId]
         if !customAccent.isEmpty { payload["customAccent"] = customAccent }

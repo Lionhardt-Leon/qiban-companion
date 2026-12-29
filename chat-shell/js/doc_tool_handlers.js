@@ -7,7 +7,7 @@ export const DOC_GENERATE_TOOL = 'qiban_generate_document';
 
 export const DOC_STATIC_PROTOCOL = Object.freeze(
   '【真实 Word/Excel 文件交付规范】\n'
-  + '当用户要求导出、制作、下载 Word（.docx）报告/方案或 Excel（.xlsx）表格/预算测算表时：\n'
+  + '仅当用户明确要求导出、制作、下载 Word（.docx）报告/方案或 Excel（.xlsx）表格/预算测算表时调用（若只是画图表/对比图/流程图，一律输出页面内 ```qiban-chart 或 ```qiban-widget）：\n'
   + '1. 优先调用本地零延迟工具 qiban_generate_document 校验并生成规范结构；\n'
   + '2. Excel 汇总/占比/平均行务必使用标准 Excel 公式（如 "=SUM(B2:B10)"、"=AVERAGE(C2:C10)"），严禁只填死算结果；\n'
   + '3. 将工具返回的 ```qiban-file 代码块原样输出在最终回复中，前端将即时渲染可预览与一键发送的真实文件卡片。'

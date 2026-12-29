@@ -1,11 +1,11 @@
 /* Interactive qiban-chart/1 block renderer: views, legend, Canvas/table stage & live controls (zero global document). */
 
 import { evaluateChartData, getInitialControlValues, validateChartSpec } from './chart_spec_validator.js';
-import { extractChartMediaId } from './chart_json_repair.js';
 import {
-  buildChartCsv, buildControlsPanel, createDomNode, exportChartCsv, exportChartPng,
+  buildChartCsv, buildControlsPanel, createDomNode,
   renderRichFallback, renderSortableTable
 } from './chart_block_controls.js';
+import { buildChartExportButtons, buildEntityLegend } from './chart_block_chrome.js';
 import {
   renderPieChart, renderRadarChart, resolveChartPalette, resolveEntityColor, setupHiDpiCanvas
 } from './chart_canvas_core.js';
@@ -73,52 +73,25 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     tools.appendChild(viewGroup);
   }
 
-  const exportWrap = createDomNode(doc, 'div', 'qiban-chart-exports');
-  const btnPng = createDomNode(doc, 'button', 'qiban-chart-export-btn', 'PNG');
-  btnPng.type = 'button';
-  const btnCsv = createDomNode(doc, 'button', 'qiban-chart-export-btn', 'CSV');
-  btnCsv.type = 'button';
-  exportWrap.append(btnPng, btnCsv);
-  tools.appendChild(exportWrap);
-  head.append(titleWrap, tools);
-
-  const legend = createDomNode(doc, 'div', 'qiban-chart-legend');
-  const legendBtns = new Map();
-  for (const ent of spec.entities) {
-    const item = createDomNode(doc, 'button', 'qiban-entity-chip');
-    item.type = 'button';
-    item.dataset.entityId = ent.id;
-    const avatarSlot = createDomNode(doc, 'span', 'qiban-entity-avatar');
-    avatarSlot.dataset.entityId = ent.id;
-    const mediaId = extractChartMediaId(ent.img);
-    if (mediaId) {
-      avatarSlot.dataset.mediaId = mediaId;
-      avatarSlot.appendChild(createDomNode(doc, 'span', 'qiban-entity-dot'));
-    } else if (ent.img) {
-      const img = createDomNode(doc, 'img', 'qiban-entity-avatar-img');
-      img.src = ent.img;
-      img.alt = ent.name;
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      avatarSlot.appendChild(img);
-    } else {
-      avatarSlot.appendChild(createDomNode(doc, 'span', 'qiban-entity-dot'));
-    }
-    item.append(avatarSlot, createDomNode(doc, 'span', 'qiban-entity-name', ent.name));
-    item.addEventListener('click', () => {
-      if (state.hiddenIds.has(ent.id)) state.hiddenIds.delete(ent.id);
-      else if (spec.entities.length - state.hiddenIds.size > 1) state.hiddenIds.add(ent.id);
-      state.activeHit = null;
-      redraw();
-    });
-    legendBtns.set(ent.id, item);
-    legend.appendChild(item);
-  }
-
   const stage = createDomNode(doc, 'div', 'qiban-chart-stage');
   const canvas = createDomNode(doc, 'canvas', 'qiban-chart-canvas');
   const summaryBar = createDomNode(doc, 'div', 'qiban-chart-summary');
   summaryBar.hidden = true;
+  const diagBar = createDomNode(doc, 'div', 'qiban-chart-diag');
+  diagBar.hidden = true;
+
+  const { exportWrap } = buildChartExportButtons(doc, {
+    spec, state, canvas, redraw: () => redraw(), onNotice: options.onNotice
+  });
+  tools.appendChild(exportWrap);
+  head.append(titleWrap, tools);
+
+  const { legend, legendBtns } = buildEntityLegend(doc, spec, entId => {
+    if (state.hiddenIds.has(entId)) state.hiddenIds.delete(entId);
+    else if (spec.entities.length - state.hiddenIds.size > 1) state.hiddenIds.add(entId);
+    state.activeHit = null;
+    redraw();
+  });
 
   function scheduleRedraw() {
     if (typeof requestAnimationFrame !== 'function') {
@@ -153,34 +126,6 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     if (e.pointerType === 'mouse') handlePointer(e);
   });
 
-  btnPng.addEventListener('click', () => {
-    if (state.view === 'table' || state.offscreen) {
-      state.offscreen = false;
-      if (state.view === 'table') state.view = spec.views.find(v => v !== 'table') || 'bar';
-      redraw();
-    }
-    const res = exportChartPng(canvas, spec.title, doc);
-    const finish = ok => {
-      btnPng.textContent = ok ? '已存 PNG' : '导出失败';
-      options.onNotice?.(ok ? `已导出 ${res.filename}` : '当前环境不支持 PNG 导出');
-      setTimeout(() => { btnPng.textContent = 'PNG'; }, 1500);
-    };
-    if (res.promise) res.promise.then(() => finish(true), () => finish(Boolean(res.fallback?.())));
-    else finish(res.ok);
-  });
-
-  btnCsv.addEventListener('click', () => {
-    const csv = buildChartCsv(spec, state.evaluated, state.controls);
-    const res = exportChartCsv(csv, spec.title, doc);
-    const finish = ok => {
-      btnCsv.textContent = ok ? '已存 CSV' : '导出失败';
-      options.onNotice?.(ok ? `已导出 ${res.filename}` : 'CSV 导出失败');
-      setTimeout(() => { btnCsv.textContent = 'CSV'; }, 1500);
-    };
-    if (res.promise) res.promise.then(() => finish(true), () => finish(Boolean(res.fallback?.())));
-    else finish(res.ok);
-  });
-
   function redraw() {
     const palette = resolveChartPalette(options.themeMode || hostEl);
     state.evaluated = evaluateChartData(spec, state.controls);
@@ -211,7 +156,15 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
       summaryBar.hidden = true;
     }
 
+    if (state.evaluated.diagnostic) {
+      diagBar.hidden = false;
+      diagBar.textContent = state.evaluated.diagnostic;
+    } else {
+      diagBar.hidden = true;
+    }
+
     if (state.view === 'table') {
+      if (stage.style) stage.style.minHeight = '';
       renderSortableTable(stage, doc, spec, visibleRows, state.sort, col => {
         state.sort = state.sort.col === col
           ? { col, dir: state.sort.dir === 1 ? -1 : (state.sort.dir === -1 ? 0 : 1) }
@@ -224,20 +177,22 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     if (canvas.parentElement !== stage) stage.replaceChildren(canvas);
     const measuredW = stage.clientWidth || (card.clientWidth > 28 ? card.clientWidth - 28 : 0) || options.width || 340;
     const width = Math.max(240, Math.min(680, measuredW));
-    const height = state.view === 'radar' || state.view === 'pie' ? 248 : 232;
+    const height = state.view === 'radar' || state.view === 'pie' ? 252 : 246;
+    state.lastStageHeight = height;
+    if (stage.style) stage.style.minHeight = `${height}px`;
     const layout = setupHiDpiCanvas(canvas, width, height, options.dpr);
     if (!layout.ctx) return;
     const payload = { labels: spec.labels, rows: visibleRows };
     const renderer = state.view === 'radar' ? renderRadarChart
       : (state.view === 'pie' ? renderPieChart
         : (state.view === 'line' ? renderLineChart : renderBarChart));
-    state.lastHits = renderer(layout.ctx, layout, payload, palette, { activeHit: state.activeHit });
+    state.lastHits = renderer(layout.ctx, layout, payload, palette, { activeHit: state.activeHit, unit: spec.unit || '' });
     if (state.activeHit) {
       drawChartTooltip(layout.ctx, layout, state.activeHit, palette, { rows: visibleRows, unit: spec.unit || '' });
     }
   }
 
-  card.append(head, legend, stage, summaryBar, controlsWrap);
+  card.append(head, legend, stage, summaryBar, controlsWrap, diagBar);
   hostEl.replaceChildren(card);
   redraw();
 
@@ -277,6 +232,9 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     releaseCanvas() {
       if (state.offscreen) return;
       state.offscreen = true;
+      const lockH = Math.max(160, Math.round(stage.clientHeight || state.lastStageHeight || 246));
+      if (stage.style) stage.style.minHeight = `${lockH}px`;
+      if (canvas.style) canvas.style.height = `${lockH}px`;
       canvas.width = 1;
       canvas.height = 1;
     },

@@ -75,7 +75,7 @@ import WebKit
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvas)
+        .background(palette.canvas.ignoresSafeArea())
         .preferredColorScheme(palette.colorScheme)
         .tint(palette.accent)
         .task {
@@ -167,15 +167,15 @@ private struct ChatWebSurface: UIViewRepresentable {
     let canvasColor: UIColor
 
     func makeUIView(context: Context) -> NonAnimatedWebViewContainer {
-        let container = NonAnimatedWebViewContainer(webView: view, backgroundColor: canvasColor)
-        container.updateBackground(canvasColor)
+        let container = NonAnimatedWebViewContainer(webView: view, backgroundColor: canvasColor, opaque: true)
+        container.updateBackground(canvasColor, opaque: true)
         return container
     }
 
     func updateUIView(_ uiView: NonAnimatedWebViewContainer, context: Context) {
-        uiView.isOpaque = false
+        uiView.isOpaque = true
         uiView.attach(view)
-        uiView.updateBackground(canvasColor)
+        uiView.updateBackground(canvasColor, opaque: true)
     }
 }
 

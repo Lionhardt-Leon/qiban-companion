@@ -8,38 +8,10 @@ import {
 import { getKbSummarizeState, pauseKbSummarize, summarizeKbFolder } from './assistant_kb_summarizer.js';
 import { buildKbImportPayload } from './assistant_kb_upload.js';
 import { openKbFilePreview, stopKbChapterAudio } from './ui_kb_preview.js';
+import { patchKbProgressInPlace, renderKbCardHtml, renderKbTreeGroupsHtml } from './assistant_kb_cards.js';
 
 const ACCEPT_EXTS = '.zip,.txt,.md,.csv,.json,.docx';
-const TREE_GROUPS = Object.freeze([
-  ['chapters', '原著分章/', '只读原文'],
-  ['index', '索引/', '目录与梗概'],
-  ['archive', '档案/', '人物与笔记']
-]);
-
-const formatCharCount = n => ((Number(n) || 0) >= 10000 ? `${((Number(n) || 0) / 10000).toFixed(1)} 万字` : `${Number(n) || 0} 字`);
 const stripFileExt = name => String(name || '').replace(/\.[^.]+$/, '').trim() || '未命名知识库';
-
-function resolveProgress(folder, live) {
-  const total = Math.max(0, Number(live?.total ?? folder.summaryTotal ?? folder.chapterCount) || 0);
-  const done = Math.min(total, Math.max(0, Number(live?.done ?? folder.summaryDone) || 0));
-  const failed = Array.isArray(live?.failed) ? live.failed.length : Math.max(0, Number(live?.failedCount ?? live?.failed ?? 0) || 0);
-  const status = String(live?.status || folder.summaryStatus || 'idle');
-  const running = Boolean(live?.running || status === 'running');
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-  const label = running ? '并发建档中…' : (status === 'paused' ? '已暂停' : (pct >= 100 && total > 0 ? '建档已完成' : (failed > 0 ? `部分失败 (${failed})` : '待建档')));
-  return { total, done, failed, status, running, pct, label, etaShort: String(live?.etaShort || ''), etaText: String(live?.etaText || '') };
-}
-
-function renderTreeGroupsHtml(folderId, groups, query) {
-  const q = String(query || '').trim().toLowerCase();
-  return TREE_GROUPS.map(([key, label, badge]) => {
-    const list = (groups?.[key] || []).filter(item => !q || `${item.title || ''} ${item.name || ''} ${item.path || ''}`.toLowerCase().includes(q));
-    const itemsHtml = list.length
-      ? list.map(it => `<button type="button" class="kb-tree-entry" data-kb-open-file="${escapeHtml(it.path)}" data-kb-folder="${escapeHtml(folderId)}"><span class="kb-entry-name">${escapeHtml(it.title || it.name || it.path)}</span><span class="kb-entry-meta">${escapeHtml(formatCharCount(it.charCount || 0))}</span></button>`).join('')
-      : '<div class="kb-tree-empty">无匹配文档</div>';
-    return `<div class="kb-tree-group"><div class="kb-tree-group-head"><strong>${escapeHtml(label)}</strong><span class="kb-meta-text">${list.length} 项 · ${escapeHtml(badge)}</span></div><div class="kb-tree-items">${itemsHtml}</div></div>`;
-  }).join('');
-}
 
 export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpdated, showToast, deps = {} } = {}) {
   if (!modal) return;
@@ -85,37 +57,6 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     return res;
   };
 
-  const renderCard = (folder, mountedId, canMount) => {
-    const id = escapeHtml(folder.folderId);
-    const p = resolveProgress(folder, st.live.get(folder.folderId) || kb.getKbSummarizeState(folder.folderId));
-    const isMounted = mountedId === folder.folderId;
-    const isExpanded = st.expandedId === folder.folderId;
-    const isArmed = st.armedDel === folder.folderId;
-    const tone = p.pct >= 100 && p.total > 0 ? 'is-done' : (p.failed > 0 ? 'is-warn' : '');
-    const tree = isExpanded ? st.treeCache.get(folder.folderId) : null;
-    const treeHtml = isExpanded
-      ? `<div class="kb-tree-panel"><input id="kb-tree-filter" class="kb-filter-input" type="search" placeholder="快速过滤章节或档案…" value="${escapeHtml(st.filter)}"><div class="kb-tree-groups">${tree?.groups ? renderTreeGroupsHtml(folder.folderId, tree.groups, st.filter) : '<div class="kb-tree-empty">正在加载目录树…</div>'}</div></div>`
-      : '';
-    return `<article class="kb-card ${isMounted ? 'is-mounted' : ''}" data-kb-card="${id}">
-      <div class="kb-card-head">
-        <div class="kb-card-title-row"><strong class="kb-card-name">${escapeHtml(folder.name || folder.folderId)}</strong><span class="kb-format-pill">${escapeHtml(String(folder.format || 'txt').toUpperCase())}</span></div>
-        <div class="kb-meta-row"><span>${escapeHtml(formatCharCount(folder.totalChars))}</span><span>共 ${Number(folder.chapterCount) || 0} 章</span><span>${escapeHtml(p.label)}</span></div>
-      </div>
-      <div class="kb-prog-wrap">
-        <div class="kb-prog-head"><span class="kb-meta-text">建档进度</span><strong class="kb-prog-count">已完成 ${p.done} / ${p.total} 章${p.etaShort ? ` · ${escapeHtml(p.etaShort)}` : ''}</strong></div>
-        <div class="kb-prog-track"><div class="kb-prog-fill ${tone}" style="width:${p.pct}%"></div></div>
-        ${p.running ? '<div class="kb-wake-hint">建档中保持亮屏更快（随时支持暂停续跑）</div>' : ''}
-      </div>
-      <div class="kb-card-actions">
-        ${p.running ? `<button type="button" class="btn kb-mini-btn" data-kb-pause="${id}">暂停建档</button>` : `<button type="button" class="btn btn-primary kb-mini-btn" data-kb-summarize="${id}" ${st.importing ? 'disabled' : ''}>${p.done > 0 && p.done < p.total ? '断点续跑' : '一键并发建档'}</button>`}
-        ${!p.running && (p.failed > 0 || p.status === 'partial') ? `<button type="button" class="btn kb-mini-btn" data-kb-retry="${id}">重试失败章</button>` : ''}
-        <button type="button" class="btn kb-mini-btn kb-mount-btn ${isMounted ? 'is-mounted' : ''}" data-kb-mount="${id}" ${canMount ? '' : 'disabled title="仅助理私聊支持挂载"'}>${isMounted ? '已挂载' : '挂载到当前对话'}</button>
-        <button type="button" class="btn kb-mini-btn" data-kb-toggle="${id}">${isExpanded ? '收起目录' : '展开目录'}</button>
-        <button type="button" class="btn btn-danger kb-mini-btn kb-del-btn ${isArmed ? 'is-armed' : ''}" data-kb-delete="${id}" ${st.busy ? 'disabled' : ''}>${isArmed ? '确认删除' : '删除'}</button>
-      </div>${treeHtml}
-    </article>`;
-  };
-
   const handleImportFile = async file => {
     if (!file || st.importing) return;
     st.importing = true;
@@ -150,9 +91,19 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     const assistConv = getAssistantConv();
     const mountedId = assistConv ? (kb.getMountedKbFolder(assistConv.id)?.folderId || '') : '';
     const cardsHtml = st.folders.length
-      ? st.folders.map(f => renderCard(f, mountedId, Boolean(assistConv))).join('')
+      ? st.folders.map(f => renderKbCardHtml(f, {
+        live: st.live.get(f.folderId) || kb.getKbSummarizeState(f.folderId),
+        mountedId,
+        canMount: Boolean(assistConv),
+        expandedId: st.expandedId,
+        tree: st.expandedId === f.folderId ? st.treeCache.get(f.folderId) : null,
+        filter: st.filter,
+        armedDel: st.armedDel,
+        importing: st.importing,
+        busy: st.busy
+      })).join('')
       : '<div class="kb-empty">尚未导入任何文件夹知识库。点击上方按钮导入百万字小说或文档包（支持 ZIP / TXT / MD / CSV / JSON / DOCX）。</div>';
-    modal.innerHTML = `<div class="sheet-panel kb-sheet" role="dialog" aria-label="本地文件夹知识库"><div class="sheet-head"><div class="kb-head-title"><strong>本地文件夹知识库</strong><span class="kb-badge">离线分章检索 · 独立存储不入云备份</span></div><button type="button" class="btn" data-kb-close>完成</button></div><div class="sheet-body kb-body"><div class="kb-import-bar"><input id="kb-file-input" type="file" accept="${ACCEPT_EXTS}" hidden><button type="button" class="btn btn-primary" data-kb-import ${st.importing ? 'disabled' : ''}>${st.importing ? '正在离主线程解压分章…' : '＋ 导入文档 / ZIP'}</button><span class="kb-meta-text">支持 .zip / .txt / .md / .csv / .json / .docx</span></div>${st.banner ? `<div class="kb-status-banner ${st.isErr ? 'is-error' : ''}">${escapeHtml(st.banner)}</div>` : ''}<div class="kb-list">${cardsHtml}</div></div></div>`;
+    modal.innerHTML = `<div class="sheet-panel kb-sheet" role="dialog" aria-label="本地文件夹知识库"><div class="sheet-head"><div class="kb-head-title"><strong>本地文件夹知识库</strong><span class="kb-badge">离线分章检索 · 独立存储不入云备份</span></div><button type="button" class="btn" data-kb-close>完成</button></div><div class="sheet-body kb-body"><div class="kb-import-bar"><input id="kb-file-input" type="file" accept="${ACCEPT_EXTS}" hidden><button type="button" class="btn btn-primary" data-kb-import ${st.importing ? 'disabled' : ''}>${st.importing ? '正在离主线程解压分章…' : '＋ 导入文档 / ZIP'}</button><span class="kb-meta-text">支持 .zip / .txt / .md / .csv / .json / .docx</span></div><div class="kb-status-banner ${st.isErr ? 'is-error' : ''}" data-kb-banner ${st.banner ? '' : 'hidden'}>${escapeHtml(st.banner)}</div><div class="kb-list">${cardsHtml}</div></div></div>`;
     const fileInput = modal.querySelector('#kb-file-input');
     if (fileInput) fileInput.onchange = e => void handleImportFile(e.target.files?.[0]);
     const filterInput = modal.querySelector('#kb-tree-filter');
@@ -161,7 +112,7 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
         st.filter = e.target.value;
         const groupsEl = modal.querySelector('.kb-tree-groups');
         const tree = st.treeCache.get(st.expandedId);
-        if (groupsEl && tree?.groups) groupsEl.innerHTML = renderTreeGroupsHtml(st.expandedId, tree.groups, st.filter);
+        if (groupsEl && tree?.groups) groupsEl.innerHTML = renderKbTreeGroupsHtml(st.expandedId, tree.groups, st.filter);
         else render();
       };
     }
@@ -178,7 +129,9 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
         onProgress: prog => {
           st.live.set(folderId, prog);
           if (prog?.etaText) setBanner(prog.etaText, false);
-          render();
+          const folder = st.folders.find(f => f.folderId === folderId);
+          const patched = patchKbProgressInPlace(modal, folder, prog, { banner: st.banner, isErr: st.isErr });
+          if (!patched) render();
         }
       });
       st.live.delete(folderId);
