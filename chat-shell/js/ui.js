@@ -203,7 +203,7 @@ const openContactSheet = (existing = null) => openContactModal($('contact-modal'
   onSave: card => {
     const next = { ...state.store, characters: [...state.store.characters] }, idx = next.characters.findIndex(c => c.id === card.id);
     if (idx >= 0) next.characters[idx] = card; else next.characters.unshift(card);
-    const conv = ensurePrivateConversation(next, card);
+    const conv = ensurePrivateConversation(next, card, { syncMode: true });
     if (conv) { conv.title = card.name; conv.avatar = card.avatar; next.activeConversationId = conv.id; }
     state.store = saveAppStore(next); toggleDrawer(false); renderAll();
   }

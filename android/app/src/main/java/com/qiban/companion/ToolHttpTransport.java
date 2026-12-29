@@ -10,6 +10,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 /**
  * Pure-JVM (zero android.*) injectable bounded HTTP transport with SSRF DNS enforcement
@@ -74,11 +76,13 @@ interface ToolHttpTransport {
                 boolean returnRedirects
         ) throws IOException {
             URI uri = ToolUrlGuard.validatePublicHttpUrl(url);
+            boolean fakeIpBypass = false;
             if (enforceDnsSsrf) {
-                String blocked = ToolUrlGuard.validateResolvedHostIps(uri.getHost());
-                if (blocked != null) {
-                    throw new ToolUrlGuard.BlockedUrlException("blocked_ssrf: " + blocked, true);
+                ToolUrlGuard.DnsValidationResult dns = ToolUrlGuard.validateResolvedHostIpsResult(uri.getHost());
+                if (dns.blockedReason != null) {
+                    throw new ToolUrlGuard.BlockedUrlException("blocked_ssrf: " + dns.blockedReason, true);
                 }
+                fakeIpBypass = dns.fakeIpBypass;
             }
             HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection();
             conn.setConnectTimeout(connectTimeoutMs);
@@ -106,6 +110,9 @@ interface ToolHttpTransport {
                         respHeaders.put(e.getKey().toLowerCase(Locale.ROOT), String.join(",", e.getValue()));
                     }
                 }
+                if (fakeIpBypass) {
+                    respHeaders.put("x-qiban-fakeip-bypass", "1");
+                }
                 if (status >= 300 && status < 400) {
                     if (returnRedirects) {
                         return new HttpResponse(status, respHeaders, new byte[0]);
@@ -117,11 +124,26 @@ interface ToolHttpTransport {
                     throw new IOException("response exceeds size limit");
                 }
                 InputStream in = status < 400 ? conn.getInputStream() : conn.getErrorStream();
+                in = unwrapContentEncoding(in, respHeaders.get("content-encoding"));
                 byte[] bytes = readBounded(in, maxBytes);
                 return new HttpResponse(status, respHeaders, bytes);
             } finally {
                 conn.disconnect();
             }
+        }
+
+        private static InputStream unwrapContentEncoding(InputStream in, String encoding) throws IOException {
+            if (in == null || encoding == null || encoding.isEmpty()) {
+                return in;
+            }
+            String lower = encoding.toLowerCase(Locale.ROOT);
+            if (lower.contains("gzip")) {
+                return new GZIPInputStream(in);
+            }
+            if (lower.contains("deflate")) {
+                return new InflaterInputStream(in);
+            }
+            return in;
         }
 
         private static byte[] readBounded(InputStream in, int maxBytes) throws IOException {

@@ -14,6 +14,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     @Published var status=""
     @Published var error:String?
     @Published var ready=false
+    @Published var recoveryStalled=false
     @Published var pane:ChatNativePane?
     @Published var exportFile:ChatFileExport?
     @Published private(set) var canRecoverState=false
@@ -35,6 +36,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     var isMounted: Bool { webView != nil }
     var isSuspended: Bool { suspended }
     var recoveryState: WebContentRecoveryState { webLifecycle.recoveryState }
+    var recoveryDiagnostics: [String: Any] { recoveryCoordinator.diagnosticsSnapshot() }
     var serverDiagnostics: [String: Any] {
         server?.diagnosticsSnapshot() ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
     }
@@ -49,6 +51,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var sessionID=UUID()
     private var refreshID:UUID?
     private let webLifecycle = ChatWebLifecycleCoordinator()
+    private let recoveryCoordinator = ChatRecoveryCoordinator()
     private var contentProcessTerminated: Bool { webLifecycle.contentProcessTerminated }
     private var suspended: Bool { webLifecycle.suspended }
     private var exportContinuation:CheckedContinuation<[String:Any],Error>?
@@ -89,10 +92,18 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         super.init()
         webLifecycle.bind(
             ensureServer: { [weak self] in await self?.ensureLoopbackServerAlive() ?? false },
-            onReload: { [weak self] in await self?.reloadAfterTermination() },
+            onReload: { [weak self] in await self?.forceRebuildLoopbackAndReload(reason: "webcontent_terminated") },
             onStatus: { [weak self] in self?.status = $0 },
             onError: { [weak self] in self?.error = $0 }
         )
+        recoveryCoordinator.onForceRebuildAndReload = { [weak self] reason in
+            await self?.forceRebuildLoopbackAndReload(reason: reason)
+        }
+        recoveryCoordinator.onOverlayUpdate = { [weak self] nextStatus, stalled, nextError in
+            self?.status = nextStatus
+            self?.recoveryStalled = stalled
+            if let nextError { self?.error = nextError }
+        }
     }
     func start() async {
         guard !Task.isCancelled,webView==nil,server==nil else{return}
@@ -162,7 +173,13 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
             }
             activeObserver=NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
-                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+                Task{@MainActor [weak self] in
+                    guard let self else { return }
+                    await self.recoveryCoordinator.verifyLoopbackOnForeground(server: self.server, webView: self.webView, isForegroundVisible: self.webLifecycle.isForegroundVisible) {
+                        self.webLifecycle.markReloadDispatched()
+                        self.error = nil
+                    }
+                }
             }
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
@@ -205,8 +222,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     @discardableResult
     func ensureLoopbackServerAlive() async -> Bool {
-        guard let server = server else { return false }
-        return await server.ensureRunning()
+        await ChatRecoveryCoordinator.ensureLoopbackAlive(server: server)
+    }
+    func manualReconnect() {
+        error = nil
+        webLifecycle.beginManualReload()
+        recoveryCoordinator.triggerManualReconnect()
     }
     func suspend(_ value: Bool) {
         webLifecycle.setSuspended(value, webView: webView) {
@@ -272,6 +293,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func dispose() {
         GameOrientation.setGame(false)
+        recoveryCoordinator.reset()
         webLifecycle.resetForDispose()
         sessionID = UUID()
         refreshID = nil
@@ -295,7 +317,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         guard let view = webView, refreshID == nil else { return }
         if contentProcessTerminated {
             webLifecycle.beginManualReload()
-            Task { await self.reloadAfterTermination() }
+            Task { await self.forceRebuildLoopbackAndReload(reason: "manual_refresh") }
             return
         }
         let ticket = UUID()
@@ -309,7 +331,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 )
                 guard refreshID == ticket, webView === view else { return }
                 error = nil
-                view.reload()
+                await forceRebuildLoopbackAndReload(reason: "manual_refresh")
             } catch {
                 guard refreshID == ticket, webView === view else { return }
                 self.error = "通讯资料尚未写入完成：" + error.localizedDescription
@@ -347,7 +369,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage,replyHandler:@escaping(Any?,String?)->Void) {
         guard message.frameInfo.isMainFrame,let address=message.frameInfo.request.url,let server=server,
               address.scheme?.lowercased()=="http",
-              address.host=="127.0.0.1",address.port==Int(ChatModuleServer.port),address.path.hasPrefix("/"+server.token+"/"),
+              address.host=="127.0.0.1",address.port==Int(server.activePort),address.path.hasPrefix("/"+server.token+"/"),
               let body=message.body as? [String:Any],let command=body["command"] as? String else {replyHandler(nil,"通讯桥只接受已验证的本地主页面请求。");return}
         let ticket=sessionID
         Task {
@@ -361,6 +383,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return try await Task.detached(priority: .userInitiated) { try PortraitLibrary().catalog() }.value
         case "importPortraits":stopSpeech();pane = .portrait;return ["opened":true]
         case "ready":
+            recoveryCoordinator.markReady()
             status = ""
             error = nil
             webLifecycle.markPageReady(webView: webView)
@@ -1016,18 +1039,23 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationAction:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let url=navigationAction.request.url else{decisionHandler(.cancel);return}
-        if let server=server,url.scheme?.lowercased()=="http",url.host=="127.0.0.1",url.port==Int(ChatModuleServer.port),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
+        if let server=server,url.scheme?.lowercased()=="http",url.host=="127.0.0.1",url.port==Int(server.activePort),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
         if navigationAction.navigationType == .linkActivated,["http","https"].contains(url.scheme?.lowercased() ?? ""){UIApplication.shared.open(url)}
         decisionHandler(.cancel)
     }
-    private func reloadAfterTermination() async {
-        guard let view = webView else { return }
-        _ = await ensureLoopbackServerAlive()
-        guard webView === view, let server = server else { return }
-        webLifecycle.markReloadDispatched()
-        error = nil
-        status = "正在恢复本地通讯…"
-        view.load(URLRequest(url: server.pageURL))
+    private func forceRebuildLoopbackAndReload(reason: String) async {
+        await recoveryCoordinator.forceRebuildAndReload(server: server, webView: webView, reason: reason) {
+            self.webLifecycle.markReloadDispatched()
+            self.error = nil
+        }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView, (error as NSError).code != NSURLErrorCancelled else { return }
+        recoveryCoordinator.handleNavigationFailed(reason: "provisional_nav_failed")
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView, (error as NSError).code != NSURLErrorCancelled else { return }
+        recoveryCoordinator.handleNavigationFailed(reason: "nav_failed")
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
@@ -1050,8 +1078,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         if frame.isMainFrame,
            origin.protocol.lowercased() == "http",
            origin.host == "127.0.0.1",
-           origin.port == Int(ChatModuleServer.port),
            let server = server,
+           origin.port == Int(server.activePort),
            frame.request.url?.path.hasPrefix("/" + server.token + "/") == true {
             decisionHandler(.grant)
         } else {

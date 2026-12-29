@@ -3,20 +3,11 @@
 import { evaluateChartData, getInitialControlValues, validateChartSpec } from './chart_spec_validator.js';
 import { extractChartMediaId } from './chart_json_repair.js';
 import {
-  buildChartCsv,
-  buildControlsPanel,
-  createDomNode,
-  exportChartCsv,
-  exportChartPng,
-  renderRichFallback,
-  renderSortableTable
+  buildChartCsv, buildControlsPanel, createDomNode, exportChartCsv, exportChartPng,
+  renderRichFallback, renderSortableTable
 } from './chart_block_controls.js';
 import {
-  renderPieChart,
-  renderRadarChart,
-  resolveChartPalette,
-  resolveEntityColor,
-  setupHiDpiCanvas
+  renderPieChart, renderRadarChart, resolveChartPalette, resolveEntityColor, setupHiDpiCanvas
 } from './chart_canvas_core.js';
 import { drawChartTooltip, hitTestChartPoints, renderBarChart, renderLineChart } from './chart_canvas_cartesian.js';
 
@@ -59,16 +50,21 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
 
   const tools = createDomNode(doc, 'div', 'qiban-chart-tools');
   const viewBtns = new Map();
+  let viewGroup = null;
   if (spec.views.length > 1) {
-    const viewGroup = createDomNode(doc, 'div', 'qiban-chart-views');
+    viewGroup = createDomNode(doc, 'div', 'qiban-chart-views');
     viewGroup.setAttribute('role', 'tablist');
     for (const v of spec.views) {
       const btn = createDomNode(doc, 'button', 'qiban-chart-pill', VIEW_LABELS[v] || v);
       btn.type = 'button';
+      btn.dataset.chartView = v;
+      btn.hidden = false;
       btn.setAttribute('role', 'tab');
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', e => {
+        e?.stopPropagation?.();
         state.view = v;
         state.activeHit = null;
+        state.offscreen = false;
         redraw();
       });
       viewBtns.set(v, btn);
@@ -191,6 +187,8 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     const visibleRows = state.evaluated.rows.filter(r => !state.hiddenIds.has(r.entity.id));
 
     for (const [v, btn] of viewBtns) {
+      btn.hidden = false;
+      if (viewGroup && btn.parentElement !== viewGroup) viewGroup.appendChild(btn);
       btn.classList.toggle('is-active', v === state.view);
       btn.setAttribute('aria-selected', String(v === state.view));
     }
@@ -224,7 +222,8 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     }
     if (state.offscreen) return;
     if (canvas.parentElement !== stage) stage.replaceChildren(canvas);
-    const width = Math.max(240, Math.min(680, stage.clientWidth || options.width || 340));
+    const measuredW = stage.clientWidth || (card.clientWidth > 28 ? card.clientWidth - 28 : 0) || options.width || 340;
+    const width = Math.max(240, Math.min(680, measuredW));
     const height = state.view === 'radar' || state.view === 'pie' ? 248 : 232;
     const layout = setupHiDpiCanvas(canvas, width, height, options.dpr);
     if (!layout.ctx) return;
@@ -273,7 +272,7 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
       state.activeHit = null;
       redraw();
     },
-    getState: () => ({ view: state.view, controls: { ...state.controls }, evaluated: state.evaluated }),
+    getState: () => ({ view: state.view, activeView: state.view, controls: { ...state.controls }, evaluated: state.evaluated }),
     exportCsv: () => buildChartCsv(spec, state.evaluated, state.controls),
     releaseCanvas() {
       if (state.offscreen) return;

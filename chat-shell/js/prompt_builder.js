@@ -66,7 +66,12 @@ export function buildSystemPrompt({
     ? RICH_TOOLS_STATIC_PROTOCOL
     : '';
   if (conversation?.mode === 'assistant') {
-    const baseAssist = String(character?.officePrompt || '').trim() || ASSISTANT_MODE_SYSTEM;
+    const userName = globalThis.window?.QibanProfile?.userName || '你';
+    const charName = character?.name || conversation?.title || '办公助手';
+    const rawAssist = String(character?.officePrompt || '').trim()
+      || (character?.mode === 'assistant' ? String(character?.prompt || '').trim() : '')
+      || ASSISTANT_MODE_SYSTEM;
+    const baseAssist = replaceMacros(rawAssist, charName, userName);
     const coreMem = getFrozenAssistantMemoryPrompt(conversation?.id, storage);
     const mountedKb = getFrozenAssistantKbPrompt(conversation?.id, storage);
     const coreProto = shouldEnableAssistantCoreTools({ conversation, nativeAvailable: richToolsNative })

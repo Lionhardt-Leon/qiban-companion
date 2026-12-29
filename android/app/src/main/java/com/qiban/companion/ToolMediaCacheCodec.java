@@ -162,7 +162,10 @@ final class ToolMediaCacheCodec {
             int maxBytes,
             ToolHttpTransport transport
     ) throws IOException {
-        Map<String, String> headers = Map.of("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5");
+        Map<String, String> headers = Map.of(
+                "Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5",
+                "User-Agent", ToolSearchFetchHelpers.DESKTOP_USER_AGENT
+        );
         String currentUrl = initialUrl;
         for (int hop = 0; hop <= MAX_MEDIA_REDIRECT_HOPS; hop++) {
             ToolHttpTransport.HttpResponse resp;

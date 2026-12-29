@@ -206,7 +206,7 @@ struct HomeHudOverlayView<ARTopHUD: View, ComposerContent: View>: View {
                 Spacer(minLength: 0)
                 if visibility.showsComposer {
                     composer()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.opacity)
                 } else if visibility.showsCollapsedHudHandle {
                     Button(action: onToggleHud) {
                         Capsule()
@@ -221,8 +221,8 @@ struct HomeHudOverlayView<ARTopHUD: View, ComposerContent: View>: View {
                     .transition(.opacity)
                 }
             }
-            .animation(.easeOut(duration: 0.18), value: visibility.showsComposer)
-            .animation(.easeOut(duration: 0.18), value: visibility.showsCollapsedHudHandle)
+            .animation(.easeOut(duration: 0.16), value: visibility.showsComposer)
+            .animation(.easeOut(duration: 0.16), value: visibility.showsCollapsedHudHandle)
         }
         .opacity(chatVisible ? 0.0 : 1.0)
         .allowsHitTesting(!chatVisible)

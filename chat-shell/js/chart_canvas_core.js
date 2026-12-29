@@ -75,7 +75,8 @@ export function setupHiDpiCanvas(canvas, width, height, dpr) {
   canvas.width = Math.round(w * ratio);
   canvas.height = Math.round(h * ratio);
   if (canvas.style) {
-    canvas.style.width = `${w}px`;
+    canvas.style.width = '100%';
+    canvas.style.maxWidth = `${w}px`;
     canvas.style.height = `${h}px`;
   }
   const ctx = canvas.getContext ? canvas.getContext('2d') : null;
@@ -108,10 +109,12 @@ export function renderRadarChart(ctx, layout, data, palette, state = {}) {
   const rings = 4;
   const angleOf = i => -Math.PI / 2 + (Math.PI * 2 * i) / n;
 
-  ctx.strokeStyle = palette.grid;
   ctx.lineWidth = 1;
   for (let r = 1; r <= rings; r++) {
     const rr = (radius * r) / rings;
+    ctx.save();
+    ctx.strokeStyle = r === rings ? palette.axis : palette.grid;
+    if (r < rings && ctx.setLineDash) ctx.setLineDash([3, 3]);
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
       const a = angleOf(i);
@@ -122,6 +125,7 @@ export function renderRadarChart(ctx, layout, data, palette, state = {}) {
     }
     ctx.closePath();
     ctx.stroke();
+    ctx.restore();
   }
 
   ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
@@ -145,7 +149,7 @@ export function renderRadarChart(ctx, layout, data, palette, state = {}) {
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.font = '500 9.5px -apple-system, sans-serif';
+  ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, sans-serif';
   ctx.fillStyle = palette.muted;
   for (let r = 2; r <= rings; r += 2) {
     ctx.fillText(String(Math.round((maxVal * r) / rings)), cx + 4, cy - (radius * r) / rings + 2);
@@ -161,20 +165,29 @@ export function renderRadarChart(ctx, layout, data, palette, state = {}) {
     ctx.beginPath();
     pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
     ctx.closePath();
-    ctx.fillStyle = hexToRgba(color, state.activeHit?.entityIndex === eIdx ? 0.28 : 0.18);
+    const isFocused = state.activeHit?.entityIndex === eIdx;
+    if (typeof ctx.createRadialGradient === 'function') {
+      const rg = ctx.createRadialGradient(cx, cy, radius * 0.08, cx, cy, radius);
+      rg.addColorStop(0, hexToRgba(color, isFocused ? 0.36 : 0.24));
+      rg.addColorStop(1, hexToRgba(color, isFocused ? 0.14 : 0.07));
+      ctx.fillStyle = rg;
+    } else {
+      ctx.fillStyle = hexToRgba(color, isFocused ? 0.28 : 0.18);
+    }
     ctx.fill();
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = isFocused ? 2.4 : 2;
+    ctx.lineJoin = 'round';
     ctx.stroke();
 
     pts.forEach((p, lIdx) => {
       const active = state.activeHit?.entityIndex === eIdx && state.activeHit?.labelIndex === lIdx;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, active ? 5.2 : 3.4, 0, Math.PI * 2);
-      ctx.fillStyle = color;
+      ctx.arc(p.x, p.y, active ? 5.2 : 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = active ? color : palette.bg;
       ctx.fill();
-      ctx.strokeStyle = palette.bg;
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = active ? 2 : 1.8;
       ctx.stroke();
       hits.push({
         kind: 'point', x: p.x, y: p.y, entityIndex: eIdx, labelIndex: lIdx,

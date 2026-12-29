@@ -13,6 +13,18 @@ struct ToolImageCandidate: Sendable {
     let sourceUrl: String
     let width: Int
     let height: Int
+
+    func toDictionary() -> [String: Any] {
+        [
+            "id": id,
+            "url": url,
+            "thumbnailUrl": thumbnailUrl,
+            "title": title,
+            "sourceUrl": sourceUrl,
+            "width": width,
+            "height": height
+        ]
+    }
 }
 
 struct ToolSearchHit: Sendable {
@@ -81,6 +93,7 @@ struct ToolFetchItem: Sendable {
     let siteName: String
     let publishedAt: String
     let slotId: String?
+    let images: [ToolImageCandidate]
 
     func toDictionary() -> [String: Any] {
         if !ok {
@@ -108,6 +121,9 @@ struct ToolFetchItem: Sendable {
         ]
         if let slotId {
             dict["slotId"] = slotId
+        }
+        if !images.isEmpty {
+            dict["images"] = images.map { $0.toDictionary() }
         }
         return dict
     }

@@ -119,6 +119,22 @@ final class ToolSearchFetchModels {
         }
     }
 
+    static final class QueryOutcome {
+        final List<SearchHit> results;
+        final List<ImageHit> images;
+        final boolean failed;
+        final String error;
+        final boolean fakeIpBypass;
+
+        QueryOutcome(List<SearchHit> results, List<ImageHit> images, boolean failed, String error, boolean fakeIpBypass) {
+            this.results = results;
+            this.images = images;
+            this.failed = failed;
+            this.error = error;
+            this.fakeIpBypass = fakeIpBypass;
+        }
+    }
+
     static final class FetchOutcome {
         final int index;
         final JSONObject item;
@@ -185,7 +201,9 @@ final class ToolSearchFetchModels {
             RankedList<SearchHit> rankedResults,
             RankedList<ImageHit> rankedImages,
             ImageCandidateRegistry candidates,
-            ToolKeyPool keyPool
+            ToolKeyPool keyPool,
+            String firstError,
+            boolean fakeIpBypass
     ) {
         try {
             JSONArray resArr = new JSONArray();
@@ -212,14 +230,20 @@ final class ToolSearchFetchModels {
                     .put("concurrency", concurrency)
                     .put("queryCount", queryCount)
                     .put("failedQueries", failedCount)
-                    .put("fallbackUsed", rankedResults.fallbackUsed || rankedImages.fallbackUsed);
+                    .put("fallbackUsed", rankedResults.fallbackUsed || rankedImages.fallbackUsed)
+                    .put("fakeIpBypass", fakeIpBypass);
             boolean ok = failedCount < queryCount || resArr.length() > 0 || imgArr.length() > 0;
-            return new ApiResult(200, new JSONObject()
+            JSONObject body = new JSONObject()
                     .put("ok", ok)
                     .put("mode", mode)
                     .put("results", resArr)
                     .put("images", imgArr)
-                    .put("meta", meta));
+                    .put("meta", meta);
+            if (!ok) {
+                String err = (firstError == null || firstError.isEmpty()) ? "搜索请求未返回有效结果" : firstError;
+                body.put("error", keyPool != null ? keyPool.redactSecrets(err) : err);
+            }
+            return new ApiResult(200, body);
         } catch (Exception e) {
             return error(500, e.getMessage(), keyPool);
         }
@@ -239,6 +263,8 @@ final class ToolSearchFetchModels {
         int succeeded = 0;
         int blocked = 0;
         JSONArray items = new JSONArray();
+        JSONArray allImages = new JSONArray();
+        java.util.Set<String> seenImgIds = new java.util.HashSet<>();
         for (FetchOutcome o : outcomes) {
             if (o.ok) {
                 succeeded++;
@@ -247,6 +273,15 @@ final class ToolSearchFetchModels {
                 blocked++;
             }
             items.put(o.item);
+            JSONArray itemImgs = o.item.optJSONArray("images");
+            if (itemImgs != null) {
+                for (int i = 0; i < itemImgs.length(); i++) {
+                    JSONObject imgObj = itemImgs.optJSONObject(i);
+                    if (imgObj != null && seenImgIds.add(imgObj.optString("id", ""))) {
+                        allImages.put(imgObj);
+                    }
+                }
+            }
         }
         try {
             JSONObject meta = new JSONObject()
@@ -259,6 +294,7 @@ final class ToolSearchFetchModels {
             JSONObject resp = new JSONObject()
                     .put("ok", topError == null && succeeded > 0)
                     .put("items", items)
+                    .put("images", allImages)
                     .put("meta", meta);
             if (topError != null) {
                 resp.put("error", topError);

@@ -242,3 +242,28 @@ export function buildChartTooltipModel(hit, rows = [], resolveColor = null, unit
     leadText: ''
   };
 }
+
+export function hitTestChartPoints(hits, px, py, maxDist = 28) {
+  if (!Array.isArray(hits) || !hits.length) return null;
+  for (const h of hits) {
+    if (h.kind === 'bar' && px >= h.x - 3 && px <= h.x + h.w + 3 && py >= h.y - 6 && py <= h.y + h.h + 6) return h;
+    if (h.kind === 'pie') {
+      const dist = Math.hypot(px - h.cx, py - h.cy);
+      if (dist >= h.innerR - 4 && dist <= h.outerR) {
+        let ang = Math.atan2(py - h.cy, px - h.cx);
+        if (ang < -Math.PI / 2) ang += Math.PI * 2;
+        if (ang >= h.startAngle && ang <= h.endAngle) return h;
+      }
+    }
+  }
+  let best = null;
+  let bestDist = maxDist;
+  for (const h of hits) {
+    const d = Math.hypot(px - (h.kind === 'bar' ? h.cx : h.x), py - (h.kind === 'bar' ? h.cy : h.y));
+    if (d < bestDist) {
+      bestDist = d;
+      best = h;
+    }
+  }
+  return best;
+}

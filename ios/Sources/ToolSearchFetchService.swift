@@ -8,6 +8,15 @@ final class ToolSearchFetchService: @unchecked Sendable {
         let results: [ToolSearchHit]
         let images: [ToolImageHit]
         let failed: Bool
+        let error: String?
+        let fakeIpBypass: Bool
+    }
+
+    private struct FailoverExchange: Sendable {
+        let response: ToolHttpResponse?
+        let lease: ToolKeyLease?
+        let error: String?
+        let fakeIpBypass: Bool
     }
 
     private let keyPool: ToolKeyPool
@@ -84,38 +93,32 @@ final class ToolSearchFetchService: @unchecked Sendable {
         )
 
         let resultPayload = rankedResults.map { $0.toDictionary() }
-        let imagePayload: [[String: Any]] = rankedImages.map { img in
-            let shortId = candidates.register(img)
-            return [
-                "id": shortId,
-                "url": img.url,
-                "thumbnailUrl": img.thumbnailUrl,
-                "title": img.title,
-                "sourceUrl": img.sourceUrl,
-                "width": img.width,
-                "height": img.height,
-                "rerankScore": img.rerankScore,
-                "authority": img.authority
-            ]
-        }
+        let imagePayload = ToolSearchFetchHelpers.buildImagePayloads(rankedImages, candidates: candidates)
 
         let elapsedMs = max(0, currentTimeMs() - startMs)
         let ok = failedCount < spec.queries.count || !resultPayload.isEmpty || !imagePayload.isEmpty
+        let firstError = outcomes.compactMap(\.error).first
+        let fakeIpBypass = outcomes.contains(where: \.fakeIpBypass)
         let meta: [String: Any] = [
             "lane": spec.lane.rawValue,
             "elapsedMs": elapsedMs,
             "concurrency": concurrency,
             "queryCount": spec.queries.count,
             "failedQueries": failedCount,
-            "fallbackUsed": resultFallback || imageFallback
+            "fallbackUsed": resultFallback || imageFallback,
+            "fakeIpBypass": fakeIpBypass
         ]
-        return ("200 OK", encodeJSON([
+        var payload: [String: Any] = [
             "ok": ok,
             "mode": spec.mode,
             "results": resultPayload,
             "images": imagePayload,
             "meta": meta
-        ]))
+        ]
+        if !ok {
+            payload["error"] = firstError ?? "搜索请求未返回有效结果"
+        }
+        return ("200 OK", encodeJSON(payload))
     }
 
     func handleFetch(reqBody: Data) async -> (String, Data) {
@@ -135,7 +138,7 @@ final class ToolSearchFetchService: @unchecked Sendable {
             case .success(let validUrl):
                 validJobs.append((idx, validUrl))
             case .failure(let guardErr):
-                items.append(failedFetchItem(index: idx, url: rawUrl, blocked: true, error: guardErr.localizedDescription, slotId: nil))
+                items.append(ToolSearchFetchHelpers.failedFetchItem(index: idx, url: rawUrl, blocked: true, error: guardErr.localizedDescription, slotId: nil))
             }
         }
 
@@ -186,17 +189,16 @@ final class ToolSearchFetchService: @unchecked Sendable {
         let ordered = items.sorted { $0.index < $1.index }
         let succeeded = ordered.filter(\.ok).count
         let blocked = ordered.filter(\.blocked).count
+        let extractedImages = ToolSearchFetchHelpers.aggregateFetchImages(from: ordered)
         let meta: [String: Any] = [
-            "lane": spec.lane.rawValue,
-            "elapsedMs": max(0, currentTimeMs() - startMs),
-            "concurrency": concurrency,
-            "requestedCount": spec.urls.count,
-            "succeededCount": succeeded,
-            "blockedCount": blocked
+            "lane": spec.lane.rawValue, "elapsedMs": max(0, currentTimeMs() - startMs),
+            "concurrency": concurrency, "requestedCount": spec.urls.count,
+            "succeededCount": succeeded, "blockedCount": blocked
         ]
         return ("200 OK", encodeJSON([
             "ok": succeeded > 0,
             "items": ordered.map { $0.toDictionary() },
+            "images": extractedImages,
             "meta": meta
         ]))
     }
@@ -213,47 +215,65 @@ final class ToolSearchFetchService: @unchecked Sendable {
         if spec.mode == "image_to_image", !spec.imageUrl.isEmpty {
             bodyObj["image_url"] = spec.imageUrl
         }
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys]),
-              let (resp, _) = await executeWithFailover(
-                  url: searchEndpoint,
-                  body: bodyData,
-                  endpoint: .search,
-                  lane: spec.lane,
-                  sessionId: spec.sessionId,
-                  maxBytes: 1_048_576
-              ),
-              (200..<300).contains(resp.statusCode),
-              let parsed = ToolSearchFetchCodec.parseSearchData(resp.data, query: query, mode: spec.mode) else {
-            return RawQueryOutcome(results: [], images: [], failed: true)
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys]) else {
+            return RawQueryOutcome(results: [], images: [], failed: true, error: "failed to encode search payload", fakeIpBypass: false)
         }
-        return RawQueryOutcome(results: parsed.results, images: parsed.images, failed: false)
+        let exchange = await executeWithFailover(
+            url: searchEndpoint,
+            body: bodyData,
+            endpoint: .search,
+            lane: spec.lane,
+            sessionId: spec.sessionId,
+            maxBytes: 1_048_576,
+            validatePayload: { data in
+                ToolSearchFetchCodec.parseSearchData(data, query: query, mode: spec.mode) != nil
+            }
+        )
+        guard let resp = exchange.response else {
+            return RawQueryOutcome(results: [], images: [], failed: true, error: exchange.error ?? "upstream search unreachable", fakeIpBypass: exchange.fakeIpBypass)
+        }
+        guard (200..<300).contains(resp.statusCode),
+              let parsed = ToolSearchFetchCodec.parseSearchData(resp.data, query: query, mode: spec.mode) else {
+            let diag = ToolSearchFetchHelpers.diagnoseHttpResponse(
+                statusCode: resp.statusCode, data: resp.data, headers: resp.headers, keyPool: keyPool
+            )
+            return RawQueryOutcome(results: [], images: [], failed: true, error: diag, fakeIpBypass: exchange.fakeIpBypass)
+        }
+        return RawQueryOutcome(results: parsed.results, images: parsed.images, failed: false, error: nil, fakeIpBypass: exchange.fakeIpBypass)
     }
 
     private func runSingleFetch(index: Int, url: URL, spec: ToolFetchRequestSpec) async -> ToolFetchItem {
         let reqObj: [String: Any] = ["url": url.absoluteString, "format": "markdown"]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: reqObj, options: [.sortedKeys]),
-              let (resp, lease) = await executeWithFailover(
-                  url: fetchEndpoint,
-                  body: bodyData,
-                  endpoint: .fetch,
-                  lane: spec.lane,
-                  sessionId: spec.sessionId,
-                  maxBytes: 2_097_152
-              ) else {
-            return failedFetchItem(index: index, url: url.absoluteString, blocked: false, error: "upstream fetch failed", slotId: nil)
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: reqObj, options: [.sortedKeys]) else {
+            return ToolSearchFetchHelpers.failedFetchItem(index: index, url: url.absoluteString, blocked: false, error: "failed to encode fetch payload", slotId: nil)
+        }
+        let exchange = await executeWithFailover(
+            url: fetchEndpoint, body: bodyData, endpoint: .fetch, lane: spec.lane,
+            sessionId: spec.sessionId, maxBytes: 2_097_152,
+            validatePayload: { data in
+                ToolSearchFetchCodec.parseFetchItem(data: data, index: index, url: url.absoluteString, maxChars: spec.maxChars, slotId: "") != nil
+            }
+        )
+        guard let resp = exchange.response, let lease = exchange.lease else {
+            return ToolSearchFetchHelpers.failedFetchItem(index: index, url: url.absoluteString, blocked: false, error: exchange.error ?? "upstream fetch failed", slotId: nil)
         }
         guard (200..<300).contains(resp.statusCode),
               let item = ToolSearchFetchCodec.parseFetchItem(
-                  data: resp.data,
-                  index: index,
-                  url: url.absoluteString,
-                  maxChars: spec.maxChars,
-                  slotId: lease.slotId
+                  data: resp.data, index: index, url: url.absoluteString, maxChars: spec.maxChars, slotId: lease.slotId
               ) else {
-            let errText = keyPool.redactSecrets("HTTP \(resp.statusCode)")
-            return failedFetchItem(index: index, url: url.absoluteString, blocked: false, error: errText, slotId: lease.slotId)
+            let diag = ToolSearchFetchHelpers.diagnoseHttpResponse(
+                statusCode: resp.statusCode, data: resp.data, headers: resp.headers, keyPool: keyPool
+            )
+            return ToolSearchFetchHelpers.failedFetchItem(index: index, url: url.absoluteString, blocked: false, error: diag, slotId: lease.slotId)
         }
-        return item
+        let rawHits = ToolSearchFetchHelpers.extractMarkdownImages(markdown: item.markdown, pageUrl: url.absoluteString, maxCount: 6)
+        let registered: [ToolImageCandidate] = rawHits.compactMap { candidates.resolve(id: candidates.register($0)) }
+        return ToolFetchItem(
+            index: item.index, url: item.url, ok: true, blocked: false, error: nil,
+            title: item.title, markdown: item.markdown, charCount: item.charCount,
+            truncated: item.truncated, siteName: item.siteName, publishedAt: item.publishedAt,
+            slotId: item.slotId, images: registered
+        )
     }
 
     private func executeWithFailover(
@@ -262,62 +282,52 @@ final class ToolSearchFetchService: @unchecked Sendable {
         endpoint: ToolEndpointKind,
         lane: ToolLane,
         sessionId: String?,
-        maxBytes: Int
-    ) async -> (ToolHttpResponse, ToolKeyLease)? {
+        maxBytes: Int,
+        validatePayload: @Sendable (Data) -> Bool
+    ) async -> FailoverExchange {
         var triedSlots = Set<String>()
-        let maxAttempts = min(2, max(1, keyPool.slotCount))
-        for _ in 0..<maxAttempts {
-            guard let lease = keyPool.acquire(
-                lane: lane,
-                endpoint: endpoint,
-                sessionId: sessionId,
-                excludingSlotIds: triedSlots
-            ) else {
-                return nil
+        let maxAttempts = max(2, min(3, keyPool.slotCount + 1))
+        var lastResp: ToolHttpResponse?
+        var lastLease: ToolKeyLease?
+        var lastErr: String?
+        var anyFakeIp = false
+        for attempt in 0..<maxAttempts {
+            let excluded = triedSlots.count < keyPool.slotCount ? triedSlots : Set<String>()
+            guard let lease = keyPool.acquire(lane: lane, endpoint: endpoint, sessionId: sessionId, excludingSlotIds: excluded) else {
+                break
             }
             triedSlots.insert(lease.slotId)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.timeoutInterval = 15
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("Bearer \(lease.apiKey)", forHTTPHeaderField: "Authorization")
+            ToolSearchFetchHelpers.applyUpstreamApiHeaders(&req, apiKey: lease.apiKey)
             req.httpBody = body
             do {
                 let resp = try await transport.send(req, maxBytes: maxBytes)
+                lastResp = resp
+                lastLease = lease
+                if resp.headers["x-qiban-fakeip-bypass"] == "1" { anyFakeIp = true }
+                let validOk = (200..<300).contains(resp.statusCode) && validatePayload(resp.data)
                 keyPool.recordOutcome(
                     slotId: lease.slotId,
-                    httpStatus: resp.statusCode,
+                    httpStatus: validOk ? resp.statusCode : (resp.statusCode >= 400 ? resp.statusCode : 502),
                     retryAfterHeader: resp.headers["retry-after"]
                 )
-                if (200..<300).contains(resp.statusCode) {
-                    return (resp, lease)
+                if validOk {
+                    return FailoverExchange(response: resp, lease: lease, error: nil, fakeIpBypass: anyFakeIp)
                 }
-                let retryable = resp.statusCode == 402 || resp.statusCode == 429 || (500..<600).contains(resp.statusCode)
-                if !retryable || triedSlots.count >= keyPool.slotCount {
-                    return (resp, lease)
+                let retryable = (200..<300).contains(resp.statusCode)
+                    || resp.statusCode == 402 || resp.statusCode == 429 || (500..<600).contains(resp.statusCode)
+                if !retryable || attempt + 1 >= maxAttempts {
+                    return FailoverExchange(response: resp, lease: lease, error: lastErr, fakeIpBypass: anyFakeIp)
                 }
             } catch {
+                lastErr = keyPool.redactSecrets(error.localizedDescription)
                 keyPool.recordOutcome(slotId: lease.slotId, httpStatus: 503)
+                if attempt + 1 >= maxAttempts { break }
             }
         }
-        return nil
-    }
-
-    private func failedFetchItem(index: Int, url: String, blocked: Bool, error: String, slotId: String?) -> ToolFetchItem {
-        ToolFetchItem(
-            index: index,
-            url: url,
-            ok: false,
-            blocked: blocked,
-            error: error,
-            title: "",
-            markdown: "",
-            charCount: 0,
-            truncated: false,
-            siteName: "",
-            publishedAt: "",
-            slotId: slotId
-        )
+        return FailoverExchange(response: lastResp, lease: lastLease, error: lastErr, fakeIpBypass: anyFakeIp)
     }
 
     private func currentTimeMs() -> Int64 {

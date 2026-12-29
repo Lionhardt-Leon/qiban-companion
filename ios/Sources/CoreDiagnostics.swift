@@ -683,7 +683,8 @@ final class CoreDiagnostics: @unchecked Sendable {
             ),
             "snowbreakArchiveCached": snowArchiveCached,
             "portraitLazyMounted": portraitMounted,
-            "chatServer": chatController?.serverDiagnostics ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
+            "chatServer": chatController?.serverDiagnostics ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)],
+            "chatRecovery": chatController?.recoveryDiagnostics ?? [:]
         ]
 
         // Unified 4-level thermal + <= 6 GiB hardware budget (read-only StageThermalPolicy decision)

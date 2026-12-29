@@ -95,6 +95,7 @@ enum ToolMediaCacheCodec {
             req.httpMethod = "GET"
             req.timeoutInterval = 15
             req.setValue("image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5", forHTTPHeaderField: "Accept")
+            req.setValue(ToolSearchFetchHelpers.desktopUserAgent, forHTTPHeaderField: "User-Agent")
             let response: ToolHttpResponse
             do {
                 response = try await transport.send(req, maxBytes: maxBytes)

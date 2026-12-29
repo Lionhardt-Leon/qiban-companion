@@ -12,6 +12,7 @@ final class ChatModuleServer: @unchecked Sendable {
         var restartAttempt = 0
         var activeStartTask: Task<Bool, Never>?
         var generation: UInt64 = 0
+        var activePort: UInt16 = ChatModuleServer.port
     }
 
     private final class StartAttempt: @unchecked Sendable {
@@ -72,11 +73,12 @@ final class ChatModuleServer: @unchecked Sendable {
     let token = UUID().uuidString
     static let port:UInt16=49157
 
-    var pageURL: URL { URL(string: "http://127.0.0.1:\(bindPort)/\(token)/index.html")! }
+    var activePort: UInt16 { updateState { $0.activePort } }
+    var pageURL: URL { URL(string: "http://127.0.0.1:\(activePort)/\(token)/index.html")! }
     var isListening: Bool { updateState { $0.running && $0.hasListener } }
     func diagnosticsSnapshot() -> [String: Any] {
-        let snap = updateState { (listening: $0.running && $0.hasListener, attempt: $0.restartAttempt) }
-        return ["isListening": snap.listening, "restartAttempt": snap.attempt, "port": Int(bindPort)]
+        let snap = updateState { (listening: $0.running && $0.hasListener, attempt: $0.restartAttempt, port: $0.activePort) }
+        return ["isListening": snap.listening, "restartAttempt": snap.attempt, "port": Int(snap.port)]
     }
 
     init(root: URL, port: UInt16 = ChatModuleServer.port, artRoot: URL? = nil,
@@ -86,6 +88,7 @@ final class ChatModuleServer: @unchecked Sendable {
          asyncGetHandler: (@Sendable (String, String?) async -> (String, String, Data)?)? = nil) {
         self.root = root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort = port
+        self.state.activePort = port
         self.artRoot = artRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.presentationRoot = presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.stickerRoot = stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
@@ -109,11 +112,12 @@ final class ChatModuleServer: @unchecked Sendable {
     private func listeningStatus() -> (listening: Bool, stopped: Bool) {
         updateState { ($0.running && $0.hasListener, $0.stoppedExplicitly) }
     }
-    private func setListening(_ value: Bool, ticket: UInt64) {
+    private func setListening(_ value: Bool, ticket: UInt64, resolvedPort: UInt16? = nil) {
         updateState { s in
             guard s.generation == ticket else { return }
             s.running = value
             s.hasListener = value
+            if let resolvedPort, resolvedPort > 0 { s.activePort = resolvedPort }
             if value { s.restartAttempt = 0 }
         }
     }
@@ -133,7 +137,7 @@ final class ChatModuleServer: @unchecked Sendable {
         }
     }
 
-    func start() async throws {
+    func start(useEphemeralPort: Bool = false) async throws {
         let ticket = updateState { s -> UInt64 in
             s.generation &+= 1
             s.stoppedExplicitly = false
@@ -147,15 +151,15 @@ final class ChatModuleServer: @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                self.teardownNetworkLocked(includeClients: false)
+                self.teardownNetworkLocked(includeClients: true)
                 do {
                     let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
                     parameters.allowLocalEndpointReuse = true
-                    guard let endpointPort = NWEndpoint.Port(rawValue: self.bindPort) else {
+                    guard let targetPort = useEphemeralPort ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: self.bindPort) else {
                         continuation.resume(throwing: CompanionError.message("本地静态服务端口无效。"))
                         return
                     }
-                    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+                    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: targetPort)
                     let listener = try NWListener(using: parameters)
                     self.listener = listener
                     let attempt = StartAttempt(continuation: continuation) { [weak self] in
@@ -181,7 +185,7 @@ final class ChatModuleServer: @unchecked Sendable {
                         let isCurrent = (self.listener === listener) && (self.updateState { $0.generation } == ticket)
                         switch state {
                         case .ready where isCurrent:
-                            self.setListening(true, ticket: ticket)
+                            self.setListening(true, ticket: ticket, resolvedPort: listener?.port?.rawValue)
                             attempt.finish(.success(()))
                         case .ready:
                             listener?.stateUpdateHandler = nil
@@ -262,6 +266,20 @@ final class ChatModuleServer: @unchecked Sendable {
             return created
         }
         return await task.value
+    }
+
+    @discardableResult
+    func forceRestart() async -> Bool {
+        let prev = updateState { s -> Task<Bool, Never>? in
+            let existing = s.activeStartTask
+            s.activeStartTask = nil
+            return existing
+        }
+        prev?.cancel()
+        if (try? await start(useEphemeralPort: false)) != nil {
+            return true
+        }
+        return (try? await start(useEphemeralPort: true)) != nil
     }
 
     func simulateListenerDropForTesting() {
@@ -346,8 +364,9 @@ final class ChatModuleServer: @unchecked Sendable {
         let lines = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")
         let request = (lines.first ?? "").split(separator: " ")
         let isHead = (request.first == "HEAD")
+        let currentPort = activePort
         guard request.count == 3,
-              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(bindPort)" }),
+              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(currentPort)" }),
               let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
             return
@@ -364,6 +383,10 @@ final class ChatModuleServer: @unchecked Sendable {
             relative = "api/tools/media-cache"
         } else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
+            return
+        }
+        if ["GET", "HEAD"].contains(method), relative == "api/health" {
+            sendResponse(Self.formatHTTP(status: "200 OK", mime: "application/json; charset=utf-8", body: Data(#"{"ok":true}"#.utf8), isHead: isHead), to: client, id: id)
             return
         }
         if method == "POST", let asyncHandler = asyncPostHandler {

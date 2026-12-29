@@ -32,16 +32,8 @@ final class ToolWeatherService: @unchecked Sendable {
     }
 
     static func readCachedLocationIfAuthorized() async -> (lat: Double, lon: Double)? {
-        await MainActor.run {
-            let mgr = CLLocationManager()
-            let status = mgr.authorizationStatus
-            guard status == .authorizedWhenInUse || status == .authorizedAlways,
-                  let coord = mgr.location?.coordinate,
-                  coord.latitude.isFinite, coord.longitude.isFinite else {
-                return nil
-            }
-            return (coord.latitude, coord.longitude)
-        }
+        let requester = await MainActor.run { ToolLocationRequester() }
+        return await requester.requestCoordinate(timeoutSeconds: 6.0)
     }
 
     func handleWeather(reqBody: Data) async -> (String, Data) {
@@ -69,7 +61,10 @@ final class ToolWeatherService: @unchecked Sendable {
                 return errorJSON("400 Bad Request", "invalid lat/lon coordinates")
             }
         } else if spec.city.isEmpty {
-            return errorJSON("400 Bad Request", "missing city or lat/lon")
+            let msg = spec.useDeviceLocation
+                ? "未获得设备定位授权或定位超时，请提供具体城市名称（如「上海」「威海荣成」）。"
+                : "missing city or lat/lon"
+            return errorJSON("400 Bad Request", msg)
         }
 
         var fallbackFrom: String?
@@ -149,33 +144,37 @@ final class ToolWeatherService: @unchecked Sendable {
     }
 
     private func geocodeOpenMeteo(city: String, lang: String) async throws -> ToolWeatherLocation {
-        var comps = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
-        comps.queryItems = [
-            URLQueryItem(name: "name", value: city),
-            URLQueryItem(name: "count", value: "1"),
-            URLQueryItem(name: "language", value: lang.isEmpty ? "zh" : lang),
-            URLQueryItem(name: "format", value: "json")
-        ]
-        guard let url = comps.url else {
-            throw CompanionError.message("城市编码地址无效。")
+        let candidates = ToolWeatherGeoHelper.buildGeocodeCandidates(city)
+        for cand in candidates {
+            var comps = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+            comps.queryItems = [
+                URLQueryItem(name: "name", value: cand.query),
+                URLQueryItem(name: "count", value: "1"),
+                URLQueryItem(name: "language", value: lang.isEmpty ? "zh" : lang),
+                URLQueryItem(name: "format", value: "json")
+            ]
+            guard let url = comps.url,
+                  let data = try? await getRawData(url: url, headers: [:]),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rows = json["results"] as? [[String: Any]],
+                  let first = rows.first,
+                  let la = ToolSearchFetchCodec.extractDouble(first["latitude"]),
+                  let lo = ToolSearchFetchCodec.extractDouble(first["longitude"]) else {
+                continue
+            }
+            let matched = first["name"] as? String ?? cand.query
+            let displayName = cand.isPrefectureFallback ? "\(matched)（原查：\(city)）" : matched
+            return ToolWeatherLocation(
+                name: displayName,
+                region: first["admin1"] as? String ?? "",
+                country: first["country"] as? String ?? "",
+                lat: la,
+                lon: lo,
+                timezone: first["timezone"] as? String ?? "auto",
+                locationId: nil
+            )
         }
-        let data = try await getRawData(url: url, headers: [:])
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let rows = json["results"] as? [[String: Any]],
-              let first = rows.first,
-              let la = ToolSearchFetchCodec.extractDouble(first["latitude"]),
-              let lo = ToolSearchFetchCodec.extractDouble(first["longitude"]) else {
-            throw CompanionError.message("未找到城市：\(city)")
-        }
-        return ToolWeatherLocation(
-            name: first["name"] as? String ?? city,
-            region: first["admin1"] as? String ?? "",
-            country: first["country"] as? String ?? "",
-            lat: la,
-            lon: lo,
-            timezone: first["timezone"] as? String ?? "auto",
-            locationId: nil
-        )
+        throw CompanionError.message("未找到城市：\(city)")
     }
 
     private func fetchQWeather(

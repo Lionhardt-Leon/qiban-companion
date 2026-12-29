@@ -3,7 +3,6 @@ package com.qiban.companion;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -12,6 +11,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.function.Predicate;
 import org.json.JSONObject;
 
 /**
@@ -20,29 +20,18 @@ import org.json.JSONObject;
  * pre-flight {@link ToolUrlGuard} SSRF blocking, and short-ID image candidate registration.
  */
 final class ToolSearchFetchService {
-    private static final class QueryOutcome {
-        final List<ToolSearchFetchModels.SearchHit> results;
-        final List<ToolSearchFetchModels.ImageHit> images;
-        final boolean failed;
-
-        QueryOutcome(
-                List<ToolSearchFetchModels.SearchHit> results,
-                List<ToolSearchFetchModels.ImageHit> images,
-                boolean failed
-        ) {
-            this.results = results;
-            this.images = images;
-            this.failed = failed;
-        }
-    }
-
     private static final class ExchangePair {
         final ToolHttpTransport.HttpResponse response;
         final ToolKeyPoolModels.KeyLease lease;
+        final String error;
+        final boolean fakeIpBypass;
 
-        ExchangePair(ToolHttpTransport.HttpResponse response, ToolKeyPoolModels.KeyLease lease) {
+        ExchangePair(ToolHttpTransport.HttpResponse response, ToolKeyPoolModels.KeyLease lease,
+                     String error, boolean fakeIpBypass) {
             this.response = response;
             this.lease = lease;
+            this.error = error;
+            this.fakeIpBypass = fakeIpBypass;
         }
     }
 
@@ -109,18 +98,26 @@ final class ToolSearchFetchService {
         String sessionId = obj.optString("sessionId", "");
         int concurrency = Math.min(maxConc, effectiveQueries.size());
 
-        List<Callable<QueryOutcome>> tasks = new ArrayList<>();
+        List<Callable<ToolSearchFetchModels.QueryOutcome>> tasks = new ArrayList<>();
         for (String q : effectiveQueries) {
             tasks.add(() -> runSingleSearch(q, mode, imageUrl, count, lane, sessionId));
         }
-        List<QueryOutcome> outcomes = runBounded(tasks, concurrency);
+        List<ToolSearchFetchModels.QueryOutcome> outcomes = runBounded(tasks, concurrency);
 
         int failedCount = 0;
+        String firstError = null;
+        boolean fakeIpBypass = false;
         List<ToolSearchFetchModels.SearchHit> allHits = new ArrayList<>();
         List<ToolSearchFetchModels.ImageHit> allImages = new ArrayList<>();
-        for (QueryOutcome o : outcomes) {
+        for (ToolSearchFetchModels.QueryOutcome o : outcomes) {
             if (o.failed) {
                 failedCount++;
+                if (firstError == null && o.error != null) {
+                    firstError = o.error;
+                }
+            }
+            if (o.fakeIpBypass) {
+                fakeIpBypass = true;
             }
             allHits.addAll(o.results);
             allImages.addAll(o.images);
@@ -131,7 +128,7 @@ final class ToolSearchFetchService {
         var rankedImages = ToolSearchFetchCodec.rankImages(allImages, minRerank, minAuth, limit);
         return ToolSearchFetchModels.buildSearchResponse(
                 mode, effectiveQueries.size(), failedCount, concurrency, lane, startMs,
-                rankedResults, rankedImages, candidates, keyPool
+                rankedResults, rankedImages, candidates, keyPool, firstError, fakeIpBypass
         );
     }
 
@@ -176,7 +173,7 @@ final class ToolSearchFetchService {
         );
     }
 
-    private QueryOutcome runSingleSearch(
+    private ToolSearchFetchModels.QueryOutcome runSingleSearch(
             String query, String mode, String imageUrl, int count, ToolKeyPoolModels.Lane lane, String sessionId
     ) {
         try {
@@ -189,16 +186,28 @@ final class ToolSearchFetchService {
             }
             ExchangePair pair = executeWithFailover(
                     searchEndpoint, body.toString().getBytes(StandardCharsets.UTF_8),
-                    ToolKeyPoolModels.EndpointKind.SEARCH, lane, sessionId, 1_048_576
+                    ToolKeyPoolModels.EndpointKind.SEARCH, lane, sessionId, 1_048_576,
+                    raw -> isSearchPayloadValid(raw, query, mode)
             );
-            if (pair == null || pair.response.statusCode < 200 || pair.response.statusCode >= 300) {
-                return new QueryOutcome(List.of(), List.of(), true);
+            if (pair == null || pair.response == null) {
+                String err = pair != null && pair.error != null ? pair.error : "upstream search unreachable";
+                return new ToolSearchFetchModels.QueryOutcome(List.of(), List.of(), true, err, pair != null && pair.fakeIpBypass);
             }
-            ToolSearchFetchModels.ParsedSearch parsed =
-                    ToolSearchFetchCodec.parseSearchBody(pair.response.body, query, mode);
-            return new QueryOutcome(parsed.results, parsed.images, false);
+            if (pair.response.statusCode >= 200 && pair.response.statusCode < 300) {
+                try {
+                    ToolSearchFetchModels.ParsedSearch parsed =
+                            ToolSearchFetchCodec.parseSearchBody(pair.response.body, query, mode);
+                    return new ToolSearchFetchModels.QueryOutcome(parsed.results, parsed.images, false, null, pair.fakeIpBypass);
+                } catch (Exception ignored) {
+                }
+            }
+            String diag = ToolSearchFetchHelpers.diagnoseHttpResponse(
+                    pair.response.statusCode, pair.response.body, pair.response.headers, keyPool
+            );
+            return new ToolSearchFetchModels.QueryOutcome(List.of(), List.of(), true, diag, pair.fakeIpBypass);
         } catch (Exception e) {
-            return new QueryOutcome(List.of(), List.of(), true);
+            String msg = keyPool.redactSecrets(e.getMessage() == null ? "search error" : e.getMessage());
+            return new ToolSearchFetchModels.QueryOutcome(List.of(), List.of(), true, msg, false);
         }
     }
 
@@ -209,60 +218,105 @@ final class ToolSearchFetchService {
             byte[] reqBytes = new JSONObject().put("url", url).put("format", "markdown")
                     .toString().getBytes(StandardCharsets.UTF_8);
             ExchangePair pair = executeWithFailover(
-                    fetchEndpoint, reqBytes, ToolKeyPoolModels.EndpointKind.FETCH, lane, sessionId, 2_097_152
+                    fetchEndpoint, reqBytes, ToolKeyPoolModels.EndpointKind.FETCH, lane, sessionId, 2_097_152,
+                    raw -> isFetchPayloadValid(raw, url, maxChars)
             );
-            if (pair == null) {
-                return new ToolSearchFetchModels.FetchOutcome(
-                        index, ToolSearchFetchModels.buildFailedItem(url, false, "upstream fetch failed", null), false, false
-                );
+            if (pair == null || pair.response == null || pair.lease == null) {
+                String err = pair != null && pair.error != null ? pair.error : "upstream fetch failed";
+                return failedFetch(index, url, err, null);
             }
-            if (pair.response.statusCode < 200 || pair.response.statusCode >= 300) {
-                String err = keyPool.redactSecrets("HTTP " + pair.response.statusCode);
-                return new ToolSearchFetchModels.FetchOutcome(
-                        index, ToolSearchFetchModels.buildFailedItem(url, false, err, pair.lease.slotId), false, false
-                );
+            if (pair.response.statusCode >= 200 && pair.response.statusCode < 300) {
+                try {
+                    JSONObject item = ToolSearchFetchCodec.parseFetchItemJson(
+                            pair.response.body, url, maxChars, pair.lease.slotId
+                    );
+                    ToolSearchFetchHelpers.attachExtractedMarkdownImages(item, url, candidates);
+                    return new ToolSearchFetchModels.FetchOutcome(index, item, true, false);
+                } catch (Exception ignored) {
+                }
             }
-            JSONObject item = ToolSearchFetchCodec.parseFetchItemJson(pair.response.body, url, maxChars, pair.lease.slotId);
-            return new ToolSearchFetchModels.FetchOutcome(index, item, true, false);
+            String diag = ToolSearchFetchHelpers.diagnoseHttpResponse(
+                    pair.response.statusCode, pair.response.body, pair.response.headers, keyPool
+            );
+            return failedFetch(index, url, diag, pair.lease.slotId);
         } catch (Exception e) {
             String msg = keyPool.redactSecrets(e.getMessage() == null ? "fetch error" : e.getMessage());
-            return new ToolSearchFetchModels.FetchOutcome(
-                    index, ToolSearchFetchModels.buildFailedItem(url, false, msg, null), false, false
-            );
+            return failedFetch(index, url, msg, null);
         }
+    }
+
+    private static boolean isSearchPayloadValid(byte[] raw, String query, String mode) {
+        try {
+            ToolSearchFetchCodec.parseSearchBody(raw, query, mode);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isFetchPayloadValid(byte[] raw, String url, int maxChars) {
+        try {
+            ToolSearchFetchCodec.parseFetchItemJson(raw, url, maxChars, "");
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static ToolSearchFetchModels.FetchOutcome failedFetch(int index, String url, String err, String slotId) {
+        return new ToolSearchFetchModels.FetchOutcome(
+                index, ToolSearchFetchModels.buildFailedItem(url, false, err, slotId), false, false
+        );
     }
 
     private ExchangePair executeWithFailover(
             String url, byte[] body, ToolKeyPoolModels.EndpointKind endpoint,
-            ToolKeyPoolModels.Lane lane, String sessionId, int maxBytes
+            ToolKeyPoolModels.Lane lane, String sessionId, int maxBytes,
+            Predicate<byte[]> payloadValidator
     ) {
         Set<String> triedSlots = new HashSet<>();
-        int maxAttempts = Math.min(2, Math.max(1, keyPool.slotCount()));
+        int maxAttempts = Math.max(2, Math.min(3, keyPool.slotCount() + 1));
+        ToolHttpTransport.HttpResponse lastResp = null;
+        ToolKeyPoolModels.KeyLease lastLease = null;
+        String lastErr = null;
+        boolean anyFakeIp = false;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            ToolKeyPoolModels.KeyLease lease = keyPool.acquire(lane, endpoint, sessionId, triedSlots);
+            Set<String> excluded = triedSlots.size() < keyPool.slotCount() ? triedSlots : Set.of();
+            ToolKeyPoolModels.KeyLease lease = keyPool.acquire(lane, endpoint, sessionId, excluded);
             if (lease == null) {
-                return null;
+                break;
             }
             triedSlots.add(lease.slotId);
-            Map<String, String> headers = new LinkedHashMap<>();
-            headers.put("Content-Type", "application/json");
-            headers.put("Authorization", "Bearer " + lease.apiKey);
+            Map<String, String> headers = ToolSearchFetchHelpers.buildUpstreamApiHeaders(lease.apiKey);
             try {
                 ToolHttpTransport.HttpResponse resp = transport.send("POST", url, headers, body, maxBytes);
-                keyPool.recordOutcome(lease.slotId, resp.statusCode, resp.headers.get("retry-after"));
-                if (resp.statusCode >= 200 && resp.statusCode < 300) {
-                    return new ExchangePair(resp, lease);
+                lastResp = resp;
+                lastLease = lease;
+                if ("1".equals(resp.headers.get("x-qiban-fakeip-bypass"))) {
+                    anyFakeIp = true;
                 }
-                boolean retryable = resp.statusCode == 402 || resp.statusCode == 429
+                boolean validOk = resp.statusCode >= 200 && resp.statusCode < 300
+                        && (payloadValidator == null || payloadValidator.test(resp.body));
+                int outcomeCode = validOk ? resp.statusCode : (resp.statusCode >= 400 ? resp.statusCode : 502);
+                keyPool.recordOutcome(lease.slotId, outcomeCode, resp.headers.get("retry-after"));
+                if (validOk) {
+                    return new ExchangePair(resp, lease, null, anyFakeIp);
+                }
+                boolean retryable = (resp.statusCode >= 200 && resp.statusCode < 300)
+                        || resp.statusCode == 402 || resp.statusCode == 429
                         || (resp.statusCode >= 500 && resp.statusCode < 600);
-                if (!retryable || triedSlots.size() >= keyPool.slotCount()) {
-                    return new ExchangePair(resp, lease);
+                if (!retryable || attempt + 1 >= maxAttempts) {
+                    return new ExchangePair(resp, lease, lastErr, anyFakeIp);
                 }
             } catch (Exception e) {
+                lastErr = keyPool.redactSecrets(e.getMessage() == null ? "transport error" : e.getMessage());
                 keyPool.recordOutcome(lease.slotId, 503);
+                if (attempt + 1 >= maxAttempts) {
+                    break;
+                }
             }
         }
-        return null;
+        return new ExchangePair(lastResp, lastLease, lastErr, anyFakeIp);
     }
 
     private <T> List<T> runBounded(List<Callable<T>> tasks, int concurrency) {

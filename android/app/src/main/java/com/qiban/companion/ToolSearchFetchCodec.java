@@ -44,11 +44,25 @@ final class ToolSearchFetchCodec {
 
     static ToolSearchFetchModels.ParsedSearch parseSearchBody(byte[] body, String query, String mode) throws Exception {
         JSONObject parsed = new JSONObject(new String(body, StandardCharsets.UTF_8));
+        String topErr = ToolSearchFetchHelpers.detectBusinessError(parsed);
+        if (topErr != null) {
+            throw new java.io.IOException(topErr);
+        }
         JSONObject dataObj = parsed.optJSONObject("data");
         if (dataObj == null) {
             dataObj = parsed;
         }
+        String nestedErr = ToolSearchFetchHelpers.detectBusinessError(dataObj);
+        if (nestedErr != null) {
+            throw new java.io.IOException(nestedErr);
+        }
         JSONArray rawRows = dataObj.optJSONArray("results");
+        if (rawRows == null) {
+            rawRows = dataObj.optJSONArray("items");
+        }
+        if (rawRows == null) {
+            rawRows = dataObj.optJSONArray("web_results");
+        }
         JSONArray rawImgs = dataObj.optJSONArray("images");
         boolean isImageMode = !"text".equals(mode);
 
@@ -65,9 +79,9 @@ final class ToolSearchFetchCodec {
                 int auth = optInt(row, 0, "authority", "authority_score", "authorityScore");
                 String title = cleanInlineText(row.optString("title", ""));
                 String url = row.optString("url", "").trim();
-                String imgUrl = firstString(row, "image_url", "imageUrl", "img_url");
+                String imgUrl = firstString(row, "image_url", "imageUrl", "img_url", "pic", "cover", "thumbnail_url", "thumbnailUrl");
                 if (isImageMode && isValidPublicUrl(imgUrl)) {
-                    String thumb = firstString(row, "thumbnail_url", "thumbnailUrl");
+                    String thumb = firstString(row, "thumbnail_url", "thumbnailUrl", "pic", "cover");
                     imgs.add(new ToolSearchFetchModels.ImageHit(
                             imgUrl,
                             thumb.isEmpty() ? imgUrl : thumb,
@@ -101,16 +115,16 @@ final class ToolSearchFetchCodec {
                 if (row == null) {
                     continue;
                 }
-                String imgUrl = firstString(row, "image_url", "imageUrl", "url");
+                String imgUrl = firstString(row, "image_url", "imageUrl", "img_url", "pic", "cover", "thumbnail_url", "thumbnailUrl", "url");
                 if (!isValidPublicUrl(imgUrl)) {
                     continue;
                 }
-                String thumb = firstString(row, "thumbnail_url", "thumbnailUrl");
+                String thumb = firstString(row, "thumbnail_url", "thumbnailUrl", "pic", "cover");
                 imgs.add(new ToolSearchFetchModels.ImageHit(
                         imgUrl,
                         thumb.isEmpty() ? imgUrl : thumb,
                         truncate(cleanInlineText(row.optString("title", "")), 200),
-                        firstString(row, "source_url", "sourceUrl"),
+                        firstString(row, "source_url", "sourceUrl", "url"),
                         optInt(row, 0, "width"),
                         optInt(row, 0, "height"),
                         optDouble(row, 0.0, "rerank_score", "rerankScore", "score"),
@@ -123,9 +137,17 @@ final class ToolSearchFetchCodec {
 
     static JSONObject parseFetchItemJson(byte[] body, String url, int maxChars, String slotId) throws Exception {
         JSONObject parsed = new JSONObject(new String(body, StandardCharsets.UTF_8));
+        String topErr = ToolSearchFetchHelpers.detectBusinessError(parsed);
+        if (topErr != null) {
+            throw new java.io.IOException(topErr);
+        }
         JSONObject dataObj = parsed.optJSONObject("data");
         if (dataObj == null) {
             dataObj = parsed;
+        }
+        String nestedErr = ToolSearchFetchHelpers.detectBusinessError(dataObj);
+        if (nestedErr != null) {
+            throw new java.io.IOException(nestedErr);
         }
         String rawContent = firstString(dataObj, "markdown", "content", "text");
         String cleaned = cleanMarkdown(rawContent);
@@ -150,7 +172,7 @@ final class ToolSearchFetchCodec {
             int minAuth,
             int limit
     ) {
-        return rankGeneric(items, h -> h.url, h -> h.rerankScore, h -> h.authority, minRerank, minAuth, limit);
+        return rankGeneric(items, h -> h.url, h -> h.rerankScore, h -> h.authority, minRerank, minAuth, limit, 3);
     }
 
     static ToolSearchFetchModels.RankedList<ToolSearchFetchModels.ImageHit> rankImages(
@@ -159,7 +181,7 @@ final class ToolSearchFetchCodec {
             int minAuth,
             int limit
     ) {
-        return rankGeneric(items, h -> h.url, h -> h.rerankScore, h -> h.authority, minRerank, minAuth, limit);
+        return rankGeneric(items, h -> h.url, h -> h.rerankScore, h -> h.authority, minRerank, minAuth, limit, limit);
     }
 
     private static <T> ToolSearchFetchModels.RankedList<T> rankGeneric(
@@ -169,7 +191,8 @@ final class ToolSearchFetchCodec {
             ToIntFunction<T> authFn,
             double minRerank,
             int minAuth,
-            int limit
+            int limit,
+            int floorTarget
     ) {
         Map<String, T> best = new LinkedHashMap<>();
         for (T hit : items) {
@@ -191,7 +214,7 @@ final class ToolSearchFetchCodec {
                 strict.add(h);
             }
         }
-        int floor = Math.min(3, sorted.size());
+        int floor = Math.min(Math.max(3, floorTarget), sorted.size());
         if (strict.size() >= floor) {
             return new ToolSearchFetchModels.RankedList<>(strict.subList(0, Math.min(limit, strict.size())), false);
         }

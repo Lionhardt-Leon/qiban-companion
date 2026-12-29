@@ -1,9 +1,9 @@
 /* High-DPI Canvas 2D cartesian charts (grouped bar, line/area), nice ticks, hit-test & tooltip (zero global document). */
 
 import { hexToRgba, resolveEntityColor } from './chart_canvas_core.js';
-import { buildChartTooltipModel } from './chart_block_controls.js';
+import { buildChartTooltipModel, hitTestChartPoints } from './chart_block_controls.js';
 
-export { buildChartTooltipModel };
+export { buildChartTooltipModel, hitTestChartPoints };
 
 export function computeNiceTicks(rawMin, rawMax, targetCount = 5) {
   let lo = Number.isFinite(rawMin) ? Math.min(0, rawMin) : 0;
@@ -109,6 +109,10 @@ export function renderBarChart(ctx, layout, data, palette, state = {}) {
   ctx.textBaseline = 'top';
   labels.forEach((label, lIdx) => {
     const gx = frame.pad.left + lIdx * groupW + (groupW - usableW) / 2;
+    if (state.activeHit?.labelIndex === lIdx) {
+      ctx.fillStyle = hexToRgba(palette.slots?.accent1 || '#DFC191', 0.08);
+      ctx.fillRect(frame.pad.left + lIdx * groupW + 2, frame.pad.top, Math.max(4, groupW - 4), frame.plotH);
+    }
     rows.forEach((row, eIdx) => {
       const val = row.values[lIdx] ?? 0;
       const color = resolveEntityColor(row.entity.color, eIdx, palette);
@@ -118,8 +122,11 @@ export function renderBarChart(ctx, layout, data, palette, state = {}) {
       const barH = Math.max(1.5, Math.abs(frame.zeroY - vy));
       const active = state.activeHit?.entityIndex === eIdx && state.activeHit?.labelIndex === lIdx;
 
-      drawRoundedTopBar(ctx, bx, val >= 0 ? topY : frame.zeroY, barW, val >= 0 ? barH : -barH, 4);
-      ctx.fillStyle = active ? color : hexToRgba(color, 0.86);
+      drawRoundedTopBar(ctx, bx, val >= 0 ? topY : frame.zeroY, barW, val >= 0 ? barH : -barH, 5);
+      const grad = ctx.createLinearGradient(0, topY, 0, topY + barH);
+      grad.addColorStop(0, hexToRgba(color, active ? 1.0 : 0.94));
+      grad.addColorStop(1, hexToRgba(color, active ? 0.80 : 0.64));
+      ctx.fillStyle = grad;
       ctx.fill();
       if (active) {
         ctx.strokeStyle = palette.text;
@@ -139,9 +146,21 @@ export function renderBarChart(ctx, layout, data, palette, state = {}) {
   return hits;
 }
 
-function tracePolyline(ctx, pts) {
+function traceSmoothCurve(ctx, pts) {
   ctx.beginPath();
-  pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  if (!pts.length) return;
+  ctx.moveTo(pts[0].x, pts[0].y);
+  if (pts.length === 2 || !ctx.quadraticCurveTo) {
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    return;
+  }
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i].x + pts[i + 1].x) / 2;
+    const my = (pts[i].y + pts[i + 1].y) / 2;
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
 }
 
 export function renderLineChart(ctx, layout, data, palette, state = {}) {
@@ -173,29 +192,29 @@ export function renderLineChart(ctx, layout, data, palette, state = {}) {
     const pts = row.values.map((v, i) => ({ x: xOf(i), y: frame.yOf(v), v }));
     if (rows.length <= 3 && pts.length > 1) {
       const grad = ctx.createLinearGradient(0, frame.pad.top, 0, frame.pad.top + frame.plotH);
-      grad.addColorStop(0, hexToRgba(color, 0.22));
-      grad.addColorStop(1, hexToRgba(color, 0.01));
-      tracePolyline(ctx, pts);
+      grad.addColorStop(0, hexToRgba(color, 0.26));
+      grad.addColorStop(1, hexToRgba(color, 0.0));
+      traceSmoothCurve(ctx, pts);
       ctx.lineTo(pts[pts.length - 1].x, frame.pad.top + frame.plotH);
       ctx.lineTo(pts[0].x, frame.pad.top + frame.plotH);
       ctx.closePath();
       ctx.fillStyle = grad;
       ctx.fill();
     }
-    tracePolyline(ctx, pts);
+    traceSmoothCurve(ctx, pts);
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = 2.4;
     ctx.lineJoin = 'round';
     ctx.stroke();
 
     pts.forEach((p, lIdx) => {
       const active = state.activeHit?.entityIndex === eIdx && state.activeHit?.labelIndex === lIdx;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, active ? 5.4 : 3.4, 0, Math.PI * 2);
-      ctx.fillStyle = color;
+      ctx.arc(p.x, p.y, active ? 5.2 : 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = active ? color : palette.bg;
       ctx.fill();
-      ctx.strokeStyle = palette.bg;
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = active ? 2.2 : 2;
       ctx.stroke();
       hits.push({
         kind: 'point', x: p.x, y: p.y, entityIndex: eIdx, labelIndex: lIdx,
@@ -269,29 +288,4 @@ export function drawChartTooltip(ctx, layout, hit, palette, extra = {}) {
   }
   ctx.restore();
   return model;
-}
-
-export function hitTestChartPoints(hits, px, py, maxDist = 28) {
-  if (!Array.isArray(hits) || !hits.length) return null;
-  for (const h of hits) {
-    if (h.kind === 'bar' && px >= h.x - 3 && px <= h.x + h.w + 3 && py >= h.y - 6 && py <= h.y + h.h + 6) return h;
-    if (h.kind === 'pie') {
-      const dist = Math.hypot(px - h.cx, py - h.cy);
-      if (dist >= h.innerR - 4 && dist <= h.outerR) {
-        let ang = Math.atan2(py - h.cy, px - h.cx);
-        if (ang < -Math.PI / 2) ang += Math.PI * 2;
-        if (ang >= h.startAngle && ang <= h.endAngle) return h;
-      }
-    }
-  }
-  let best = null;
-  let bestDist = maxDist;
-  for (const h of hits) {
-    const d = Math.hypot(px - (h.kind === 'bar' ? h.cx : h.x), py - (h.kind === 'bar' ? h.cy : h.y));
-    if (d < bestDist) {
-      bestDist = d;
-      best = h;
-    }
-  }
-  return best;
 }

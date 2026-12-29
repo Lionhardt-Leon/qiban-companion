@@ -64,7 +64,7 @@ export function buildContactsDirectory(store = null, searchQuery = '') {
   for (const ch of charById.values()) {
     const threads = privateByChar.get(ch.id) || [];
     const latest = threads[0] || null;
-    const mode = latest?.mode === 'assistant' ? 'assistant' : 'companion';
+    const mode = latest?.mode === 'assistant' || (!latest && ch.mode === 'assistant') ? 'assistant' : 'companion';
     const badge = mode === 'assistant' ? '办公' : '伴侣';
     const desc = compactSnippet(ch.description) || compactSnippet((ch.tags || []).join(' · ')) || compactSnippet(ch.scenario) || compactSnippet(ch.prompt) || '点击开始对话';
     const updatedAt = Math.max(Number(latest?.updatedAt) || 0, Number(ch.updatedAt) || 0);
@@ -149,7 +149,7 @@ export function openOrCreateCharacterConversation(store, characterId, { forceNew
   const convId = (src.conversations || []).some(c => c.id === baseId) ? `private:${id || createId('t')}` : baseId;
   const conv = normalizeConversationRecord({
     id: convId, type: 'private', title: char.name, avatar: char.avatar || '',
-    memberIds: [char.id], mode: 'companion', createdAt: ts, updatedAt: ts
+    memberIds: [char.id], mode: char.mode === 'assistant' ? 'assistant' : 'companion', createdAt: ts, updatedAt: ts
   });
   const next = {
     ...src,

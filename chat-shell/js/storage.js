@@ -59,8 +59,10 @@ export function normalizeGroupSettings(raw = {}) {
 export function normalizeCharacterRecord(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const ts = now();
+  const { mode: rawMode, ...rest } = raw;
   return {
-    ...raw,
+    ...rest,
+    ...(rawMode === 'assistant' ? { mode: 'assistant' } : {}),
     id: clamp(String(raw.id || createId('char')), 80),
     name: clamp(String(raw.name || '未命名角色').trim() || '未命名角色', 120),
     description: clamp(raw.description || '', 260),
@@ -203,11 +205,15 @@ export function updateMessage(store, cid, mid, patch) {
   return { ...store, messages: { ...(store.messages || {}), [cid]: list }, updatedAt: now() };
 }
 
-export function ensurePrivateConversation(store, character) {
+export function ensurePrivateConversation(store, character, opts = {}) {
   if (!character?.id) return null;
+  const targetMode = character.mode === 'assistant' ? 'assistant' : 'companion';
   const found = globalThis.window?.QibanNative?.preferredConversation?.(store, character.id) || (store.conversations || []).find(c => c.type === 'private' && c.mode !== 'rpg' && c.memberIds?.[0] === character.id);
-  if (found) return found;
-  const ts = now(), conv = normalizeConversationRecord({ id: `private:${character.id}`, type: 'private', title: character.name, avatar: character.avatar || '', memberIds: [character.id], mode: 'companion', createdAt: ts, updatedAt: ts });
+  if (found) {
+    if (opts?.syncMode === true && found.mode !== 'rpg') found.mode = targetMode;
+    return found;
+  }
+  const ts = now(), conv = normalizeConversationRecord({ id: `private:${character.id}`, type: 'private', title: character.name, avatar: character.avatar || '', memberIds: [character.id], mode: targetMode, createdAt: ts, updatedAt: ts });
   store.conversations = [conv, ...(store.conversations || [])];
   store.messages = { ...(store.messages || {}), [conv.id]: store.messages?.[conv.id] || [] };
   return conv;

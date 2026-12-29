@@ -58,18 +58,37 @@ function formatTemp(t) {
   return t === null || t === undefined ? '--' : `${Math.round(t)}°`;
 }
 
+let wxGradSeq = 1;
+
+function buildSmoothSvgPath(pts) {
+  if (!pts.length) return '';
+  if (pts.length === 1) return `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+  if (pts.length === 2) {
+    return `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)} L${pts[1].x.toFixed(1)},${pts[1].y.toFixed(1)}`;
+  }
+  let d = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = ((pts[i].x + pts[i + 1].x) / 2).toFixed(1);
+    const my = ((pts[i].y + pts[i + 1].y) / 2).toFixed(1);
+    d += ` Q${pts[i].x.toFixed(1)},${pts[i].y.toFixed(1)} ${mx},${my}`;
+  }
+  const last = pts[pts.length - 1];
+  return `${d} L${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+}
+
 function buildHourlyStrip(doc, hourly) {
   const sec = el(doc, 'div', 'qw-section qw-hourly-sec');
   const head = el(doc, 'div', 'qw-sec-head');
   head.append(
     el(doc, 'span', 'qw-sec-title', `${hourly.length} 小时趋势`),
-    el(doc, 'span', 'qw-sec-hint', '左右滑动查看逐时气温与降水概率')
+    el(doc, 'span', 'qw-sec-hint', '左右滑动查看逐时趋势')
   );
-  const scroller = el(doc, 'div', 'qw-hourly-scroll');
+  const wrap = el(doc, 'div', 'qw-hourly-wrap');
+  const scroller = el(doc, 'div', 'qw-hourly-scroll qiban-wx-hourly');
   const colW = 54;
   const padX = 24;
   const svgW = Math.max(280, padX * 2 + Math.max(0, hourly.length - 1) * colW);
-  const svgH = 124;
+  const svgH = 126;
   const temps = hourly.map(h => h.tempC);
   const lo = Math.min(...temps);
   const hi = Math.max(...temps);
@@ -79,26 +98,37 @@ function buildHourlyStrip(doc, hourly) {
   const yOf = t => botY - ((t - lo) / span) * (botY - topY);
 
   const svg = svgEl(doc, 'svg', { class: 'qw-hourly-svg', width: svgW, height: svgH, viewBox: `0 0 ${svgW} ${svgH}` });
+  const gradId = `qwAreaGrad_${wxGradSeq++}`;
+  const defs = svgEl(doc, 'defs');
+  const lg = svgEl(doc, 'linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
+  lg.append(
+    svgEl(doc, 'stop', { offset: '0%', 'stop-color': 'var(--accent)', 'stop-opacity': '0.32' }),
+    svgEl(doc, 'stop', { offset: '100%', 'stop-color': 'var(--accent)', 'stop-opacity': '0.0' })
+  );
+  defs.appendChild(lg);
+  svg.appendChild(defs);
+
   const pts = hourly.map((h, i) => ({ x: padX + i * colW, y: yOf(h.tempC), h }));
   if (pts.length > 1) {
-    const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    const areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${botY + 12} L${pts[0].x.toFixed(1)},${botY + 12} Z`;
-    svg.appendChild(svgEl(doc, 'path', { d: areaD, class: 'qw-curve-area' }));
+    const lineD = buildSmoothSvgPath(pts);
+    const areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${botY + 14} L${pts[0].x.toFixed(1)},${botY + 14} Z`;
+    svg.appendChild(svgEl(doc, 'path', { d: areaD, class: 'qw-curve-area', fill: `url(#${gradId})` }));
     svg.appendChild(svgEl(doc, 'path', { d: lineD, class: 'qw-curve-line' }));
   }
 
   for (const p of pts) {
-    svg.appendChild(svgEl(doc, 'circle', { cx: p.x, cy: p.y, r: 3.4, class: 'qw-curve-dot' }));
+    svg.appendChild(svgEl(doc, 'circle', { cx: p.x, cy: p.y, r: 3.6, class: 'qw-curve-dot' }));
     svg.appendChild(svgEl(doc, 'text', { x: p.x, y: p.y - 9, 'text-anchor': 'middle', class: 'qw-svg-temp' }, formatTemp(p.h.tempC)));
     if (p.h.pop > 0) {
       const barH = Math.max(3, Math.round((p.h.pop / 100) * 18));
-      svg.appendChild(svgEl(doc, 'rect', { x: p.x - 6, y: 97 - barH, width: 12, height: barH, rx: 3, class: 'qw-pop-bar' }));
-      svg.appendChild(svgEl(doc, 'text', { x: p.x, y: 108, 'text-anchor': 'middle', class: 'qw-svg-pop' }, `${p.h.pop}%`));
+      svg.appendChild(svgEl(doc, 'rect', { x: p.x - 6, y: 99 - barH, width: 12, height: barH, rx: 3, class: 'qw-pop-bar' }));
+      svg.appendChild(svgEl(doc, 'text', { x: p.x, y: 110, 'text-anchor': 'middle', class: 'qw-svg-pop' }, `${p.h.pop}%`));
     }
-    svg.appendChild(svgEl(doc, 'text', { x: p.x, y: 121, 'text-anchor': 'middle', class: 'qw-svg-time' }, p.h.time));
+    svg.appendChild(svgEl(doc, 'text', { x: p.x, y: 123, 'text-anchor': 'middle', class: 'qw-svg-time' }, p.h.time));
   }
   scroller.appendChild(svg);
-  sec.append(head, scroller);
+  wrap.appendChild(scroller);
+  sec.append(head, wrap);
   return sec;
 }
 
@@ -116,7 +146,7 @@ function buildDailyList(doc, daily) {
 
   for (const day of daily) {
     const item = el(doc, 'div', 'qw-day-item');
-    const rowBtn = el(doc, 'button', 'qw-day-btn');
+    const rowBtn = el(doc, 'button', 'qw-day-btn qiban-wx-day-row');
     rowBtn.type = 'button';
     rowBtn.setAttribute('aria-expanded', 'false');
 
@@ -171,7 +201,7 @@ export function mountWeatherWidget(hostEl, rawOrSpec, options = {}) {
 
   const spec = validated.spec;
   const cur = spec.current;
-  const card = el(doc, 'section', `qiban-weather-card is-${cur.icon}`);
+  const card = el(doc, 'section', `qiban-weather-card qiban-wx-card is-${cur.icon}`);
   card.setAttribute('aria-label', `${spec.location} 天气卡片`);
 
   const top = el(doc, 'div', 'qw-top');

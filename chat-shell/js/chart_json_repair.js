@@ -218,6 +218,24 @@ export function formatWeatherHour(rawTime, idx) {
   return hm ? hm[1] : (s.slice(0, 16) || `${String(idx).padStart(2, '0')}:00`);
 }
 
+export function formatWeatherUpdatedAt(rawTime, nowDate = new Date()) {
+  const s = sanitizeStr(rawTime, 40);
+  if (!s) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2})/.exec(s);
+  if (!m) return s;
+  const yr = Number(m[1]);
+  const mo = Number(m[2]);
+  const day = Number(m[3]);
+  const hm = m[4];
+  if (
+    nowDate instanceof Date && !Number.isNaN(nowDate.getTime())
+    && nowDate.getFullYear() === yr && nowDate.getMonth() + 1 === mo && nowDate.getDate() === day
+  ) {
+    return `今日 ${hm}`;
+  }
+  return `${mo}月${day}日 ${hm}`;
+}
+
 export function formatWeatherWeekday(rawWeekday, dateStr, idx) {
   if (rawWeekday) return sanitizeStr(rawWeekday, 16);
   if (idx === 0) return '今天';

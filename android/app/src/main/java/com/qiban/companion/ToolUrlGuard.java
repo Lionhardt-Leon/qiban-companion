@@ -28,6 +28,16 @@ final class ToolUrlGuard {
         }
     }
 
+    static final class DnsValidationResult {
+        final String blockedReason;
+        final boolean fakeIpBypass;
+
+        DnsValidationResult(String blockedReason, boolean fakeIpBypass) {
+            this.blockedReason = blockedReason;
+            this.fakeIpBypass = fakeIpBypass;
+        }
+    }
+
     private ToolUrlGuard() {}
 
     static URI validatePublicHttpUrl(String raw) throws BlockedUrlException {
@@ -108,24 +118,79 @@ final class ToolUrlGuard {
     }
 
     static String validateResolvedHostIps(String host) {
+        return validateResolvedHostIpsResult(host).blockedReason;
+    }
+
+    static DnsValidationResult validateResolvedHostIpsResult(String host) {
         String direct = blockedHostReason(host);
         if (direct != null) {
-            return direct;
+            return new DnsValidationResult(direct, false);
         }
         try {
             InetAddress[] addrs = InetAddress.getAllByName(host);
+            java.util.List<byte[]> rawList = new java.util.ArrayList<>(addrs.length);
             for (InetAddress addr : addrs) {
-                byte[] raw = addr.getAddress();
-                if (raw.length == 4 && !isPublicIpv4(raw)) {
-                    return "resolved private/local IPv4 blocked";
+                rawList.add(addr.getAddress());
+            }
+            return validateResolvedIps(host, rawList);
+        } catch (Exception ignored) {
+            return new DnsValidationResult(null, false);
+        }
+    }
+
+    static DnsValidationResult validateResolvedIps(String host, java.util.List<byte[]> resolvedAddresses) {
+        String direct = blockedHostReason(host);
+        if (direct != null) {
+            return new DnsValidationResult(direct, false);
+        }
+        boolean fakeIpBypass = false;
+        if (resolvedAddresses != null) {
+            for (byte[] raw : resolvedAddresses) {
+                if (raw == null) {
+                    continue;
                 }
-                if (raw.length == 16 && !isPublicIpv6(raw)) {
-                    return "resolved private/local IPv6 blocked";
+                if (raw.length == 4) {
+                    if (isFakeIpv4(raw)) {
+                        fakeIpBypass = true;
+                    } else if (!isPublicIpv4(raw)) {
+                        return new DnsValidationResult("resolved private/local IPv4 blocked", false);
+                    }
+                } else if (raw.length == 16) {
+                    if (isFakeIpv6(raw)) {
+                        fakeIpBypass = true;
+                    } else if (!isPublicIpv6(raw)) {
+                        return new DnsValidationResult("resolved private/local IPv6 blocked", false);
+                    }
                 }
             }
-        } catch (Exception ignored) {
         }
-        return null;
+        return new DnsValidationResult(null, fakeIpBypass);
+    }
+
+    static boolean isFakeIpv4(byte[] b) {
+        return b != null && b.length == 4 && (b[0] & 0xff) == 198 && ((b[1] & 0xff) == 18 || (b[1] & 0xff) == 19);
+    }
+
+    static boolean isFakeIpv6(byte[] b) {
+        return b != null && b.length == 16
+                && hasEmbeddedIpv4Prefix(b)
+                && isFakeIpv4(new byte[] { b[12], b[13], b[14], b[15] });
+    }
+
+    private static boolean hasEmbeddedIpv4Prefix(byte[] b) {
+        boolean mapped = (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff;
+        for (int i = 0; i < 10 && mapped; i++) {
+            mapped = b[i] == 0;
+        }
+        if (mapped) {
+            return true;
+        }
+        boolean nat64 = (b[0] & 0xff) == 0x00 && (b[1] & 0xff) == 0x64
+                && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b;
+        for (int i = 4; i < 12 && nat64; i++) {
+            nat64 = b[i] == 0;
+        }
+        return nat64;
     }
 
     static byte[] parseCanonicalIpv4(String host) {
@@ -216,57 +281,27 @@ final class ToolUrlGuard {
         }
     }
 
+    private static boolean isAllZero(byte[] b, int endExclusive) {
+        for (int i = 0; i < endExclusive; i++) {
+            if (b[i] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean isPublicIpv6(byte[] b) {
         if (b == null || b.length != 16) {
             return false;
         }
-        boolean allZero = true;
-        for (byte x : b) {
-            if (x != 0) {
-                allZero = false;
-                break;
-            }
-        }
-        if (allZero) {
+        if (isAllZero(b, 16) || (b[15] == 1 && isAllZero(b, 15))) {
             return false;
         }
-        boolean isLoopback = b[15] == 1;
-        for (int i = 0; i < 15 && isLoopback; i++) {
-            if (b[i] != 0) {
-                isLoopback = false;
-            }
-        }
-        if (isLoopback) {
-            return false;
-        }
-        boolean isMapped = (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff;
-        for (int i = 0; i < 10 && isMapped; i++) {
-            if (b[i] != 0) {
-                isMapped = false;
-            }
-        }
-        if (isMapped) {
+        if (hasEmbeddedIpv4Prefix(b)) {
             return isPublicIpv4(new byte[] { b[12], b[13], b[14], b[15] });
         }
-        boolean isIpv4Compat = true;
-        for (int i = 0; i < 12; i++) {
-            if (b[i] != 0) {
-                isIpv4Compat = false;
-                break;
-            }
-        }
-        if (isIpv4Compat) {
+        if (isAllZero(b, 12)) {
             return false;
-        }
-        boolean isNat64 = (b[0] & 0xff) == 0x00 && (b[1] & 0xff) == 0x64
-                && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b;
-        for (int i = 4; i < 12 && isNat64; i++) {
-            if (b[i] != 0) {
-                isNat64 = false;
-            }
-        }
-        if (isNat64) {
-            return isPublicIpv4(new byte[] { b[12], b[13], b[14], b[15] });
         }
         int first = b[0] & 0xff;
         int second = b[1] & 0xff;

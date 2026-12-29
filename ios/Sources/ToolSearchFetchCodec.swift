@@ -65,8 +65,17 @@ enum ToolSearchFetchCodec {
         guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
+        if ToolSearchFetchHelpers.detectBusinessError(in: parsed) != nil {
+            return nil
+        }
         let dataObj = (parsed["data"] as? [String: Any]) ?? parsed
-        let rawRows = (dataObj["results"] as? [[String: Any]]) ?? []
+        if ToolSearchFetchHelpers.detectBusinessError(in: dataObj) != nil {
+            return nil
+        }
+        let rawRows = (dataObj["results"] as? [[String: Any]])
+            ?? (dataObj["items"] as? [[String: Any]])
+            ?? (dataObj["web_results"] as? [[String: Any]])
+            ?? []
         let rawImgs = (dataObj["images"] as? [[String: Any]]) ?? []
         let isImageMode = mode != "text"
 
@@ -77,9 +86,9 @@ enum ToolSearchFetchCodec {
             let auth = extractInt(row["authority"] ?? row["authority_score"] ?? row["authorityScore"]) ?? 0
             let title = cleanInlineText(row["title"] as? String ?? "")
             let url = (row["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let imgUrl = firstString(row, keys: ["image_url", "imageUrl", "img_url"])
+            let imgUrl = firstString(row, keys: ["image_url", "imageUrl", "img_url", "pic", "cover", "thumbnail_url", "thumbnailUrl"])
             if isImageMode, !imgUrl.isEmpty, case .success = ToolUrlGuard.validatePublicHttpURL(imgUrl) {
-                let thumb = firstString(row, keys: ["thumbnail_url", "thumbnailUrl"])
+                let thumb = firstString(row, keys: ["thumbnail_url", "thumbnailUrl", "pic", "cover"])
                 imgs.append(ToolImageHit(
                     url: imgUrl,
                     thumbnailUrl: thumb.isEmpty ? imgUrl : thumb,
@@ -105,14 +114,14 @@ enum ToolSearchFetchCodec {
             ))
         }
         for row in rawImgs {
-            let imgUrl = firstString(row, keys: ["image_url", "imageUrl", "url"])
+            let imgUrl = firstString(row, keys: ["image_url", "imageUrl", "img_url", "pic", "cover", "thumbnail_url", "thumbnailUrl", "url"])
             guard !imgUrl.isEmpty, case .success = ToolUrlGuard.validatePublicHttpURL(imgUrl) else { continue }
-            let thumb = firstString(row, keys: ["thumbnail_url", "thumbnailUrl"])
+            let thumb = firstString(row, keys: ["thumbnail_url", "thumbnailUrl", "pic", "cover"])
             imgs.append(ToolImageHit(
                 url: imgUrl,
                 thumbnailUrl: thumb.isEmpty ? imgUrl : thumb,
                 title: String(cleanInlineText(row["title"] as? String ?? "").prefix(200)),
-                sourceUrl: firstString(row, keys: ["source_url", "sourceUrl"]),
+                sourceUrl: firstString(row, keys: ["source_url", "sourceUrl", "url"]),
                 width: extractInt(row["width"]) ?? 0,
                 height: extractInt(row["height"]) ?? 0,
                 rerankScore: extractDouble(row["rerank_score"] ?? row["rerankScore"] ?? row["score"]) ?? 0.0,
@@ -126,7 +135,13 @@ enum ToolSearchFetchCodec {
         guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
+        if ToolSearchFetchHelpers.detectBusinessError(in: parsed) != nil {
+            return nil
+        }
         let dataObj = (parsed["data"] as? [String: Any]) ?? parsed
+        if ToolSearchFetchHelpers.detectBusinessError(in: dataObj) != nil {
+            return nil
+        }
         let rawContent = firstString(dataObj, keys: ["markdown", "content", "text"])
         let cleaned = cleanMarkdown(rawContent)
         let truncated = cleaned.count > maxChars
@@ -143,7 +158,8 @@ enum ToolSearchFetchCodec {
             truncated: truncated,
             siteName: String(cleanInlineText(firstString(dataObj, keys: ["site_name", "siteName"])).prefix(80)),
             publishedAt: cleanInlineText(firstString(dataObj, keys: ["published_at", "publishedAt"])),
-            slotId: slotId
+            slotId: slotId,
+            images: []
         )
     }
 
@@ -177,7 +193,8 @@ enum ToolSearchFetchCodec {
             authority: \.authority,
             minRerank: minRerank,
             minAuthority: minAuthority,
-            limit: limit
+            limit: limit,
+            floorTarget: limit
         )
     }
 
@@ -188,7 +205,8 @@ enum ToolSearchFetchCodec {
         authority: (T) -> Int,
         minRerank: Double,
         minAuthority: Int,
-        limit: Int
+        limit: Int,
+        floorTarget: Int = 3
     ) -> ([T], Bool) {
         var bestByKey: [String: T] = [:]
         for item in items {
@@ -207,7 +225,7 @@ enum ToolSearchFetchCodec {
             return key(a) < key(b)
         }
         let strict = sorted.filter { score($0) >= minRerank && authority($0) >= minAuthority }
-        let floorCount = min(3, sorted.count)
+        let floorCount = min(max(3, floorTarget), sorted.count)
         if strict.count >= floorCount {
             return (Array(strict.prefix(limit)), false)
         }

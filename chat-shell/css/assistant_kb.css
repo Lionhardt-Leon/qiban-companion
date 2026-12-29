@@ -167,6 +167,11 @@
 
 .kb-prog-fill.is-done { background: var(--success); }
 .kb-prog-fill.is-warn { background: var(--warning); }
+.kb-wake-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
 .kb-entry-meta { flex-shrink: 0; }
 .kb-tree-empty { padding: 6px 9px; }
 .kb-edit-actions { justify-content: flex-end; }

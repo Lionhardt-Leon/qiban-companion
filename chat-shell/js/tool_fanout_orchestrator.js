@@ -106,21 +106,44 @@ export function shouldEnableRichTools({
   return isRichToolsEnabledForMode(mode, storage);
 }
 
+const IMG_FILLER_RE = /(?:请帮我|帮我|帮忙|请问|查一下|搜一下|找一下|给我看看|看看|介绍一下|详细说说|强度|测评|评测|配队|攻略|养成|培养|技能|机制|解析|分析|怎么样|值得抽吗|值不值得|最新|推荐|对比|区别|怎么打|如何|是什么|有哪些|顺便|附带|顺手|的)/g;
+const IMG_HAS_MEDIA_CUE_RE = /(?:立绘|图鉴|原画|壁纸|封面|照片|图片|实拍|截图|海报|头像|设定图|皮肤|地图|天气)/;
+const IMG_CHAR_CUE_RE = /(?:角色|人物|立绘|干员|队员|英雄|皮肤|时装|攻略|配队|强度|技能|图鉴|wiki|百科|尘白|原神|星铁|鸣潮|明日方舟|崩坏|绝区零|碧蓝|少女前线|重返未来|恋与|战双|无限暖暖|黑神话)/i;
+
+export function distillImageQuery(rawQuery = '') {
+  const raw = String(rawQuery || '').trim();
+  if (!raw) return '';
+  if (IMG_HAS_MEDIA_CUE_RE.test(raw) && raw.length <= 36) return raw;
+  const cleaned = raw
+    .replace(IMG_FILLER_RE, ' ')
+    .replace(/[，。？！、；：""''（）()【】[\]《》<>·—…]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const core = (cleaned || raw).slice(0, 24).trim();
+  if (!core) return raw.slice(0, 28);
+  if (IMG_HAS_MEDIA_CUE_RE.test(core)) return core;
+  if (IMG_CHAR_CUE_RE.test(raw)) return `${core} 立绘 图鉴`.slice(0, 36).trim();
+  return core.length <= 18 ? `${core} 立绘` : core;
+}
+
+function collectUniqueImages(lists = [], maxCount = 8) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    for (const img of Array.isArray(list) ? list : []) {
+      const id = String(img?.id || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(img);
+      if (out.length >= maxCount) return out;
+    }
+  }
+  return out;
+}
+
 function formatSearchOutput(textRes, imgRes) {
   const results = Array.isArray(textRes?.results) ? textRes.results : [];
-  const images = [
-    ...(Array.isArray(imgRes?.images) ? imgRes.images : []),
-    ...(Array.isArray(textRes?.images) ? textRes.images : [])
-  ];
-  const seenImg = new Set();
-  const uniqueImages = [];
-  for (const img of images) {
-    const id = String(img?.id || '').trim();
-    if (!id || seenImg.has(id)) continue;
-    seenImg.add(id);
-    uniqueImages.push(img);
-    if (uniqueImages.length >= 8) break;
-  }
+  const uniqueImages = collectUniqueImages([imgRes?.images, textRes?.images], 8);
 
   const sources = [];
   const lines = [];
@@ -162,7 +185,7 @@ export async function runNativeWebSearch(args = {}, { sessionId = '', fetchImpl 
   }
   const count = Math.max(1, Math.min(12, Number(args.count) || 6));
   const wantImages = args.needImages !== false;
-  const imgQuery = String(args.imageQuery || queries[0] || '').trim();
+  const imgQuery = String(args.imageQuery || '').trim() || distillImageQuery(queries[0] || '');
 
   const textTask = toolSearch(
     { mode: 'text', queries, count, lane: 'lane_b', sessionId, maxConcurrency: Math.min(4, queries.length) },
@@ -196,15 +219,26 @@ export async function runNativeWebFetch(args = {}, { sessionId = '', fetchImpl =
   const items = Array.isArray(res.items) ? res.items : [];
   const sources = [];
   const blocks = [];
+  const imgLists = [res.images];
   items.forEach((it, idx) => {
     if (it.ok) {
       sources.push({ title: it.title || it.url, url: it.url, siteName: it.siteName || '' });
+      if (Array.isArray(it.images) && it.images.length) imgLists.push(it.images);
       blocks.push(`### [${idx + 1}] ${it.title || it.url}${it.siteName ? ` (${it.siteName})` : ''}\nURL: ${it.url}\n${it.markdown || ''}`);
     } else {
       blocks.push(`### [${idx + 1}] 抓取跳过：${it.url}（${it.blocked ? '安全拦截' : (it.error || '失败')}）`);
     }
   });
-  return { text: blocks.join('\n\n') || '未获取到网页正文。', isError: !sources.length, sources };
+  const uniqueImages = collectUniqueImages(imgLists, 8);
+  if (uniqueImages.length) {
+    const imgLines = ['【网页提取的候选图片短 ID（严禁手写外部图链，用 [[IMG:id|图注]] 贴图）】'];
+    for (const img of uniqueImages) {
+      const label = String(img.title || '网页配图').slice(0, 80);
+      imgLines.push(`[${img.id}] ${label}`);
+    }
+    blocks.push(imgLines.join('\n'));
+  }
+  return { text: blocks.join('\n\n') || '未获取到网页正文。', isError: !sources.length, sources, images: uniqueImages };
 }
 
 export async function runNativeWeather(args = {}, { fetchImpl = globalThis.fetch, signal = null } = {}) {

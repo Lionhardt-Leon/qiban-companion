@@ -25,6 +25,11 @@ enum ToolUrlGuardError: LocalizedError, Sendable {
     }
 }
 
+struct ToolDnsValidationResult: Equatable, Sendable {
+    let blockedReason: String?
+    let fakeIpBypass: Bool
+}
+
 /// Strict SSRF URL & IP validator shared by `/api/tools/fetch` and `/api/tools/media-cache`.
 enum ToolUrlGuard {
     static let maxURLLength = 4096
@@ -95,17 +100,23 @@ enum ToolUrlGuard {
     }
 
     static func validateResolvedHostIPs(_ host: String) -> String? {
+        validateResolvedHostIPsResult(host).blockedReason
+    }
+
+    static func validateResolvedHostIPsResult(_ host: String) -> ToolDnsValidationResult {
         if let direct = blockedHostReason(host) {
-            return direct
+            return ToolDnsValidationResult(blockedReason: direct, fakeIpBypass: false)
         }
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
         let status = getaddrinfo(host, nil, &hints, &res)
         guard status == 0, let first = res else {
-            return nil
+            return ToolDnsValidationResult(blockedReason: nil, fakeIpBypass: false)
         }
         defer { freeaddrinfo(first) }
+        var ipv4List: [[UInt8]] = []
+        var ipv6List: [[UInt8]] = []
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let current = cursor {
             if let sa = current.pointee.ai_addr {
@@ -115,28 +126,66 @@ enum ToolUrlGuard {
                         $0.pointee.sin_addr
                     }
                     let n = UInt32(bigEndian: sinAddr.s_addr)
-                    let bytes: [UInt8] = [
+                    ipv4List.append([
                         UInt8((n >> 24) & 0xff),
                         UInt8((n >> 16) & 0xff),
                         UInt8((n >> 8) & 0xff),
                         UInt8(n & 0xff)
-                    ]
-                    if !isPublicIPv4(bytes) {
-                        return "resolved IP blocked (non-public IPv4 address blocked)"
-                    }
+                    ])
                 } else if family == AF_INET6 {
                     var sin6Addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
                         $0.pointee.sin6_addr
                     }
-                    let bytes = withUnsafeBytes(of: &sin6Addr) { Array($0) }
-                    if !isPublicIPv6(bytes) {
-                        return "resolved IP blocked (non-public IPv6 address blocked)"
-                    }
+                    ipv6List.append(withUnsafeBytes(of: &sin6Addr) { Array($0) })
                 }
             }
             cursor = current.pointee.ai_next
         }
-        return nil
+        return validateResolvedIpBytes(host: host, ipv4List: ipv4List, ipv6List: ipv6List)
+    }
+
+    static func validateResolvedIpBytes(
+        host: String,
+        ipv4List: [[UInt8]],
+        ipv6List: [[UInt8]]
+    ) -> ToolDnsValidationResult {
+        if let direct = blockedHostReason(host) {
+            return ToolDnsValidationResult(blockedReason: direct, fakeIpBypass: false)
+        }
+        var fakeIpBypass = false
+        for bytes in ipv4List {
+            if isFakeIpV4(bytes) {
+                fakeIpBypass = true
+                continue
+            }
+            if !isPublicIPv4(bytes) {
+                return ToolDnsValidationResult(blockedReason: "resolved IP blocked (non-public IPv4 address blocked)", fakeIpBypass: false)
+            }
+        }
+        for bytes in ipv6List {
+            if isFakeIpV6(bytes) {
+                fakeIpBypass = true
+                continue
+            }
+            if !isPublicIPv6(bytes) {
+                return ToolDnsValidationResult(blockedReason: "resolved IP blocked (non-public IPv6 address blocked)", fakeIpBypass: false)
+            }
+        }
+        return ToolDnsValidationResult(blockedReason: nil, fakeIpBypass: fakeIpBypass)
+    }
+
+    static func isFakeIpV4(_ b: [UInt8]) -> Bool {
+        b.count == 4 && b[0] == 198 && (b[1] == 18 || b[1] == 19)
+    }
+
+    static func isFakeIpV6(_ b: [UInt8]) -> Bool {
+        guard b.count == 16 else { return false }
+        let isMapped = b[0..<10].allSatisfy { $0 == 0 } && b[10] == 0xff && b[11] == 0xff
+        if isMapped { return isFakeIpV4(Array(b[12..<16])) }
+        let isNat64 = b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b
+            && b[4..<12].allSatisfy { $0 == 0 }
+        if isNat64 { return isFakeIpV4(Array(b[12..<16])) }
+        return false
     }
 
     static func parseIPv4(_ host: String) -> [UInt8]? {
@@ -247,13 +296,15 @@ final class DefaultToolHttpTransport: ToolHttpTransport, @unchecked Sendable {
     }
 
     func send(_ request: URLRequest, maxBytes: Int) async throws -> ToolHttpResponse {
+        var fakeIpBypass = false
         if enforceDnsSSRF, let host = request.url?.host {
-            let blocked: String? = await Task.detached(priority: .utility) {
-                ToolUrlGuard.validateResolvedHostIPs(host)
+            let dnsCheck: ToolDnsValidationResult = await Task.detached(priority: .utility) {
+                ToolUrlGuard.validateResolvedHostIPsResult(host)
             }.value
-            if let blocked {
+            if let blocked = dnsCheck.blockedReason {
                 throw ToolUrlGuardError.blockedSSRF(blocked)
             }
+            fakeIpBypass = dnsCheck.fakeIpBypass
         }
         let (stream, response) = try await session.bytes(for: request)
         var completed = false
@@ -283,6 +334,9 @@ final class DefaultToolHttpTransport: ToolHttpTransport, @unchecked Sendable {
         var headers: [String: String] = [:]
         for (key, value) in http.allHeaderFields {
             headers[String(describing: key).lowercased()] = String(describing: value)
+        }
+        if fakeIpBypass {
+            headers["x-qiban-fakeip-bypass"] = "1"
         }
         return ToolHttpResponse(statusCode: http.statusCode, headers: headers, data: data)
     }

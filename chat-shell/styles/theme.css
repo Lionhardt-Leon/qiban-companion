@@ -50,13 +50,15 @@ body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg
 .empty-state h2 { margin: 0 0 6px; font-size: 18px; color: var(--text-primary); }
 .scenario-banner { padding: 10px 13px; border-radius: 12px; background: var(--bg-surface); border: 1px solid var(--border-hairline); font-size: 12.5px; line-height: 1.55; color: var(--text-secondary); }
 .scenario-banner strong { color: var(--accent); margin-right: 6px; }
-.message-row { display: flex; flex-direction: column; max-width: min(86%, 720px); gap: 4px; content-visibility: auto; contain-intrinsic-size: auto 180px; }
+.message-row { display: flex; flex-direction: column; min-width: 0; max-width: min(86%, 720px); box-sizing: border-box; gap: 4px; content-visibility: auto; contain-intrinsic-size: auto 180px; }
 .message-row.is-user { align-self: flex-end; align-items: flex-end; }
 .message-row.is-assistant { align-self: flex-start; align-items: flex-start; max-width: min(94%, 760px); }
 .msg-meta { font-size: 11px; color: var(--text-secondary); padding: 0 4px; }
 /* Redline #4: prevent iOS long-press system callout on message body */
-.msg-bubble, .message-content { -webkit-touch-callout: none; word-break: break-word; overflow-wrap: anywhere; }
+.msg-bubble, .message-content { min-width: 0; max-width: 100%; box-sizing: border-box; -webkit-touch-callout: none; word-break: break-word; overflow-wrap: anywhere; }
 .msg-bubble { padding: 11px 15px; border-radius: 18px; background: var(--surface-card); border: 1px solid var(--border-hairline); font-size: 15px; line-height: 1.72; box-shadow: var(--shadow-soft); }
+.message-row.is-assistant:has(.qiban-rich-host, .md-table-wrap) { width: min(94%, 760px); }
+.msg-bubble:has(.qiban-rich-host, .md-table-wrap) { width: 100%; }
 .message-row.is-user .msg-bubble { background: var(--accent); color: var(--accent-ink); border-color: transparent; border-bottom-right-radius: 5px; }
 .message-row.is-assistant .msg-bubble { border-bottom-left-radius: 5px; }
 .message-row.is-error .msg-bubble { border-color: var(--danger); color: var(--danger); }
@@ -77,7 +79,7 @@ body.has-bg .chat-header, body.has-bg .composer-wrap { background: rgba(var(--bg
 .md-copy-btn { border: 1px solid rgba(255, 255, 255, 0.16); background: transparent; color: #e2e8f0; border-radius: 6px; padding: 2px 8px; font-size: 11px; }
 .md-code-block pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-size: 13px; line-height: 1.5; }
 .md-code-block pre code { background: transparent; padding: 0; font-size: inherit; color: inherit; }
-.md-table-wrap { overflow-x: auto; margin: 8px 0; }
+.md-table-wrap { display: block; width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 8px 0; }
 .md-table-wrap table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .md-table-wrap th, .md-table-wrap td { border: 1px solid var(--border-hairline); padding: 6px 9px; text-align: left; }
 .md-table-wrap th { background: var(--bg-subtle); font-weight: 600; }

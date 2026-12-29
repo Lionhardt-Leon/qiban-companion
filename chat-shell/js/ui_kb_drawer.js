@@ -27,7 +27,7 @@ function resolveProgress(folder, live) {
   const running = Boolean(live?.running || status === 'running');
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   const label = running ? '并发建档中…' : (status === 'paused' ? '已暂停' : (pct >= 100 && total > 0 ? '建档已完成' : (failed > 0 ? `部分失败 (${failed})` : '待建档')));
-  return { total, done, failed, status, running, pct, label };
+  return { total, done, failed, status, running, pct, label, etaShort: String(live?.etaShort || ''), etaText: String(live?.etaText || '') };
 }
 
 function renderTreeGroupsHtml(folderId, groups, query) {
@@ -51,7 +51,18 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
   const api = deps.api !== undefined ? deps.api : globalThis.window?.QibanNative;
   const st = {
     folders: [], expandedId: '', treeCache: new Map(), live: new Map(),
-    filter: '', armedDel: '', importing: false, busy: false, banner: '', isErr: false
+    filter: '', armedDel: '', importing: false, busy: false, banner: '', isErr: false, wakeLock: null
+  };
+  const releaseWakeLock = () => {
+    const lock = st.wakeLock;
+    st.wakeLock = null;
+    try { void lock?.release?.(); } catch {}
+  };
+  const acquireWakeLock = async () => {
+    try {
+      const wl = deps.wakeLock ?? globalThis.navigator?.wakeLock;
+      if (typeof wl?.request === 'function') st.wakeLock = await wl.request('screen');
+    } catch {}
   };
 
   const getAssistantConv = () => {
@@ -91,8 +102,9 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
         <div class="kb-meta-row"><span>${escapeHtml(formatCharCount(folder.totalChars))}</span><span>共 ${Number(folder.chapterCount) || 0} 章</span><span>${escapeHtml(p.label)}</span></div>
       </div>
       <div class="kb-prog-wrap">
-        <div class="kb-prog-head"><span class="kb-meta-text">建档进度</span><strong class="kb-prog-count">已完成 ${p.done} / ${p.total} 章</strong></div>
+        <div class="kb-prog-head"><span class="kb-meta-text">建档进度</span><strong class="kb-prog-count">已完成 ${p.done} / ${p.total} 章${p.etaShort ? ` · ${escapeHtml(p.etaShort)}` : ''}</strong></div>
         <div class="kb-prog-track"><div class="kb-prog-fill ${tone}" style="width:${p.pct}%"></div></div>
+        ${p.running ? '<div class="kb-wake-hint">建档中保持亮屏更快（随时支持暂停续跑）</div>' : ''}
       </div>
       <div class="kb-card-actions">
         ${p.running ? `<button type="button" class="btn kb-mini-btn" data-kb-pause="${id}">暂停建档</button>` : `<button type="button" class="btn btn-primary kb-mini-btn" data-kb-summarize="${id}" ${st.importing ? 'disabled' : ''}>${p.done > 0 && p.done < p.total ? '断点续跑' : '一键并发建档'}</button>`}
@@ -159,11 +171,13 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     setBanner(retryFailedOnly ? '正在重试失败章节建档…' : '正在后台并发建档，可随时暂停…', false);
     st.live.set(folderId, { running: true, status: 'running' });
     render();
+    await acquireWakeLock();
     try {
       const res = await kb.summarizeKbFolder(folderId, {
         retryFailedOnly,
         onProgress: prog => {
           st.live.set(folderId, prog);
+          if (prog?.etaText) setBanner(prog.etaText, false);
           render();
         }
       });
@@ -176,6 +190,8 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
       st.live.delete(folderId);
       setBanner(String(err?.message || err || '建档执行异常'), true);
       render();
+    } finally {
+      releaseWakeLock();
     }
   };
 
@@ -203,6 +219,7 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
 
   const handleClick = async e => {
     if (e.target === modal || e.target.closest?.('[data-kb-close]')) {
+      releaseWakeLock();
       void kb.stopKbChapterAudio(api, deps);
       modal.hidden = true;
       return;
@@ -210,6 +227,7 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     if (e.target.closest?.('[data-kb-import]')) return void modal.querySelector('#kb-file-input')?.click?.();
     const pauseBtn = e.target.closest?.('[data-kb-pause]');
     if (pauseBtn) {
+      releaseWakeLock();
       kb.pauseKbSummarize(pauseBtn.dataset.kbPause || '');
       setBanner('已发送暂停指令，等待当前批落盘…', false);
       return render();

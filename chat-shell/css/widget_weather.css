@@ -1,22 +1,34 @@
 /* Wave 4A Interactive Weather Widget (qiban-widget/1): Apple Weather inspired dual-theme 120Hz CSS. */
 
+.qiban-weather-card,
+.qiban-wx-card,
+.qw-section,
+.qw-hourly-wrap,
+.qw-hourly-scroll,
+.qiban-wx-hourly,
+.qw-daily-list,
+.qw-day-item {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .qiban-weather-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px 15px;
+  gap: 13px;
+  padding: 15px 16px;
   border-radius: 18px;
   background: linear-gradient(
     155deg,
-    color-mix(in srgb, var(--accent) 13%, var(--surface-card)) 0%,
-    var(--surface-card) 58%,
+    color-mix(in srgb, var(--accent) 14%, var(--surface-card)) 0%,
+    var(--surface-card) 56%,
     var(--surface-elevated) 100%
   );
   border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-soft);
+  box-shadow: var(--shadow-soft), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   color: var(--text-primary);
-  content-visibility: auto;
-  contain-intrinsic-size: auto 340px;
 }
 .qw-top {
   display: flex;
@@ -133,28 +145,39 @@
   font-weight: 700;
   color: var(--text-primary);
 }
-.qw-hourly-scroll {
+.qw-hourly-wrap {
+  position: relative;
+}
+.qw-hourly-wrap::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 2px;
+  width: 24px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--surface-card) 92%);
+}
+.qw-hourly-scroll,
+.qiban-wx-hourly {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  padding-bottom: 2px;
+  padding-bottom: 3px;
 }
 .qw-hourly-svg {
   display: block;
 }
-.qw-curve-area {
-  fill: color-mix(in srgb, var(--accent) 16%, transparent);
-}
 .qw-curve-line {
   fill: none;
   stroke: var(--accent);
-  stroke-width: 2.2;
+  stroke-width: 2.4;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .qw-curve-dot {
-  fill: var(--accent);
-  stroke: var(--surface-card);
-  stroke-width: 1.5;
+  fill: var(--surface-card);
+  stroke: var(--accent);
+  stroke-width: 2;
 }
 .qw-svg-temp {
   font-size: 11px;
@@ -185,13 +208,16 @@
   border: 1px solid var(--border-hairline);
   overflow: hidden;
 }
-.qw-day-btn {
+.qw-day-btn,
+.qiban-wx-day-row {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: grid;
-  grid-template-columns: 44px 54px 32px 1fr 32px;
+  grid-template-columns: minmax(34px, auto) minmax(42px, auto) minmax(26px, auto) minmax(42px, 1fr) minmax(26px, auto);
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
+  gap: 6px;
+  padding: 8px 9px;
   border: none;
   background: transparent;
   text-align: left;

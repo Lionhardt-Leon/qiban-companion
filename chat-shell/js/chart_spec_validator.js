@@ -4,6 +4,7 @@ import { compileChartExpr } from './chart_expr_eval.js';
 import {
   evaluateChartData,
   formatWeatherHour,
+  formatWeatherUpdatedAt,
   formatWeatherWeekday,
   getInitialControlValues,
   isSafeChartImgRef,
@@ -220,7 +221,7 @@ export function validateWidgetSpec(rawOrObj) {
       schema: 'qiban-widget/1',
       kind: 'weather',
       location: normalizeWeatherLocation(obj.location),
-      updatedAt: sanitizeStr(obj.updatedAt || cur.observedAt, 32),
+      updatedAt: formatWeatherUpdatedAt(obj.updatedAt || cur.observedAt),
       source: normalizeWeatherSource(obj.source, obj.provider),
       current,
       hourly,

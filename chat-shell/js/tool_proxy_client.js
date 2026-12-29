@@ -108,25 +108,52 @@ export function isRichToolsEnabledForMode(mode = 'companion', storage = globalTh
   return cfg.richTools.companionEnabled === true;
 }
 
+function sanitizeDiagSnippet(raw = '') {
+  return String(raw || '')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer ***')
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, 'sk-***')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
 async function postToolJson(path, payload, { fetchImpl = globalThis.fetch, signal = null } = {}) {
   if (typeof fetchImpl !== 'function') {
     throw new Error('fetch 不可用，无法调用原生工具代理');
   }
   const resp = await fetchImpl(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(payload || {}),
     signal
   });
   let data = null;
-  try {
-    data = await resp.json();
-  } catch {
-    data = null;
+  let rawText = '';
+  if (typeof resp.text === 'function') {
+    try {
+      rawText = await resp.text();
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+  } else if (typeof resp.json === 'function') {
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
   }
   if (!resp.ok || !data || data.ok === false) {
-    const errMsg = data?.error || `工具请求失败 (HTTP ${resp.status})`;
-    throw new Error(errMsg);
+    const detailed = data?.error || data?.message || data?.meta?.lastError || '';
+    if (detailed) {
+      throw new Error(String(detailed));
+    }
+    const ct = String(resp.headers?.get?.('content-type') || 'unknown').split(';')[0].trim();
+    const snippet = sanitizeDiagSnippet(rawText);
+    const reason = snippet
+      ? `上游返回非预期响应（HTTP ${resp.status}，${ct}）：${snippet}`
+      : `工具请求失败（HTTP ${resp.status}，${ct}）`;
+    throw new Error(reason);
   }
   return data;
 }

@@ -72,7 +72,10 @@ final class ToolWeatherService {
                 return error(400, "invalid lat/lon coordinates");
             }
         } else if (city.isEmpty()) {
-            return error(400, "missing city or lat/lon");
+            String msg = useDeviceLoc
+                    ? "未获得设备定位授权或定位不可用，请提供具体城市名称（如「上海」「威海荣成」）。"
+                    : "missing city or lat/lon";
+            return error(400, msg);
         }
 
         String fallbackFrom = null;
@@ -132,26 +135,36 @@ final class ToolWeatherService {
     }
 
     private ToolWeatherNormalization.WeatherLocation geocodeOpenMeteo(String city, String lang) throws Exception {
-        String url = "https://geocoding-api.open-meteo.com/v1/search"
-                + "?name=" + urlEncode(city)
-                + "&count=1&language=" + urlEncode(lang)
-                + "&format=json";
-        byte[] data = getRawBytes(url, Map.of());
-        JSONObject json = new JSONObject(new String(data, StandardCharsets.UTF_8));
-        JSONArray results = json.optJSONArray("results");
-        if (results == null || results.length() == 0) {
-            throw new IOException("未找到城市：" + city);
+        java.util.List<ToolSearchFetchHelpers.GeoCandidate> candidates =
+                ToolSearchFetchHelpers.buildGeocodeCandidates(city);
+        for (ToolSearchFetchHelpers.GeoCandidate cand : candidates) {
+            String url = "https://geocoding-api.open-meteo.com/v1/search"
+                    + "?name=" + urlEncode(cand.query)
+                    + "&count=1&language=" + urlEncode(lang)
+                    + "&format=json";
+            try {
+                byte[] data = getRawBytes(url, Map.of());
+                JSONObject json = new JSONObject(new String(data, StandardCharsets.UTF_8));
+                JSONArray results = json.optJSONArray("results");
+                if (results == null || results.length() == 0) {
+                    continue;
+                }
+                JSONObject first = results.getJSONObject(0);
+                String matched = first.optString("name", cand.query);
+                String displayName = cand.prefectureFallback ? (matched + "（原查：" + city + "）") : matched;
+                return new ToolWeatherNormalization.WeatherLocation(
+                        displayName,
+                        first.optString("admin1", ""),
+                        first.optString("country", ""),
+                        first.getDouble("latitude"),
+                        first.getDouble("longitude"),
+                        first.optString("timezone", "auto"),
+                        null
+                );
+            } catch (Exception ignored) {
+            }
         }
-        JSONObject first = results.getJSONObject(0);
-        return new ToolWeatherNormalization.WeatherLocation(
-                first.optString("name", city),
-                first.optString("admin1", ""),
-                first.optString("country", ""),
-                first.getDouble("latitude"),
-                first.getDouble("longitude"),
-                first.optString("timezone", "auto"),
-                null
-        );
+        throw new IOException("未找到城市：" + city);
     }
 
     private JSONObject fetchQWeather(
