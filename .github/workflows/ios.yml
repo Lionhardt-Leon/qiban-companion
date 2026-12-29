@@ -6,11 +6,18 @@ on:
         description: Run automated checks before packaging
         type: boolean
         default: true
+      runner_label:
+        description: macOS hosted runner label (fallback to macos-15-intel when arm64 pool is congested)
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
 permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner_label || 'macos-15' }}
     timeout-minutes: 45
     env:
       COMPAT_BUNDLE: ${{ secrets.COMPAT_BUNDLE }}
