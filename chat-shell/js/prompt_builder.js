@@ -9,18 +9,17 @@ import { buildStateProtocol, isStateCardEnabled } from './state_card.js';
 import { getEpochPromptText } from './memory_epoch.js';
 import { RECALL_RULE } from './memory_recall.js';
 import { buildRpgSystemPrompt } from './rpg_prompt.js';
-import { getCompanionGlobalPrompt } from './settings.js';
+import { getCompanionGlobalPrompt, getSettings } from './settings.js';
 import {
   ASSISTANT_CORE_STATIC_PROTOCOL,
   RICH_TOOLS_STATIC_PROTOCOL,
   shouldEnableAssistantCoreTools,
   shouldEnableRichTools
 } from './tool_fanout_orchestrator.js';
-import { ASSISTANT_VIZ_STATIC_PROTOCOL } from './assistant_tool_registry.js';
+import { resolveAssistantSystemPrompt } from './assistant_office_prompt.js';
 import { getFrozenAssistantMemoryPrompt } from './assistant_memory_client.js';
 import { getFrozenAssistantKbPrompt } from './assistant_kb_client.js';
 
-const ASSISTANT_MODE_SYSTEM = '你是简洁、专业、严谨的办公与编程助手。直接聚焦用户需求，条理清晰地回答，合理使用 Markdown、表格与代码块。';
 const ASSISTANT_TAG_RULE = '【轻量现实助手能力】仅当用户明确要求设提醒、记日程或记录作息/饮水/运动/情绪打卡时，在回复末尾附简洁隐藏标签：[act:remind|事项|YYYY-MM-DD HH:mm]、[act:event|事项|YYYY-MM-DD HH:mm|分钟] 或 [act:log|分类|简短记录]；否则不要输出任何 [act:...] 标签。';
 
 const replaceMacros = (text, charName, userName) =>
@@ -69,16 +68,19 @@ export function buildSystemPrompt({
   if (conversation?.mode === 'assistant') {
     const userName = globalThis.window?.QibanProfile?.userName || '你';
     const charName = character?.name || conversation?.title || '办公助手';
-    const rawAssist = String(character?.officePrompt || '').trim()
-      || (character?.mode === 'assistant' ? String(character?.prompt || '').trim() : '')
-      || ASSISTANT_MODE_SYSTEM;
-    const baseAssist = replaceMacros(rawAssist, charName, userName);
+    const settings = getSettings(storage);
+    const officeBase = replaceMacros(resolveAssistantSystemPrompt(settings), charName, userName);
+    const charRoleRaw = String(character?.officePrompt || '').trim()
+      || (character?.mode === 'assistant' ? String(character?.prompt || '').trim() : '');
+    const charRoleBlock = charRoleRaw
+      ? `【当前办公助手角色补充设定】\n${replaceMacros(charRoleRaw, charName, userName)}`
+      : '';
     const coreMem = getFrozenAssistantMemoryPrompt(conversation?.id, storage);
     const mountedKb = getFrozenAssistantKbPrompt(conversation?.id, storage);
     const coreProto = shouldEnableAssistantCoreTools({ conversation, nativeAvailable: richToolsNative })
       ? ASSISTANT_CORE_STATIC_PROTOCOL
       : '';
-    return [baseAssist, ASSISTANT_VIZ_STATIC_PROTOCOL, coreMem, mountedKb, coreProto, richProto].filter(Boolean).join('\n\n');
+    return [officeBase, charRoleBlock, coreMem, mountedKb, coreProto, richProto].filter(Boolean).join('\n\n');
   }
   if (conversation?.mode === 'rpg') return buildRpgSystemPrompt({ conversation, storage });
   const userName = globalThis.window?.QibanProfile?.userName || '你';

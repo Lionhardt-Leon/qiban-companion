@@ -1,7 +1,8 @@
 /* Minimalist KPI & comparison info-card qiban-widget/1 renderer (zero global document, zero vertical table borders). */
 
-import { parseRelaxedJson, sanitizeStr } from './chart_json_repair.js';
+import { isSafeChartImgRef, parseRelaxedJson, sanitizeStr } from './chart_json_repair.js';
 import { createDomNode, renderRichFallback } from './chart_block_controls.js';
+import { buildCardHeroBanner } from './chart_block_chrome.js';
 
 const INFO_KINDS = new Set(['info-card', 'infocard', 'info', 'comparison', 'summary-card', 'table-card', 'kpi']);
 const NUM_CELL_RE = /^[+-]?(?:¥|\$|€|£)?\d[\d,]*(?:\.\d+)?(?:%|元|万|亿|分|秒|ms|s|x|倍|层|级)?$/i;
@@ -79,6 +80,8 @@ export function validateInfoCardSpec(rawOrObj) {
   const rawHighlights = Array.isArray(obj.highlights) ? obj.highlights : (Array.isArray(obj.bullets) ? obj.bullets : []);
   const highlights = rawHighlights.slice(0, 8).map(h => sanitizeStr(typeof h === 'string' ? h : (h?.text || h?.label), 180)).filter(Boolean);
   const footnote = sanitizeStr(obj.footnote ?? obj.note, 220);
+  const rawHero = sanitizeStr(obj.heroImg ?? obj.coverImg ?? obj.img ?? obj.image, 300);
+  const heroImg = isSafeChartImgRef(rawHero) ? rawHero : '';
 
   if (!metrics.length && !rows.length && !highlights.length) {
     return { ok: false, spec: null, warnings, error: '信息卡片缺少 metrics、rows 或 highlights 内容' };
@@ -93,6 +96,7 @@ export function validateInfoCardSpec(rawOrObj) {
       title: sanitizeStr(obj.title, 72, '核心概览'),
       badge: sanitizeStr(obj.badge, 24),
       subtitle: sanitizeStr(obj.subtitle, 140),
+      heroImg,
       metrics,
       columns: finalCols.map((c, idx) => ({ ...c, align: colAligns[idx] })),
       rows,
@@ -124,6 +128,16 @@ export function mountInfoCardWidget(hostEl, rawOrSpec, options = {}) {
   if (spec.subtitle) titleCol.appendChild(createDomNode(doc, 'p', 'qw-office-sub', spec.subtitle));
   head.appendChild(titleCol);
   card.appendChild(head);
+
+  if (spec.heroImg) {
+    const hero = buildCardHeroBanner(doc, {
+      imgRef: spec.heroImg,
+      title: spec.title,
+      cacheMedia: options.cacheMedia,
+      resolveUrl: options.resolveUrl
+    });
+    if (hero) card.appendChild(hero);
+  }
 
   if (spec.metrics.length) {
     const strip = createDomNode(doc, 'div', 'qw-info-metrics');

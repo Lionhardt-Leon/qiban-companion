@@ -185,6 +185,113 @@ enum ToolSearchFetchHelpers {
         }
     }
 
+    static func percentEncodeQuery(_ raw: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#/")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    static func unescapeHtmlEntities(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&#x2F;", with: "/")
+    }
+
+    static func fuseImages(
+        deepSeekImages: [ToolImageHit],
+        supplementImages: [ToolImageHit],
+        supplementProviders: [String],
+        limit: Int
+    ) -> (images: [ToolImageHit], providers: [String]) {
+        var providers: [String] = deepSeekImages.isEmpty ? [] : ["deepseek"]
+        for p in supplementProviders where !providers.contains(p) {
+            providers.append(p)
+        }
+        var byNormUrl: [String: ToolImageHit] = [:]
+        var order: [String] = []
+        for img in deepSeekImages + supplementImages {
+            let norm = normalizeImageDedupKey(img.url)
+            guard !norm.isEmpty else { continue }
+            if let old = byNormUrl[norm] {
+                if (!hasDistinctThumb(old) && hasDistinctThumb(img)) || img.rerankScore > old.rerankScore {
+                    byNormUrl[norm] = img
+                }
+            } else {
+                byNormUrl[norm] = img
+                order.append(norm)
+            }
+        }
+        let sorted = order.compactMap { byNormUrl[$0] }.sorted { a, b in
+            let scoreA = a.rerankScore + (hasDistinctThumb(a) ? 0.35 : 0.0)
+            let scoreB = b.rerankScore + (hasDistinctThumb(b) ? 0.35 : 0.0)
+            if scoreA != scoreB { return scoreA > scoreB }
+            if a.authority != b.authority { return a.authority > b.authority }
+            return a.url < b.url
+        }
+        return (Array(sorted.prefix(max(1, limit))), providers)
+    }
+
+    private static func hasDistinctThumb(_ hit: ToolImageHit) -> Bool {
+        !hit.thumbnailUrl.isEmpty && hit.thumbnailUrl != hit.url
+    }
+
+    private static func normalizeImageDedupKey(_ rawUrl: String) -> String {
+        guard var comps = URLComponents(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        comps.fragment = nil
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        return comps.string ?? rawUrl
+    }
+
+    static func buildSearchResponsePayload(
+        spec: ToolSearchRequestSpec,
+        rankedResults: [ToolSearchHit],
+        fusedImages: [ToolImageHit],
+        candidates: ToolImageCandidateRegistry,
+        elapsedMs: Int64,
+        concurrency: Int,
+        failedCount: Int,
+        fallbackUsed: Bool,
+        fakeIpBypass: Bool,
+        imageProviders: [String],
+        overseasEnabled: Bool,
+        hasKeySlots: Bool,
+        firstError: String?
+    ) -> [String: Any] {
+        let resultPayload = rankedResults.map { $0.toDictionary() }
+        let imagePayload = buildImagePayloads(fusedImages, candidates: candidates)
+        let ok = (hasKeySlots && failedCount < spec.queries.count)
+            || !resultPayload.isEmpty
+            || !imagePayload.isEmpty
+        let meta: [String: Any] = [
+            "lane": spec.lane.rawValue,
+            "elapsedMs": elapsedMs,
+            "concurrency": concurrency,
+            "queryCount": spec.queries.count,
+            "failedQueries": failedCount,
+            "fallbackUsed": fallbackUsed,
+            "fakeIpBypass": fakeIpBypass,
+            "imageProviders": imageProviders,
+            "overseasEnabled": overseasEnabled
+        ]
+        var payload: [String: Any] = [
+            "ok": ok,
+            "mode": spec.mode,
+            "results": resultPayload,
+            "images": imagePayload,
+            "meta": meta
+        ]
+        if !ok {
+            payload["error"] = firstError ?? "搜索请求未返回有效结果"
+        }
+        return payload
+    }
+
     static func aggregateFetchImages(from items: [ToolFetchItem]) -> [[String: Any]] {
         var seen = Set<String>()
         var out: [[String: Any]] = []

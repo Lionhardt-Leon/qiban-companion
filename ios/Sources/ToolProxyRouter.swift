@@ -43,6 +43,7 @@ final class ToolProxyRouter: @unchecked Sendable {
         transport: ToolHttpTransport = DefaultToolHttpTransport(),
         mediaCacheStore: ToolMediaCacheStore = ToolMediaCacheStore(),
         weatherConfigProvider: @escaping ToolWeatherService.ConfigProvider = { nil },
+        overseasConfigProvider: @escaping ToolOverseasSearchService.ConfigProvider = { .disabled },
         locationProvider: @escaping ToolWeatherService.DeviceLocationProvider = ToolWeatherService.readCachedLocationIfAuthorized,
         keyRefresher: KeyRefresher? = nil,
         keyRefreshTtlMs: Int64 = ToolProxyRouter.defaultKeyRefreshTtlMs,
@@ -51,7 +52,11 @@ final class ToolProxyRouter: @unchecked Sendable {
         self.keyPool = keyPool
         self.transport = transport
         self.mediaCacheStore = mediaCacheStore
-        self.searchFetchService = ToolSearchFetchService(keyPool: keyPool, transport: transport)
+        self.searchFetchService = ToolSearchFetchService(
+            keyPool: keyPool,
+            transport: transport,
+            overseasConfigProvider: overseasConfigProvider
+        )
         self.weatherService = ToolWeatherService(
             transport: transport,
             configProvider: weatherConfigProvider,
@@ -138,11 +143,17 @@ final class ToolProxyRouter: @unchecked Sendable {
                 try? chatLibrary.readRawValue(forKey: key)
             })
         }
+        let overseasConfig: ToolOverseasSearchService.ConfigProvider = {
+            ToolOverseasSearchService.loadConfig(stateReader: { key in
+                try? chatLibrary.readRawValue(forKey: key)
+            })
+        }
         return ToolProxyRouter(
             keyPool: pool,
             transport: transport,
             mediaCacheStore: ToolMediaCacheStore(),
             weatherConfigProvider: weatherConfig,
+            overseasConfigProvider: overseasConfig,
             keyRefresher: refresher
         )
     }
@@ -225,9 +236,14 @@ final class ToolProxyRouter: @unchecked Sendable {
         }
         let rawId = (obj["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var rawUrl = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if rawUrl.isEmpty, !rawId.isEmpty {
-            if let candidate = searchFetchService.resolveCandidate(id: rawId) {
+        var fallbackUrl = (obj["thumbnailUrl"] as? String ?? obj["fallbackUrl"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawId.isEmpty, let candidate = searchFetchService.resolveCandidate(id: rawId) {
+            if rawUrl.isEmpty {
                 rawUrl = candidate.url
+            }
+            if fallbackUrl.isEmpty, !candidate.thumbnailUrl.isEmpty, candidate.thumbnailUrl != rawUrl {
+                fallbackUrl = candidate.thumbnailUrl
             }
         }
         guard !rawUrl.isEmpty else {
@@ -237,6 +253,7 @@ final class ToolProxyRouter: @unchecked Sendable {
             let stored = try await mediaCacheStore.cacheRemoteImage(
                 id: rawId.isEmpty ? nil : rawId,
                 urlString: rawUrl,
+                fallbackUrlString: fallbackUrl.isEmpty ? nil : fallbackUrl,
                 transport: transport
             )
             let payload: [String: Any] = [
@@ -245,6 +262,7 @@ final class ToolProxyRouter: @unchecked Sendable {
                 "mime": stored.mime,
                 "bytes": stored.bytes,
                 "cached": true,
+                "fallbackUsed": stored.usedFallback,
                 "localUrl": "api/tools/media-cache?id=\(stored.id)",
                 "evictedCount": stored.evictedCount,
                 "totalBytes": stored.totalBytes

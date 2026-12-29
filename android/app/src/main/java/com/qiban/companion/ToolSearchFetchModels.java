@@ -192,18 +192,12 @@ final class ToolSearchFetchModels {
     }
 
     static ApiResult buildSearchResponse(
-            String mode,
-            int queryCount,
-            int failedCount,
-            int concurrency,
-            ToolKeyPoolModels.Lane lane,
-            long startMs,
-            RankedList<SearchHit> rankedResults,
-            RankedList<ImageHit> rankedImages,
-            ImageCandidateRegistry candidates,
-            ToolKeyPool keyPool,
-            String firstError,
-            boolean fakeIpBypass
+            String mode, int queryCount, int failedCount, int concurrency,
+            ToolKeyPoolModels.Lane lane, long startMs,
+            RankedList<SearchHit> rankedResults, List<ImageHit> fusedImages,
+            boolean imageFallbackUsed, List<String> imageProviders, boolean overseasEnabled,
+            boolean hasKeySlots, ImageCandidateRegistry candidates,
+            ToolKeyPool keyPool, String firstError, boolean fakeIpBypass
     ) {
         try {
             JSONArray resArr = new JSONArray();
@@ -211,18 +205,19 @@ final class ToolSearchFetchModels {
                 resArr.put(hit.toJson());
             }
             JSONArray imgArr = new JSONArray();
-            for (ImageHit img : rankedImages.items) {
+            for (ImageHit img : fusedImages) {
                 String shortId = candidates.register(img);
                 imgArr.put(new JSONObject()
-                        .put("id", shortId)
-                        .put("url", img.url)
-                        .put("thumbnailUrl", img.thumbnailUrl)
-                        .put("title", img.title)
-                        .put("sourceUrl", img.sourceUrl)
-                        .put("width", img.width)
-                        .put("height", img.height)
-                        .put("rerankScore", img.rerankScore)
-                        .put("authority", img.authority));
+                        .put("id", shortId).put("url", img.url).put("thumbnailUrl", img.thumbnailUrl)
+                        .put("title", img.title).put("sourceUrl", img.sourceUrl)
+                        .put("width", img.width).put("height", img.height)
+                        .put("rerankScore", img.rerankScore).put("authority", img.authority));
+            }
+            JSONArray provArr = new JSONArray();
+            if (imageProviders != null) {
+                for (String p : imageProviders) {
+                    provArr.put(p);
+                }
             }
             JSONObject meta = new JSONObject()
                     .put("lane", lane.wireName)
@@ -230,15 +225,14 @@ final class ToolSearchFetchModels {
                     .put("concurrency", concurrency)
                     .put("queryCount", queryCount)
                     .put("failedQueries", failedCount)
-                    .put("fallbackUsed", rankedResults.fallbackUsed || rankedImages.fallbackUsed)
-                    .put("fakeIpBypass", fakeIpBypass);
-            boolean ok = failedCount < queryCount || resArr.length() > 0 || imgArr.length() > 0;
+                    .put("fallbackUsed", rankedResults.fallbackUsed || imageFallbackUsed)
+                    .put("fakeIpBypass", fakeIpBypass)
+                    .put("imageProviders", provArr)
+                    .put("overseasEnabled", overseasEnabled);
+            boolean ok = (hasKeySlots && failedCount < queryCount) || resArr.length() > 0 || imgArr.length() > 0;
             JSONObject body = new JSONObject()
-                    .put("ok", ok)
-                    .put("mode", mode)
-                    .put("results", resArr)
-                    .put("images", imgArr)
-                    .put("meta", meta);
+                    .put("ok", ok).put("mode", mode)
+                    .put("results", resArr).put("images", imgArr).put("meta", meta);
             if (!ok) {
                 String err = (firstError == null || firstError.isEmpty()) ? "搜索请求未返回有效结果" : firstError;
                 body.put("error", keyPool != null ? keyPool.redactSecrets(err) : err);

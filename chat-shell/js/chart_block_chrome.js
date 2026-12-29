@@ -2,6 +2,53 @@
 
 import { extractChartMediaId } from './chart_json_repair.js';
 import { buildChartCsv, createDomNode, exportChartCsv, exportChartPng } from './chart_block_controls.js';
+import { openMediaLightbox } from './media_gallery_renderer.js';
+import { isValidToolMediaId, resolveToolMediaUrl, toolMediaCache } from './tool_proxy_client.js';
+
+export function buildCardHeroBanner(doc, {
+  imgRef = '', title = '插图', cacheMedia = toolMediaCache, resolveUrl = resolveToolMediaUrl
+} = {}) {
+  const ref = String(imgRef || '').trim();
+  if (!ref || !doc) return null;
+  const banner = createDomNode(doc, 'div', 'qw-hero-banner');
+  const mediaId = extractChartMediaId(ref);
+
+  const mountImg = src => {
+    const img = createDomNode(doc, 'img', 'qw-hero-img');
+    img.alt = title || mediaId || '卡片插图';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.addEventListener('error', () => {
+      banner.hidden = true;
+    });
+    img.addEventListener('click', e => {
+      e.stopPropagation();
+      openMediaLightbox(doc, { src, caption: title, id: mediaId });
+    });
+    img.src = src;
+    banner.replaceChildren(img);
+  };
+
+  if (mediaId && isValidToolMediaId(mediaId)) {
+    banner.dataset.mediaId = mediaId;
+    banner.replaceChildren(createDomNode(doc, 'span', 'qw-hero-status', '加载配图中…'));
+    const fallbackUrl = resolveUrl(mediaId);
+    void Promise.resolve(cacheMedia({ id: mediaId }))
+      .then(res => {
+        const finalUrl = resolveUrl(res?.localUrl || res?.id || mediaId) || fallbackUrl;
+        if (finalUrl) mountImg(finalUrl);
+        else banner.hidden = true;
+      })
+      .catch(() => {
+        if (fallbackUrl) mountImg(fallbackUrl);
+        else banner.hidden = true;
+      });
+    return banner;
+  }
+
+  mountImg(ref);
+  return banner;
+}
 
 export function buildEntityLegend(doc, spec, onToggleEntity) {
   const legend = createDomNode(doc, 'div', 'qiban-chart-legend');
@@ -15,8 +62,10 @@ export function buildEntityLegend(doc, spec, onToggleEntity) {
     const mediaId = extractChartMediaId(ent.img);
     if (mediaId) {
       avatarSlot.dataset.mediaId = mediaId;
+      avatarSlot.classList.add('has-avatar');
       avatarSlot.appendChild(createDomNode(doc, 'span', 'qiban-entity-dot'));
     } else if (ent.img) {
+      avatarSlot.classList.add('has-avatar');
       const img = createDomNode(doc, 'img', 'qiban-entity-avatar-img');
       img.src = ent.img;
       img.alt = ent.name;

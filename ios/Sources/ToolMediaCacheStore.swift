@@ -61,6 +61,7 @@ final class ToolMediaCacheStore: @unchecked Sendable {
     func cacheRemoteImage(
         id requestedId: String?,
         urlString: String,
+        fallbackUrlString: String? = nil,
         transport: ToolHttpTransport
     ) async throws -> CacheStoreResult {
         let url: URL
@@ -69,6 +70,13 @@ final class ToolMediaCacheStore: @unchecked Sendable {
             url = valid
         case .failure(let err):
             throw err
+        }
+        var fallbackURL: URL?
+        if let rawFallback = fallbackUrlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawFallback.isEmpty,
+           rawFallback != url.absoluteString,
+           case .success(let validFallback) = ToolUrlGuard.validatePublicHttpURL(rawFallback) {
+            fallbackURL = validFallback
         }
         let targetId: String
         if let raw = requestedId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -89,9 +97,10 @@ final class ToolMediaCacheStore: @unchecked Sendable {
                 defer {
                     self.clearInFlight(id: targetId)
                 }
-                return try await self.downloadAndStore(
+                return try await self.downloadAndStoreWithFallback(
                     targetId: targetId,
                     initialURL: url,
+                    fallbackURL: fallbackURL,
                     transport: transport
                 )
             }
@@ -113,9 +122,36 @@ final class ToolMediaCacheStore: @unchecked Sendable {
         }
     }
 
+    private func downloadAndStoreWithFallback(
+        targetId: String,
+        initialURL: URL,
+        fallbackURL: URL?,
+        transport: ToolHttpTransport
+    ) async throws -> CacheStoreResult {
+        do {
+            return try await downloadAndStore(
+                targetId: targetId,
+                initialURL: initialURL,
+                usedFallback: false,
+                transport: transport
+            )
+        } catch let primaryErr {
+            guard let fallbackURL else {
+                throw primaryErr
+            }
+            return try await downloadAndStore(
+                targetId: targetId,
+                initialURL: fallbackURL,
+                usedFallback: true,
+                transport: transport
+            )
+        }
+    }
+
     private func downloadAndStore(
         targetId: String,
         initialURL: URL,
+        usedFallback: Bool,
         transport: ToolHttpTransport
     ) async throws -> CacheStoreResult {
         let (response, finalURL) = try await ToolMediaCacheCodec.downloadImageWithSafeRedirects(
@@ -137,7 +173,8 @@ final class ToolMediaCacheStore: @unchecked Sendable {
             data: response.data,
             mime: format.mime,
             ext: format.ext,
-            sourceUrl: finalURL.absoluteString
+            sourceUrl: finalURL.absoluteString,
+            usedFallback: usedFallback
         )
     }
 
@@ -146,7 +183,8 @@ final class ToolMediaCacheStore: @unchecked Sendable {
         data: Data,
         mime: String,
         ext: String,
-        sourceUrl: String
+        sourceUrl: String,
+        usedFallback: Bool = false
     ) throws -> CacheStoreResult {
         guard Self.isValidImageId(id) else { throw MediaCacheError.invalidId }
         guard data.count <= maxItemBytes else { throw MediaCacheError.imageTooLarge }
@@ -181,7 +219,8 @@ final class ToolMediaCacheStore: @unchecked Sendable {
                 mime: mime,
                 bytes: data.count,
                 evictedCount: evicted,
-                totalBytes: total
+                totalBytes: total,
+                usedFallback: usedFallback
             )
         }
     }

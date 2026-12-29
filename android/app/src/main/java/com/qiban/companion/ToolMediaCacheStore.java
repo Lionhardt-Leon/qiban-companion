@@ -77,6 +77,15 @@ final class ToolMediaCacheStore {
             String urlString,
             ToolHttpTransport transport
     ) throws IOException {
+        return cacheRemoteImage(requestedId, urlString, null, transport);
+    }
+
+    ToolMediaCacheCodec.CacheResult cacheRemoteImage(
+            String requestedId,
+            String urlString,
+            String fallbackUrlString,
+            ToolHttpTransport transport
+    ) throws IOException {
         String validUrl = ToolUrlGuard.validatePublicHttpUrl(urlString).toString();
         String targetId;
         if (requestedId != null && !requestedId.trim().isEmpty()) {
@@ -105,21 +114,12 @@ final class ToolMediaCacheStore {
                 fresh.complete(recheck);
                 return recheck;
             }
-            ToolMediaCacheCodec.DownloadOutcome outcome =
-                    ToolMediaCacheCodec.downloadImageWithSafeRedirects(validUrl, maxItemBytes, transport);
-            ToolHttpTransport.HttpResponse resp = outcome.response;
-            if (resp.statusCode < 200 || resp.statusCode >= 300) {
-                throw new ToolMediaCacheCodec.MediaCacheException(502, "media download HTTP " + resp.statusCode);
-            }
-            if (resp.body.length > maxItemBytes) {
-                throw new ToolMediaCacheCodec.MediaCacheException(422, "image exceeds 5 MiB size limit");
-            }
-            ToolMediaCacheCodec.MediaFormat format = ToolMediaCacheCodec.detectImageFormat(resp.body);
-            if (format == null) {
-                throw new ToolMediaCacheCodec.MediaCacheException(422, "unsupported or corrupted image magic bytes");
-            }
-            ToolMediaCacheCodec.CacheResult stored =
-                    storeVerified(targetId, resp.body, format.mime, format.ext, outcome.finalUrl);
+            ToolMediaCacheCodec.VerifiedDownload dl = ToolMediaCacheCodec.downloadVerifiedWithFallback(
+                    validUrl, fallbackUrlString, maxItemBytes, transport
+            );
+            ToolMediaCacheCodec.CacheResult stored = storeVerified(
+                    targetId, dl.data, dl.format.mime, dl.format.ext, dl.finalUrl, dl.usedFallback
+            );
             fresh.complete(stored);
             return stored;
         } catch (Throwable err) {
@@ -159,6 +159,12 @@ final class ToolMediaCacheStore {
     synchronized ToolMediaCacheCodec.CacheResult storeVerified(
             String id, byte[] data, String mime, String ext, String sourceUrl
     ) throws IOException {
+        return storeVerified(id, data, mime, ext, sourceUrl, false);
+    }
+
+    synchronized ToolMediaCacheCodec.CacheResult storeVerified(
+            String id, byte[] data, String mime, String ext, String sourceUrl, boolean usedFallback
+    ) throws IOException {
         if (!ToolMediaCacheCodec.isValidImageId(id)) {
             throw new ToolMediaCacheCodec.MediaCacheException(422, "invalid media cache id");
         }
@@ -183,7 +189,7 @@ final class ToolMediaCacheStore {
         entries.put(id, new IndexEntry(id, fileName, mime, data.length, sourceUrl, now, now));
         int evicted = evictIfNeededLocked(id);
         saveIndexLocked();
-        return new ToolMediaCacheCodec.CacheResult(id, mime, data.length, evicted, totalBytesLocked());
+        return new ToolMediaCacheCodec.CacheResult(id, mime, data.length, evicted, totalBytesLocked(), usedFallback);
     }
 
     synchronized ToolMediaCacheCodec.CachedImage readCachedImage(String id) {

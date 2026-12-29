@@ -22,6 +22,23 @@ enum ToolMediaCacheCodec {
         let bytes: Int
         let evictedCount: Int
         let totalBytes: Int
+        let usedFallback: Bool
+
+        init(
+            id: String,
+            mime: String,
+            bytes: Int,
+            evictedCount: Int,
+            totalBytes: Int,
+            usedFallback: Bool = false
+        ) {
+            self.id = id
+            self.mime = mime
+            self.bytes = bytes
+            self.evictedCount = evictedCount
+            self.totalBytes = totalBytes
+            self.usedFallback = usedFallback
+        }
     }
 
     enum MediaCacheError: LocalizedError, Sendable {

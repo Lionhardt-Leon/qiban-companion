@@ -23,18 +23,24 @@ final class ToolSearchFetchService: @unchecked Sendable {
     private let transport: ToolHttpTransport
     private let searchEndpoint: URL
     private let fetchEndpoint: URL
+    private let overseasService: ToolOverseasSearchService
     let candidates = ToolImageCandidateRegistry()
 
     init(
         keyPool: ToolKeyPool,
         transport: ToolHttpTransport = DefaultToolHttpTransport(),
         searchEndpoint: URL = ToolKeyPool.deepSeekSearchURL,
-        fetchEndpoint: URL = ToolKeyPool.deepSeekFetchURL
+        fetchEndpoint: URL = ToolKeyPool.deepSeekFetchURL,
+        overseasConfigProvider: @escaping ToolOverseasSearchService.ConfigProvider = { .disabled }
     ) {
         self.keyPool = keyPool
         self.transport = transport
         self.searchEndpoint = searchEndpoint
         self.fetchEndpoint = fetchEndpoint
+        self.overseasService = ToolOverseasSearchService(
+            transport: transport,
+            configProvider: overseasConfigProvider
+        )
     }
 
     func resolveCandidate(id: String) -> ToolImageCandidate? {
@@ -50,75 +56,71 @@ final class ToolSearchFetchService: @unchecked Sendable {
         case .failure(let err):
             return errorJSON("400 Bad Request", err.message)
         }
-        guard keyPool.slotCount > 0 else {
+        let overseasEnabled = overseasService.resolveOverseasEnabled(requestFlag: spec.overseas)
+        let allowKeyless = overseasEnabled || spec.mode == "text_to_image"
+        guard keyPool.slotCount > 0 || allowKeyless else {
             return errorJSON("503 Service Unavailable", "no DeepSeek API key configured in Vault")
         }
 
         let concurrency = min(spec.maxConcurrency, max(1, spec.queries.count))
         var outcomes: [RawQueryOutcome] = []
+        let sup: ToolOverseasSearchService.SupplementOutcome
+        if overseasEnabled {
+            async let overseasTask = overseasService.supplement(spec: spec, deepSeekImageCount: 0)
+            if keyPool.slotCount > 0 {
+                outcomes = await runDeepSeekFanout(spec: spec, concurrency: concurrency)
+            }
+            sup = await overseasTask
+        } else {
+            if keyPool.slotCount > 0 {
+                outcomes = await runDeepSeekFanout(spec: spec, concurrency: concurrency)
+            }
+            sup = await overseasService.supplement(spec: spec, deepSeekImageCount: outcomes.flatMap(\.images).count)
+        }
+
+        let limit = spec.count * spec.queries.count
+        let (rankedResults, resultFallback) = ToolSearchFetchCodec.rankResults(
+            outcomes.flatMap(\.results) + sup.results,
+            minRerank: spec.minRerankScore, minAuthority: spec.minAuthority, limit: limit
+        )
+        let (rankedDeepSeekImages, imageFallback) = ToolSearchFetchCodec.rankImages(
+            outcomes.flatMap(\.images),
+            minRerank: spec.minRerankScore, minAuthority: spec.minAuthority, limit: limit
+        )
+        let (fusedImages, imageProviders) = ToolSearchFetchHelpers.fuseImages(
+            deepSeekImages: rankedDeepSeekImages, supplementImages: sup.images,
+            supplementProviders: sup.imageProviders, limit: max(limit, 12)
+        )
+        let payload = ToolSearchFetchHelpers.buildSearchResponsePayload(
+            spec: spec, rankedResults: rankedResults, fusedImages: fusedImages, candidates: candidates,
+            elapsedMs: max(0, currentTimeMs() - startMs), concurrency: concurrency,
+            failedCount: outcomes.filter(\.failed).count, fallbackUsed: resultFallback || imageFallback,
+            fakeIpBypass: outcomes.contains(where: \.fakeIpBypass), imageProviders: imageProviders,
+            overseasEnabled: sup.overseasEnabled, hasKeySlots: keyPool.slotCount > 0,
+            firstError: outcomes.compactMap(\.error).first
+        )
+        return ("200 OK", encodeJSON(payload))
+    }
+
+    private func runDeepSeekFanout(spec: ToolSearchRequestSpec, concurrency: Int) async -> [RawQueryOutcome] {
+        var outcomes: [RawQueryOutcome] = []
         await withTaskGroup(of: RawQueryOutcome.self) { group in
             var nextIdx = 0
-            while nextIdx < concurrency {
+            while nextIdx < concurrency && nextIdx < spec.queries.count {
                 let q = spec.queries[nextIdx]
                 nextIdx += 1
-                group.addTask { [self] in
-                    await self.runSingleSearch(query: q, spec: spec)
-                }
+                group.addTask { [self] in await self.runSingleSearch(query: q, spec: spec) }
             }
             while let outcome = await group.next() {
                 outcomes.append(outcome)
                 if nextIdx < spec.queries.count {
                     let q = spec.queries[nextIdx]
                     nextIdx += 1
-                    group.addTask { [self] in
-                        await self.runSingleSearch(query: q, spec: spec)
-                    }
+                    group.addTask { [self] in await self.runSingleSearch(query: q, spec: spec) }
                 }
             }
         }
-
-        let failedCount = outcomes.filter(\.failed).count
-        let limit = spec.count * spec.queries.count
-        let (rankedResults, resultFallback) = ToolSearchFetchCodec.rankResults(
-            outcomes.flatMap(\.results),
-            minRerank: spec.minRerankScore,
-            minAuthority: spec.minAuthority,
-            limit: limit
-        )
-        let (rankedImages, imageFallback) = ToolSearchFetchCodec.rankImages(
-            outcomes.flatMap(\.images),
-            minRerank: spec.minRerankScore,
-            minAuthority: spec.minAuthority,
-            limit: limit
-        )
-
-        let resultPayload = rankedResults.map { $0.toDictionary() }
-        let imagePayload = ToolSearchFetchHelpers.buildImagePayloads(rankedImages, candidates: candidates)
-
-        let elapsedMs = max(0, currentTimeMs() - startMs)
-        let ok = failedCount < spec.queries.count || !resultPayload.isEmpty || !imagePayload.isEmpty
-        let firstError = outcomes.compactMap(\.error).first
-        let fakeIpBypass = outcomes.contains(where: \.fakeIpBypass)
-        let meta: [String: Any] = [
-            "lane": spec.lane.rawValue,
-            "elapsedMs": elapsedMs,
-            "concurrency": concurrency,
-            "queryCount": spec.queries.count,
-            "failedQueries": failedCount,
-            "fallbackUsed": resultFallback || imageFallback,
-            "fakeIpBypass": fakeIpBypass
-        ]
-        var payload: [String: Any] = [
-            "ok": ok,
-            "mode": spec.mode,
-            "results": resultPayload,
-            "images": imagePayload,
-            "meta": meta
-        ]
-        if !ok {
-            payload["error"] = firstError ?? "搜索请求未返回有效结果"
-        }
-        return ("200 OK", encodeJSON(payload))
+        return outcomes
     }
 
     func handleFetch(reqBody: Data) async -> (String, Data) {

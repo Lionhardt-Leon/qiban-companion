@@ -39,6 +39,12 @@ interface ToolHttpTransport {
         return send(method, url, headers, body, maxBytes);
     }
 
+    default HttpResponse sendWithTimeout(
+            String method, String url, Map<String, String> headers, byte[] body, int maxBytes, int timeoutMs
+    ) throws IOException {
+        return send(method, url, headers, body, maxBytes);
+    }
+
     final class Default implements ToolHttpTransport {
         private final int connectTimeoutMs;
         private final int readTimeoutMs;
@@ -57,14 +63,22 @@ interface ToolHttpTransport {
         @Override
         public HttpResponse send(String method, String url, Map<String, String> headers, byte[] body, int maxBytes)
                 throws IOException {
-            return sendInternal(method, url, headers, body, maxBytes, false);
+            return sendInternal(method, url, headers, body, maxBytes, false, connectTimeoutMs, readTimeoutMs);
         }
 
         @Override
         public HttpResponse sendAllowingRedirectStatus(
                 String method, String url, Map<String, String> headers, byte[] body, int maxBytes
         ) throws IOException {
-            return sendInternal(method, url, headers, body, maxBytes, true);
+            return sendInternal(method, url, headers, body, maxBytes, true, connectTimeoutMs, readTimeoutMs);
+        }
+
+        @Override
+        public HttpResponse sendWithTimeout(
+                String method, String url, Map<String, String> headers, byte[] body, int maxBytes, int timeoutMs
+        ) throws IOException {
+            int eff = Math.max(500, timeoutMs);
+            return sendInternal(method, url, headers, body, maxBytes, false, eff, eff);
         }
 
         private HttpResponse sendInternal(
@@ -73,7 +87,9 @@ interface ToolHttpTransport {
                 Map<String, String> headers,
                 byte[] body,
                 int maxBytes,
-                boolean returnRedirects
+                boolean returnRedirects,
+                int connTimeout,
+                int readTimeout
         ) throws IOException {
             URI uri = ToolUrlGuard.validatePublicHttpUrl(url);
             boolean fakeIpBypass = false;
@@ -85,8 +101,8 @@ interface ToolHttpTransport {
                 fakeIpBypass = dns.fakeIpBypass;
             }
             HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection();
-            conn.setConnectTimeout(connectTimeoutMs);
-            conn.setReadTimeout(readTimeoutMs);
+            conn.setConnectTimeout(connTimeout);
+            conn.setReadTimeout(readTimeout);
             conn.setUseCaches(false);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod(method);

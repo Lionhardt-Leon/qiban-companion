@@ -3,6 +3,7 @@
 import {
   isNativeToolProxyAvailable,
   isRichToolsEnabledForMode,
+  loadToolConfig,
   toolFetch,
   toolSearch,
   toolWeather
@@ -143,7 +144,8 @@ function collectUniqueImages(lists = [], maxCount = 8) {
 
 function formatSearchOutput(textRes, imgRes) {
   const results = Array.isArray(textRes?.results) ? textRes.results : [];
-  const uniqueImages = collectUniqueImages([imgRes?.images, textRes?.images], 8);
+  const uniqueImages = collectUniqueImages([imgRes?.images, textRes?.images], 10);
+  const providers = Array.isArray(imgRes?.meta?.imageProviders) ? imgRes.meta.imageProviders : [];
 
   const sources = [];
   const lines = [];
@@ -164,7 +166,8 @@ function formatSearchOutput(textRes, imgRes) {
 
   if (uniqueImages.length) {
     lines.push('');
-    lines.push('【候选图片短 ID（严禁手写外部图链，仅用 [[IMG:id|图注]] 或图表 entities[].img）】');
+    const provTag = providers.length ? ` · 命中图源：${providers.join(' / ')}` : '';
+    lines.push(`【候选图片短 ID（共 ${uniqueImages.length} 张${provTag}；请用 [[IMG:id|图注]]、media-list 或图表 heroImg/entities[].img 直接展示）】`);
     for (const img of uniqueImages) {
       const dims = img.width > 0 && img.height > 0 ? ` (${img.width}x${img.height})` : '';
       const label = String(img.title || '相关图片').slice(0, 80);
@@ -174,7 +177,10 @@ function formatSearchOutput(textRes, imgRes) {
   return { text: lines.join('\n'), sources };
 }
 
-export async function runNativeWebSearch(args = {}, { sessionId = '', fetchImpl = globalThis.fetch, signal = null } = {}) {
+export async function runNativeWebSearch(
+  args = {},
+  { sessionId = '', fetchImpl = globalThis.fetch, signal = null, storage = globalThis.localStorage } = {}
+) {
   const rawQueries = Array.isArray(args.queries)
     ? args.queries.map(q => String(q || '').trim()).filter(Boolean).slice(0, 4)
     : [];
@@ -186,16 +192,17 @@ export async function runNativeWebSearch(args = {}, { sessionId = '', fetchImpl 
   const count = Math.max(1, Math.min(12, Number(args.count) || 6));
   const wantImages = args.needImages !== false;
   const imgQuery = String(args.imageQuery || '').trim() || distillImageQuery(queries[0] || '');
+  const overseas = loadToolConfig(storage).overseasSearch === true;
 
   const textTask = toolSearch(
-    { mode: 'text', queries, count, lane: 'lane_b', sessionId, maxConcurrency: Math.min(4, queries.length) },
-    { fetchImpl, signal }
+    { mode: 'text', queries, count, lane: 'lane_b', sessionId, overseas, maxConcurrency: Math.min(4, queries.length) },
+    { fetchImpl, signal, storage }
   ).catch(err => ({ ok: false, results: [], images: [], error: err?.message || '文本搜索失败' }));
 
   const imgTask = wantImages && imgQuery
     ? toolSearch(
-        { mode: 'text_to_image', queries: [imgQuery], count: Math.min(6, count), lane: 'lane_b', sessionId, maxConcurrency: 2 },
-        { fetchImpl, signal }
+        { mode: 'text_to_image', queries: [imgQuery], count: Math.min(8, count), lane: 'lane_b', sessionId, overseas, maxConcurrency: 2 },
+        { fetchImpl, signal, storage }
       ).catch(() => ({ ok: false, results: [], images: [] }))
     : Promise.resolve({ ok: true, results: [], images: [] });
 
@@ -267,7 +274,7 @@ export function buildNativeRichTools({
       allowAssistant: true,
       maxSteps: 4,
       definition: WEB_SEARCH_DEF,
-      handler: (args, ctx) => runNativeWebSearch(args, { sessionId, fetchImpl, signal: ctx?.signal })
+      handler: (args, ctx) => runNativeWebSearch(args, { sessionId, fetchImpl, signal: ctx?.signal, storage })
     }),
     Object.freeze({
       name: NATIVE_WEB_FETCH_TOOL,

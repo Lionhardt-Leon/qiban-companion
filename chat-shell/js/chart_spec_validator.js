@@ -143,9 +143,9 @@ export function validateChartSpec(rawOrObj) {
   if (!schema.startsWith('qiban-chart/')) {
     return { ok: false, spec: null, warnings, error: `协议不匹配：期望 qiban-chart/1，实际 ${schema}` };
   }
-  const rawType = String(obj.type || obj.chartType || 'bar').toLowerCase();
+  const rawType = String(obj.type || obj.defaultView || obj.chartType || 'bar').toLowerCase();
   const type = TYPE_ALIASES[rawType] || 'bar';
-  if (!TYPE_ALIASES[rawType]) warnings.push(`未知图表类型 "${obj.type || obj.chartType}"，已回退为 bar`);
+  if (!TYPE_ALIASES[rawType]) warnings.push(`未知图表类型 "${obj.type || obj.defaultView || obj.chartType}"，已回退为 bar`);
 
   const rawSeries = Array.isArray(obj.series) ? obj.series.filter(s => s && typeof s === 'object') : [];
   if (!rawSeries.length) return { ok: false, spec: null, warnings, error: '图表缺少有效的 series 数据' };
@@ -178,10 +178,14 @@ export function validateChartSpec(rawOrObj) {
 
   const series = rawSeries.slice(0, 8).map((s, idx) => {
     const entityId = sanitizeStr(s.entity || s.id || s.name || entities[idx]?.id || `e${idx + 1}`, 40);
+    const seriesImgRaw = sanitizeStr(s.img ?? s.avatar, 300);
+    const safeSeriesImg = isSafeChartImgRef(seriesImgRaw) ? seriesImgRaw : '';
     if (!entityMap.has(entityId)) {
-      const auto = { id: entityId, name: sanitizeStr(s.name || entityId, 36), img: '', color: ACCENT_SLOTS[entities.length % ACCENT_SLOTS.length] };
+      const auto = { id: entityId, name: sanitizeStr(s.name || entityId, 36), img: safeSeriesImg, color: ACCENT_SLOTS[entities.length % ACCENT_SLOTS.length] };
       entityMap.set(entityId, auto);
       entities.push(auto);
+    } else if (safeSeriesImg && !entityMap.get(entityId).img) {
+      entityMap.get(entityId).img = safeSeriesImg;
     }
     const rawVals = Array.isArray(s.values) ? s.values : (Array.isArray(s.data) ? s.data : null);
     const hasStaticValues = Boolean(rawVals && rawVals.length > 0);
@@ -211,6 +215,8 @@ export function validateChartSpec(rawOrObj) {
     ? obj.datasetsByControl : null;
   const presets = obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)
     ? obj.presets : null;
+  const rawHero = sanitizeStr(obj.heroImg ?? obj.coverImg ?? obj.image, 300);
+  const heroImg = isSafeChartImgRef(rawHero) ? rawHero : '';
 
   return {
     ok: true,
@@ -223,6 +229,7 @@ export function validateChartSpec(rawOrObj) {
       title: sanitizeStr(obj.title, 72, '交互数据图表'),
       subtitle: sanitizeStr(obj.subtitle || obj.source?.label, 120),
       unit: sanitizeStr(obj.unit || obj.summary?.unit, 16),
+      heroImg,
       labels,
       entities,
       controls,

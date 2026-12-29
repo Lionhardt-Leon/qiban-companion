@@ -15,6 +15,7 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { buildRpgSettlementTail } from './rpg_prompt.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
+import { resolveOfficeMaxTokens } from './assistant_office_prompt.js';
 import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export async function buildContinueContext({
@@ -64,6 +65,7 @@ export async function continuePrivateMessageReply({
   const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
   const effEffort = reasoningEffort || settings.reasoningEffort || 'disabled';
   const lengthCfg = resolveReplyLengthConfig(conversation, { reasoningEffort: effEffort, storage });
+  const effMaxTokens = resolveOfficeMaxTokens({ conversation, lengthCfg, settings });
   const baseText = String(target.text || '');
   const baseReasoning = String(target.meta?.reasoning || '');
   const messages = await buildContinueContext({
@@ -77,7 +79,7 @@ export async function continuePrivateMessageReply({
       depth0Config, signal, fetchImpl,
       body: {
         temperature: settings.temperature, frequency_penalty: settings.frequencyPenalty, presence_penalty: settings.presencePenalty,
-        stream: settings.stream !== false, ...(lengthCfg.maxTokens > 0 ? { max_tokens: lengthCfg.maxTokens } : {}), __qibanDepth0: isCompanion, __qibanProOverride: proApplied
+        stream: settings.stream !== false, ...(effMaxTokens > 0 ? { max_tokens: effMaxTokens } : {}), __qibanDepth0: isCompanion, __qibanProOverride: proApplied
       },
       onDelta: delta => {
         if (streamTurnId && delta?.text) feedStreamingTtsAccumulated(streamTurnId, delta.text);

@@ -73,7 +73,8 @@ function normalizeSettingsObj(raw = {}) {
     frequencyPenalty: clampNum(raw.frequencyPenalty, 0, 1, 0),
     presencePenalty: clampNum(raw.presencePenalty, 0, 1, 0),
     reasoningEffort: ['disabled', 'low', 'medium', 'high', 'max'].includes(raw.reasoningEffort) ? raw.reasoningEffort : 'disabled',
-    stream: raw.stream !== false
+    stream: raw.stream !== false,
+    assistantSystemPrompt: typeof raw.assistantSystemPrompt === 'string' ? raw.assistantSystemPrompt : ''
   };
 }
 

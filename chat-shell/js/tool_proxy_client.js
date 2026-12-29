@@ -56,8 +56,14 @@ export function loadToolConfig(storage = globalThis.localStorage) {
   const raw = readRawToolConfig(storage);
   const rich = raw.richTools && typeof raw.richTools === 'object' ? raw.richTools : {};
   const weather = raw.weather && typeof raw.weather === 'object' ? raw.weather : {};
+  const search = raw.search && typeof raw.search === 'object' ? raw.search : {};
   return {
     ...raw,
+    overseasSearch: raw.overseasSearch === true,
+    search: {
+      ...search,
+      serperApiKey: String(search.serperApiKey || '').trim()
+    },
     richTools: {
       companionEnabled: rich.companionEnabled === true,
       assistantEnabled: rich.assistantEnabled !== false
@@ -96,7 +102,27 @@ export function saveToolConfig(patch = {}, storage = globalThis.localStorage) {
     nextWeather = { baseUrl, apiKey, provider };
   }
 
-  const clean = { ...prev, ...patch, richTools: nextRich, weather: nextWeather };
+  const nextOverseas = patch.overseasSearch !== undefined
+    ? Boolean(patch.overseasSearch)
+    : prev.overseasSearch === true;
+  const nextSearch = patch.search && typeof patch.search === 'object'
+    ? {
+        ...prev.search,
+        ...patch.search,
+        serperApiKey: patch.search.serperApiKey !== undefined
+          ? String(patch.search.serperApiKey || '').trim()
+          : prev.search.serperApiKey
+      }
+    : prev.search;
+
+  const clean = {
+    ...prev,
+    ...patch,
+    overseasSearch: nextOverseas,
+    search: nextSearch,
+    richTools: nextRich,
+    weather: nextWeather
+  };
   storage?.setItem?.(TOOL_CONFIG_KEY, JSON.stringify(clean));
   return clean;
 }
@@ -160,8 +186,12 @@ async function postToolJson(path, payload, { fetchImpl = globalThis.fetch, signa
 
 export async function toolSearch(params = {}, opts = {}) {
   const mode = ['text', 'text_to_image', 'image_to_image'].includes(params.mode) ? params.mode : 'text';
+  const overseas = params.overseas !== undefined
+    ? Boolean(params.overseas)
+    : loadToolConfig(opts.storage || globalThis.localStorage).overseasSearch === true;
   const payload = {
     mode,
+    overseas,
     ...(Array.isArray(params.queries) && params.queries.length ? { queries: params.queries.slice(0, 4) } : {}),
     ...(params.query ? { query: String(params.query).slice(0, 256) } : {}),
     ...(params.imageUrl ? { imageUrl: String(params.imageUrl) } : {}),

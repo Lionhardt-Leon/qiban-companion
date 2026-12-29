@@ -15,6 +15,7 @@ import { getMcpSummaryLabel } from './ui_mcp.js';
 import { getWebDavSummaryLabel } from './ui_webdav.js';
 import { refreshRichBlockThemes } from './ui_rich_blocks.js';
 import { bindRichToolSettingsEvents, renderRichToolSettingsSection } from './ui_tool_settings.js';
+import { bindOfficePromptCardEvents, renderOfficePromptCard } from './ui_office_prompt_card.js';
 
 export async function applyTheme(theme = getThemeSettings(), { syncNative = true } = {}) {
   if (typeof document === 'undefined') return;
@@ -166,11 +167,12 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenPromp
         </section>
         <section class="card-section"><h3>系统提示词与 RP 净化诊断</h3>
           <div class="row-inline">
-            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词管理（伴侣 / RPG）</button>
+            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词（伴侣模式 / RPG）</button>
             <button type="button" class="btn" id="btn-set-regex">展示 / 语音正则规则</button>
             <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
           </div>
         </section>
+        ${renderOfficePromptCard(settings)}
         <section class="card-section"><h3>真机自检与性能实验室</h3>
           <p class="hint-text">内置黑匣子运行遥测、本地存储/语音/摄像头/API 专项体检、白名单命令台与一键脱敏日志导出（绝不泄露任何密钥）。</p>
           <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-set-diag">打开自检日志与测试台</button></div>
@@ -276,6 +278,7 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenPromp
     q('#set-blur').oninput = e => { const v = Number(e.target.value); q('#val-blur').textContent = `${v}px`; theme = { ...theme, bgBlur: v }; pendingThemePatch = { ...(pendingThemePatch || {}), bgBlur: v }; void applyTheme(theme); scheduleSliderCommit(); };
     q('#set-blur').onchange = () => commitPendingNow();
     bindRichToolSettingsEvents(container, { onUpdated, showToast });
+    bindOfficePromptCardEvents(container, { onUpdated, showToast });
     if (q('#btn-set-mcp')) q('#btn-set-mcp').onclick = () => { commitPendingNow(); container.hidden = true; onOpenMcp?.(); };
     if (q('#btn-set-webdav')) q('#btn-set-webdav').onclick = () => { commitPendingNow(); container.hidden = true; onOpenWebDav?.(); };
     if (q('#btn-set-summary')) q('#btn-set-summary').onclick = () => { commitPendingNow(); container.hidden = true; onOpenSummary?.(); };

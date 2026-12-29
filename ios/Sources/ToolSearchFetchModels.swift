@@ -70,6 +70,7 @@ struct ToolSearchRequestSpec: Sendable {
     let minAuthority: Int
     let lane: ToolLane
     let sessionId: String?
+    let overseas: Bool?
 }
 
 struct ToolFetchRequestSpec: Sendable {

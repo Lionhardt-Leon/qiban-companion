@@ -139,6 +139,39 @@ final class ToolKeyPoolLoader {
         return slots;
     }
 
+    static ToolOverseasSearchService.OverseasConfig loadOverseasConfig(
+            StateReader stateReader,
+            VaultResolver vaultResolver
+    ) {
+        JSONObject obj = parseObject(stateReader != null ? stateReader.read("fritia_tool_config") : null);
+        if (obj == null) {
+            return ToolOverseasSearchService.OverseasConfig.DISABLED;
+        }
+        JSONObject searchObj = obj.optJSONObject("search");
+        boolean overseas = obj.has("overseasSearch")
+                ? obj.optBoolean("overseasSearch", false)
+                : (searchObj != null && searchObj.optBoolean("overseasSearch", false));
+        String rawKey = searchObj != null
+                ? ToolSearchFetchCodec.firstString(searchObj, "serperApiKey", "serper_api_key")
+                : "";
+        if (rawKey.isEmpty()) {
+            rawKey = obj.optString("serperApiKey", "").trim();
+        }
+        String resolved = "";
+        if (!rawKey.isEmpty()) {
+            if (rawKey.startsWith("qiban-vault:") && vaultResolver != null) {
+                try {
+                    String plain = vaultResolver.resolve(rawKey, ToolOverseasSearchService.SERPER_SEARCH_URL);
+                    resolved = plain == null ? "" : plain.trim();
+                } catch (Exception ignored) {
+                }
+            } else if (!rawKey.startsWith("qiban-vault:")) {
+                resolved = rawKey;
+            }
+        }
+        return new ToolOverseasSearchService.OverseasConfig(overseas, resolved);
+    }
+
     private static void appendKey(
             List<String> out,
             String raw,

@@ -1,17 +1,10 @@
 package com.qiban.companion;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
-import java.util.concurrent.Semaphore;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 
 /**
@@ -40,25 +33,24 @@ final class ToolSearchFetchService {
     private final ExecutorService executor;
     private final String searchEndpoint;
     private final String fetchEndpoint;
+    private final ToolOverseasSearchService overseasService;
     final ToolSearchFetchModels.ImageCandidateRegistry candidates =
             new ToolSearchFetchModels.ImageCandidateRegistry();
 
     ToolSearchFetchService(ToolKeyPool keyPool, ToolHttpTransport transport, ExecutorService executor) {
-        this(keyPool, transport, executor, ToolKeyPool.DEEPSEEK_SEARCH_URL, ToolKeyPool.DEEPSEEK_FETCH_URL);
+        this(keyPool, transport, executor, null);
     }
 
     ToolSearchFetchService(
-            ToolKeyPool keyPool,
-            ToolHttpTransport transport,
-            ExecutorService executor,
-            String searchEndpoint,
-            String fetchEndpoint
+            ToolKeyPool keyPool, ToolHttpTransport transport, ExecutorService executor,
+            Supplier<ToolOverseasSearchService.OverseasConfig> overseasConfigProvider
     ) {
         this.keyPool = keyPool;
         this.transport = transport;
         this.executor = executor;
-        this.searchEndpoint = searchEndpoint;
-        this.fetchEndpoint = fetchEndpoint;
+        this.searchEndpoint = ToolKeyPool.DEEPSEEK_SEARCH_URL;
+        this.fetchEndpoint = ToolKeyPool.DEEPSEEK_FETCH_URL;
+        this.overseasService = new ToolOverseasSearchService(transport, executor, overseasConfigProvider);
     }
 
     ToolSearchFetchModels.ImageCandidate resolveCandidate(String id) {
@@ -85,7 +77,10 @@ final class ToolSearchFetchService {
         } else if (queries.isEmpty()) {
             return ToolSearchFetchModels.error(400, "missing query or queries", keyPool);
         }
-        if (keyPool.slotCount() <= 0) {
+        Boolean reqOverseas = obj.has("overseas") && !obj.isNull("overseas") ? obj.optBoolean("overseas", false) : null;
+        boolean overseasEnabled = overseasService.resolveOverseasEnabled(reqOverseas);
+        boolean allowKeyless = overseasEnabled || "text_to_image".equals(mode);
+        if (keyPool.slotCount() <= 0 && !allowKeyless) {
             return ToolSearchFetchModels.error(503, "no DeepSeek API key configured in Vault", keyPool);
         }
 
@@ -98,37 +93,46 @@ final class ToolSearchFetchService {
         String sessionId = obj.optString("sessionId", "");
         int concurrency = Math.min(maxConc, effectiveQueries.size());
 
-        List<Callable<ToolSearchFetchModels.QueryOutcome>> tasks = new ArrayList<>();
-        for (String q : effectiveQueries) {
-            tasks.add(() -> runSingleSearch(q, mode, imageUrl, count, lane, sessionId));
+        Future<ToolOverseasSearchService.SupplementOutcome> overseasFuture =
+                overseasService.submitIfOverseas(mode, effectiveQueries, reqOverseas);
+        List<ToolSearchFetchModels.QueryOutcome> outcomes = List.of();
+        if (keyPool.slotCount() > 0) {
+            List<Callable<ToolSearchFetchModels.QueryOutcome>> tasks = new ArrayList<>();
+            for (String q : effectiveQueries) {
+                tasks.add(() -> runSingleSearch(q, mode, imageUrl, count, lane, sessionId));
+            }
+            outcomes = runBounded(tasks, concurrency);
         }
-        List<ToolSearchFetchModels.QueryOutcome> outcomes = runBounded(tasks, concurrency);
 
         int failedCount = 0;
         String firstError = null;
         boolean fakeIpBypass = false;
         List<ToolSearchFetchModels.SearchHit> allHits = new ArrayList<>();
-        List<ToolSearchFetchModels.ImageHit> allImages = new ArrayList<>();
+        List<ToolSearchFetchModels.ImageHit> dsImages = new ArrayList<>();
         for (ToolSearchFetchModels.QueryOutcome o : outcomes) {
             if (o.failed) {
                 failedCount++;
-                if (firstError == null && o.error != null) {
-                    firstError = o.error;
-                }
+                if (firstError == null && o.error != null) { firstError = o.error; }
             }
-            if (o.fakeIpBypass) {
-                fakeIpBypass = true;
-            }
+            if (o.fakeIpBypass) { fakeIpBypass = true; }
             allHits.addAll(o.results);
-            allImages.addAll(o.images);
+            dsImages.addAll(o.images);
         }
 
+        ToolOverseasSearchService.SupplementOutcome sup = overseasService.resolveOrRun(
+                overseasFuture, mode, effectiveQueries, reqOverseas, dsImages.size()
+        );
+        allHits.addAll(sup.results());
         int limit = count * effectiveQueries.size();
         var rankedResults = ToolSearchFetchCodec.rankResults(allHits, minRerank, minAuth, limit);
-        var rankedImages = ToolSearchFetchCodec.rankImages(allImages, minRerank, minAuth, limit);
+        var rankedDsImages = ToolSearchFetchCodec.rankImages(dsImages, minRerank, minAuth, limit);
+        var fused = ToolOverseasSearchService.fuseImages(
+                rankedDsImages.items, sup.images(), sup.imageProviders(), Math.max(limit, 12)
+        );
         return ToolSearchFetchModels.buildSearchResponse(
                 mode, effectiveQueries.size(), failedCount, concurrency, lane, startMs,
-                rankedResults, rankedImages, candidates, keyPool, firstError, fakeIpBypass
+                rankedResults, fused.images(), rankedDsImages.fallbackUsed, fused.providers(),
+                sup.overseasEnabled(), keyPool.slotCount() > 0, candidates, keyPool, firstError, fakeIpBypass
         );
     }
 

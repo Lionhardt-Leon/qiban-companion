@@ -1,0 +1,125 @@
+/* Wave 4E Media-List Cards, Card Hero Banners & Enhanced Chart Entity Avatars (120Hz, zero blur, zero layout transition). */
+
+/* 1. GPT-style Left-Thumbnail / Right-Text Media List Widget */
+.qw-ml-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.qw-ml-item {
+  display: flex;
+  align-items: stretch;
+  gap: 11px;
+  padding: 9px 10px;
+  border-radius: 13px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+.qw-ml-thumb {
+  width: 76px;
+  height: 76px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-card);
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.qw-ml-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  display: block;
+  cursor: zoom-in;
+}
+.qw-ml-thumb-fb {
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-align: center;
+  padding: 4px;
+}
+.qw-ml-body {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+.qw-ml-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.qw-ml-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+.qw-ml-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.qw-ml-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.qw-ml-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+  opacity: 0.85;
+}
+
+/* 2. Optional Top Hero Banner for qiban-chart & info-card */
+.qw-hero-banner {
+  width: 100%;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+  aspect-ratio: 16 / 7;
+  max-height: 196px;
+  display: grid;
+  place-items: center;
+}
+.qw-hero-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  display: block;
+  cursor: zoom-in;
+}
+.qw-hero-status {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* 3. Upgraded Circular Character Portrait Avatars in Chart Legend */
+.qiban-entity-chip .qiban-entity-avatar[data-media-id],
+.qiban-entity-chip .qiban-entity-avatar.has-avatar {
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 50%, var(--border-strong));
+  background: var(--surface-card);
+}
+.qiban-entity-avatar-img {
+  object-position: center top;
+}

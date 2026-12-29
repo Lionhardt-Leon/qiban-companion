@@ -35,13 +35,19 @@ final class ToolMediaCacheCodec {
         final int bytes;
         final int evictedCount;
         final long totalBytes;
+        final boolean usedFallback;
 
         CacheResult(String id, String mime, int bytes, int evictedCount, long totalBytes) {
+            this(id, mime, bytes, evictedCount, totalBytes, false);
+        }
+
+        CacheResult(String id, String mime, int bytes, int evictedCount, long totalBytes, boolean usedFallback) {
             this.id = id;
             this.mime = mime;
             this.bytes = bytes;
             this.evictedCount = evictedCount;
             this.totalBytes = totalBytes;
+            this.usedFallback = usedFallback;
         }
     }
 
@@ -197,6 +203,73 @@ final class ToolMediaCacheCodec {
             return new DownloadOutcome(resp, currentUrl);
         }
         throw new MediaCacheException(502, "media download failed: too many redirects");
+    }
+
+    static final class VerifiedDownload {
+        final byte[] data;
+        final MediaFormat format;
+        final String finalUrl;
+        final boolean usedFallback;
+
+        VerifiedDownload(byte[] data, MediaFormat format, String finalUrl, boolean usedFallback) {
+            this.data = data;
+            this.format = format;
+            this.finalUrl = finalUrl;
+            this.usedFallback = usedFallback;
+        }
+    }
+
+    static VerifiedDownload downloadVerifiedWithFallback(
+            String primaryUrl,
+            String fallbackUrl,
+            int maxBytes,
+            ToolHttpTransport transport
+    ) throws IOException {
+        try {
+            return downloadAndVerifySingle(primaryUrl, maxBytes, transport, false);
+        } catch (IOException primaryErr) {
+            String safeFallback = validateDistinctFallback(fallbackUrl, primaryUrl);
+            if (safeFallback == null) {
+                throw primaryErr;
+            }
+            return downloadAndVerifySingle(safeFallback, maxBytes, transport, true);
+        }
+    }
+
+    private static String validateDistinctFallback(String fallbackUrl, String primaryUrl) {
+        if (fallbackUrl == null || fallbackUrl.trim().isEmpty()) {
+            return null;
+        }
+        String trimmed = fallbackUrl.trim();
+        if (trimmed.equals(primaryUrl)) {
+            return null;
+        }
+        try {
+            return ToolUrlGuard.validatePublicHttpUrl(trimmed).toString();
+        } catch (ToolUrlGuard.BlockedUrlException ignored) {
+            return null;
+        }
+    }
+
+    private static VerifiedDownload downloadAndVerifySingle(
+            String url,
+            int maxBytes,
+            ToolHttpTransport transport,
+            boolean usedFallback
+    ) throws IOException {
+        DownloadOutcome outcome = downloadImageWithSafeRedirects(url, maxBytes, transport);
+        ToolHttpTransport.HttpResponse resp = outcome.response;
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw new MediaCacheException(502, "media download HTTP " + resp.statusCode);
+        }
+        if (resp.body.length > maxBytes) {
+            throw new MediaCacheException(422, "image exceeds 5 MiB size limit");
+        }
+        MediaFormat format = detectImageFormat(resp.body);
+        if (format == null) {
+            throw new MediaCacheException(422, "unsupported or corrupted image magic bytes");
+        }
+        return new VerifiedDownload(resp.body, format, outcome.finalUrl, usedFallback);
     }
 
     static void atomicWrite(File target, byte[] data) throws IOException {

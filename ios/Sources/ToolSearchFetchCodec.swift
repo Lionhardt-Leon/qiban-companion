@@ -29,6 +29,7 @@ enum ToolSearchFetchCodec {
         let maxConc = max(1, min(8, extractInt(obj["maxConcurrency"]) ?? 4))
         let minRerank = extractDouble(obj["minRerankScore"]) ?? 1.5
         let minAuth = extractInt(obj["minAuthority"]) ?? 3
+        let overseasFlag = obj["overseas"] as? Bool
         return .success(ToolSearchRequestSpec(
             mode: rawMode,
             queries: queries.isEmpty ? [""] : queries,
@@ -38,7 +39,8 @@ enum ToolSearchFetchCodec {
             minRerankScore: minRerank,
             minAuthority: minAuth,
             lane: lane,
-            sessionId: obj["sessionId"] as? String
+            sessionId: obj["sessionId"] as? String,
+            overseas: overseasFlag
         ))
     }
 

@@ -5,7 +5,7 @@ import {
   buildChartCsv, buildControlsPanel, createDomNode,
   renderRichFallback, renderSortableTable
 } from './chart_block_controls.js';
-import { buildChartExportButtons, buildEntityLegend } from './chart_block_chrome.js';
+import { buildCardHeroBanner, buildChartExportButtons, buildEntityLegend } from './chart_block_chrome.js';
 import {
   renderPieChart, renderRadarChart, resolveChartPalette, resolveEntityColor, setupHiDpiCanvas
 } from './chart_canvas_core.js';
@@ -192,7 +192,16 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
     }
   }
 
-  card.append(head, legend, stage, summaryBar, controlsWrap, diagBar);
+  const heroBanner = spec.heroImg
+    ? buildCardHeroBanner(doc, {
+        imgRef: spec.heroImg,
+        title: spec.title,
+        cacheMedia: options.cacheMedia,
+        resolveUrl: options.resolveUrl
+      })
+    : null;
+  if (heroBanner) card.append(head, heroBanner, legend, stage, summaryBar, controlsWrap, diagBar);
+  else card.append(head, legend, stage, summaryBar, controlsWrap, diagBar);
   hostEl.replaceChildren(card);
   redraw();
 

@@ -6,6 +6,7 @@ enum ChatModuleVault {
     private struct Secret:Codable {let base:String;let value:String}
     private static let prefix="qiban-vault:"
     private static let defaultManagedBase="https://qiban.app/v1"
+    private static let serperCanonicalBase="https://google.serper.dev"
     static let protectedKeys:Set<String>=[
         "fritia-settings","fritia_archive_sync","fritia_mcp_tool_config",
         "fritia_settings","fritia_archive_config","fritia_mcp_config","fritia_tool_config",
@@ -124,6 +125,9 @@ enum ChatModuleVault {
                         let parts=splitPipeLine(t,allowComma:true)
                         if let first=parts.first,!first.isEmpty,!first.hasPrefix(prefix),first != "qiban-app-managed" { return true }
                     }
+                } else if lower=="serperapikey",let secret=item as? String {
+                    let s=secret.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !s.isEmpty,!s.hasPrefix(prefix) { return true }
                 } else if (inHeaders || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
                     let s=secret.trimmingCharacters(in:.whitespacesAndNewlines)
                     if !s.isEmpty,!s.hasPrefix(prefix),!(s=="qiban-app-managed" && normalizedOriginAndPath(url)?.host=="qiban.app") {
@@ -193,6 +197,8 @@ enum ChatModuleVault {
                     fields[name]=try protectExtraTtsEndpointsText(text,store:store)
                 } else if lower=="extrakeystext",let text=item as? String {
                     fields[name]=try protectExtraKeysText(text,defaultBase:defaultBase.isEmpty ? current : defaultBase,store:store)
+                } else if lower=="serperapikey",let secret=item as? String {
+                    fields[name]=try token(secret,base:serperCanonicalBase,store:store)
                 } else if (headers || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
                     fields[name]=try token(secret,base:current,store:store)
                 } else if let text=item as? String {

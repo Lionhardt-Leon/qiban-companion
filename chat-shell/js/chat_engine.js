@@ -29,6 +29,7 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { computeDiceFallbackPatch } from './rpg_dice.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
+import { resolveOfficeMaxTokens } from './assistant_office_prompt.js';
 import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
@@ -167,7 +168,9 @@ export async function requestCharacterReply({
   const localTools = [...recallTools, ...richTools, ...assistTools];
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: effEffort,
-    depth0Config, isAssistant: !isCompanion, proApplied, maxTokens: lengthCfg.maxTokens, conversation, mcpConfig, localTools: localTools.length ? localTools : null,
+    depth0Config, isAssistant: !isCompanion, proApplied,
+    maxTokens: resolveOfficeMaxTokens({ conversation, lengthCfg, settings }),
+    conversation, mcpConfig, localTools: localTools.length ? localTools : null,
     signal, onDelta, fetchImpl, storage
   });
 }

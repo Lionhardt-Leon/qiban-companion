@@ -47,7 +47,9 @@ final class AndroidToolProxyBridge {
         this.mediaCacheStore = new ToolMediaCacheStore(
                 new File(app.cacheDirectory(), ToolMediaCacheStore.CACHE_DIR_NAME)
         );
-        this.searchFetchService = new ToolSearchFetchService(keyPool, transport, fanOutPool);
+        this.searchFetchService = new ToolSearchFetchService(
+                keyPool, transport, fanOutPool, this::loadOverseasConfig
+        );
         this.weatherService = new ToolWeatherService(
                 transport,
                 fanOutPool,
@@ -152,10 +154,17 @@ final class AndroidToolProxyBridge {
     private JSONObject handleMediaCachePost(JSONObject payload) throws Exception {
         String rawId = payload.optString("id", "").trim();
         String rawUrl = payload.optString("url", "").trim();
-        if (rawUrl.isEmpty() && !rawId.isEmpty()) {
+        String fallbackUrl = ToolSearchFetchCodec.firstString(payload, "thumbnailUrl", "fallbackUrl");
+        if (!rawId.isEmpty()) {
             ToolSearchFetchModels.ImageCandidate candidate = searchFetchService.resolveCandidate(rawId);
             if (candidate != null) {
-                rawUrl = candidate.url;
+                if (rawUrl.isEmpty()) {
+                    rawUrl = candidate.url;
+                }
+                if (fallbackUrl.isEmpty() && candidate.thumbnailUrl != null
+                        && !candidate.thumbnailUrl.isEmpty() && !candidate.thumbnailUrl.equals(rawUrl)) {
+                    fallbackUrl = candidate.thumbnailUrl;
+                }
             }
         }
         if (rawUrl.isEmpty()) {
@@ -165,6 +174,7 @@ final class AndroidToolProxyBridge {
             ToolMediaCacheCodec.CacheResult stored = mediaCacheStore.cacheRemoteImage(
                     rawId.isEmpty() ? null : rawId,
                     rawUrl,
+                    fallbackUrl.isEmpty() ? null : fallbackUrl,
                     transport
             );
             JSONObject resp = new JSONObject()
@@ -173,6 +183,7 @@ final class AndroidToolProxyBridge {
                     .put("mime", stored.mime)
                     .put("bytes", stored.bytes)
                     .put("cached", true)
+                    .put("fallbackUsed", stored.usedFallback)
                     .put("localUrl", "api/tools/media-cache?id=" + stored.id)
                     .put("evictedCount", stored.evictedCount)
                     .put("totalBytes", stored.totalBytes);
@@ -258,6 +269,13 @@ final class AndroidToolProxyBridge {
         String trimmed = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
         int idx = trimmed.indexOf("api/tools/");
         return idx >= 0 ? trimmed.substring(idx) : trimmed;
+    }
+
+    private ToolOverseasSearchService.OverseasConfig loadOverseasConfig() {
+        return ToolOverseasSearchService.loadConfig(
+                key -> app.packs != null ? app.packs.readChatStateValue(key) : null,
+                (token, targetUrl) -> app.vault != null ? app.vault.resolve(token, targetUrl) : ""
+        );
     }
 
     private ToolWeatherNormalization.QWeatherConfig loadQWeatherConfig() {
