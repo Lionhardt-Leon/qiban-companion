@@ -17,11 +17,17 @@ private final class VisionURLProtocol: URLProtocol {
 }
 
 final class CameraVisionTests:XCTestCase {
-    private func frame(at date:Date = Date()) throws -> CameraFrame {
-        let image = UIGraphicsImageRenderer(size:CGSize(width:8,height:12)).image { context in
-            UIColor.blue.setFill();context.fill(CGRect(x:0,y:0,width:8,height:12))
+    private static let sampleBlueJPEG: Data = {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 12)).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 12))
         }
-        return try CameraFrame(jpeg:XCTUnwrap(image.jpegData(compressionQuality:0.6)),capturedAt:date)
+        return image.jpegData(compressionQuality: 0.6) ?? Data()
+    }()
+    private func frame(at date: Date? = nil) throws -> CameraFrame {
+        let jpeg = Self.sampleBlueJPEG
+        XCTAssertFalse(jpeg.isEmpty)
+        return try CameraFrame(jpeg: jpeg, capturedAt: date ?? Date())
     }
     private var settings:APISettings {
         var value = APISettings();value.endpoint = "https://example.invalid/v1";value.model = "vision-model";return value
