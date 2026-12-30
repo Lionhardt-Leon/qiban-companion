@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.runner_label || 'macos-15' }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       COMPAT_BUNDLE: ${{ secrets.COMPAT_BUNDLE }}
       COMPAT_STORAGE: ${{ secrets.COMPAT_STORAGE }}

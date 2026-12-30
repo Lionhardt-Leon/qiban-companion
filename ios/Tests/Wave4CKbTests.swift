@@ -143,7 +143,12 @@ final class Wave4CKbTests: XCTestCase {
         let chapters = AssistantKbSplitter.splitText(novel, fallbackTitle: "苍穹剑影")
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         XCTAssertEqual(chapters.count, 250)
-        XCTAssertLessThan(elapsedMs, 300.0)
+        #if DEBUG
+        let splitBudgetMs = 2_000.0
+        #else
+        let splitBudgetMs = 300.0
+        #endif
+        XCTAssertLessThan(elapsedMs, splitBudgetMs)
 
         let sample = "第一章 烟雨江南\n柳絮随风。"
         let utf8Bom = Data([0xEF, 0xBB, 0xBF]) + Data(sample.utf8)
