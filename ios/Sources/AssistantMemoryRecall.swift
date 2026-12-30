@@ -66,21 +66,34 @@ extension AssistantMemoryStore {
     }
 
     func syncHistoryFromChatStoreLocked(_ db: OpaquePointer) {
+        guard FileManager.default.fileExists(atPath: chatStoreURL.path) else {
+            pruneDisallowedLocked(db, allowed: [])
+            return
+        }
         var chatDB: OpaquePointer?
-        let openOK = FileManager.default.fileExists(atPath: chatStoreURL.path)
-            && sqlite3_open_v2(chatStoreURL.path, &chatDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
-        defer { if let chatDB { sqlite3_close(chatDB) } }
-        guard openOK, let chatDB else {
+        var stmt: OpaquePointer?
+        let querySQL = "SELECT conv_id, title FROM chat_conversations WHERE mode = 'assistant' AND conv_type = 'private';"
+        let openedRO = sqlite3_open_v2(chatStoreURL.path, &chatDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        var prepared = openedRO && chatDB != nil && sqlite3_prepare_v2(chatDB, querySQL, -1, &stmt, nil) == SQLITE_OK
+        if !prepared {
+            if let old = chatDB {
+                sqlite3_close(old)
+                chatDB = nil
+            }
+            if sqlite3_open_v2(chatStoreURL.path, &chatDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let rw = chatDB {
+                _ = sqlite3_exec(rw, "PRAGMA query_only=ON;", nil, nil, nil)
+                prepared = sqlite3_prepare_v2(rw, querySQL, -1, &stmt, nil) == SQLITE_OK
+            }
+        }
+        defer {
+            if let stmt { sqlite3_finalize(stmt) }
+            if let chatDB { sqlite3_close(chatDB) }
+        }
+        guard prepared, let chatDB, let stmt else {
             pruneDisallowedLocked(db, allowed: [])
             return
         }
         var allowed: [String: String] = [:]
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(chatDB, "SELECT conv_id, title FROM chat_conversations WHERE mode = 'assistant' AND conv_type = 'private';", -1, &stmt, nil) == SQLITE_OK else {
-            pruneDisallowedLocked(db, allowed: [])
-            return
-        }
-        defer { sqlite3_finalize(stmt) }
         while sqlite3_step(stmt) == SQLITE_ROW {
             allowed[Self.colText(stmt, 0)] = Self.colText(stmt, 1)
         }

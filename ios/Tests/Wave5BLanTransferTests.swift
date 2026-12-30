@@ -138,7 +138,7 @@ final class Wave5BLanTransferTests: XCTestCase {
             allowLoopbackFallback: false,
             kbImporter: { _, _, _ in ["ok": true] }
         )
-        let offlineSnap = try await offlineServer.start(preferredPorts: [0])
+        let offlineSnap = try await offlineServer.start(preferredPorts: [])
         XCTAssertFalse(offlineSnap.running)
         XCTAssertTrue(offlineSnap.lanUnavailable)
         _ = await offlineServer.stop()
@@ -155,7 +155,7 @@ final class Wave5BLanTransferTests: XCTestCase {
                 return try kbStore.importDocument(req)
             }
         )
-        let started = try await server.start(preferredPorts: [0])
+        let started = try await server.start(preferredPorts: [])
         XCTAssertTrue(started.running)
         XCTAssertGreaterThan(started.port, 0)
         XCTAssertEqual(started.pin.count, 6)

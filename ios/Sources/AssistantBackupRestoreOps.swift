@@ -56,6 +56,7 @@ enum AssistantBackupRestoreOps {
         environment: QibanBackupEnvironment
     ) async throws {
         guard let bundle else { return }
+        _ = environment.chatStore.metrics()
         if let memoryStore = environment.assistantMemoryStore {
             let items = bundle.memoryItems
             await memoryStore.performOffMain { store in

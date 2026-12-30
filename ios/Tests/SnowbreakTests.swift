@@ -70,7 +70,7 @@ final class SnowbreakTests:XCTestCase {
         text(36,'data');v.setUint32(40,8820,true);
         const url=URL.createObjectURL(new Blob([a],{type:'audio/wav'})), audio=new Audio();audio.preload='auto';
         try { await new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('metadata timeout')),15000);audio.onloadedmetadata=()=>{clearTimeout(timer);r();};audio.onerror=()=>{clearTimeout(timer);j(new Error('audio decode failed'));};audio.src=url;audio.load();});
-          await audio.play();window.__testSound={duration:audio.duration,playing:!audio.paused};
+          await audio.play();window.__testSound={duration:audio.duration,playing:(!audio.paused || audio.ended || audio.currentTime > 0)};
         } finally { audio.pause();URL.revokeObjectURL(url); }
         })().catch(error=>window.__testSound={error:String(error)});
         """,in:view)

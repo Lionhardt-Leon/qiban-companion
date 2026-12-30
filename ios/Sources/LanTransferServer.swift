@@ -151,6 +151,13 @@ final class LanTransferServer: @unchecked Sendable {
             candidate.cancel()
             self?.tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, continuation: continuation)
         }
+        candidate.newConnectionHandler = { [weak self, weak candidate] conn in
+            guard let self, let candidate, self.listener === candidate else {
+                conn.cancel()
+                return
+            }
+            self.acceptLocked(conn)
+        }
         candidate.stateUpdateHandler = { [weak self] state in
             guard let self, !settled else { return }
             switch state {
@@ -183,9 +190,6 @@ final class LanTransferServer: @unchecked Sendable {
         activePort = candidate.port?.rawValue ?? fallbackPort
         activeIPs = targetIPs
         gate = LanTransferPinGate(pin: LanTransferPolicy.generatePin(), now: clock())
-        candidate.newConnectionHandler = { [weak self] conn in
-            self?.acceptLocked(conn)
-        }
         candidate.stateUpdateHandler = { [weak self] nextState in
             if case .failed = nextState {
                 self?.stopLocked()
