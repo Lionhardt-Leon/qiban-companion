@@ -65,6 +65,11 @@ final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
         return bridge;
     }
 
+    static AssistantKbStore attachedStore(MainActivity app) {
+        AndroidAssistantKbBridge bridge = (app == null || app.isDestroyedState()) ? null : ATTACHED.get(app);
+        return bridge == null ? null : bridge.store;
+    }
+
     static JSONObject handleCommand(MainActivity app, JSONObject body) throws Exception {
         AndroidAssistantKbBridge bridge = (app == null || app.isDestroyedState()) ? null : ATTACHED.get(app);
         if (bridge == null) {

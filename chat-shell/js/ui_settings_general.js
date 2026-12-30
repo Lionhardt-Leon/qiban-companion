@@ -8,6 +8,7 @@ import { pairedAccentForMode } from './theme_tokens.js';
 import { deleteMedia, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
 import { bindRichToolSettingsEvents, renderRichToolSettingsSection } from './ui_tool_settings.js';
+import { openLanTransferModal } from './ui_lan_transfer_modal.js';
 
 export function resolveEditingProvider(settings, editingId) {
   return (settings.chatProviders || []).find(p => p.id === editingId)
@@ -80,6 +81,10 @@ export function renderGeneralSettingsSections({ settings, theme, proCfg, editing
     </div>
     <label class="field-label">背景遮罩透明度：<strong id="val-op">${Math.round(theme.bgOpacity * 100)}%</strong><input id="set-op" type="range" min="0.2" max="0.96" step="0.02" value="${theme.bgOpacity}"></label>
     <label class="field-label">底层壁纸模糊度：<strong id="val-blur">${theme.bgBlur}px</strong><input id="set-blur" type="range" min="0" max="28" step="1" value="${theme.bgBlur}"></label>
+  </section>
+  <section class="card-section"><h3>局域网网页快传（电脑传书 / 离线包）</h3>
+    <p class="hint-text">开启独立临时端口与 6 位 PIN，电脑浏览器免装软件拖拽直传知识库与离线素材包，15 分钟空闲自动关闭。</p>
+    <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-open-lan-transfer">局域网网页快传（电脑传书/传包）</button></div>
   </section>
   ${renderRichToolSettingsSection()}`;
 }
@@ -253,6 +258,12 @@ export function bindGeneralSettingsEvents(container, {
       scheduleSliderCommit();
     };
     q('#set-blur').onchange = () => commitPendingNow();
+  }
+  if (q('#btn-open-lan-transfer')) {
+    q('#btn-open-lan-transfer').onclick = () => {
+      const lanModal = container.ownerDocument?.getElementById?.('lan-transfer-modal');
+      if (lanModal) openLanTransferModal(lanModal, { showToast, onUpdated });
+    };
   }
   bindRichToolSettingsEvents(container, { onUpdated, showToast });
   return { proCfg: getProOverrideConfig(), theme };

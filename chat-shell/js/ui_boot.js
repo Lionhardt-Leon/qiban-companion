@@ -22,6 +22,7 @@ import { applyTheme } from './ui_settings.js';
 import { mountStateCard } from './ui_state_card.js';
 import { interruptStreamingTts, refreshStreamingNativeVoices } from './tts_stream_service.js';
 import { hydrateAssistantCoreMemory } from './assistant_memory_client.js';
+import { refreshStateAfterBackupRestore } from './backup_restore_refresh.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
 onStoreUpdated(detail => {
@@ -85,6 +86,15 @@ function attachGalBridgeEntries() {
   if (typeof api.openAssistantSession !== 'function') {
     api.openAssistantSession = sessionId => {
       document.dispatchEvent(new CustomEvent('qiban-open-assistant-session', { detail: { sessionId: String(sessionId || '') } }));
+    };
+  }
+  if (typeof api.onBackupRestored !== 'function') {
+    api.onBackupRestored = detail => {
+      document.dispatchEvent(new CustomEvent('qiban-backup-restored', { detail: detail || {} }));
+      return refreshStateAfterBackupRestore({
+        restoredStoragePatch: detail?.storage || null,
+        onThemeRefresh: () => applyTheme(getThemeSettings(), { syncNative: false })
+      });
     };
   }
 }

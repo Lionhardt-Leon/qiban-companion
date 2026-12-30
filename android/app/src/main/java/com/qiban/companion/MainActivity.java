@@ -595,6 +595,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        AndroidLanTransferBridge.stopOnBackground(this);
         AndroidMemoryHostBridge.onHostStop(this);
         suspended=true;resumedInForeground=false;clearHomeArchiveCache();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();if(speech!=null)speech.stop();if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();for(var e:views.entrySet()){if(recoveryHost!=null)recoveryHost.markHidden(e.getKey());script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{})");e.getValue().onPause();}
     }

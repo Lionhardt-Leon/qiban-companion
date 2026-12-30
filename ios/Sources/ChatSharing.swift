@@ -86,7 +86,8 @@ extension LocalStore {
                 "nativeFileExport": true,
                 "assistantTasks": true,
                 "assistantLongTermMemory": true,
-                "assistantFolderKb": true
+                "assistantFolderKb": true,
+                "lanTransfer": true
             ]
         ]
     }

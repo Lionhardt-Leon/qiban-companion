@@ -474,6 +474,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "stopSpeech":stopSpeech();return ["stopped":true]
         case _ where StreamingTtsBridgeHandler.handlesCommand(command):
             return try await activeStreamingTtsBridge().handle(command, body: body)
+        case _ where LanTransferBridge.handlesCommand(command):
+            return try await bridgeRegistry.lanTransferBridge.handle(
+                command, body: body, store: store, speech: speech
+            ) { [weak self] in
+                self?.webView?.evaluateJavaScript("window.QibanNative?.presentationChanged?.();", completionHandler: nil)
+            }
         case "open":
             selectedCardID=(body["card"] as? String).flatMap(UUID.init(uuidString:));cancelRequests();stopSpeech()
             pane=ChatNativePane(rawValue:body["pane"] as? String ?? "persona");return ["opened":true]

@@ -127,8 +127,15 @@ final class AndroidQibanBackupHostBridge {
         }
         AndroidMainHostBridge.syncAfterStoreWrite(app, store, true);
         AndroidMemoryHostBridge.enqueueRebuild(app, store);
+        notifyChatHotRefresh(app);
         app.notice("备份已恢复；接口密钥需在本设备重新填写。");
         return false;
+    }
+
+    static void notifyChatHotRefresh(MainActivity app) {
+        if (app != null && app.isSurfaceMounted("chat")) {
+            app.script("chat", "window.QibanNative?.onBackupRestored?.();location.reload();");
+        }
     }
 
     private static File resolveNativeStickersDir(File activeRoot, File librariesRoot) {

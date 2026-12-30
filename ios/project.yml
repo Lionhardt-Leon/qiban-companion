@@ -88,7 +88,7 @@ targets:
               NSExceptionAllowsInsecureHTTPLoads: true
             "192.168.0.0/16":
               NSExceptionAllowsInsecureHTTPLoads: true
-        NSLocalNetworkUsageDescription: 用于手机创建牌桌房间、发现附近朋友并在同一 Wi-Fi／手机热点内联机，也用于你选择的 MCP、模型或 WebDAV 服务。
+        NSLocalNetworkUsageDescription: 用于手机创建牌桌房间、发现附近朋友并在同一 Wi-Fi／手机热点内联机，用于局域网安全网页快传（电脑传知识库与离线包），也用于你选择的 MCP、模型或 WebDAV 服务。
         NSBonjourServices: [_qiban-cards._tcp]
         NSPhotoLibraryUsageDescription: 由你选择要发送的照片、角色头像或表情，确认发送后交给你配置的服务处理。
         CFBundleDisplayName: 栖伴

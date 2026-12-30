@@ -299,7 +299,7 @@ final class ChatWebLifecycleCoordinator {
 
     private func handleBackupRestored() {
         guard reloadHandler != nil else { return }
-        if suspended {
+        if suspended || !surfaceVisible {
             pendingReloadAfterRestore = true
             return
         }

@@ -44,7 +44,9 @@ final class AndroidBridgeRegistry {
             "returnToCompanion", "returnToHome", "beginFile", "fileChunk", "finishFile",
             "cancelFile", "exportFile", "localMemoryApi", "localChatStoreApi",
             "localToolProxyApi", "localAssistantTasksApi", "localAssistantMemoryApi",
-            "localAssistantKbApi"
+            "localAssistantKbApi", "lanTransferStart", "lanTransferStatus",
+            "lanTransferStop", "lanTransferRotatePin", "lanTransferImportItem",
+            "lanTransferDeleteItem"
     );
 
     static final Set<String> GAME_COMMANDS = Set.of(
@@ -62,6 +64,7 @@ final class AndroidBridgeRegistry {
         AndroidTaskReminderBridge.attach(app, privateRoot);
         AndroidAssistantMemoryBridge.attach(app, privateRoot, app.packs);
         AndroidAssistantKbBridge.attach(app, privateRoot, app.getCacheDir());
+        AndroidLanTransferBridge.attach(app, app.getCacheDir());
     }
 
     static void handleAssistantNewIntent(MainActivity app, Intent intent) {
@@ -82,6 +85,7 @@ final class AndroidBridgeRegistry {
         }
         AndroidAssistantMemoryBridge.closeAsync(app);
         AndroidAssistantKbBridge.closeAsync(app);
+        AndroidLanTransferBridge.closeAsync(app);
         AndroidMainHostBridge.destroyHost(app);
     }
 
@@ -252,6 +256,9 @@ final class AndroidBridgeRegistry {
         }
         if ("localAssistantKbApi".equals(command)) {
             return AndroidAssistantKbBridge.handleCommand(app, b);
+        }
+        if (AndroidLanTransferBridge.handlesCommand(command)) {
+            return AndroidLanTransferBridge.handleCommand(app, command, b);
         }
         if ("exportFile".equals(command)) {
             return AndroidFileExportBridge.handleCommand(app, b);

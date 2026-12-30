@@ -127,7 +127,8 @@ final class FileImportCoordinator {
             }
             app.homeEvent(MainActivity.json("type", "notice", "message", "正在读取并校验：" + name));
             String lower = name.toLowerCase(Locale.ROOT);
-            if (lower.endsWith(".qbackup") || lower.endsWith(".json")) {
+            boolean isBackupOrJson = lower.endsWith(".qbackup") || lower.endsWith(".json");
+            if (isBackupOrJson) {
                 if (AndroidQibanBackupHostBridge.importBackupOrCharacter(app, input, name)) {
                     return;
                 }
@@ -140,7 +141,7 @@ final class FileImportCoordinator {
                 notifyInstalledPack(installed);
             }
             app.homeEvent(MainActivity.json("type", "refresh"));
-            if (app.isSurfaceMounted("chat") && "chat".equals(app.activeSurface())) {
+            if (!isBackupOrJson && app.isSurfaceMounted("chat") && "chat".equals(app.activeSurface())) {
                 app.script("chat", "location.reload()");
             }
         } catch (Exception e) {

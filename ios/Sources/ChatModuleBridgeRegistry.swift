@@ -18,6 +18,7 @@ final class ChatModuleBridgeRegistry {
     private(set) var toolProxyRouter: ToolProxyRouter?
     private(set) var assistantTaskBridge: AssistantTaskBridge?
     private var streamingTtsBridge: StreamingTtsBridgeHandler?
+    let lanTransferBridge = LanTransferBridge()
     private var writes: [String: WriteSession] = [:]
     var pendingAssistantSessionId: String?
 
@@ -159,6 +160,7 @@ final class ChatModuleBridgeRegistry {
     }
 
     func dispose() {
+        lanTransferBridge.stop()
         streamingTtsBridge = nil
         pendingAssistantSessionId = nil
         for write in writes.values {
