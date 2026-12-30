@@ -1,8 +1,9 @@
 /* Settings & theme persistence (compatible with native ChatModuleVault / SecretVault). */
 
 import { ACCENT_PRESETS, THEME_PALETTES, normalizeThemeMode } from './theme_tokens.js';
+import { getDefaultAssistantParams, normalizeAssistantParams } from './mode_params.js';
 
-export { ACCENT_PRESETS, THEME_PALETTES, normalizeThemeMode };
+export { ACCENT_PRESETS, THEME_PALETTES, normalizeThemeMode, getDefaultAssistantParams, normalizeAssistantParams };
 export const SETTINGS_KEY = 'fritia_settings';
 export const ADVANCED_SETTINGS_KEY = 'fritia_advanced_settings';
 export const THEME_KEY = 'fritia_qiban_theme_v1';
@@ -74,14 +75,27 @@ function normalizeSettingsObj(raw = {}) {
     presencePenalty: clampNum(raw.presencePenalty, 0, 1, 0),
     reasoningEffort: ['disabled', 'low', 'medium', 'high', 'max'].includes(raw.reasoningEffort) ? raw.reasoningEffort : 'disabled',
     stream: raw.stream !== false,
-    assistantSystemPrompt: typeof raw.assistantSystemPrompt === 'string' ? raw.assistantSystemPrompt : ''
+    assistantSystemPrompt: typeof raw.assistantSystemPrompt === 'string' ? raw.assistantSystemPrompt : '',
+    assistantParams: normalizeAssistantParams(raw.assistantParams)
   };
 }
 
 export const getSettings = (storage = globalThis.localStorage) => normalizeSettingsObj(readObj(storage, SETTINGS_KEY));
 
 export function saveSettings(next = {}, storage = globalThis.localStorage) {
-  const clean = normalizeSettingsObj({ ...getSettings(storage), ...next });
+  const prev = getSettings(storage);
+  const nextAp = next && typeof next.assistantParams === 'object' && next.assistantParams !== null
+    ? { ...prev.assistantParams, ...next.assistantParams }
+    : prev.assistantParams;
+  const clean = normalizeSettingsObj({ ...prev, ...next, assistantParams: nextAp });
+  storage?.setItem?.(SETTINGS_KEY, JSON.stringify(clean));
+  for (const fn of settingsListeners) { try { fn(clean); } catch {} }
+  return clean;
+}
+
+export function resetAssistantParams(storage = globalThis.localStorage) {
+  const prev = getSettings(storage);
+  const clean = normalizeSettingsObj({ ...prev, assistantParams: getDefaultAssistantParams() });
   storage?.setItem?.(SETTINGS_KEY, JSON.stringify(clean));
   for (const fn of settingsListeners) { try { fn(clean); } catch {} }
   return clean;

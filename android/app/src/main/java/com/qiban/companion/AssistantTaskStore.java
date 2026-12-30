@@ -134,6 +134,18 @@ final class AssistantTaskStore {
         }
     }
 
+    void replaceAll(List<TaskRecord> records) throws IOException {
+        synchronized (lock) {
+            loaded = true;
+            cache.clear();
+            for (int i = 0; records != null && i < records.size(); i++) {
+                TaskRecord rec = records.get(i);
+                if (rec != null) cache.add(rec.withoutDeviceHandles());
+            }
+            persistLocked();
+        }
+    }
+
     ApiResponse handleApi(String rawPath, String rawBody, SchedulerHook scheduler, CalendarSyncHook calendarSync)
             throws JSONException {
         String path = normalizeRoutePath(rawPath);

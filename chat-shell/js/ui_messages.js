@@ -42,10 +42,10 @@ function toggleMessageMenu(listEl, mid) {
   row.appendChild(buildActionBarEl(msg, row.dataset.isLastAssistant === '1', ctx.conv.type === 'group'));
 }
 
-export function renderMessageList(box, { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast, forceFull = false, preserveScroll = false } = {}) {
+export function renderMessageList(box, { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast, forceFull = false, preserveScroll = false } = {}) {
   if (!box) return;
   cancelPendingLiveDeltas(box);
-  box._lastCtx = { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
+  box._lastCtx = { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast };
   if (!conv) {
     activeMenuMsgId = '';
     box._renderMeta = null;
@@ -92,7 +92,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, o
       for (let i = 0; i < windowMsgs.length; i++) {
         const m = windowMsgs[i], isLastA = m.id === lastMsg?.id && m.role === 'assistant', sig = msgSignature(m, isLastA);
         newIds.push(m.id); newSigs.push(sig);
-        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
+        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast };
         if (i < oldLen) {
           if (prev.ids[i] !== m.id || prev.sigs[i] !== sig) {
             const oldEl = box.querySelector(`article.message-row[data-message-id="${escCss(prev.ids[i])}"]`);
@@ -129,7 +129,7 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, o
   for (const m of windowMsgs) {
     const isLastA = m.id === lastMsg?.id && m.role === 'assistant';
     ids.push(m.id); sigs.push(msgSignature(m, isLastA));
-    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }));
+    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast }));
   }
   box.appendChild(frag);
   box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids, sigs };
@@ -239,7 +239,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
   }, { passive: true });
   listEl.addEventListener('touchstart', e => {
     const row = e.target.closest?.('article.message-row[data-message-id]');
-    if (!row || e.target.closest?.('button,a,summary,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) return;
+    if (!row || e.target.closest?.('button,a,summary,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar,.qiban-guard-banner')) return;
     const t = e.touches?.[0]; if (!t) return;
     lpStartX = t.clientX; lpStartY = t.clientY; lpFired = false;
     clearLp();
@@ -269,7 +269,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
     const menuBtn = e.target.closest?.('[data-msg-menu]');
     if (menuBtn) { toggleMessageMenu(listEl, menuBtn.dataset.msgMenu); return; }
     const bubble = e.target.closest?.('.msg-bubble');
-    if (bubble && !e.target.closest?.('a,button,summary,details,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) {
+    if (bubble && !e.target.closest?.('a,button,summary,details,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar,.qiban-guard-banner')) {
       if (!window.getSelection?.()?.toString()) {
         const row = bubble.closest('article.message-row[data-message-id]');
         if (row) toggleMessageMenu(listEl, row.dataset.messageId);

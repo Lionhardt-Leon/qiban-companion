@@ -28,8 +28,21 @@ final class QibanBackupV2Exporter {
             File chatStateDir,
             File gameStateFile,
             File stickersDir,
-            String appVersion
-    ) {}
+            String appVersion,
+            AssistantBackupCodec.ExportSource assistantSource
+    ) {
+        ExportSources(
+                ArchiveStore archiveStore,
+                Object packsLock,
+                ChatMessageStore chatMessageStore,
+                File chatStateDir,
+                File gameStateFile,
+                File stickersDir,
+                String appVersion
+        ) {
+            this(archiveStore, packsLock, chatMessageStore, chatStateDir, gameStateFile, stickersDir, appVersion, null);
+        }
+    }
 
     record ExportResult(
             File file,
@@ -72,6 +85,10 @@ final class QibanBackupV2Exporter {
                 int mediaCount = hasNativeStickers
                         ? QibanBackupV2ExportSections.writeStickerEntries(writer, sources.stickersDir(), entries)
                         : 0;
+
+                AssistantBackupCodec.writeBundleEntry(
+                        writer, sources.chatStateDir(), sources.packsLock(), sources.assistantSource(), entries
+                );
 
                 String cleanVersion = (sources.appVersion() == null || sources.appVersion().isEmpty())
                         ? "0.49.0"

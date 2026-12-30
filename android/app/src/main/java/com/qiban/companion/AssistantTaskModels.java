@@ -102,6 +102,15 @@ final class AssistantTaskModels {
             );
         }
 
+        TaskRecord withoutDeviceHandles() {
+            return (osEventId.isEmpty() && !calendarSynced)
+                    ? this
+                    : new TaskRecord(
+                            id, title, notes, kind, dueAtMs, repeatRule, status,
+                            sessionId, "", false, createdAtMs, updatedAtMs
+                    );
+        }
+
         TaskRecord applyPatch(JSONObject patch, long nextUpdatedAtMs) {
             boolean has = patch != null;
             String nextTitle = has && patch.has("title") && !patch.isNull("title")

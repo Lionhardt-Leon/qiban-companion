@@ -262,13 +262,15 @@ final class QibanBackupManifest {
                 }
                 boolean allowed = "archive-v1.json".equals(name)
                         || "game-state.json".equals(name)
+                        || AssistantBackupCodec.ENTRY_NAME.equals(name)
                         || name.startsWith("chat-store/")
                         || name.startsWith("chat-state/")
                         || name.startsWith("media/");
                 if (!allowed) {
                     throw new IOException("备份索引无效：包含未授权条目路径：" + name);
                 }
-                if (name.toLowerCase(Locale.ROOT).contains("memory.sqlite3")) {
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.contains("memory.sqlite3") || lower.contains("kb-index.sqlite3")) {
                     throw new IOException("备份索引无效：禁止携带衍生记忆索引数据库：" + name);
                 }
                 if (!manifest.entries.containsKey(name)) {

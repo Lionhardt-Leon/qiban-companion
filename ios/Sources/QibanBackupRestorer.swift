@@ -17,6 +17,7 @@ enum QibanBackupRestorer {
         let stagedStateDir: URL
         let stagedStickersDir: URL
         let stagedDbURL: URL
+        let assistantBundle: AssistantBackupBundle?
         let counts: ChatStoreBackupImportCounts
         let restoredStateKeys: Int
         let restoredMediaFiles: Int
@@ -34,7 +35,9 @@ enum QibanBackupRestorer {
             guard store.storageReady else { throw QibanBackupError.storageNotReady }
             let snap = try store.archiveData()
             let env = environment ?? QibanBackupEnvironment(
-                memoryIndex: store.usesSharedMemoryIndex ? .shared : nil
+                memoryIndex: store.usesSharedMemoryIndex ? .shared : nil,
+                assistantMemoryStore: .shared,
+                assistantTaskStore: AssistantTaskBridge.shared.store
             )
             return (store.directory, snap, store.archive.settings.endpoint, env)
         }
@@ -236,12 +239,27 @@ enum QibanBackupRestorer {
             restoredMediaFiles += 1
         }
 
+        // 4b. Extract and validate optional assistant/bundle.json (backward compatible when absent).
+        var assistantBundle: AssistantBackupBundle? = nil
+        if reader.entry(named: AssistantBackupCodec.entryName) != nil {
+            let bundleTmp = stagingRoot.appendingPathComponent("assistant-bundle.json")
+            try QibanBackupV2Verifier.extractVerified(
+                entryName: AssistantBackupCodec.entryName,
+                reader: reader,
+                manifest: manifest,
+                to: bundleTmp
+            )
+            let bundleData = try Data(contentsOf: bundleTmp)
+            assistantBundle = try AssistantBackupCodec.decodeAndValidate(data: bundleData)
+        }
+
         return StagedV2Payload(
             archiveBox: QibanBackupArchiveBox(archive: restoredArchive),
             manifest: manifest,
             stagedStateDir: stagedStateDir,
             stagedStickersDir: stagedStickersDir,
             stagedDbURL: stagedDbURL,
+            assistantBundle: assistantBundle,
             counts: dbCounts,
             restoredStateKeys: restoredStateKeys,
             restoredMediaFiles: restoredMediaFiles
@@ -259,8 +277,14 @@ enum QibanBackupRestorer {
         onStage?("restore.v2.commit", QibanBackupPolicy.currentIsMainThread())
         let shouldReplaceStickers = staged.restoredMediaFiles > 0 || staged.manifest.mediaCoverage.nativeStickers
 
-        // Apply archive-v1.json first? No: swap chat-state/stickers/DB with rollback backups so archive commit
-        // failure also restores prior directories cleanly.
+        // Preserve existing target-device Vault keys and non-destructively merge whitelisted officePrefs
+        // into stagedStateDir BEFORE atomic swap so rollback protects the prior state intact.
+        try AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
+            liveStateDir: environment.chatLibrary.stateDirectory,
+            stagedStateDir: staged.stagedStateDir,
+            officePrefs: staged.assistantBundle?.officePrefs
+        )
+
         let priorStateURL = try QibanBackupFileSwap.replaceDirectoryAtomically(
             stagedDir: staged.stagedStateDir,
             liveDir: environment.chatLibrary.stateDirectory,
@@ -288,6 +312,10 @@ enum QibanBackupRestorer {
                 }
                 throw error
             }
+            try await AssistantBackupRestoreOps.commitRestoredAssistantData(
+                staged.assistantBundle,
+                environment: environment
+            )
             if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
             if let priorStickersURL { try? FileManager.default.removeItem(at: priorStickersURL) }
         } catch {

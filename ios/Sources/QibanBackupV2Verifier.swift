@@ -34,11 +34,13 @@ enum QibanBackupV2Verifier {
         for entry in reader.entries where entry.name != "manifest.json" {
             let allowed = entry.name == "archive-v1.json"
                 || entry.name == "game-state.json"
+                || entry.name == AssistantBackupCodec.entryName
                 || allowedPrefixes.contains(where: { entry.name.hasPrefix($0) })
             guard allowed else {
                 throw QibanBackupError.invalidManifest("包含未授权条目路径：\(entry.name)")
             }
-            guard !entry.name.contains("memory.sqlite3") else {
+            guard !entry.name.contains("memory.sqlite3"),
+                  !entry.name.contains("kb-index.sqlite3") else {
                 throw QibanBackupError.invalidManifest("禁止携带衍生记忆索引数据库：\(entry.name)")
             }
             guard manifest.entries[entry.name] != nil else {

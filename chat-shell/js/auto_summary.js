@@ -10,8 +10,10 @@ import {
   DEFAULT_AUTO_SUMMARY_SOFT_TOKEN_THRESHOLD,
   DEFAULT_AUTO_SUMMARY_TOKEN_THRESHOLD,
   flushNativeSettings,
-  getAdvancedSettings
+  getAdvancedSettings,
+  getSettings
 } from './settings.js';
+import { resolveEffectiveParams } from './mode_params.js';
 import { compressConversationHistory, getValidHistoryMessages } from './context_summary.js';
 import { recordDiagEvent } from './diag_logger.js';
 import { maybeRunMemoryRollout, refreshConversationEpoch } from './memory_rollout.js';
@@ -73,7 +75,9 @@ export function evaluateAutoSummaryTrigger({
   phase = 'auto',
   storage = globalThis.localStorage
 } = {}) {
-  const storedAdv = getAdvancedSettings(storage);
+  const storedAdv = conversation?.mode === 'assistant'
+    ? resolveEffectiveParams(getSettings(storage), conversation)
+    : getAdvancedSettings(storage);
   const adv = advancedSettings ? { ...storedAdv, ...advancedSettings } : storedAdv;
   const rpgCfg = conversation?.mode === 'rpg' ? resolveRpgContext(conversation, storage).campaign?.summaryConfig : null;
   const enabled = rpgCfg ? rpgCfg.enabled !== false : adv.autoSummaryEnabled !== false;

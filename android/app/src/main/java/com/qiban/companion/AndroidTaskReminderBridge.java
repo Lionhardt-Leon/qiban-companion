@@ -81,6 +81,16 @@ final class AndroidTaskReminderBridge {
         return bridge.handleLocalApi(body);
     }
 
+    static AssistantTaskStore attachedStore(MainActivity app) {
+        if (app == null || app.isDestroyedState()) {
+            return null;
+        }
+        synchronized (INSTANCES) {
+            AndroidTaskReminderBridge bridge = INSTANCES.get(app);
+            return bridge != null ? bridge.store : null;
+        }
+    }
+
     static String extractSessionIdFromIntent(Intent intent) {
         if (intent == null) {
             return "";

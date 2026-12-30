@@ -130,18 +130,25 @@ export async function runLlmWithMcpTools({
     __qibanProOverride: proApplied
   };
 
+  const meta = { reasoningProvider: '', model: '', usage: null, finishReason: '' };
+  const captureMeta = (msg, usedProvider) => {
+    meta.reasoningProvider = String(usedProvider?.id || '');
+    meta.model = String(msg?.model || usedProvider?.model || '');
+    if (msg?.usage) meta.usage = msg.usage;
+    meta.finishReason = String(msg?.finish_reason || msg?.finishReason || '');
+  };
+
   if (!toolset.enabled) {
-    let reasoning = '', reasoningProvider = '', model = '';
+    let reasoning = '';
     const text = await requestLlmCompletion({
       settings, provider, messages, reasoningEffort, depth0Config, signal, onDelta, fetchImpl,
       body: { ...baseBody, __qibanDepth0: !isAssistant },
       onCompletion: (msg, usedProvider) => {
         reasoning = String(msg?.reasoning_content || '');
-        reasoningProvider = String(usedProvider?.id || '');
-        model = String(msg?.model || usedProvider?.model || '');
+        captureMeta(msg, usedProvider);
       }
     });
-    return { text, reasoning, reasoningProvider, model, proApplied, toolCalls: [], maxStepsReached: false };
+    return { text, reasoning, ...meta, proApplied, toolCalls: [], maxStepsReached: false, maxTokens: maxTok };
   }
 
   const maxSteps = (!toolset.hasRemote && toolset.hasLocal)
@@ -149,7 +156,7 @@ export async function runLlmWithMcpTools({
     : Math.max(1, Math.min(10, Number(toolset.cfg?.maxSteps) || DEFAULT_MCP_MAX_STEPS));
   const loopMessages = [...messages];
   const toolTrace = [];
-  let finalText = '', finalReasoning = '', reasoningProvider = '', model = '', maxStepsReached = false;
+  let finalText = '', finalReasoning = '', maxStepsReached = false;
 
   for (let step = 0; step < maxSteps; step++) {
     throwIfAborted(signal);
@@ -161,14 +168,13 @@ export async function runLlmWithMcpTools({
       onCompletion: (msg, usedProvider) => {
         stepReasoning = String(msg?.reasoning_content || '');
         stepCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-        reasoningProvider = String(usedProvider?.id || '');
-        model = String(msg?.model || usedProvider?.model || '');
+        captureMeta(msg, usedProvider);
       }
     });
     if (stepReasoning) finalReasoning = finalReasoning ? `${finalReasoning}\n\n${stepReasoning}` : stepReasoning;
     if (!stepCalls.length) {
       finalText = stepText;
-      return { text: finalText, reasoning: finalReasoning, reasoningProvider, model, proApplied, toolCalls: toolTrace, maxStepsReached: false };
+      return { text: finalText, reasoning: finalReasoning, ...meta, proApplied, toolCalls: toolTrace, maxStepsReached: false, maxTokens: maxTok };
     }
 
     loopMessages.push({ role: 'assistant', content: stepText || null, tool_calls: stepCalls });
@@ -236,10 +242,9 @@ export async function runLlmWithMcpTools({
     onDelta: d => onDelta?.({ ...d, toolCalls: [...toolTrace] }),
     onCompletion: (msg, usedProvider) => {
       lastReasoning = String(msg?.reasoning_content || '');
-      reasoningProvider = String(usedProvider?.id || '');
-      model = String(msg?.model || usedProvider?.model || '');
+      captureMeta(msg, usedProvider);
     }
   });
   if (lastReasoning) finalReasoning = finalReasoning ? `${finalReasoning}\n\n${lastReasoning}` : lastReasoning;
-  return { text: finalText, reasoning: finalReasoning, reasoningProvider, model, proApplied, toolCalls: toolTrace, maxStepsReached };
+  return { text: finalText, reasoning: finalReasoning, ...meta, proApplied, toolCalls: toolTrace, maxStepsReached, maxTokens: maxTok };
 }

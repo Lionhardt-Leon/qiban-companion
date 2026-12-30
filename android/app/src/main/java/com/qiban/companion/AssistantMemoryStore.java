@@ -137,6 +137,10 @@ final class AssistantMemoryStore {
         return json("ok", true, "cleared", cleared, "totalChars", 0, "maxChars", MAX_CORE_MEMORY_CHARS);
     }
 
+    synchronized void replaceProfile(List<CoreItem> next) throws Exception {
+        core.save(next == null ? new ArrayList<>() : new ArrayList<>(next));
+    }
+
     synchronized JSONObject listBody() throws Exception {
         List<CoreItem> items = listProfile();
         JSONArray arr = new JSONArray();

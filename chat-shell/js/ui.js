@@ -105,7 +105,8 @@ function renderSidebar() {
 const renderAll = () => {
   renderSidebar(); renderHeaderAndToolbar();
   const conv = activeConv();
-  renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia, onOpenAssistTasks: assistUi.openTasks, onJumpSession: assistUi.openSessionById, showToast });
+  const onForceKbVerify = t => { if (!state.busy) void dispatchUserMessage(t, []); };
+  renderMessageList($('message-list'), { store: state.store, conv, character: convChar(conv), hydrateMedia, onOpenAssistTasks: assistUi.openTasks, onJumpSession: assistUi.openSessionById, onQuickAction: handleMessageAction, onForceKbVerify, showToast });
   rpgUi.renderHud(); renderAttachments(); refreshGalStage();
 };
 
@@ -189,7 +190,7 @@ const openRegexSheet = () => openRegexModal($('regex-modal'), { onUpdated: rende
 const openInspectorSheet = () => openInspectorModal($('inspector-modal'), { showToast });
 const openDiagSheet = () => openDiagnosticsModal($('diag-modal'), { getStore: () => state.store, getActiveConv: activeConv, getCharacter: () => convChar(activeConv()), showToast });
 const openPromptsSheet = () => openSystemPromptsModal($('prompts-modal'), { onUpdated: renderAll, showToast });
-const openSet = () => openSettingsModal($('settings-modal'), { onUpdated: renderAll, showToast, onOpenPrompts: openPromptsSheet, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet, onOpenAssistTasks: assistUi.openTasks, onOpenAssistMemory: assistUi.openMemory });
+const openSet = () => openSettingsModal($('settings-modal'), { activeConversation: activeConv(), onUpdated: renderAll, showToast, onOpenPrompts: openPromptsSheet, onOpenRegex: openRegexSheet, onOpenInspector: openInspectorSheet, onOpenMcp: openMcpSheet, onOpenWebDav: openWebDavSheet, onOpenSummary: openSummarySheet, onOpenDiagnostics: openDiagSheet, onOpenAssistTasks: assistUi.openTasks, onOpenAssistMemory: assistUi.openMemory });
 const openThreadsSheet = () => openThreadsModal($('threads-modal'), { getStore: () => state.store, getActiveConv: activeConv, showToast, onOpenSummary: openSummarySheet, onStore: s => { state.store = s; renderAll(); }, onSelect: id => { state.store = saveAppStore({ ...state.store, activeConversationId: id }); chatStoreUi.onConversationActivated(id); renderAll(); }, onNew: () => { const c = activeConv(); if (c) { state.store = saveAppStore(createThread(state.store, c)); renderAll(); } }, onRename: (id, t) => { try { state.store = saveAppStore(renameThread(state.store, id, t)); renderAll(); } catch (e) { showToast(e.message); } }, onDelete: id => { try { state.store = saveAppStore(deleteThread(state.store, id)); showToast('已删除对话线程'); renderAll(); } catch (e) { showToast(e.message); } } });
 const openKbSheet = (tab = 'kb') => openKbMemoryModal($('kb-memory-modal'), { initialTab: tab, showToast, getStore: () => state.store, getActiveConv: activeConv, onStore: s => { state.store = s; renderAll(); }, getCharacter: () => convChar(activeConv()), getMessages: () => { const c = activeConv(); return c ? getConversationMessages(state.store, c.id) : []; } });
 const startNewThread = () => {

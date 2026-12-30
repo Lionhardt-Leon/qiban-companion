@@ -181,6 +181,19 @@ final class AssistantTaskStore: @unchecked Sendable {
         }
     }
 
+    func replaceAll(_ records: [AssistantTaskRecord]) async throws {
+        try await runThrowingOnIO {
+            self.loaded = true
+            self.cache = records.map { rec in
+                var clean = rec
+                clean.osEventId = ""
+                clean.calendarSynced = false
+                return clean
+            }
+            try self.persistLocked()
+        }
+    }
+
     private func runOnIO<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             ioQueue.async {

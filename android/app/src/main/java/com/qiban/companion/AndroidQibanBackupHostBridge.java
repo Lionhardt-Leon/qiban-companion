@@ -25,6 +25,14 @@ final class AndroidQibanBackupHostBridge {
         File activeRoot = stateDir != null ? stateDir.getParentFile() : null;
         File gameFile = activeRoot != null ? new File(activeRoot, "game-state.json") : null;
         File stickersDir = resolveNativeStickersDir(activeRoot, app.packs.root);
+        AndroidAssistantMemoryBridge memBridge = AndroidAssistantMemoryBridge.attachedFor(app);
+        AssistantTaskStore taskStore = AndroidTaskReminderBridge.attachedStore(app);
+        AssistantBackupCodec.ExportSource assistantSource = new AssistantBackupCodec.ExportSource(
+                memBridge != null ? memBridge.store : null,
+                taskStore,
+                raw -> SecretVault.hasPlaintextSecret("fritia_settings", raw)
+                        || SecretVault.hasPlaintextSecret("fritia_tool_config", raw)
+        );
         QibanBackupV2Exporter.ExportSources sources = new QibanBackupV2Exporter.ExportSources(
                 store,
                 app.packs,
@@ -32,7 +40,8 @@ final class AndroidQibanBackupHostBridge {
                 stateDir,
                 gameFile,
                 stickersDir,
-                BuildConfig.VERSION_NAME
+                BuildConfig.VERSION_NAME,
+                assistantSource
         );
         return QibanBackupV2Exporter.exportTo(destination, sources);
     }
@@ -62,6 +71,13 @@ final class AndroidQibanBackupHostBridge {
         app.conversation.cancel();
         app.speech.stop();
         ArchiveStore store = app.requireStore();
+        AndroidAssistantMemoryBridge memBridge = AndroidAssistantMemoryBridge.attachedFor(app);
+        AssistantTaskStore taskStore = AndroidTaskReminderBridge.attachedStore(app);
+        AssistantBackupCodec.RestoreTarget assistantTarget = new AssistantBackupCodec.RestoreTarget(
+                memBridge != null ? memBridge.store : null,
+                taskStore,
+                memBridge != null ? memBridge::rebuildHistoryIndex : null
+        );
         QibanBackupV2Restorer.RestoreEnvironment env = new QibanBackupV2Restorer.RestoreEnvironment(
                 store,
                 app.packs,
@@ -82,7 +98,8 @@ final class AndroidQibanBackupHostBridge {
                     }
                 },
                 ChatMessageSqliteBackupImportOps::buildStagedDatabaseFromBackupJsonl,
-                StreamingZipModels.Limits.DEFAULT
+                StreamingZipModels.Limits.DEFAULT,
+                assistantTarget
         );
 
         QibanBackupV2Restorer.RestoreResult result = (format == QibanBackupPolicy.DetectedFormat.V2_ZIP)

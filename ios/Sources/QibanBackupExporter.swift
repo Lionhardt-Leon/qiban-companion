@@ -33,7 +33,9 @@ enum QibanBackupExporter {
                 source = .encodedData(try store.archiveData())
             }
             let resolvedEnv = environment ?? QibanBackupEnvironment(
-                memoryIndex: store.usesSharedMemoryIndex ? .shared : nil
+                memoryIndex: store.usesSharedMemoryIndex ? .shared : nil,
+                assistantMemoryStore: .shared,
+                assistantTaskStore: AssistantTaskBridge.shared.store
             )
             return (source, resolvedEnv)
         }
@@ -111,6 +113,21 @@ enum QibanBackupExporter {
                 stickerLibrary: environment.stickerLibrary,
                 record: { record($0, stateKey: nil) }
             )
+
+            // 4b. Stream lightweight assistant bundle (whitebox memory, portable tasks, non-secret officePrefs).
+            onStage?("export.assistant", QibanBackupPolicy.currentIsMainThread())
+            if let assistantData = try await AssistantBackupCodec.encodeForExport(
+                chatLibrary: environment.chatLibrary,
+                memoryStore: environment.assistantMemoryStore,
+                taskStore: environment.assistantTaskStore
+            ) {
+                let written = try writer.writeEntry(
+                    name: AssistantBackupCodec.entryName,
+                    method: .deflate,
+                    data: assistantData
+                )
+                record(written)
+            }
 
             // 5. Write frozen v2 manifest.json last so it carries exact SHA-256 & byte lengths of every entry.
             let manifest = QibanBackupManifest(

@@ -29,7 +29,9 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { computeDiceFallbackPatch } from './rpg_dice.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
-import { resolveOfficeMaxTokens } from './assistant_office_prompt.js';
+import { applyEffectiveModeToSettings, resolveEffectiveMaxTokens } from './mode_params.js';
+import { evaluateKbGroundingGuard } from './kb_grounding_guard.js';
+import { buildCompletedAssistantMeta, evaluateTruncatedEmptyReply } from './reply_truncation_guard.js';
 import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export { buildSystemPrompt, formatUserContentForModel, buildContinueContext, continuePrivateMessageReply };
@@ -39,7 +41,7 @@ const contentTextLen = c => (typeof c === 'string' ? c.length : (Array.isArray(c
 
 export async function buildPrivateMessages({
   conversation, character, history = [], userText = '', userMessage = null, historyLimit = 80, advancedSettings = null,
-  replyLength = '', onTelemetry = null,
+  replyLength = '', skipCompanionTuning = false, onTelemetry = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
   galDynamicBuilder = getGalDynamicContext, storage = globalThis.localStorage, date = new Date()
@@ -75,7 +77,9 @@ export async function buildPrivateMessages({
   }
   const summaryAnchor = buildSummaryAnchorMessages(sliced.summaryBlock, recent[0]?.role || 'user');
   const q = userText || userMessage?.text || '';
-  const lengthCfg = resolveReplyLengthConfig(convEff, { presetId: replyLength, storage });
+  const lengthCfg = isAssistant && skipCompanionTuning
+    ? resolveReplyLengthConfig(convEff, { presetId: 'default', storage })
+    : resolveReplyLengthConfig(convEff, { presetId: replyLength, storage });
   let currentContent = await formatUserContentForModel(q, userMessage?.attachments || [], { includeImages: true });
   const baseUserLen = contentTextLen(currentContent);
   let baseReason = isRpg ? 'rpg' : (isAssistant ? 'office' : 'off'), cdKb = 0, cdFts = 0;
@@ -150,14 +154,17 @@ export async function requestCharacterReply({
   fetchImpl = globalThis.fetch, storage = globalThis.localStorage
 } = {}) {
   const baseSettings = chatSettings || getSettings(storage);
-  const { settings, provider, proApplied } = consumeProOnce(baseSettings, { proOnce, proConfig, storage });
+  const { effParams, effectiveSettings, effectiveAdvanced } = applyEffectiveModeToSettings(baseSettings, conversation, { advancedSettings: getAdvancedSettings(storage) });
+  const { settings, provider, proApplied } = consumeProOnce(effectiveSettings, { proOnce, proConfig, storage });
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
-  const adv = getAdvancedSettings(storage);
-  const effEffort = reasoningEffort || settings.reasoningEffort || 'disabled';
-  const lengthCfg = resolveReplyLengthConfig(conversation, { presetId: replyLength, reasoningEffort: effEffort, storage });
+  const effEffort = reasoningEffort || effParams.reasoningEffort || 'disabled';
+  const lengthCfg = isAssistant && effParams.skipCompanionTuning
+    ? resolveReplyLengthConfig(conversation, { presetId: 'default', reasoningEffort: effEffort, storage })
+    : resolveReplyLengthConfig(conversation, { presetId: replyLength, reasoningEffort: effEffort, storage });
   const messages = await buildPrivateMessages({
     conversation, character, history: getConversationMessages(store, conversation.id),
-    userText, userMessage, historyLimit: adv.historyLimit, advancedSettings: adv, replyLength: lengthCfg.id, onTelemetry, searchMemory, kbBuilder,
+    userText, userMessage, historyLimit: effectiveAdvanced.historyLimit, advancedSettings: effectiveAdvanced,
+    replyLength: lengthCfg.id, skipCompanionTuning: effParams.skipCompanionTuning, onTelemetry, searchMemory, kbBuilder,
     stickerPromptBuilder, galContextBuilder, galDynamicBuilder, storage, date
   });
   const recallTools = isCompanion && isSoulConversation(conversation)
@@ -169,7 +176,7 @@ export async function requestCharacterReply({
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: effEffort,
     depth0Config, isAssistant: !isCompanion, proApplied,
-    maxTokens: resolveOfficeMaxTokens({ conversation, lengthCfg, settings }),
+    maxTokens: resolveEffectiveMaxTokens(baseSettings, conversation, { reasoningEffort: effEffort, lengthCfg }),
     conversation, mcpConfig, localTools: localTools.length ? localTools : null,
     signal, onDelta, fetchImpl, storage
   });
@@ -229,31 +236,23 @@ export async function completePrivateMessageReply({
     if (isCompanion) {
       void dispatchAssistantActions({ text: rawReply, personaId: personaIdOf(character), characterName: character?.name || '' });
     }
-    const savedTs = now(), replyText = finalText || '（空回复）';
+    const trunc = evaluateTruncatedEmptyReply({
+      text: finalText, reasoning: result.reasoning, finishReason: result.finishReason,
+      usage: result.usage, maxTokens: result.maxTokens, isAssistant
+    });
+    const savedTs = now();
+    const replyText = finalText || (trunc.truncatedEmpty ? trunc.notice : '（空回复）');
+    const kbGuard = isAssistant
+      ? evaluateKbGroundingGuard({ conversation, toolCalls: result.toolCalls, text: replyText, storage })
+      : null;
     const loaded = loadAppStore(storage);
     const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
-    const swipeEntry = {
-      text: replyText, reasoning: result.reasoning || '', model: result.model || '', createdAt: savedTs,
-      ...(result.proApplied ? { proOverride: true } : {}),
-      ...(stateRes.patch ? { statePatch: stateRes.patch } : {}),
-      ...(rpgRes.patch ? { rpgPatch: rpgRes.patch } : {}),
-      ...(rpgRes.choices?.length ? { rpgChoices: rpgRes.choices } : {})
-    };
+    const meta = buildCompletedAssistantMeta({
+      result, replyText, trunc, kbGuard, savedTs,
+      statePatch: stateRes.patch, rpgPatch: rpgRes.patch, rpgChoices: rpgRes.choices, galExpressionId: galRes.expressionId
+    });
     let mergedStore = upsertMessage(baseStore, conversation.id, {
-      ...typingMsg, text: replyText, status: 'sent', createdAt: savedTs,
-      meta: {
-        modelReplySucceeded: true,
-        swipes: [swipeEntry],
-        swipeIndex: 0,
-        ...(stateRes.patch ? { qibanStatePatch: stateRes.patch } : {}),
-        ...(rpgRes.patch ? { qibanRpgPatch: rpgRes.patch } : {}),
-        ...(rpgRes.choices?.length ? { qibanRpgChoices: rpgRes.choices } : {}),
-        ...(galRes.expressionId ? { qibanGalExpression: galRes.expressionId } : {}),
-        ...(result.model ? { model: result.model } : {}),
-        ...(result.proApplied ? { proOverride: true } : {}),
-        ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}),
-        ...(result.reasoning ? { reasoning: result.reasoning, reasoningProvider: result.reasoningProvider } : {})
-      }
+      ...typingMsg, text: replyText, status: 'sent', createdAt: savedTs, meta
     });
     const targetConv = (mergedStore.conversations || []).find(c => c.id === conversation.id);
     if (targetConv) {

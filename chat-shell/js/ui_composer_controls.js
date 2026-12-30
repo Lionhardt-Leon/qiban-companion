@@ -7,6 +7,7 @@ import {
   isProOnceArmed, isProOverrideConfigured, resolveEffectiveChatSettings, saveSettings, setProOnceArmed
 } from './settings.js';
 import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
+import { resolveEffectiveParams } from './mode_params.js';
 import { loadMcpConfig, shouldEnableMcpForConversation } from './mcp_client.js';
 import { resolveRpgContext, upsertRpgCampaign, upsertRpgSlot } from './rpg_store.js';
 import { bindReplyLengthControl, guardProSwitchOrRun, hideProColdSwitchBar, renderReplyLengthControl } from './ui_pro_guard.js';
@@ -33,8 +34,9 @@ export function renderComposerControls({ conv = null, store = null, busy = false
   const isGroup = conv?.type === 'group';
   const isAssist = conv?.mode === 'assistant';
   const isRpg = conv?.mode === 'rpg';
+  const effParams = resolveEffectiveParams(settings, conv);
 
-  const effort = normalizeEffortForProvider(provider, settings.reasoningEffort || 'disabled');
+  const effort = normalizeEffortForProvider(provider, effParams.reasoningEffort || 'disabled');
   const tb = $('pill-thinking');
   if (tb) {
     tb.textContent = `思考: ${THINKING_LABELS[effort] || '关闭'}`;
@@ -109,13 +111,21 @@ export function renderComposerControls({ conv = null, store = null, busy = false
     }
   }
 
-  const lengthCfg = renderReplyLengthControl(conv);
+  const skipTuning = Boolean(isAssist && effParams.skipCompanionTuning);
+  const lengthCfg = renderReplyLengthControl(conv, { skipCompanionTuning: skipTuning });
 
   const ctrlBtn = $('pill-controls');
   if (ctrlBtn) {
-    const activeCount = (proOn ? 1 : 0) + (isAssist && isPriv ? 1 : 0) + (mcpOn ? 1 : 0) + (lengthCfg.id !== 'default' ? 1 : 0);
-    ctrlBtn.textContent = activeCount > 0 ? `🎛️ 调控 · ${activeCount}` : '🎛️ 调控';
-    ctrlBtn.classList.toggle('is-active', activeCount > 0);
+    if (skipTuning) {
+      ctrlBtn.textContent = '调控: 办公跳过';
+      ctrlBtn.classList.toggle('is-active', false);
+      ctrlBtn.classList.toggle('is-muted', true);
+    } else {
+      const activeCount = (proOn ? 1 : 0) + (mcpOn ? 1 : 0) + (lengthCfg.id !== 'default' ? 1 : 0);
+      ctrlBtn.textContent = activeCount > 0 ? `🎛️ 调控 · ${activeCount}` : '🎛️ 调控';
+      ctrlBtn.classList.toggle('is-active', activeCount > 0);
+      ctrlBtn.classList.toggle('is-muted', false);
+    }
   }
 }
 
@@ -126,11 +136,18 @@ export function bindComposerControls({
   const thinkingBtn = $('pill-thinking');
   if (thinkingBtn) {
     thinkingBtn.onclick = () => {
+      const conv = getActiveConv?.();
       const s = getSettings();
       const p = getDefaultChatProvider(s);
       const levels = getThinkingLevelsForProvider(p);
-      const cur = normalizeEffortForProvider(p, s.reasoningEffort || 'disabled');
-      saveSettings({ reasoningEffort: levels[(levels.indexOf(cur) + 1) % levels.length] });
+      const eff = resolveEffectiveParams(s, conv);
+      const cur = normalizeEffortForProvider(p, eff.reasoningEffort || 'disabled');
+      const nextEffort = levels[(levels.indexOf(cur) + 1) % levels.length];
+      if (conv?.mode === 'assistant') {
+        saveSettings({ assistantParams: { reasoningEffort: nextEffort } });
+      } else {
+        saveSettings({ reasoningEffort: nextEffort });
+      }
       flushNativeSettings();
       onToolbarRefresh?.();
     };

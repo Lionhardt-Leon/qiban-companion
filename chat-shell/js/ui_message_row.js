@@ -10,6 +10,7 @@ import { parseDiceCheckTag } from './rpg_dice.js';
 import { hydrateRichBlocks } from './ui_rich_blocks.js';
 import { buildInlineTaskCardEl } from './ui_assistant_tasks.js';
 import { buildRecallCapsulesEl } from './ui_assistant_memory.js';
+import { appendOfficeGuardBanners } from './ui_office_guards.js';
 
 export function renderUserMessageHtml(text = '') {
   const parsed = parseDiceCheckTag(text);
@@ -22,7 +23,8 @@ export function renderUserMessageHtml(text = '') {
 export function msgSignature(m, isLastAssistant) {
   return JSON.stringify([
     m.id, m.status, m.text, m.meta?.reasoning || '', m.meta?.swipeIndex || 0,
-    (m.meta?.swipes || []).length, (m.attachments || []).length, (m.meta?.toolCalls || []).length, isLastAssistant ? 1 : 0
+    (m.meta?.swipes || []).length, (m.attachments || []).length, (m.meta?.toolCalls || []).length,
+    m.meta?.qibanTruncatedEmpty ? 1 : 0, isLastAssistant ? 1 : 0
   ]);
 }
 
@@ -126,7 +128,7 @@ export function buildSwipeBar(msg) {
   return bar;
 }
 
-export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }) {
+export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast }) {
   const row = document.createElement('article');
   const open = m.status !== 'typing' && menuOpen;
   row.className = `message-row ${m.role === 'user' ? 'is-user' : 'is-assistant'} ${m.status === 'error' ? 'is-error' : ''} ${open ? 'is-menu-open' : ''}`;
@@ -169,6 +171,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
     hydrateRichBlocks(content, { onNotice: showToast });
   }
   bubble.appendChild(content);
+  appendOfficeGuardBanners(bubble, m, { conv, isLastAssistant, onQuickAction, onForceKbVerify });
 
   const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');
   if (atts.length) {

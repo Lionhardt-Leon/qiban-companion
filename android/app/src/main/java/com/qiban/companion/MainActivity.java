@@ -20,9 +20,8 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
+    static final String LOCAL_HOST_SUFFIX = ".qiban.local";
     final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),ttsPool=Executors.newFixedThreadPool(2);
-    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","streamStart","streamAppend","streamFinish","streamCancel","bargeIn","enqueueSpeakerTurn","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","exportFile","localMemoryApi","localChatStoreApi","localToolProxyApi","localAssistantTasksApi","localAssistantMemoryApi","localAssistantKbApi");
-    private static final Set<String> GAME_COMMANDS=Set.of("bootstrap","ready","pageError","persist","catalog","importArt","import","returnToCompanion","hostRoom","phoneInfo","stopPhoneHost","hostRequest","discoverRooms","stopDiscovery","nearbyRequest","request","stopSpeech","copyText","clipboard","openURL");
     private final Map<String,WebView> views=new ConcurrentHashMap<>();final Map<String,CompletableFuture<Void>> acknowledgements=new ConcurrentHashMap<>();
     FileTransferBridge fileBridge;
     private FrameLayout root,content;private PortNavigationBar toolbar;TextView ttsButton;private TextView toolbarTitle;private volatile String surface="home";
@@ -37,7 +36,7 @@ public final class MainActivity extends Activity {
     private volatile String modelNonce = "";
     private final Object modelSelectionLock = new Object();private volatile JSONObject bodyState=new JSONObject();private volatile JSONArray availableActions=new JSONArray();
     volatile long modelRevision=0;private String modelLabel="本地伙伴";
-    private PermissionRequest pendingMediaPermission;
+    PermissionRequest pendingMediaPermission;
     private volatile boolean destroyed=false,suspended=false,resumedInForeground=false,stageEditing=false,stageInteracting=false;
     private volatile String lastCrashedHomeModel;
     private volatile boolean requireModelChoice;
@@ -51,11 +50,7 @@ public final class MainActivity extends Activity {
         try{ArchiveStore.timingSink=CoreDiagnostics::recordTiming;packs=new PackLibrary(new File(privateRoot,"libraries"));
             chatMessageStore = AndroidChatStoreHostBridge.attach(this, packs);
             vault=new SecretVault(this);archiveCoordinator=AndroidMainHostBridge.attachArchive(this,privateRoot);bridgeDispatcher=AndroidMainHostBridge.attachWebMessages(this,io,ttsPool);network=NetworkBroker.withStoreSupplier(this::requireStore,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,this::requireStore,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
-            streamingTts = AndroidStreamingTtsBridge.attach(this);
-            toolProxy = AndroidToolProxyBridge.attach(this);
-            AndroidTaskReminderBridge.attach(this, privateRoot);
-            AndroidAssistantMemoryBridge.attach(this, privateRoot, packs);
-            AndroidAssistantKbBridge.attach(this, privateRoot, getCacheDir());
+            AndroidBridgeRegistry.attachAssistantAndToolBridges(this, privateRoot);
             taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
             String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
             getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
@@ -152,7 +147,7 @@ public final class MainActivity extends Activity {
             setRequestedOrientation(req);
         });
     }
-    private void applyKeepAwake() {
+    void applyKeepAwake() {
         runOnUiThread(() -> {
             boolean keep = surface.equals("game") || getPreferences(0).getBoolean("deskPetKeepAwake", false);
             if (keep) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -161,7 +156,7 @@ public final class MainActivity extends Activity {
     }
     void clearTouches(){synchronized(pendingTouches){pendingTouches.clear();}}
     private void drainTouches(){try{if(destroyed||suspended||!surface.equals("home")||stageEditing||stageInteracting||conversation.busy()||speech.isBusy())return;ArrayList<String> text=new ArrayList<>();synchronized(pendingTouches){while(!pendingTouches.isEmpty()){JSONObject t=pendingTouches.removeFirst();if(System.currentTimeMillis()-t.optLong("at")<30000)text.add(t.optString("text"));}}if(text.isEmpty())return;conversation.send(json("text",String.join("\n",text),"observation",true),availableActions,bodyState,sensors);}catch(Exception e){notice(e.getMessage());}}
-    private String activeChatThemeMode() {
+    String activeChatThemeMode() {
         return ThemeTokens.normalize(getPreferences(0).getString("uiThemeMode", ThemeTokens.OBSIDIAN), this);
     }
     private String activeAccentId(String themeMode) {
@@ -198,48 +193,7 @@ public final class MainActivity extends Activity {
         }
     }
     private WebView create(String name)throws Exception {
-        if(!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER))throw new IOException("请先更新 Android System WebView / Chrome，再打开栖伴。");
-        WebView view=new WebView(name.equals("chat")?this:new android.view.ContextThemeWrapper(this,R.style.QibanHomeTheme));view.setBackgroundColor(ThemeTokens.canvasColor(activeChatThemeMode()));WebSettings settings=view.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMediaPlaybackRequiresUserGesture(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);settings.setSupportMultipleWindows(false);settings.setBuiltInZoomControls(false);settings.setTextZoom(100);
-        String origin="https://"+name+".qiban.local";LocalOrigin files=new LocalOrigin(this,packs);if(name.equals("home"))homeOrigin=files;
-        WebViewCompat.addWebMessageListener(view, "qibanAndroid", Set.of(origin), (web, message, sourceOrigin, isMainFrame, reply) -> {
-            if (!isMainFrame || !origin.equals(sourceOrigin.toString())) return;
-            bridgeDispatcher.submit(name, web, message.getData(), reply::postMessage);
-        });
-        view.setWebViewClient(new WebViewClient() {
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
-                Uri u = request.getUrl();
-                if (!"https".equals(u.getScheme()) || !Objects.equals(u.getHost(), name + ".qiban.local")) {
-                    return null;
-                }
-                WebResourceResponse cached = AndroidToolProxyBridge.interceptIfChatMedia(name, toolProxy, u);
-                if (cached != null) {
-                    return cached;
-                }
-                try {
-                    return files.open(name, u.getPath());
-                } catch (Exception e) {
-                    return LocalOrigin.error(404, "资源未能读取：" + u.getPath());
-                }
-            }
-            @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest request){Uri u=request.getUrl();if("https".equals(u.getScheme())&&Objects.equals(u.getHost(),name+".qiban.local")&&u.getPort()==-1)return false;String scheme=u.getScheme();if(request.hasGesture()&&("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))){try{startActivity(new Intent(Intent.ACTION_VIEW,u));}catch(ActivityNotFoundException ignored){notice("未找到可打开此链接的应用。");}}return true;}
-            @Override public boolean onRenderProcessGone(WebView v,RenderProcessGoneDetail detail){
-                return recoveryHost == null || recoveryHost.handleRenderProcessGone(name, v, detail);
-            }
-        });
-        view.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> result, FileChooserParams params) {
-                return fileBridge().openWebFileChooser(result, params);
-            }
-            @Override public void onPermissionRequest(PermissionRequest request){runOnUiThread(()->{
-                if(!name.equals("chat")||!surface.equals("chat")||!"https".equals(request.getOrigin().getScheme())||!Objects.equals(request.getOrigin().getHost(),"chat.qiban.local")||pendingMediaPermission!=null){request.deny();return;}
-                ArrayList<String> missing=new ArrayList<>();for(String resource:request.getResources()){String permission=resource.equals(PermissionRequest.RESOURCE_AUDIO_CAPTURE)?Manifest.permission.RECORD_AUDIO:resource.equals(PermissionRequest.RESOURCE_VIDEO_CAPTURE)?Manifest.permission.CAMERA:null;if(permission==null){request.deny();return;}if(checkSelfPermission(permission)!=PackageManager.PERMISSION_GRANTED)missing.add(permission);}
-                if(missing.isEmpty())request.grant(request.getResources());else {pendingMediaPermission=request;requestPermissions(missing.toArray(new String[0]),303);}
-            });}
-            @Override public void onPermissionRequestCanceled(PermissionRequest request){if(pendingMediaPermission==request)pendingMediaPermission=null;}
-        });
-        view.loadUrl(origin+(name.equals("game")?"/tycoon/index.html":"/index.html"));return view;
+        return AndroidBridgeRegistry.createSurfaceWebView(this, name, LOCAL_HOST_SUFFIX);
     }
     static String cleanError(Throwable e){Throwable cause=e instanceof ExecutionException&&e.getCause()!=null?e.getCause():e;return cause.getMessage()==null?cause.getClass().getSimpleName():cause.getMessage();}
     void onWebViewDetached(String name, boolean didCrash) {
@@ -330,8 +284,7 @@ public final class MainActivity extends Activity {
     }
     JSONObject command(String from,String channel,JSONObject b)throws Exception {
         String command=b.optString("command");if(channel.equals("snowbreak")){modelEvent(b);return new JSONObject().put("ok",true);}
-        if(from.equals("chat")&&!CHAT_COMMANDS.contains(command))throw new IOException("通讯页面不允许执行此操作。");
-        if(from.equals("game")&&!GAME_COMMANDS.contains(command))throw new IOException("牌桌页面不允许执行此操作。");
+        AndroidBridgeRegistry.checkSurfaceCommandAllowed(from, command);
         if(command.equals("presentationCatalog"))return new PortraitLibrary(packs.root).catalog();
         if(command.equals("importPortraits")){runOnUiThread(this::pickImport);return new JSONObject().put("opened",true);}
         if(command.equals("bootstrap")){
@@ -354,29 +307,9 @@ public final class MainActivity extends Activity {
         if(command.equals("messages"))return requireStore().messages(b.optString("id"),b.optString("sessionID"),b.optInt("offset"));
         if(command.equals("syncContact")){if(conversation.busy())throw new IOException("本体正在回复，请稍后同步。");ArchiveStore s=requireStore();JSONObject res=s.sync(b.getJSONObject("contact"),b.optBoolean("active"));AndroidMainHostBridge.syncAfterStoreWrite(this,s,false);return res;}
         if(command.equals("nativeArchive"))return new JSONObject().put("archive",requireStore().snapshot().toString());
-        if ("restoreNativeArchive".equals(command)) {
-            return AndroidMemoryHostBridge.restoreNativeArchive(this, b);
-        }
-        if ("localMemoryApi".equals(command)) {
-            return AndroidMemoryHostBridge.handleLocalMemoryApi(this, b);
-        }
-        if ("localChatStoreApi".equals(command)) {
-            return AndroidChatStoreHostBridge.handleLocalChatStoreApi(this, b);
-        }
-        if ("localToolProxyApi".equals(command)) {
-            return AndroidToolProxyBridge.handleCommand(this, b);
-        }
-        if ("localAssistantTasksApi".equals(command)) {
-            return AndroidTaskReminderBridge.handleCommand(this, b);
-        }
-        if ("localAssistantMemoryApi".equals(command)) {
-            return AndroidAssistantMemoryBridge.handleCommand(this, b);
-        }
-        if ("localAssistantKbApi".equals(command)) {
-            return AndroidAssistantKbBridge.handleCommand(this, b);
-        }
-        if ("exportFile".equals(command)) {
-            return AndroidFileExportBridge.handleCommand(this, b);
+        JSONObject bridged = AndroidBridgeRegistry.tryDispatchBridgeCommand(this, command, b);
+        if (bridged != null) {
+            return bridged;
         }
         if(command.equals("fetch")){if(suspended)throw new IOException("App 已挂起。");streams.execute(()->{try{network.fetch(b,this::emitChat);}catch(Exception e){try{emitChat(new JSONObject().put("type","fetchError").put("id",b.optString("id")).put("error",cleanError(e)));}catch(Exception ignored){}}});return new JSONObject().put("started",true);}
         if(command.equals("abort")){network.abort(b.optString("id"));return new JSONObject().put("cancelled",true);}
@@ -384,12 +317,8 @@ public final class MainActivity extends Activity {
         if(command.equals("listVoices"))return speech.listVoices();
         if(command.equals("prewarmVoices"))return new JSONObject().put("prewarming",0);
         if(command.equals("synthesizeVoice"))return speech.synthesizeWav(b);
-        if(command.equals("audioRoute"))return configureAudioRoute(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));
         if(command.equals("stopSpeech")){speech.stop();return new JSONObject().put("stopped",true);}
-        if (AndroidStreamingTtsBridge.handlesCommand(command)) {
-            return streamingTts.handleCommand(command, b);
-        }
         if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return json("enabled",b.optBoolean("enabled"),"muted",!b.optBoolean("enabled"));}
         if(command.equals("toggleGlobalTtsMute")){boolean cur=archiveCoordinator.isTtsEnabled();boolean next=b.has("muted")?!b.optBoolean("muted"):(b.has("enabled")?b.optBoolean("enabled"):!cur);setTTS(next);return json("enabled",next,"muted",!next);}
         if(command.equals("getGlobalTtsState")){boolean en=archiveCoordinator.isTtsEnabled();return json("enabled",en,"muted",!en);}
@@ -414,9 +343,6 @@ public final class MainActivity extends Activity {
         if(command.equals("stopDiscovery")){runOnUiThread(()->discovery.stop());return new JSONObject().put("stopped",true);}
         if(command.equals("nearbyRequest"))return discovery.request(b.getString("id"),b.getJSONObject("body"));
         if(command.equals("request"))return PhoneRooms.request(b.getString("url"),b.optString("key"),b.getJSONObject("body"));
-        if (FileTransferBridge.isTransferCommand(command)) {
-            return fileBridge().handleTransferCommand(command, b);
-        }
         if(!from.equals("home"))throw new IOException("请使用远程 HTTP MCP，本机不运行 stdio / npx。");
         return homeCommand(command,b);
     }
@@ -634,34 +560,6 @@ public final class MainActivity extends Activity {
         if(thermalGuard!=null){thermalGuard.applyCurrentBudget(reloadOnTierChange,true);}
     }
     private void showMenu(View anchor){PopupMenu menu=new PopupMenu(this,anchor);String[] options=surface.equals("chat")?new String[]{"面对面对话","智能知识库","智能长期记忆","开启新对话","历史对话／切换对话","App 系统提示词／用户与 AI 人设","App 对话与独立接口","App 配音与 TTS","通讯使用 App 配音","通讯使用 MiMO 参考音色","停止朗读","导入素材包","重新打开页面"}:new String[]{"导入立绘／完整视听包","停止朗读","返回陪伴"};for(String s:options)menu.getMenu().add(s);menu.setOnMenuItemClickListener(item->{String s=item.getTitle().toString();safe(()->{if(s.equals("面对面对话"))script("chat","window.QibanNative?.openGal?.().catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("智能知识库"))script("chat","window.QibanNative?.openSmartKB?.()");else if(s.equals("智能长期记忆"))script("chat","window.QibanNative?.openSmartMemory?.()");else if(s.equals("开启新对话"))script("chat","window.QibanNative?.conversationSessions('new').catch(e=>window.QibanNative.notice(e.message))");else if(s.startsWith("历史对话"))script("chat","window.QibanNative?.conversationSessions('history').catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("通讯使用 App 配音")||s.equals("通讯使用 MiMO 参考音色"))script("chat","window.QibanNative?.receive("+json("type","ttsMode","enabled",s.equals("通讯使用 App 配音"))+")");else if(s.equals("停止朗读"))speech.stop();else if(s.startsWith("导入"))pickImport();else if(s.equals("重新打开页面"))views.get(surface).reload();else {show("home");homeEvent(json("type","settings","pane",s.contains("人设")?"persona":s.contains("TTS")?"speech":"api"));}});return true;});menu.show();}
-    private JSONObject configureAudioRoute(JSONObject b)throws Exception {
-        boolean active=b.optBoolean("active",true);
-        boolean bluetoothOnly=b.optBoolean("bluetoothOnly",true);
-        boolean speakerphone=b.optBoolean("speakerphone",!bluetoothOnly);
-        android.media.AudioManager am=(android.media.AudioManager)getSystemService(AUDIO_SERVICE);
-        boolean connected=false;String routeName="";
-        if(am!=null){
-            for(android.media.AudioDeviceInfo d:am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)){
-                int t=d.getType();
-                if(t==android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP||t==android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO||t==android.media.AudioDeviceInfo.TYPE_BLE_HEADSET||t==android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET||t==android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES||t==android.media.AudioDeviceInfo.TYPE_USB_HEADSET||t==android.media.AudioDeviceInfo.TYPE_HEARING_AID){
-                    connected=true;CharSequence pn=d.getProductName();routeName=pn==null?"耳机/蓝牙":pn.toString();break;
-                }
-            }
-            try{
-                if(active){
-                    am.setMode(android.media.AudioManager.MODE_IN_COMMUNICATION);
-                    am.setSpeakerphoneOn(!bluetoothOnly&&speakerphone&&!connected);
-                }else{
-                    am.setSpeakerphoneOn(false);
-                    am.setMode(android.media.AudioManager.MODE_NORMAL);
-                }
-            }catch(Exception ignored){}
-        }
-        if (streamingTts != null) {
-            streamingTts.updateBluetoothOnly(active && bluetoothOnly);
-        }
-        return json("connected",connected,"routeName",routeName,"blocked",bluetoothOnly&&!connected);
-    }
     private void toggleTTS() {
         if (archiveCoordinator != null) setTTS(!archiveCoordinator.isTtsEnabled());
     }
@@ -706,25 +604,13 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        String sid = AndroidTaskReminderBridge.extractSessionIdFromIntent(intent);
-        if (!sid.isEmpty()) {
-            show("chat");
-            script("chat", "window.QibanNative?.openAssistantSession?.(" + JSONObject.quote(sid) + ");");
-        }
+        AndroidBridgeRegistry.handleAssistantNewIntent(this, intent);
     }
     @Override
     protected void onDestroy() {
         destroyed = true;
         CoreDiagnostics.uninstallMainThreadMonitor(this);
-        if (pendingMediaPermission != null) {
-            pendingMediaPermission.deny();
-        }
-        if (toolProxy != null) {
-            toolProxy.shutdown();
-        }
-        AndroidAssistantMemoryBridge.closeAsync(this);
-        AndroidAssistantKbBridge.closeAsync(this);
-        AndroidMainHostBridge.destroyHost(this);
+        AndroidBridgeRegistry.releaseAllBridges(this);
         super.onDestroy();
     }
 }

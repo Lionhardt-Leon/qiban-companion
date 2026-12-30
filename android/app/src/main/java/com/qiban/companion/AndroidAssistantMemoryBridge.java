@@ -59,6 +59,10 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
         return bridge.store.handleApi(body != null ? body.optString("path", "") : "", body != null ? body.optString("body", "") : "");
     }
 
+    static AndroidAssistantMemoryBridge attachedFor(MainActivity app) {
+        return (app == null || app.isDestroyedState()) ? null : ATTACHED.get(app);
+    }
+
     static void closeAsync(MainActivity app) {
         AndroidAssistantMemoryBridge bridge = app == null ? null : ATTACHED.remove(app);
         if (bridge == null) {
@@ -142,6 +146,16 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
         }
         return new AssistantMemoryStore.RecallResult(engine, (int) longQuery(d, "SELECT COUNT(*) FROM assistant_history_docs;"),
                 AssistantMemoryStore.rankDocs(candidates, q));
+    }
+
+    synchronized void rebuildHistoryIndex() {
+        if (closed) {
+            return;
+        }
+        SQLiteDatabase d = requireOpen();
+        deleteDocs(d, "1 = 1", new String[0]);
+        d.execSQL("DELETE FROM assistant_history_convs;");
+        syncFromChatStore(d);
     }
 
     private void syncFromChatStore(SQLiteDatabase d) {

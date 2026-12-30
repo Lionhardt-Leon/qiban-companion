@@ -2,6 +2,7 @@
 
 import { escapeHtml } from './markdown.js';
 import { flushNativeSettings, getProOverrideConfig, getSettings, isProOverrideConfigured } from './settings.js';
+import { resolveEffectiveParams } from './mode_params.js';
 import { getConversationMessages } from './storage.js';
 import {
   evaluateProColdSwitchGuard,
@@ -110,14 +111,15 @@ export function guardProSwitchOrRun({
   return true;
 }
 
-export function renderReplyLengthControl(conv = null) {
-  const cfg = resolveReplyLengthConfig(conv);
+export function renderReplyLengthControl(conv = null, { skipCompanionTuning = false } = {}) {
+  const cfg = skipCompanionTuning ? resolveReplyLengthConfig(conv, { presetId: 'default' }) : resolveReplyLengthConfig(conv);
   const hint = $('reply-len-hint');
-  if (hint) hint.textContent = cfg.hintLabel;
+  if (hint) hint.textContent = skipCompanionTuning ? '办公跳过（使用双档上限）' : cfg.hintLabel;
   const seg = $('reply-len-seg');
   if (seg) {
+    seg.classList.toggle('is-muted', Boolean(skipCompanionTuning));
     seg.querySelectorAll('[data-reply-len]').forEach(btn => {
-      const on = btn.dataset.replyLen === cfg.id;
+      const on = !skipCompanionTuning && btn.dataset.replyLen === cfg.id;
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-checked', String(on));
     });
@@ -132,6 +134,10 @@ export function bindReplyLengthControl({ getActiveConv, onToolbarRefresh, showTo
     const btn = e.target.closest?.('[data-reply-len]');
     if (!btn) return;
     const conv = getActiveConv?.();
+    if (conv?.mode === 'assistant' && resolveEffectiveParams(getSettings(), conv).skipCompanionTuning) {
+      showToast?.('办公模式已自动跳过伴侣篇幅调控，可在「设置 → 办公助手参数」调整');
+      return;
+    }
     const { preset } = setReplyLengthPresetId(btn.dataset.replyLen, { conversationId: conv?.id || '' });
     flushNativeSettings();
     onToolbarRefresh?.();

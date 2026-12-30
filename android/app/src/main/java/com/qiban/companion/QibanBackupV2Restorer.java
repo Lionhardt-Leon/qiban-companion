@@ -29,10 +29,21 @@ final class QibanBackupV2Restorer {
             Object packsLock,
             GenerationCallbacks callbacks,
             ChatMessageStoreBackupModels.StagedDbBuilder stagedDbBuilder,
-            StreamingZipModels.Limits zipLimits
+            StreamingZipModels.Limits zipLimits,
+            AssistantBackupCodec.RestoreTarget assistantTarget
     ) {
         RestoreEnvironment {
             zipLimits = zipLimits == null ? StreamingZipModels.Limits.DEFAULT : zipLimits;
+        }
+
+        RestoreEnvironment(
+                ArchiveStore archiveStore,
+                Object packsLock,
+                GenerationCallbacks callbacks,
+                ChatMessageStoreBackupModels.StagedDbBuilder stagedDbBuilder,
+                StreamingZipModels.Limits zipLimits
+        ) {
+            this(archiveStore, packsLock, callbacks, stagedDbBuilder, zipLimits, null);
         }
     }
 
@@ -77,6 +88,7 @@ final class QibanBackupV2Restorer {
             ChatMessageStoreBackupModels.BackupImportCounts dbCounts;
             int restoredStateKeys;
             int restoredMediaFiles;
+            AssistantBackupCodec.Bundle assistantBundle;
 
             try (StreamingZipReader reader = new StreamingZipReader(backupFile, env.zipLimits())) {
                 manifest = QibanBackupManifest.Verifier.decodeAndValidate(reader);
@@ -122,7 +134,19 @@ final class QibanBackupV2Restorer {
 
                 // 5. Extract & verify media/stickers/* (safe retention) & any other allowed media/*.
                 restoredMediaFiles = extractAndVerifyMedia(reader, manifest, staging, next);
+
+                // 6. Extract & verify optional assistant/bundle.json (backward compatible when absent).
+                assistantBundle = AssistantBackupRestoreOps.stageAndVerifyBundle(reader, manifest, staging);
             }
+
+            // Preserve existing target-device Vault keys and non-destructively merge whitelisted officePrefs.
+            File prevStateDir = env.callbacks() != null ? env.callbacks().currentStateDir() : null;
+            AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
+                    prevStateDir,
+                    env.packsLock(),
+                    chatDir,
+                    assistantBundle != null ? assistantBundle.officePrefs() : null
+            );
 
             // Clean staging subfolder inside next before publishing the generation.
             if (staging.exists()) {
@@ -142,6 +166,8 @@ final class QibanBackupV2Restorer {
                     }
                 }
             }
+
+            AssistantBackupRestoreOps.commitRestoredBundle(assistantBundle, env.assistantTarget());
 
             return new RestoreResult(
                     QibanBackupPolicy.DetectedFormat.V2_ZIP,

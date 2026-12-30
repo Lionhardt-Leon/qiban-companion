@@ -2,7 +2,8 @@
 
 import { clearRecallCooldown, sliceCacheFriendlyHistory } from '../adapter/kv-cache.js';
 import { getConversationMessages, loadAppStore, now, saveAppStore } from './storage.js';
-import { getSettings, resolveBackgroundLightProvider } from './settings.js';
+import { getAdvancedSettings, getSettings, resolveBackgroundLightProvider } from './settings.js';
+import { resolveEffectiveParams } from './mode_params.js';
 import { requestLlmCompletion } from './llm_request.js';
 import { DEFAULT_RPG_SUMMARY_TEMPLATE } from './rpg_schema.js';
 import { resolveRpgContext } from './rpg_store.js';
@@ -194,7 +195,8 @@ export async function compressConversationHistory({
     storage
   });
   const baseSettings = chatSettings || getSettings(storage);
-  const resolved = resolveBackgroundLightProvider(baseSettings, { lightModel, useLightModel, advancedSettings, storage });
+  const effAdv = advancedSettings || (conv.mode === 'assistant' ? resolveEffectiveParams(baseSettings, conv) : getAdvancedSettings(storage));
+  const resolved = resolveBackgroundLightProvider(baseSettings, { lightModel, useLightModel, advancedSettings: effAdv, storage });
   const rawSummary = await requestLlmCompletion({
     settings: resolved.settings,
     provider: resolved.provider,

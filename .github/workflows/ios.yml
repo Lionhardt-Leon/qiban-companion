@@ -6,6 +6,10 @@ on:
         description: Run automated checks before packaging
         type: boolean
         default: true
+      run_ui_tests:
+        description: Run QibanCompanionUITests when run_tests=true (set false on macos-15-intel to avoid simulator keyboard AX hang)
+        type: boolean
+        default: true
       runner_label:
         description: macOS hosted runner label (fallback to macos-15-intel when arm64 pool is congested)
         type: choice
@@ -79,7 +83,7 @@ jobs:
           xcrun simctl bootstatus "$DEVICE_ID" -b
           xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$DEVICE_ID" -only-testing:QibanCompanionTests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath CoreTests.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
       - name: Run UI tests in fresh simulator process
-        if: inputs.run_tests
+        if: inputs.run_tests && inputs.run_ui_tests
         working-directory: ios
         run: |
           set -euo pipefail
@@ -126,6 +130,8 @@ jobs:
             xcrun xcresulttool export attachments --path UITestResults.xcresult --output-path ui-evidence
             zip -qry UI-evidence.zip ui-evidence
             gh release upload "$TAG" UI-evidence.zip
+          elif [ -d CoreTests.xcresult ]; then
+            echo "CoreTests passed; UI tests were skipped (run_ui_tests=false)." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Automated tests were skipped for this packaging run." >> "$GITHUB_STEP_SUMMARY"
           fi

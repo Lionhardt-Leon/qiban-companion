@@ -15,7 +15,7 @@ import { splitRpgBlocks } from './rpg_state.js';
 import { resolveRpgContext } from './rpg_store.js';
 import { buildRpgSettlementTail } from './rpg_prompt.js';
 import { resolveReplyLengthConfig } from './composer_guardrails.js';
-import { resolveOfficeMaxTokens } from './assistant_office_prompt.js';
+import { applyEffectiveModeToSettings, resolveEffectiveMaxTokens } from './mode_params.js';
 import { beginReplyStreamingTts, cancelStreamingTts, feedStreamingTtsAccumulated, finishStreamingTts } from './tts_stream_service.js';
 
 export async function buildContinueContext({
@@ -62,14 +62,17 @@ export async function continuePrivateMessageReply({
   if (!target || target.role !== 'assistant' || target.status === 'typing') throw new Error('仅支持续写最后一条 AI 回复。');
   const isAssistant = conversation?.mode === 'assistant', isRpg = conversation?.mode === 'rpg', isCompanion = !isAssistant && !isRpg;
   const baseSettings = chatSettings || getSettings(storage);
-  const { settings, provider, proApplied } = consumeProOnce(baseSettings, { storage });
-  const effEffort = reasoningEffort || settings.reasoningEffort || 'disabled';
-  const lengthCfg = resolveReplyLengthConfig(conversation, { reasoningEffort: effEffort, storage });
-  const effMaxTokens = resolveOfficeMaxTokens({ conversation, lengthCfg, settings });
+  const { effParams, effectiveSettings, effectiveAdvanced } = applyEffectiveModeToSettings(baseSettings, conversation, { advancedSettings: getAdvancedSettings(storage) });
+  const { settings, provider, proApplied } = consumeProOnce(effectiveSettings, { storage });
+  const effEffort = reasoningEffort || effParams.reasoningEffort || 'disabled';
+  const lengthCfg = isAssistant && effParams.skipCompanionTuning
+    ? resolveReplyLengthConfig(conversation, { presetId: 'default', reasoningEffort: effEffort, storage })
+    : resolveReplyLengthConfig(conversation, { reasoningEffort: effEffort, storage });
+  const effMaxTokens = resolveEffectiveMaxTokens(baseSettings, conversation, { reasoningEffort: effEffort, lengthCfg });
   const baseText = String(target.text || '');
   const baseReasoning = String(target.meta?.reasoning || '');
   const messages = await buildContinueContext({
-    conversation, character, history: list, historyLimit: getAdvancedSettings(storage).historyLimit, kbBuilder, storage
+    conversation, character, history: list, historyLimit: effectiveAdvanced.historyLimit, kbBuilder, storage
   });
   let lastTick = 0, sawText = false, extraReasoning = '';
   const streamTurnId = beginReplyStreamingTts({ turnId: `${target.id}_cont_${Date.now()}`, conversation, character, storage });
