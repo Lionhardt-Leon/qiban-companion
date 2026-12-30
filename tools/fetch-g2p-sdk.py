@@ -3,35 +3,7 @@ from pathlib import Path
 import concurrent.futures, hashlib, io, json, os, platform, runpy, shutil, subprocess, sys, tarfile, tempfile, urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
 root=Path(__file__).resolve().parents[1];generated=root/'ios/Generated';target=generated/'QibanG2P.xcframework'
-GSV_COMMIT = '384a2f995c48ef1903373ac8814569a8925779ba'
-G2P_DEPS = {
-    'cpp-pinyin': 'fbaefc65818ed27c23c67678498f677b01c5097c',
-    'cppjieba': '16a3ec1adcbddfe9c24206fdbc934b440b5cda9',
-    'SRELL': '3cd3f74357a8ecdd82f21eb9bad9ae399961e0c1',
-    'utfcpp': '70795627871251f6c57f952e667303a2381c2fc5',
-    'fmt': 'f10b6dd8166d1b49e1b2e7511ceae063bb24edf7',
-    'json': 'fbec662afab55019654e471b65a846a47a696722',
-}
 BOOST_SHA256 = '3621533e820dcab1e8012afd583c0c73cf0f77694952b81352bf38c1488f9cb4'
-
-
-def download_zip_strip_root(url, dest):
-    if dest.exists() and any(dest.iterdir()):
-        return
-    raw = urllib.request.urlopen(url, timeout=90).read()
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        assert archive.testzip() is None
-        for member in archive.infolist():
-            parts = Path(member.filename).parts[1:]
-            if not parts:
-                continue
-            out_path = (dest / Path(*parts)).resolve()
-            assert dest.resolve() in out_path.parents
-            if member.is_dir():
-                out_path.mkdir(parents=True, exist_ok=True)
-            else:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(archive.read(member))
 
 
 def resolve_boost_headers(work):
@@ -73,20 +45,21 @@ def ensure_simulator_x86_64_slice():
         print('QibanG2P simulator library already includes x86_64 slice')
         return
     print('Adding x86_64 simulator slice to QibanG2P.xcframework for Intel XCTest runner...')
+    helper = runpy.run_path(str(root / 'tools/probe-tts-ios.py'))
     work = Path(tempfile.mkdtemp(prefix='qiban-g2p-x86-'))
     try:
         source = work / 'source'
         deps = work / 'deps'
         deps.mkdir(parents=True, exist_ok=True)
         download_jobs = [
-            ('https://codeload.github.com/GPT-SoVITS-Devel/GPT-SoVITS-cpp/zip/' + GSV_COMMIT, source),
+            ('https://codeload.github.com/GPT-SoVITS-Devel/GPT-SoVITS-cpp/zip/' + helper['GSV'], source),
             *[
                 ('https://codeload.github.com/CppModules/' + name + '/zip/' + rev, deps / name)
-                for name, rev in G2P_DEPS.items()
+                for name, rev in helper['DEPS'].items()
             ],
         ]
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            list(pool.map(lambda item: download_zip_strip_root(item[0], item[1]), download_jobs))
+            list(pool.map(lambda item: helper['download_zip'](item[0], item[1]), download_jobs))
         boost = resolve_boost_headers(work)
         native = root / 'tools/tts-native'
         patcher = runpy.run_path(str(native / 'patch_frontend.py'))
