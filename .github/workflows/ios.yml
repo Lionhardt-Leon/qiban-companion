@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     runs-on: ${{ inputs.runner_label || 'macos-15' }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       COMPAT_BUNDLE: ${{ secrets.COMPAT_BUNDLE }}
       COMPAT_STORAGE: ${{ secrets.COMPAT_STORAGE }}
@@ -28,8 +28,12 @@ jobs:
       - name: Prepare native offline speech SDK
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_TESTS: ${{ inputs.run_tests }}
         run: python3 tools/fetch-g2p-sdk.py
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install xcodegen
       - name: Check spoken dialogue examples
         run: python3 tools/check-spoken-dialogue.py
