@@ -134,3 +134,78 @@
   color: var(--text-primary);
   flex-shrink: 0;
 }
+
+/* Wave 4D Assistant Private-Mode Bubbleless Full-Width Magazine Layout (companion/group/RPG untouched). */
+.message-list.chat-mode-assistant {
+  padding: 16px 14px 22px;
+  gap: 18px;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant {
+  width: 100%;
+  max-width: 100%;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .msg-meta-row {
+  padding: 0 2px;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .msg-bubble {
+  width: 100%;
+  padding: 2px 0 4px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant.is-error .msg-bubble {
+  padding: 10px 13px;
+  border: 1px solid var(--danger);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-card));
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .message-content {
+  font-size: 15.2px;
+  line-height: 1.76;
+  letter-spacing: 0.005em;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .message-content p {
+  margin: 0 0 11px;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .message-content h1,
+.message-list.chat-mode-assistant .message-row.is-assistant .message-content h2,
+.message-list.chat-mode-assistant .message-row.is-assistant .message-content h3 {
+  margin: 15px 0 7px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .md-table-wrap {
+  margin: 10px 0;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .md-table-wrap th,
+.message-list.chat-mode-assistant .message-row.is-assistant .md-table-wrap td {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid var(--border-hairline);
+  padding: 8px 10px;
+}
+
+.message-list.chat-mode-assistant .message-row.is-assistant .md-table-wrap th {
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.message-list.chat-mode-assistant .message-row.is-user {
+  max-width: min(84%, 640px);
+}

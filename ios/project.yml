@@ -96,7 +96,10 @@ targets:
         NSSpeechRecognitionUsageDescription: 在设备支持时将你的语音本机转成对话文字。
         NSCameraUsageDescription: 开启 AR 空间投射或后置视频时使用后置主摄追踪现实平面与环境光照；点击看看镜头或发送识图消息时将当前画面发往你配置的 AI 接口，不保存视频。
         NSCalendarsWriteOnlyAccessUsageDescription: 仅在你手动点击「批准写入」确认卡后，将角色整理的日程写入你的系统日历，绝不静默写入。
+        NSCalendarsUsageDescription: 仅在你手动点击同步按钮后，将助理整理的日程写入你的系统日历，绝不静默写入。
         NSRemindersFullAccessUsageDescription: 仅在你手动点击「批准写入」确认卡后，将角色整理的提醒写入你的系统提醒事项，绝不静默写入。
+        NSRemindersUsageDescription: 仅在你手动点击同步按钮后，将助理整理的提醒写入你的系统提醒事项，绝不静默写入。
+        NSLocationWhenInUseUsageDescription: 用于获取当前所在城市以提供实时天气预报
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}

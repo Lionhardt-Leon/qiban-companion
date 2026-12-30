@@ -48,13 +48,16 @@ export function renderHeaderBar({ conv = null, character = null, groupCount = 0,
   const vis = computeHeaderActionVisibility({ conv });
   setHidden('btn-call', !vis.showCall);
   setHidden('btn-group-voice', !vis.showGroupVoice);
+  setHidden('btn-assist-tasks', !(isPriv && isAssist));
+  setHidden('btn-assist-memory', !(isPriv && isAssist));
+  setHidden('btn-assist-kb', !(isPriv && isAssist));
   setHidden('btn-tts-mute', !vis.showTtsMute);
   setHidden('btn-more', !vis.showMore);
   setHidden('btn-stickers', !isPriv || isAssist || isRpg);
   syncHeaderTtsMute();
 }
 
-export function bindHeaderEvents({ onOpenDrawer, onGroupVoice, onOpenMore, showToast } = {}) {
+export function bindHeaderEvents({ onOpenDrawer, onGroupVoice, onOpenMore, onOpenAssistTasks, onOpenAssistMemory, onOpenAssistKb, showToast } = {}) {
   const backBtn = $('btn-return-home');
   if (backBtn) {
     backBtn.onclick = () => {
@@ -85,5 +88,11 @@ export function bindHeaderEvents({ onOpenDrawer, onGroupVoice, onOpenMore, showT
   }
   const moreBtn = $('btn-more');
   if (moreBtn) moreBtn.onclick = () => onOpenMore?.();
+  const tasksBtn = $('btn-assist-tasks');
+  if (tasksBtn) tasksBtn.onclick = () => onOpenAssistTasks?.();
+  const memBtn = $('btn-assist-memory');
+  if (memBtn) memBtn.onclick = () => onOpenAssistMemory?.();
+  const kbBtn = $('btn-assist-kb');
+  if (kbBtn) kbBtn.onclick = () => onOpenAssistKb?.();
   syncHeaderTtsMute();
 }

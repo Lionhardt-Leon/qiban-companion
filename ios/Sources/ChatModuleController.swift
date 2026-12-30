@@ -14,6 +14,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     @Published var status=""
     @Published var error:String?
     @Published var ready=false
+    @Published var recoveryStalled=false
     @Published var pane:ChatNativePane?
     @Published var exportFile:ChatFileExport?
     @Published private(set) var canRecoverState=false
@@ -35,6 +36,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     var isMounted: Bool { webView != nil }
     var isSuspended: Bool { suspended }
     var recoveryState: WebContentRecoveryState { webLifecycle.recoveryState }
+    var recoveryDiagnostics: [String: Any] { recoveryCoordinator.diagnosticsSnapshot() }
     var serverDiagnostics: [String: Any] {
         server?.diagnosticsSnapshot() ?? ["isListening": false, "restartAttempt": 0, "port": Int(ChatModuleServer.port)]
     }
@@ -49,6 +51,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var sessionID=UUID()
     private var refreshID:UUID?
     private let webLifecycle = ChatWebLifecycleCoordinator()
+    private let recoveryCoordinator = ChatRecoveryCoordinator()
     private var contentProcessTerminated: Bool { webLifecycle.contentProcessTerminated }
     private var suspended: Bool { webLifecycle.suspended }
     private var exportContinuation:CheckedContinuation<[String:Any],Error>?
@@ -67,6 +70,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var currentSpeechID=""
     private var speechRevision=UUID()
     private var streamingTtsBridge: StreamingTtsBridgeHandler?
+    private var toolProxyRouter: ToolProxyRouter?
+    private var assistantTaskBridge: AssistantTaskBridge?
     private var japaneseCache:[String:String]=[:]
     private lazy var httpSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -77,6 +82,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
     private var httpSessionCreated = false
+    private var pendingAssistantSessionId: String?
     private let temp=FileManager.default.temporaryDirectory.appendingPathComponent("qiban-chat-"+UUID().uuidString,isDirectory:true)
 
     init(store: LocalStore, speech: CompanionSpeech, appearance: String = "") {
@@ -86,10 +92,18 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         super.init()
         webLifecycle.bind(
             ensureServer: { [weak self] in await self?.ensureLoopbackServerAlive() ?? false },
-            onReload: { [weak self] in await self?.reloadAfterTermination() },
+            onReload: { [weak self] in await self?.forceRebuildLoopbackAndReload(reason: "webcontent_terminated") },
             onStatus: { [weak self] in self?.status = $0 },
             onError: { [weak self] in self?.error = $0 }
         )
+        recoveryCoordinator.onForceRebuildAndReload = { [weak self] reason in
+            await self?.forceRebuildLoopbackAndReload(reason: reason)
+        }
+        recoveryCoordinator.onOverlayUpdate = { [weak self] nextStatus, stalled, nextError in
+            self?.status = nextStatus
+            self?.recoveryStalled = stalled
+            if let nextError { self?.error = nextError }
+        }
     }
     func start() async {
         guard !Task.isCancelled,webView==nil,server==nil else{return}
@@ -99,11 +113,24 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         error=nil;status="正在打开本地通讯…";let ticket=sessionID
         do {
             try store.prepareChatSharing();try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
+            let toolRouter = toolProxyRouter ?? ToolProxyRouter.makeForController(store: store, chatLibrary: library)
+            self.toolProxyRouter = toolRouter
+            let taskBridge = assistantTaskBridge ?? AssistantTaskBridge.shared
+            self.assistantTaskBridge = taskBridge
+            let basePost = ToolProxyRouter.composePostHandlers(
+                existing: ChatMessageLoopback.composeAsyncHandlers(chatLibrary: library),
+                toolRouter: toolRouter
+            )
+            let assistantPost = AssistantMemoryStore.composePostHandlers(
+                existing: AssistantTaskBridge.composePostHandlers(existing: basePost, taskBridge: taskBridge),
+                memoryStore: .shared
+            )
             let server = ChatModuleServer(
                 root: siteRoot,
                 presentationRoot: PortraitLibrary().directory,
                 stickerRoot: CharacterStickerLibrary().directory,
-                asyncPostHandler: ChatMessageLoopback.composeAsyncHandlers(chatLibrary: library)
+                asyncPostHandler: AssistantKbBridge.composePostHandlers(existing: assistantPost, kbBridge: .shared),
+                asyncGetHandler: toolRouter.makeAsyncGetHandler()
             )
             self.server = server
             try await server.start()
@@ -114,9 +141,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let config=WKWebViewConfiguration();config.userContentController=content;config.websiteDataStore = .default()
             config.allowsInlineMediaPlayback=true;config.mediaTypesRequiringUserActionForPlayback=[]
             let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=self;view.uiDelegate=self
-            view.scrollView.contentInsetAdjustmentBehavior = .never;view.isOpaque=false
+            view.scrollView.contentInsetAdjustmentBehavior = .never
+            view.isOpaque = true
             let canvasBG = QibanThemeTokens.uiCanvasColor(for: UserDefaults.standard.string(forKey: "uiThemeMode"))
-            view.backgroundColor = canvasBG;view.scrollView.backgroundColor = canvasBG
+            view.backgroundColor = canvasBG
+            view.scrollView.backgroundColor = canvasBG
+            if #available(iOS 15.0, *) { view.underPageBackgroundColor = canvasBG }
             webView=view
             observation=speech.$busy.combineLatest(speech.$status).sink{[weak self] busy,status in
                 Task{@MainActor [weak self] in try? await self?.emit(["type":"speech","busy":busy,"status":status,"id":self?.currentSpeechID ?? ""])}
@@ -146,7 +176,13 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
             }
             activeObserver=NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
-                Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
+                Task{@MainActor [weak self] in
+                    guard let self else { return }
+                    await self.recoveryCoordinator.verifyLoopbackOnForeground(server: self.server, webView: self.webView, isForegroundVisible: self.webLifecycle.isForegroundVisible) {
+                        self.webLifecycle.markReloadDispatched()
+                        self.error = nil
+                    }
+                }
             }
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
@@ -189,8 +225,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     @discardableResult
     func ensureLoopbackServerAlive() async -> Bool {
-        guard let server = server else { return false }
-        return await server.ensureRunning()
+        await ChatRecoveryCoordinator.ensureLoopbackAlive(server: server)
+    }
+    func manualReconnect() {
+        error = nil
+        webLifecycle.beginManualReload()
+        recoveryCoordinator.triggerManualReconnect()
     }
     func suspend(_ value: Bool) {
         webLifecycle.setSuspended(value, webView: webView) {
@@ -246,9 +286,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func applyThemeToWebView(mode: String, accentId: String, customAccent: String = "") {
         let normalized = QibanThemeTokens.normalize(mode)
         let bg = QibanThemeTokens.uiCanvasColor(for: normalized)
-        webView?.isOpaque = false
+        webView?.isOpaque = true
         webView?.backgroundColor = bg
         webView?.scrollView.backgroundColor = bg
+        if #available(iOS 15.0, *) { webView?.underPageBackgroundColor = bg }
         guard ready else { return }
         var payload: [String: Any] = ["type": "themeSync", "mode": normalized, "accentId": accentId]
         if !customAccent.isEmpty { payload["customAccent"] = customAccent }
@@ -256,6 +297,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func dispose() {
         GameOrientation.setGame(false)
+        recoveryCoordinator.reset()
         webLifecycle.resetForDispose()
         sessionID = UUID()
         refreshID = nil
@@ -279,7 +321,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         guard let view = webView, refreshID == nil else { return }
         if contentProcessTerminated {
             webLifecycle.beginManualReload()
-            Task { await self.reloadAfterTermination() }
+            Task { await self.forceRebuildLoopbackAndReload(reason: "manual_refresh") }
             return
         }
         let ticket = UUID()
@@ -293,7 +335,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 )
                 guard refreshID == ticket, webView === view else { return }
                 error = nil
-                view.reload()
+                await forceRebuildLoopbackAndReload(reason: "manual_refresh")
             } catch {
                 guard refreshID == ticket, webView === view else { return }
                 self.error = "通讯资料尚未写入完成：" + error.localizedDescription
@@ -304,6 +346,23 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func openGal(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openGal)throw Error('通讯页面尚未就绪，请重新打开');await window.QibanNative.openGal();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openSmartKB(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartKB)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartKB();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openSmartMemory(){Task{do{guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.openSmartMemory)throw Error('通讯页面尚未就绪，请重新打开');window.QibanNative.openSmartMemory();",arguments:[:],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
+    func openAssistantSession(_ sessionId: String) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard ready, let view = webView else {
+            pendingAssistantSessionId = trimmed
+            return
+        }
+        pendingAssistantSessionId = nil
+        Task {
+            _ = try? await view.callAsyncJavaScript(
+                "window.QibanNative?.openAssistantSession?.(sid);",
+                arguments: ["sid": trimmed],
+                in: nil,
+                contentWorld: .page
+            )
+        }
+    }
     func conversationMenu(new:Bool){Task{do{stopSpeech();guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.conversationSessions)throw Error('通讯页面尚未就绪，请重新打开'); await window.QibanNative.conversationSessions(action);",arguments:["action":new ? "new":"history"],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openPane(_ value:ChatNativePane) {
         Task {
@@ -314,7 +373,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage,replyHandler:@escaping(Any?,String?)->Void) {
         guard message.frameInfo.isMainFrame,let address=message.frameInfo.request.url,let server=server,
               address.scheme?.lowercased()=="http",
-              address.host=="127.0.0.1",address.port==Int(ChatModuleServer.port),address.path.hasPrefix("/"+server.token+"/"),
+              address.host=="127.0.0.1",address.port==Int(server.activePort),address.path.hasPrefix("/"+server.token+"/"),
               let body=message.body as? [String:Any],let command=body["command"] as? String else {replyHandler(nil,"通讯桥只接受已验证的本地主页面请求。");return}
         let ticket=sessionID
         Task {
@@ -328,9 +387,13 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return try await Task.detached(priority: .userInitiated) { try PortraitLibrary().catalog() }.value
         case "importPortraits":stopSpeech();pane = .portrait;return ["opened":true]
         case "ready":
+            recoveryCoordinator.markReady()
             status = ""
             error = nil
             webLifecycle.markPageReady(webView: webView)
+            if let sid = pendingAssistantSessionId ?? CompanionAppDelegate.consumePendingAssistantSessionId() {
+                openAssistantSession(sid)
+            }
             return ["ready": true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]
         case "bootstrap":
@@ -364,6 +427,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     catch { continuation.resume(throwing: error) }
                 }
             }
+            self.toolProxyRouter?.invalidateKeyCache(forPersistedKey: key)
             return ["saved":true,"value":saved as Any? ?? NSNull()]
         case "nativeArchive":return ["archive":String(decoding:try store.archiveData(),as:UTF8.self)]
         case "restoreNativeArchive":
@@ -439,6 +503,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "beginFile":return try beginFile(body)
         case "fileChunk":return try writeChunk(body)
         case "finishFile":return try await finishFile(body)
+        case "exportFile":
+            return try await ChatExportBridge.handleCommand(body, presenter: topPresenter())
         case "cancelFile":if let id=body["id"] as? String,let write=writes.removeValue(forKey:id){try? write.handle.close();try? FileManager.default.removeItem(at:write.url)};return ["cancelled":true]
         case "clipboard":return ["text":UIPasteboard.general.string ?? ""]
         case "analyzeSticker":return try await analyzeSticker(body)
@@ -941,13 +1007,25 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         try write.handle.write(contentsOf:data);write.written+=data.count;writes[id]=write;return ["written":write.written]
     }
     private func finishFile(_ body:[String:Any]) async throws -> [String:Any] {
-        guard !recoveringState,exportFile==nil,exportContinuation==nil,let id=body["id"] as? String,let write=writes.removeValue(forKey:id) else{throw CompanionError.message("导出文件未完整写入。")}
+        guard !recoveringState,let id=body["id"] as? String,let write=writes.removeValue(forKey:id) else{throw CompanionError.message("导出文件未完整写入。")}
         guard write.written==write.expected else {
             try? write.handle.close()
             try? FileManager.default.removeItem(at:write.url.deletingLastPathComponent())
             throw CompanionError.message("导出文件未完整写入。")
         }
         try write.handle.close()
+        if body["stageOnly"] as? Bool == true {
+            let dir = AssistantKbImportGuard.defaultStagingRoot
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let staged = dir.appendingPathComponent("\(UUID().uuidString)_\(write.url.lastPathComponent)")
+            try FileManager.default.moveItem(at: write.url, to: staged)
+            try? FileManager.default.removeItem(at: write.url.deletingLastPathComponent())
+            return ["staged": true, "filePath": staged.path, "size": write.written]
+        }
+        guard exportFile==nil,exportContinuation==nil else {
+            try? FileManager.default.removeItem(at:write.url.deletingLastPathComponent())
+            throw CompanionError.message("导出文件未完整写入。")
+        }
         activeExportURL=write.url.deletingLastPathComponent()
         return try await withCheckedThrowingContinuation{continuation in exportContinuation=continuation;exportFile=ChatFileExport(url:write.url)}
     }
@@ -965,18 +1043,23 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationAction:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let url=navigationAction.request.url else{decisionHandler(.cancel);return}
-        if let server=server,url.scheme?.lowercased()=="http",url.host=="127.0.0.1",url.port==Int(ChatModuleServer.port),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
+        if let server=server,url.scheme?.lowercased()=="http",url.host=="127.0.0.1",url.port==Int(server.activePort),url.path.hasPrefix("/"+server.token+"/"){decisionHandler(.allow);return}
         if navigationAction.navigationType == .linkActivated,["http","https"].contains(url.scheme?.lowercased() ?? ""){UIApplication.shared.open(url)}
         decisionHandler(.cancel)
     }
-    private func reloadAfterTermination() async {
-        guard let view = webView else { return }
-        _ = await ensureLoopbackServerAlive()
-        guard webView === view, let server = server else { return }
-        webLifecycle.markReloadDispatched()
-        error = nil
-        status = "正在恢复本地通讯…"
-        view.load(URLRequest(url: server.pageURL))
+    private func forceRebuildLoopbackAndReload(reason: String) async {
+        await recoveryCoordinator.forceRebuildAndReload(server: server, webView: webView, reason: reason) {
+            self.webLifecycle.markReloadDispatched()
+            self.error = nil
+        }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView, (error as NSError).code != NSURLErrorCancelled else { return }
+        recoveryCoordinator.handleNavigationFailed(reason: "provisional_nav_failed")
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView, (error as NSError).code != NSURLErrorCancelled else { return }
+        recoveryCoordinator.handleNavigationFailed(reason: "nav_failed")
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
@@ -999,8 +1082,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         if frame.isMainFrame,
            origin.protocol.lowercased() == "http",
            origin.host == "127.0.0.1",
-           origin.port == Int(ChatModuleServer.port),
            let server = server,
+           origin.port == Int(server.activePort),
            frame.request.url?.path.hasPrefix("/" + server.token + "/") == true {
             decisionHandler(.grant)
         } else {

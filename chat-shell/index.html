@@ -13,6 +13,15 @@
   <link rel="stylesheet" href="css/companion_soul.css">
   <link rel="stylesheet" href="css/rpg_mode.css">
   <link rel="stylesheet" href="css/rpg_themes.css">
+  <link rel="stylesheet" href="css/chart_blocks.css">
+  <link rel="stylesheet" href="css/widget_weather.css">
+  <link rel="stylesheet" href="css/widget_office.css">
+  <link rel="stylesheet" href="css/widget_media_list.css">
+  <link rel="stylesheet" href="css/media_gallery.css">
+  <link rel="stylesheet" href="css/doc_delivery.css">
+  <link rel="stylesheet" href="css/assistant_tasks.css">
+  <link rel="stylesheet" href="css/assistant_memory.css">
+  <link rel="stylesheet" href="css/assistant_kb.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -50,6 +59,9 @@
         <div class="header-actions">
           <button type="button" id="btn-call" class="icon-btn" title="语音通话" aria-label="语音通话" hidden></button>
           <button type="button" id="btn-group-voice" class="icon-btn" title="群语音通话" aria-label="群语音通话" hidden></button>
+          <button type="button" id="btn-assist-tasks" class="icon-btn" title="计划与备忘录" aria-label="计划与备忘录" hidden></button>
+          <button type="button" id="btn-assist-memory" class="icon-btn" title="助理长期记忆" aria-label="助理长期记忆" hidden></button>
+          <button type="button" id="btn-assist-kb" class="icon-btn" title="本地文件夹知识库" aria-label="本地文件夹知识库" hidden></button>
           <button type="button" id="btn-tts-mute" class="icon-btn" title="TTS 语音静音" aria-label="切换 TTS 静音" aria-pressed="false"></button>
           <button type="button" id="btn-more" class="icon-btn" title="角色与灵魂" aria-label="角色与灵魂"></button>
         </div>
@@ -116,6 +128,9 @@
   <div id="summary-modal" class="sheet-backdrop" hidden></div>
   <div id="diag-modal" class="sheet-backdrop" hidden></div>
   <div id="rpg-modal" class="sheet-backdrop" hidden></div>
+  <div id="assistant-tasks-modal" class="sheet-backdrop" hidden></div>
+  <div id="assistant-memory-modal" class="sheet-backdrop" hidden></div>
+  <div id="assistant-kb-modal" class="sheet-backdrop" hidden></div>
   <div id="gal-overlay" class="gal-overlay" hidden></div>
   <div id="group-call-overlay" class="qgc-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>

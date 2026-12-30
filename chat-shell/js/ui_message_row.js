@@ -7,6 +7,9 @@ import { formatAttachmentChipLabel } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
 import { TTS_TONE_OPTIONS } from '../adapter/tts-director.js';
 import { parseDiceCheckTag } from './rpg_dice.js';
+import { hydrateRichBlocks } from './ui_rich_blocks.js';
+import { buildInlineTaskCardEl } from './ui_assistant_tasks.js';
+import { buildRecallCapsulesEl } from './ui_assistant_memory.js';
 
 export function renderUserMessageHtml(text = '') {
   const parsed = parseDiceCheckTag(text);
@@ -23,11 +26,34 @@ export function msgSignature(m, isLastAssistant) {
   ]);
 }
 
-export function buildToolCallsEl(toolCalls = []) {
+export function buildToolCallsEl(toolCalls = [], { onOpenAssistTasks, onJumpSession, showToast } = {}) {
   if (!Array.isArray(toolCalls) || !toolCalls.length) return null;
   const wrap = document.createElement('div');
   wrap.className = 'tool-call-list';
+  const seenUrls = new Set();
+  const sources = [];
   for (const tc of toolCalls) {
+    for (const s of (Array.isArray(tc?.sources) ? tc.sources : [])) {
+      const url = String(s?.url || '').trim();
+      if (!/^https?:\/\//i.test(url) || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      sources.push({ title: String(s.title || url).slice(0, 120), url, siteName: String(s.siteName || '').slice(0, 40) });
+    }
+  }
+  if (sources.length) {
+    const srcDet = document.createElement('details');
+    srcDet.className = 'qiban-sources-bar';
+    const itemsHtml = sources.slice(0, 12).map((s, idx) =>
+      `<div class="qiban-source-item"><span class="qiban-source-idx">[${idx + 1}]</span><a class="qiban-source-link" href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.title)}</a>${s.siteName ? `<span class="qiban-source-site">${escapeHtml(s.siteName)}</span>` : ''}</div>`
+    ).join('');
+    srcDet.innerHTML = `<summary class="qiban-sources-sum"><span>已检索 ${sources.length} 个来源</span><span>展开 ▾</span></summary><div class="qiban-sources-list">${itemsHtml}</div>`;
+    wrap.appendChild(srcDet);
+  }
+  for (const tc of toolCalls) {
+    if (tc?.taskCard) {
+      const taskEl = buildInlineTaskCardEl(tc.taskCard, { onOpenPanel: onOpenAssistTasks, showToast });
+      if (taskEl) wrap.appendChild(taskEl);
+    }
     const det = document.createElement('details');
     det.className = `tool-call-card ${tc.isError ? 'is-error' : ''}`;
     const stateLabel = tc.status === 'running' ? '调用中…' : (tc.isError ? '异常' : `${tc.durationMs || 0}ms`);
@@ -36,6 +62,8 @@ export function buildToolCallsEl(toolCalls = []) {
     det.innerHTML = `<summary><span>${escapeHtml(tc.serverName || 'MCP')} · ${escapeHtml(tc.toolName || 'tool')}</span><span class="tool-call-badge">${escapeHtml(stateLabel)}</span></summary><div class="tool-call-body"><div class="hint-text">入参</div><pre class="tool-call-pre">${escapeHtml(argsStr)}</pre>${resStr ? `<div class="hint-text">返回</div><pre class="tool-call-pre">${escapeHtml(resStr)}</pre>` : ''}</div>`;
     wrap.appendChild(det);
   }
+  const recallEl = buildRecallCapsulesEl(toolCalls, { onJumpSession });
+  if (recallEl) wrap.appendChild(recallEl);
   return wrap;
 }
 
@@ -98,7 +126,7 @@ export function buildSwipeBar(msg) {
   return bar;
 }
 
-export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia }) {
+export function buildMessageRow(m, { conv, character, isAssistant, isLastAssistant, menuOpen = false, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }) {
   const row = document.createElement('article');
   const open = m.status !== 'typing' && menuOpen;
   row.className = `message-row ${m.role === 'user' ? 'is-user' : 'is-assistant'} ${m.status === 'error' ? 'is-error' : ''} ${open ? 'is-menu-open' : ''}`;
@@ -121,7 +149,7 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
 
   const bubble = document.createElement('div');
   bubble.className = 'msg-bubble';
-  const toolCards = buildToolCallsEl(m.meta?.toolCalls);
+  const toolCards = buildToolCallsEl(m.meta?.toolCalls, { onOpenAssistTasks, onJumpSession, showToast });
   if (toolCards) bubble.appendChild(toolCards);
   if (m.meta?.reasoning) {
     const det = document.createElement('details');
@@ -137,6 +165,9 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
     : (m.role === 'assistant'
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
       : renderUserMessageHtml(m.text || ''));
+  if (m.role === 'assistant' && m.text) {
+    hydrateRichBlocks(content, { onNotice: showToast });
+  }
   bubble.appendChild(content);
 
   const atts = (m.attachments || []).filter(a => a && a.source !== 'tts-reply');
@@ -204,4 +235,45 @@ export function buildLoadMoreBtnEl({ startIdx = 0, loadedCount = 0, paging = nul
       : '加载更早消息';
   }
   return moreBtn;
+}
+
+export function appendListPreamble(box, { conv, character, store, scenarioSig, sumInfo, isAssistant, isRpg, msgs, paging }) {
+  if (scenarioSig) {
+    const sc = character.scenario.trim().replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, k) => (
+      k.toLowerCase() === 'char' ? character.name : (window.QibanProfile?.userName || '你')
+    ));
+    const b = document.createElement('div');
+    b.className = 'scenario-banner';
+    b.innerHTML = `<strong>背景引子</strong>${escapeHtml(sc)}`;
+    box.appendChild(b);
+  }
+  if (sumInfo?.hasSummary) {
+    const sb = document.createElement('div');
+    sb.className = 'summary-banner';
+    const note = sumInfo.compressedCount > 0
+      ? `已将较早 ${sumInfo.compressedCount} 条消息压缩为摘要锚点发包（原消息完整保留）`
+      : '已启用手动上下文摘要锚点';
+    const txt = document.createElement('div');
+    txt.className = 'summary-banner-text';
+    txt.innerHTML = `<strong>上下文摘要</strong>${escapeHtml(note)}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn';
+    btn.dataset.openSummary = '1';
+    btn.textContent = '查看 / 编辑';
+    sb.append(txt, btn);
+    box.appendChild(sb);
+  }
+  if (msgs.length) return false;
+  if (paging && (paging.loading || paging.hasMore)) {
+    box.innerHTML += '<div class="empty-state"><p>正在加载历史消息…</p></div>';
+    return true;
+  }
+  const membersText = conv.type === 'group'
+    ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群通话与群设置。`
+    : (isAssistant
+      ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。'
+      : (isRpg ? 'RPG 剧本模式：独立世界账本与状态追踪已就绪，输入行动或对白开启冒险。' : '发送第一条消息开始对话。'));
+  box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(isRpg ? conv.title : (character?.name || conv.title))}</h2><p>${escapeHtml(membersText)}</p></div>`;
+  return true;
 }

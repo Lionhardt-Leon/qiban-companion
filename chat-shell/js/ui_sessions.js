@@ -211,10 +211,18 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
 export function openContactModal(modal, { existing = null, onSave, showToast } = {}) {
   if (!modal) return;
   let avatarRef = existing?.avatar || '';
+  let selectedMode = existing?.mode === 'assistant' ? 'assistant' : 'companion';
   modal.innerHTML = `<div class="sheet-panel" role="dialog" aria-label="角色编辑">
     <div class="sheet-head"><h2>${existing ? '编辑角色人设' : '新建私聊角色'}</h2><button type="button" class="btn" data-close>取消</button></div>
     <form id="contact-form" class="sheet-body">
       <label class="field-label">角色名称<input id="cf-name" type="text" maxlength="120" required value="${escapeHtml(existing?.name || '')}" placeholder="如：恩雅 / 办公助手"></label>
+      <div class="field-label">功能模式
+        <div class="contact-mode-seg" role="radiogroup" aria-label="角色功能模式">
+          <button type="button" class="contact-mode-btn ${selectedMode === 'companion' ? 'is-active' : ''}" data-contact-mode="companion" aria-pressed="${selectedMode === 'companion'}">情感伴侣</button>
+          <button type="button" class="contact-mode-btn ${selectedMode === 'assistant' ? 'is-active' : ''}" data-contact-mode="assistant" aria-pressed="${selectedMode === 'assistant'}">办公助手</button>
+        </div>
+        <span class="hint-text">办公助手启用搜图/图表/文档/提醒/知识库工具并隔离伴侣记忆</span>
+      </div>
       <div class="row-inline"><input id="cf-av" type="file" accept="image/*" hidden><button type="button" class="btn" id="cf-av-btn">选择头像（存 IDB）</button><span id="cf-av-note" class="hint-text">${avatarRef ? '已设置头像' : '未设置头像'}</span></div>
       <label class="field-label">人设 Prompt（最高 400 万字）<textarea id="cf-prompt" rows="5" maxlength="4000000"></textarea></label>
       <label class="field-label">情景背景 Scenario（最高 100 万字）<textarea id="cf-scenario" rows="3" maxlength="1000000"></textarea></label>
@@ -225,6 +233,16 @@ export function openContactModal(modal, { existing = null, onSave, showToast } =
   modal.querySelector('#cf-prompt').value = existing?.prompt || '';
   modal.querySelector('#cf-scenario').value = existing?.scenario || '';
   modal.querySelector('#cf-examples').value = existing?.examples || '';
+  modal.querySelectorAll('[data-contact-mode]').forEach(btn => {
+    btn.onclick = () => {
+      selectedMode = btn.dataset.contactMode === 'assistant' ? 'assistant' : 'companion';
+      modal.querySelectorAll('[data-contact-mode]').forEach(b => {
+        const active = b.dataset.contactMode === selectedMode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    };
+  });
   modal.querySelector('[data-close]').onclick = () => { modal.hidden = true; };
   modal.onclick = e => { if (e.target === modal) modal.hidden = true; };
   modal.querySelector('#cf-av-btn').onclick = () => modal.querySelector('#cf-av').click();
@@ -241,6 +259,7 @@ export function openContactModal(modal, { existing = null, onSave, showToast } =
     const card = normalizeCharacterRecord({
       ...existing,
       name: modal.querySelector('#cf-name').value.trim(),
+      mode: selectedMode,
       avatar: avatarRef,
       prompt: modal.querySelector('#cf-prompt').value,
       scenario: modal.querySelector('#cf-scenario').value,

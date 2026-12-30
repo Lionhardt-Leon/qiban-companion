@@ -71,11 +71,11 @@ struct HomeStageHudVisibility: Equatable, Sendable {
 final class NonAnimatedWebViewContainer: UIView {
     private(set) var webView: WKWebView
 
-    init(webView: WKWebView, backgroundColor: UIColor = .clear) {
+    init(webView: WKWebView, backgroundColor: UIColor = .clear, opaque: Bool = false) {
         self.webView = webView
         super.init(frame: .zero)
         self.backgroundColor = backgroundColor
-        self.isOpaque = false
+        self.isOpaque = opaque
         self.clipsToBounds = false
         configureWebView(webView)
         addSubview(webView)
@@ -97,13 +97,18 @@ final class NonAnimatedWebViewContainer: UIView {
         syncWebViewFrameWithoutAnimation()
     }
 
-    func updateBackground(_ color: UIColor) {
+    func updateBackground(_ color: UIColor, opaque: Bool? = nil) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        let solid = opaque ?? isOpaque
+        isOpaque = solid
         backgroundColor = color
-        webView.isOpaque = false
+        webView.isOpaque = solid
         webView.backgroundColor = color
         webView.scrollView.backgroundColor = color
+        if solid, #available(iOS 15.0, *) {
+            webView.underPageBackgroundColor = color
+        }
         CATransaction.commit()
     }
 
@@ -206,7 +211,7 @@ struct HomeHudOverlayView<ARTopHUD: View, ComposerContent: View>: View {
                 Spacer(minLength: 0)
                 if visibility.showsComposer {
                     composer()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.opacity)
                 } else if visibility.showsCollapsedHudHandle {
                     Button(action: onToggleHud) {
                         Capsule()
@@ -221,8 +226,8 @@ struct HomeHudOverlayView<ARTopHUD: View, ComposerContent: View>: View {
                     .transition(.opacity)
                 }
             }
-            .animation(.easeOut(duration: 0.18), value: visibility.showsComposer)
-            .animation(.easeOut(duration: 0.18), value: visibility.showsCollapsedHudHandle)
+            .animation(.easeOut(duration: 0.16), value: visibility.showsComposer)
+            .animation(.easeOut(duration: 0.16), value: visibility.showsCollapsedHudHandle)
         }
         .opacity(chatVisible ? 0.0 : 1.0)
         .allowsHitTesting(!chatVisible)

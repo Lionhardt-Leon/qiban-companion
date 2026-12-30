@@ -17,6 +17,7 @@ final class SecretVault {
     synchronized void put(String identity,String value)throws Exception {if(value.isEmpty()){prefs.edit().remove(identity).commit();return;}Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,key);String record=Base64.encodeToString(c.getIV(),Base64.NO_WRAP)+":"+Base64.encodeToString(c.doFinal(value.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP);if(!prefs.edit().putString(identity,record).commit())throw new java.io.IOException("密钥保存失败。");}
     synchronized String get(String identity)throws Exception {String record=prefs.getString(identity,"");if(record.isEmpty())return "";String[] p=record.split(":",2);Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,Base64.decode(p[0],Base64.NO_WRAP)));return new String(c.doFinal(Base64.decode(p[1],Base64.NO_WRAP)),StandardCharsets.UTF_8);}
     private static final String DEFAULT_MANAGED_BASE = "https://qiban.app/v1";
+    private static final String SERPER_CANONICAL_BASE = "https://google.serper.dev";
     private static final Set<String> SENSITIVE=Set.of("apikey","api_key","api-key","x-api-key","password","authorization","webdavpassword");
     // Keys used by the shipped Fritia module, followed by older mobile aliases and group pools.
     static final Set<String> SETTING_KEYS = QibanBackupPolicy.PROTECTED_VAULT_KEYS;
@@ -172,6 +173,9 @@ final class SecretVault {
                     String[] p=t.split("\\s*[|｜,，]\\s*",-1);
                     if(p.length>=1&&!p[0].trim().isEmpty()&&!p[0].trim().startsWith("qiban-vault:")&&!"qiban-app-managed".equals(p[0].trim()))return true;
                 }
+            } else if("serperapikey".equals(lk)&&item instanceof String s) {
+                String trimmed=s.trim();
+                if(!trimmed.isEmpty()&&!trimmed.startsWith("qiban-vault:"))return true;
             } else if((headers||SENSITIVE.contains(lk))&&item instanceof String s) {
                 String trimmed=s.trim();
                 if(!trimmed.isEmpty()&&!trimmed.startsWith("qiban-vault:")&&!trimmed.startsWith("Bearer qiban-vault:")) {
@@ -202,6 +206,8 @@ final class SecretVault {
                 item=protectExtraTtsEndpointsText((String)item,write);
             } else if ("extrakeystext".equals(lower) && item instanceof String) {
                 item=protectExtraKeysText((String)item,defaultBase.isEmpty()?base:defaultBase,write);
+            } else if ("serperapikey".equals(lower) && item instanceof String) {
+                item=tokenizeSecret((String)item,SERPER_CANONICAL_BASE,write);
             } else if ((headers || SENSITIVE.contains(lower)) && item instanceof String) {
                 item=tokenizeSecret((String)item,base,write);
             } else if (item instanceof String && (((String)item).trim().startsWith("{") || ((String)item).trim().startsWith("["))) {

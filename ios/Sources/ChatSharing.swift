@@ -81,7 +81,12 @@ extension LocalStore {
                 "unifiedMemory": true,
                 "localMemoryApi": true,
                 "chatMessageStore": true,
-                "streamingTts": true
+                "streamingTts": true,
+                "nativeToolProxy": true,
+                "nativeFileExport": true,
+                "assistantTasks": true,
+                "assistantLongTermMemory": true,
+                "assistantFolderKb": true
             ]
         ]
     }

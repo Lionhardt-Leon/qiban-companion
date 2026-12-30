@@ -38,6 +38,9 @@ struct CompanionHome: View {
     @State private var cachedHasNativeCharacter = false
     @State private var hotChatController: ChatModuleController?
     @State private var chatVisible = false
+    @State private var stageCompositingHidden = false
+    @State private var deferredStageResumeTask: Task<Void, Never>?
+    @State private var deferredStageHideTask: Task<Void, Never>?
     private var hudVisibility: HomeStageHudVisibility {
         HomeStageHudVisibility(
             chatVisible: chatVisible,
@@ -137,6 +140,8 @@ struct CompanionHome: View {
         else { stage.stop() }
     }
     private func openHotChat() {
+        deferredStageResumeTask?.cancel()
+        deferredStageResumeTask = nil
         let appearanceText = "载体：" + modelLabel + "；" + companionContext("即时通讯").bodyStatus
         pauseHomeRenderers()
         sheet = nil
@@ -153,11 +158,25 @@ struct CompanionHome: View {
             hotChatController = controller
         }
         chatVisible = true
+        deferredStageHideTask?.cancel()
+        deferredStageHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            guard !Task.isCancelled, chatVisible else { return }
+            stageCompositingHidden = true
+        }
     }
     private func closeHotChat() {
+        deferredStageHideTask?.cancel()
+        deferredStageHideTask = nil
+        stageCompositingHidden = false
         hotChatController?.prepareBackgroundHide()
         chatVisible = false
-        resumeStage()
+        deferredStageResumeTask?.cancel()
+        deferredStageResumeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            guard !Task.isCancelled, !chatVisible, isHomeActive else { return }
+            resumeStage()
+        }
     }
     private func handleRailSlot(_ slot: EdgeQuickRailSlot) {
         switch slot {
@@ -232,7 +251,7 @@ struct CompanionHome: View {
         let hudPalette = stageHudPalette
         let visibility = hudVisibility
         ZStack {
-            (chatVisible ? palette.canvas : hudPalette.canvas).ignoresSafeArea()
+            hudPalette.canvas.ignoresSafeArea()
 
             // Layer 1: Constant full-screen 3D / 2D Stage Surface (100% decoupled from Home HUD & Chat bounds)
             ZStack {
@@ -301,6 +320,7 @@ struct CompanionHome: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
+            .opacity(stageCompositingHidden ? 0.0 : 1.0)
             .allowsHitTesting(!chatVisible)
             .accessibilityHidden(chatVisible)
             .zIndex(10)
@@ -322,14 +342,13 @@ struct CompanionHome: View {
             )
             .zIndex(15)
 
-            // Layer 3: 0ms Hot-Keepalive Communications Container (constant full-screen bounds, GPU-only transition)
+            // Layer 3: 0ms Hot-Keepalive Communications Container (pure GPU 0.16s fade, 0 offset hang)
             if let chatCtrl = hotChatController {
                 ChatModuleView(controller: chatCtrl, isVisible: chatVisible, disposeOnDisappear: false)
-                    .offset(x: chatVisible ? 0 : 28)
                     .opacity(chatVisible ? 1.0 : 0.0)
                     .allowsHitTesting(chatVisible)
                     .accessibilityHidden(!chatVisible)
-                    .animation(.easeOut(duration: 0.20), value: chatVisible)
+                    .animation(.easeOut(duration: 0.16), value: chatVisible)
                     .zIndex(20)
             }
 
@@ -662,6 +681,19 @@ struct CompanionHome: View {
             }
         }
         .overlay { if sheet == nil && !chatVisible { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
+        .onAppear {
+            if let sid = CompanionAppDelegate.consumePendingAssistantSessionId() {
+                openHotChat()
+                hotChatController?.openAssistantSession(sid)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CompanionAppDelegate.openAssistantSessionNotification)) { note in
+            let sid = CompanionAppDelegate.consumePendingAssistantSessionId() ?? (note.userInfo?["sessionId"] as? String)
+            if let sid, !sid.isEmpty {
+                openHotChat()
+                hotChatController?.openAssistantSession(sid)
+            }
+        }
     }
 
     private func analyzeLocally(){

@@ -154,6 +154,7 @@ final class ChatWebLifecycleCoordinator {
     private var errorHandler: (@MainActor (String?) -> Void)?
     private var backupRestoreCancellable: AnyCancellable?
     private var pendingReloadAfterRestore = false
+    private var deferredHideTask: Task<Void, Never>?
 
     var isForegroundVisible: Bool {
         surfaceVisible && !suspended
@@ -192,6 +193,8 @@ final class ChatWebLifecycleCoordinator {
     }
 
     func resetForDispose() {
+        deferredHideTask?.cancel()
+        deferredHideTask = nil
         recovery.reset()
         contentProcessTerminated = false
         pendingReloadAfterRestore = false
@@ -206,12 +209,20 @@ final class ChatWebLifecycleCoordinator {
     }
 
     func prepareBackgroundHide(webView: WKWebView?) {
+        guard surfaceVisible else { return }
         surfaceVisible = false
         recovery.markHidden()
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        webView?.endEditing(true)
-        if let view = webView, !contentProcessTerminated {
-            Task { await WebViewSurfaceBridge.hideAndFlushChat(view) }
+        deferredHideTask?.cancel()
+        deferredHideTask = Task { @MainActor [weak self, weak webView] in
+            // Defer keyboard resign & JS persistence flush until the 0.16s GPU fade-out completes
+            // so exiting Chat back to Home has zero main-thread layout thrash or mid-transition hang.
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard let self, !Task.isCancelled, !self.surfaceVisible else { return }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            webView?.endEditing(true)
+            if let view = webView, !self.contentProcessTerminated {
+                await WebViewSurfaceBridge.hideAndFlushChat(view)
+            }
         }
     }
 
@@ -219,6 +230,8 @@ final class ChatWebLifecycleCoordinator {
         webView: WKWebView?,
         onVisibleSync: @escaping @MainActor () async -> Void
     ) {
+        deferredHideTask?.cancel()
+        deferredHideTask = nil
         surfaceVisible = true
         if pendingReloadAfterRestore {
             pendingReloadAfterRestore = false

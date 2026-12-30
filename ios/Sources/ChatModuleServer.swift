@@ -12,6 +12,7 @@ final class ChatModuleServer: @unchecked Sendable {
         var restartAttempt = 0
         var activeStartTask: Task<Bool, Never>?
         var generation: UInt64 = 0
+        var activePort: UInt16 = ChatModuleServer.port
     }
 
     private final class StartAttempt: @unchecked Sendable {
@@ -68,27 +69,32 @@ final class ChatModuleServer: @unchecked Sendable {
     private let stickerRoot: URL?
     private let postHandler: (@Sendable (String, Data) -> (String, Data)?)?
     private let asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)?
+    private let asyncGetHandler: (@Sendable (String, String?) async -> (String, String, Data)?)?
     let token = UUID().uuidString
     static let port:UInt16=49157
 
-    var pageURL: URL { URL(string: "http://127.0.0.1:\(bindPort)/\(token)/index.html")! }
+    var activePort: UInt16 { updateState { $0.activePort } }
+    var pageURL: URL { URL(string: "http://127.0.0.1:\(activePort)/\(token)/index.html")! }
     var isListening: Bool { updateState { $0.running && $0.hasListener } }
     func diagnosticsSnapshot() -> [String: Any] {
-        let snap = updateState { (listening: $0.running && $0.hasListener, attempt: $0.restartAttempt) }
-        return ["isListening": snap.listening, "restartAttempt": snap.attempt, "port": Int(bindPort)]
+        let snap = updateState { (listening: $0.running && $0.hasListener, attempt: $0.restartAttempt, port: $0.activePort) }
+        return ["isListening": snap.listening, "restartAttempt": snap.attempt, "port": Int(snap.port)]
     }
 
     init(root: URL, port: UInt16 = ChatModuleServer.port, artRoot: URL? = nil,
          presentationRoot: URL? = nil, stickerRoot: URL? = nil,
          postHandler: (@Sendable (String, Data) -> (String, Data)?)? = nil,
-         asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)? = nil) {
+         asyncPostHandler: (@Sendable (String, Data) async -> (String, Data)?)? = nil,
+         asyncGetHandler: (@Sendable (String, String?) async -> (String, String, Data)?)? = nil) {
         self.root = root.resolvingSymlinksInPath().standardizedFileURL
         self.bindPort = port
+        self.state.activePort = port
         self.artRoot = artRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.presentationRoot = presentationRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.stickerRoot = stickerRoot?.resolvingSymlinksInPath().standardizedFileURL
         self.postHandler = postHandler
         self.asyncPostHandler = asyncPostHandler
+        self.asyncGetHandler = asyncGetHandler
     }
 
     deinit {
@@ -106,11 +112,12 @@ final class ChatModuleServer: @unchecked Sendable {
     private func listeningStatus() -> (listening: Bool, stopped: Bool) {
         updateState { ($0.running && $0.hasListener, $0.stoppedExplicitly) }
     }
-    private func setListening(_ value: Bool, ticket: UInt64) {
+    private func setListening(_ value: Bool, ticket: UInt64, resolvedPort: UInt16? = nil) {
         updateState { s in
             guard s.generation == ticket else { return }
             s.running = value
             s.hasListener = value
+            if let resolvedPort, resolvedPort > 0 { s.activePort = resolvedPort }
             if value { s.restartAttempt = 0 }
         }
     }
@@ -130,7 +137,7 @@ final class ChatModuleServer: @unchecked Sendable {
         }
     }
 
-    func start() async throws {
+    func start(useEphemeralPort: Bool = false) async throws {
         let ticket = updateState { s -> UInt64 in
             s.generation &+= 1
             s.stoppedExplicitly = false
@@ -144,15 +151,15 @@ final class ChatModuleServer: @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                self.teardownNetworkLocked(includeClients: false)
+                self.teardownNetworkLocked(includeClients: true)
                 do {
                     let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
                     parameters.allowLocalEndpointReuse = true
-                    guard let endpointPort = NWEndpoint.Port(rawValue: self.bindPort) else {
+                    guard let targetPort = useEphemeralPort ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: self.bindPort) else {
                         continuation.resume(throwing: CompanionError.message("本地静态服务端口无效。"))
                         return
                     }
-                    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+                    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: targetPort)
                     let listener = try NWListener(using: parameters)
                     self.listener = listener
                     let attempt = StartAttempt(continuation: continuation) { [weak self] in
@@ -178,7 +185,7 @@ final class ChatModuleServer: @unchecked Sendable {
                         let isCurrent = (self.listener === listener) && (self.updateState { $0.generation } == ticket)
                         switch state {
                         case .ready where isCurrent:
-                            self.setListening(true, ticket: ticket)
+                            self.setListening(true, ticket: ticket, resolvedPort: listener?.port?.rawValue)
                             attempt.finish(.success(()))
                         case .ready:
                             listener?.stateUpdateHandler = nil
@@ -261,6 +268,20 @@ final class ChatModuleServer: @unchecked Sendable {
         return await task.value
     }
 
+    @discardableResult
+    func forceRestart() async -> Bool {
+        let prev = updateState { s -> Task<Bool, Never>? in
+            let existing = s.activeStartTask
+            s.activeStartTask = nil
+            return existing
+        }
+        prev?.cancel()
+        if (try? await start(useEphemeralPort: false)) != nil {
+            return true
+        }
+        return (try? await start(useEphemeralPort: true)) != nil
+    }
+
     func simulateListenerDropForTesting() {
         updateState { s in
             s.generation &+= 1
@@ -282,13 +303,16 @@ final class ChatModuleServer: @unchecked Sendable {
         guard clients.count < 32 else { client.cancel(); return }
         let id=UUID();clients[id]=client;client.start(queue:queue)
         buffers[id] = Data()
-        queue.asyncAfter(deadline:.now()+15){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
+        queue.asyncAfter(deadline:.now()+45){[weak self] in if self?.clients[id] != nil{self?.close(client,id)}}
         read(client, id: id)
     }
     private func maxBodyBytes(forHeader headText: String) -> Int {
         let req = (headText.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
         let path = req.count == 3 ? String(req[1]).components(separatedBy: "?").first?.removingPercentEncoding : nil
-        return path?.hasPrefix("/\(token)/api/chat-store/") == true ? 16 * 1024 * 1024 : 524_288
+        if path == "/\(token)/api/assistant-kb/import" { return 32 * 1024 * 1024 }
+        if path?.hasPrefix("/\(token)/api/assistant-kb/") == true { return 8 * 1024 * 1024 }
+        if path?.hasPrefix("/\(token)/api/chat-store/") == true { return 16 * 1024 * 1024 }
+        return path?.hasPrefix("/\(token)/api/tools/") == true ? 8 * 1024 * 1024 : 524_288
     }
     private func read(_ client: NWConnection, id: UUID) {
         client.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, error in
@@ -340,15 +364,31 @@ final class ChatModuleServer: @unchecked Sendable {
         let lines = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")
         let request = (lines.first ?? "").split(separator: " ")
         let isHead = (request.first == "HEAD")
+        let currentPort = activePort
         guard request.count == 3,
-              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(bindPort)" }),
-              let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding,
-              path.hasPrefix("/" + token + "/") else {
+              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(currentPort)" }),
+              let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
             return
         }
         let method = String(request[0])
-        let relative = String(path.dropFirst(token.count + 2))
+        let relative: String
+        if path.hasPrefix("/" + token + "/") {
+            let rawRelative = String(path.dropFirst(token.count + 2))
+            let isMediaSubpath = ["GET", "HEAD"].contains(method)
+                && !rawRelative.contains("..")
+                && rawRelative.hasSuffix("/api/tools/media-cache")
+            relative = isMediaSubpath ? "api/tools/media-cache" : rawRelative
+        } else if ["GET", "HEAD"].contains(method), path == "/api/tools/media-cache" {
+            relative = "api/tools/media-cache"
+        } else {
+            sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
+            return
+        }
+        if ["GET", "HEAD"].contains(method), relative == "api/health" {
+            sendResponse(Self.formatHTTP(status: "200 OK", mime: "application/json; charset=utf-8", body: Data(#"{"ok":true}"#.utf8), isHead: isHead), to: client, id: id)
+            return
+        }
         if method == "POST", let asyncHandler = asyncPostHandler {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
@@ -360,6 +400,20 @@ final class ChatModuleServer: @unchecked Sendable {
             ioQueue.async { [weak self] in
                 guard let self else { return }
                 self.sendResponse(Self.jsonOrNotFound(syncHandler(relative, reqBody)), to: client, id: id)
+            }
+            return
+        }
+        if ["GET", "HEAD"].contains(method), relative.hasPrefix("api/"), let asyncGet = asyncGetHandler {
+            let queryString = String(request[1]).split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                let resp: Data
+                if let res = await asyncGet(relative, queryString) {
+                    resp = Self.formatHTTP(status: res.0, mime: res.1, body: res.2, isHead: isHead)
+                } else {
+                    resp = Self.formatHTTP(isHead: isHead)
+                }
+                self.sendResponse(resp, to: client, id: id)
             }
             return
         }

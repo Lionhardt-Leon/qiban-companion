@@ -39,17 +39,33 @@ import WebKit
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !controller.status.isEmpty || controller.error != nil {
+            if !controller.status.isEmpty || controller.recoveryStalled || controller.error != nil {
                 VStack(spacing: 0) {
-                    if !controller.status.isEmpty { ProgressView(controller.status).font(.caption).padding(10) }
+                    if controller.recoveryStalled {
+                        VStack(spacing: 8) {
+                            Text(controller.status.isEmpty ? "本地通讯恢复超时，请点击重连。" : controller.status)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 16) {
+                                Button("返回陪伴") { controller.close() }
+                                Button("立即重连") { controller.manualReconnect() }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity)
+                        .background(palette.surface)
+                    } else if !controller.status.isEmpty {
+                        ProgressView(controller.status).font(.caption).padding(10)
+                    }
                     if let error = controller.error {
                         VStack(spacing: 8) {
                             Text(error).font(.footnote).foregroundStyle(.red)
                             HStack(spacing: 16) {
                                 Button("返回陪伴") { controller.close() }
-                                Button("重新打开") {
+                                Button("立即重连") {
                                     controller.error = nil
-                                    if controller.webView != nil { controller.refresh() } else { controller.reopen() }
+                                    if controller.webView != nil { controller.manualReconnect() } else { controller.reopen() }
                                 }
                                 if controller.canRecoverState { Button("导出恢复副本") { controller.exportRecoveryCopy() } }
                             }
@@ -59,7 +75,7 @@ import WebKit
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvas)
+        .background(palette.canvas.ignoresSafeArea())
         .preferredColorScheme(palette.colorScheme)
         .tint(palette.accent)
         .task {
@@ -103,8 +119,10 @@ import WebKit
             callManager.handleScenePhase(phase)
             if phase == .background && callManager.active && callManager.mode == .fullPhone {
                 controller.cancelRequests()
-            } else {
-                controller.suspend(phase == .background)
+            } else if phase == .background {
+                controller.suspend(true)
+            } else if phase == .active {
+                controller.suspend(false)
             }
         }
         .overlay {
@@ -149,15 +167,15 @@ private struct ChatWebSurface: UIViewRepresentable {
     let canvasColor: UIColor
 
     func makeUIView(context: Context) -> NonAnimatedWebViewContainer {
-        let container = NonAnimatedWebViewContainer(webView: view, backgroundColor: canvasColor)
-        container.updateBackground(canvasColor)
+        let container = NonAnimatedWebViewContainer(webView: view, backgroundColor: canvasColor, opaque: true)
+        container.updateBackground(canvasColor, opaque: true)
         return container
     }
 
     func updateUIView(_ uiView: NonAnimatedWebViewContainer, context: Context) {
-        uiView.isOpaque = false
+        uiView.isOpaque = true
         uiView.attach(view)
-        uiView.updateBackground(canvasColor)
+        uiView.updateBackground(canvasColor, opaque: true)
     }
 }
 

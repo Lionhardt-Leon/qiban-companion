@@ -74,6 +74,31 @@ export function buildMoreGroups({
       }
     ];
   }
+  if (conv?.mode === 'assistant') {
+    return [
+      {
+        id: 'assistant',
+        title: '效率助理',
+        items: [
+          { key: 'assistTasks', icon: 'calendar', label: '计划与备忘录' },
+          { key: 'assistMemory', icon: 'bookmark', label: '助理长期记忆' },
+          { key: 'assistKb', icon: 'folder', label: '文件夹知识库' },
+          { key: 'editContact', icon: 'edit', label: '办公提示词' }
+        ]
+      },
+      {
+        id: 'tools',
+        title: '会话工具',
+        items: [
+          { key: 'newThread', icon: 'plus', label: '开启新对话' },
+          { key: 'threads', icon: 'history', label: '多会话/分支' },
+          { key: 'summary', icon: 'compress', label: '手动压缩摘要', dot: hasSummary },
+          { key: 'mcp', icon: 'plug', label: 'MCP 工具', dot: mcpActive },
+          { key: 'inspector', icon: 'radar', label: '发包与透视' }
+        ]
+      }
+    ];
+  }
   return [
     {
       id: 'stage',
@@ -168,7 +193,8 @@ export function createMoreDrawerOpener({
   openKb, openGal, openThreads, onNewThread, openSummary, openRegex, openStickers,
   openMcp, openInspector, openWebDav, openSettings, openGroupCall, openGroupPool,
   openGroupTts, openGroupSheet, openContactSheet, openRpgStudio, openRpgStatus,
-  openRpgWorld, onRpgArchiveAct, onRpgExport, onStartParallelRpg
+  openRpgWorld, onRpgArchiveAct, onRpgExport, onStartParallelRpg,
+  openAssistTasks, openAssistMemory, openAssistKb
 }) {
   const openArchive = () => openMemoryArchiveModal(kbModal, {
     getStore, getActiveConv, getCharacter, onStore, onBack: () => openKb('memory'), showToast
@@ -204,6 +230,7 @@ export function createMoreDrawerOpener({
         groupPool: openGroupPool, groupTts: openGroupTts,
         rpgStudio: openRpgStudio, rpgStatus: openRpgStatus, rpgWorld: openRpgWorld,
         rpgArchiveAct: onRpgArchiveAct, rpgExport: onRpgExport, startParallelRpg: onStartParallelRpg,
+        assistTasks: openAssistTasks, assistMemory: openAssistMemory, assistKb: openAssistKb,
         editContact: () => { if (c?.type === 'group') openGroupSheet(c); else openContactSheet(ch); }
       }
     });

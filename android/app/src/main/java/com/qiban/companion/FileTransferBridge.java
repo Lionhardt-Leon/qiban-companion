@@ -64,6 +64,9 @@ final class FileTransferBridge implements AutoCloseable {
             }
             case "finishFile": {
                 FileUploadSessionStore.CompletedUpload done = sessions.finish(body.getString("id"));
+                if (body.optBoolean("stageOnly", false)) {
+                    return stageCompletedUpload(done);
+                }
                 return exportFile(done.file(), done.name(), body.optString("mime", "application/octet-stream"));
             }
             case "cancelFile": {
@@ -225,6 +228,28 @@ final class FileTransferBridge implements AutoCloseable {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private JSONObject stageCompletedUpload(FileUploadSessionStore.CompletedUpload done) throws Exception {
+        File stageDir = new File(app.cacheDirectory(), AssistantKbImportGuard.STAGING_DIR_NAME);
+        if (!stageDir.isDirectory() && !stageDir.mkdirs() && !stageDir.isDirectory()) {
+            done.file().delete();
+            throw new IOException("无法创建导入暂存目录。");
+        }
+        String safe = FileUploadSessionStore.sanitizeFileName(done.name(), "import.bin");
+        File staged = new File(stageDir, UUID.randomUUID() + "_" + safe);
+        if (!done.file().renameTo(staged)) {
+            try (InputStream in = new FileInputStream(done.file());
+                 OutputStream out = new FileOutputStream(staged)) {
+                FileUploadSessionStore.copyStream(in, out, 65536, -1L, "");
+            } finally {
+                done.file().delete();
+            }
+        }
+        return new JSONObject()
+                .put("staged", true)
+                .put("filePath", staged.getAbsolutePath())
+                .put("size", done.size());
     }
 
     private JSONObject exportTempText(String prefix, String suffix, String content,

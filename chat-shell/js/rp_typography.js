@@ -1,8 +1,15 @@
 /* Pure render-layer RP typography formatter: dialogue quotes & parenthetical actions (zero DOM, zero prompt changes). */
 
-import { escapeHtml } from './markdown.js';
+import {
+  buildMediaGalleryHtml,
+  escapeHtml,
+  extractMediaTagsFromText,
+  isPureMediaLine,
+  renderRichFenceHtml,
+  replaceInlineImgTags
+} from './markdown.js';
 
-const SKIP_TAGS = new Set(['pre', 'code', 'a', 'details', 'script', 'style']);
+const SKIP_TAGS = new Set(['pre', 'code', 'a', 'details', 'script', 'style', 'figure', 'figcaption']);
 const URL_HEAD_RE = /^(?:https?:\/\/|mailto:)[^\s<>"'“”「」]+/i;
 const OPEN_PAIRS = Object.freeze({
   '“': { close: '”', cls: 'rp-quote' },
@@ -104,17 +111,33 @@ export function renderStreamingRpHtml(rawText = '', { isAssistant = false } = {}
   for (const part of parts) {
     if (!part) continue;
     if (part.startsWith('```')) {
-      const body = part.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, '');
-      blocks.push(`<div class="md-code-block"><pre><code>${escapeHtml(body)}</code></pre></div>`);
+      const headMatch = part.match(/^```([a-zA-Z0-9_+#.-]*)/);
+      const lang = (headMatch?.[1] || '').toLowerCase();
+      const body = part.replace(/^```[^\n]*\n?/, '').replace(/\n?```[ \t]*$/, '');
+      const closed = part.length > 6 && /(?:^|\n)```[ \t]*$/.test(part.slice(3));
+      const partialRich = !part.includes('\n') && /^qiban-(?:c(?:h(?:a(?:r(?:t)?)?)?)?|w(?:i(?:d(?:g(?:e(?:t)?)?)?)?)?|f(?:i(?:l(?:e)?)?)?)?$/.test(lang);
+      const richLang = partialRich ? (lang.startsWith('qiban-w') ? 'qiban-widget' : (lang.startsWith('qiban-f') ? 'qiban-file' : 'qiban-chart')) : lang;
+      const richHtml = renderRichFenceHtml(richLang, body, partialRich ? false : closed);
+      if (richHtml) {
+        blocks.push(richHtml);
+      } else {
+        blocks.push(`<div class="md-code-block"><pre><code>${escapeHtml(body)}</code></pre></div>`);
+      }
       continue;
     }
     const paras = part.split(/\n{2,}/);
     for (const para of paras) {
       if (!para.trim()) continue;
-      const lines = para.split('\n').map(line => {
-        const esc = escapeHtml(line);
+      const rawLines = para.split('\n');
+      if (rawLines.every(l => !l.trim() || isPureMediaLine(l))) {
+        const tags = rawLines.flatMap(l => extractMediaTagsFromText(l));
+        if (tags.length) blocks.push(buildMediaGalleryHtml(tags));
+        continue;
+      }
+      const lines = rawLines.map(line => replaceInlineImgTags(line, seg => {
+        const esc = escapeHtml(seg);
         return isAssistant ? esc : formatRpTextSegment(esc);
-      });
+      }));
       blocks.push(`<p>${lines.join('<br>')}</p>`);
     }
   }

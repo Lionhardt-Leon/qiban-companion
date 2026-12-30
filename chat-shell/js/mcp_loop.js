@@ -3,13 +3,8 @@
 import { requestLlmCompletion } from './llm_request.js';
 import { recordDiagEvent } from './diag_logger.js';
 import {
-  DEFAULT_MCP_MAX_STEPS,
-  loadMcpConfig,
-  mcpCallTool,
-  mcpListTools,
-  saveMcpConfig,
-  shouldEnableMcpForConversation,
-  validateRemoteHttpUrl
+  DEFAULT_MCP_MAX_STEPS, loadMcpConfig, mcpCallTool, mcpListTools,
+  saveMcpConfig, shouldEnableMcpForConversation, validateRemoteHttpUrl
 } from './mcp_client.js';
 
 const slugify = (s, fb) => (String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || fb);
@@ -99,21 +94,24 @@ export async function resolveActiveMcpToolset({ conversation, mcpConfig = null, 
 }
 
 function mergeLocalTools(remote, localTools = null, isAssistant = false) {
-  if (isAssistant || !Array.isArray(localTools) || !localTools.length) {
-    return { ...remote, hasRemote: remote.enabled, hasLocal: false };
+  if (!Array.isArray(localTools) || !localTools.length) {
+    return { ...remote, hasRemote: remote.enabled, hasLocal: false, localMaxSteps: 2 };
   }
   const tools = [...(remote.tools || [])];
   const toolMap = Object.assign(Object.create(null), remote.toolMap || {});
   let addedLocal = false;
+  let localMaxSteps = 2;
   for (const lt of localTools) {
+    if (isAssistant && lt?.allowAssistant !== true) continue;
     const fnName = String(lt?.definition?.function?.name || lt?.name || '').trim();
     if (!fnName || !lt?.definition || typeof lt.handler !== 'function' || toolMap[fnName]) continue;
     tools.push(lt.definition);
     toolMap[fnName] = { isLocal: true, handler: lt.handler, toolName: lt.toolName || fnName, serverName: lt.serverName || '本地工具' };
+    if (Number.isFinite(Number(lt.maxSteps))) localMaxSteps = Math.max(localMaxSteps, Math.min(6, Number(lt.maxSteps)));
     addedLocal = true;
   }
   tools.sort((a, b) => cmpAscii(String(a.function?.name || ''), String(b.function?.name || '')));
-  return { enabled: tools.length > 0, cfg: remote.cfg, tools, toolMap, hasRemote: remote.enabled, hasLocal: addedLocal };
+  return { enabled: tools.length > 0, cfg: remote.cfg, tools, toolMap, hasRemote: remote.enabled, hasLocal: addedLocal, localMaxSteps };
 }
 
 export async function runLlmWithMcpTools({
@@ -146,7 +144,9 @@ export async function runLlmWithMcpTools({
     return { text, reasoning, reasoningProvider, model, proApplied, toolCalls: [], maxStepsReached: false };
   }
 
-  const maxSteps = (!toolset.hasRemote && toolset.hasLocal) ? 2 : Math.max(1, Math.min(10, Number(toolset.cfg?.maxSteps) || DEFAULT_MCP_MAX_STEPS));
+  const maxSteps = (!toolset.hasRemote && toolset.hasLocal)
+    ? Math.max(2, Math.min(6, toolset.localMaxSteps || 2))
+    : Math.max(1, Math.min(10, Number(toolset.cfg?.maxSteps) || DEFAULT_MCP_MAX_STEPS));
   const loopMessages = [...messages];
   const toolTrace = [];
   let finalText = '', finalReasoning = '', reasoningProvider = '', model = '', maxStepsReached = false;
@@ -201,6 +201,9 @@ export async function runLlmWithMcpTools({
             const out = await entry.handler(args, { signal });
             resultText = typeof out === 'string' ? out : String(out?.text ?? '');
             isError = Boolean(out && typeof out === 'object' && out.isError);
+            if (Array.isArray(out?.sources) && out.sources.length) traceItem.sources = out.sources;
+            if (out?.taskCard && typeof out.taskCard === 'object') traceItem.taskCard = out.taskCard;
+            if (Array.isArray(out?.recallRefs) && out.recallRefs.length) traceItem.recallRefs = out.recallRefs;
           } else {
             const out = await mcpCallTool(entry.server, entry.toolName, args, { fetchImpl, signal });
             resultText = out.text;

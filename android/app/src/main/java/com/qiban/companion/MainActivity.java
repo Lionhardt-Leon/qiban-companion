@@ -21,7 +21,7 @@ import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
     final ExecutorService io=Executors.newFixedThreadPool(4),streams=Executors.newFixedThreadPool(12),ttsPool=Executors.newFixedThreadPool(2);
-    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","streamStart","streamAppend","streamFinish","streamCancel","bargeIn","enqueueSpeakerTurn","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","localMemoryApi","localChatStoreApi");
+    private static final Set<String> CHAT_COMMANDS=Set.of("bootstrap","ready","pageError","persist","messages","syncContact","nativeArchive","restoreNativeArchive","fetch","abort","speak","listVoices","prewarmVoices","synthesizeVoice","audioRoute","speechText","stopSpeech","streamStart","streamAppend","streamFinish","streamCancel","bargeIn","enqueueSpeakerTurn","setTTSEnabled","toggleGlobalTtsMute","getGlobalTtsState","getGlobalPrompt","setGlobalPrompt","getCoreDiagnostics","openCallTheme","setThemeMode","playTaptic","open","clipboard","copyText","openURL","import","importPortraits","presentationCatalog","returnToCompanion","returnToHome","beginFile","fileChunk","finishFile","cancelFile","exportFile","localMemoryApi","localChatStoreApi","localToolProxyApi","localAssistantTasksApi","localAssistantMemoryApi","localAssistantKbApi");
     private static final Set<String> GAME_COMMANDS=Set.of("bootstrap","ready","pageError","persist","catalog","importArt","import","returnToCompanion","hostRoom","phoneInfo","stopPhoneHost","hostRequest","discoverRooms","stopDiscovery","nearbyRequest","request","stopSpeech","copyText","clipboard","openURL");
     private final Map<String,WebView> views=new ConcurrentHashMap<>();final Map<String,CompletableFuture<Void>> acknowledgements=new ConcurrentHashMap<>();
     FileTransferBridge fileBridge;
@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     private static final PathInterpolator MOTION_EASE=new PathInterpolator(0.22f,1f,0.36f,1f);
     volatile ArchiveStore store;ArchiveSessionCoordinator archiveCoordinator;WebMessageBridgeDispatcher bridgeDispatcher;UnifiedMemoryIndex memoryIndex;PackLibrary packs;SecretVault vault;NetworkBroker network;PhoneRooms rooms;RoomDiscovery discovery;SpeechPlayer speech;Sensors sensors;AndroidAR ar;HomeConversation conversation;
     AndroidStreamingTtsBridge streamingTts;
+    AndroidToolProxyBridge toolProxy;
     volatile ChatMessageStore chatMessageStore;
     LocalOrigin homeOrigin;
     private String stagedModel = "";
@@ -51,6 +52,10 @@ public final class MainActivity extends Activity {
             chatMessageStore = AndroidChatStoreHostBridge.attach(this, packs);
             vault=new SecretVault(this);archiveCoordinator=AndroidMainHostBridge.attachArchive(this,privateRoot);bridgeDispatcher=AndroidMainHostBridge.attachWebMessages(this,io,ttsPool);network=NetworkBroker.withStoreSupplier(this::requireStore,vault);rooms=new PhoneRooms();discovery=new RoomDiscovery(this);speech=new SpeechPlayer(this,this::requireStore,packs,network,this::speechEvent);conversation=new HomeConversation(this);sensors=new Sensors(this);ar=new AndroidAR(this);
             streamingTts = AndroidStreamingTtsBridge.attach(this);
+            toolProxy = AndroidToolProxyBridge.attach(this);
+            AndroidTaskReminderBridge.attach(this, privateRoot);
+            AndroidAssistantMemoryBridge.attach(this, privateRoot, packs);
+            AndroidAssistantKbBridge.attach(this, privateRoot, getCacheDir());
             taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
             String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
             getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
@@ -200,7 +205,23 @@ public final class MainActivity extends Activity {
             if (!isMainFrame || !origin.equals(sourceOrigin.toString())) return;
             bridgeDispatcher.submit(name, web, message.getData(), reply::postMessage);
         });
-        view.setWebViewClient(new WebViewClient(){@Override public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest request){Uri u=request.getUrl();if(!"https".equals(u.getScheme())||!Objects.equals(u.getHost(),name+".qiban.local"))return null;try{return files.open(name,u.getPath());}catch(Exception e){return LocalOrigin.error(404,"资源未能读取："+u.getPath());}}
+        view.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
+                Uri u = request.getUrl();
+                if (!"https".equals(u.getScheme()) || !Objects.equals(u.getHost(), name + ".qiban.local")) {
+                    return null;
+                }
+                WebResourceResponse cached = AndroidToolProxyBridge.interceptIfChatMedia(name, toolProxy, u);
+                if (cached != null) {
+                    return cached;
+                }
+                try {
+                    return files.open(name, u.getPath());
+                } catch (Exception e) {
+                    return LocalOrigin.error(404, "资源未能读取：" + u.getPath());
+                }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest request){Uri u=request.getUrl();if("https".equals(u.getScheme())&&Objects.equals(u.getHost(),name+".qiban.local")&&u.getPort()==-1)return false;String scheme=u.getScheme();if(request.hasGesture()&&("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme))){try{startActivity(new Intent(Intent.ACTION_VIEW,u));}catch(ActivityNotFoundException ignored){notice("未找到可打开此链接的应用。");}}return true;}
             @Override public boolean onRenderProcessGone(WebView v,RenderProcessGoneDetail detail){
                 return recoveryHost == null || recoveryHost.handleRenderProcessGone(name, v, detail);
@@ -329,7 +350,7 @@ public final class MainActivity extends Activity {
             return new JSONObject().put("ready",true);
         }
         if(command.equals("pageError")){notice(b.optString("message"));return new JSONObject();}
-        if(command.equals("persist")){String key=b.optString("key");if(from.equals("game")){String value=b.getString("value");packs.saveGame(value);return new JSONObject().put("ok",true);}String value=b.isNull("value")?null:b.getString("value");value=protectChatSetting(key,value);packs.persist(key,value);return new JSONObject().put("saved",true).put("value",value==null?JSONObject.NULL:value);}
+        if(command.equals("persist")){String key=b.optString("key");if(from.equals("game")){String value=b.getString("value");packs.saveGame(value);return new JSONObject().put("ok",true);}String value=b.isNull("value")?null:b.getString("value");value=protectChatSetting(key,value);packs.persist(key,value);AndroidToolProxyBridge.onPersistedKey(this,key);return new JSONObject().put("saved",true).put("value",value==null?JSONObject.NULL:value);}
         if(command.equals("messages"))return requireStore().messages(b.optString("id"),b.optString("sessionID"),b.optInt("offset"));
         if(command.equals("syncContact")){if(conversation.busy())throw new IOException("本体正在回复，请稍后同步。");ArchiveStore s=requireStore();JSONObject res=s.sync(b.getJSONObject("contact"),b.optBoolean("active"));AndroidMainHostBridge.syncAfterStoreWrite(this,s,false);return res;}
         if(command.equals("nativeArchive"))return new JSONObject().put("archive",requireStore().snapshot().toString());
@@ -341,6 +362,21 @@ public final class MainActivity extends Activity {
         }
         if ("localChatStoreApi".equals(command)) {
             return AndroidChatStoreHostBridge.handleLocalChatStoreApi(this, b);
+        }
+        if ("localToolProxyApi".equals(command)) {
+            return AndroidToolProxyBridge.handleCommand(this, b);
+        }
+        if ("localAssistantTasksApi".equals(command)) {
+            return AndroidTaskReminderBridge.handleCommand(this, b);
+        }
+        if ("localAssistantMemoryApi".equals(command)) {
+            return AndroidAssistantMemoryBridge.handleCommand(this, b);
+        }
+        if ("localAssistantKbApi".equals(command)) {
+            return AndroidAssistantKbBridge.handleCommand(this, b);
+        }
+        if ("exportFile".equals(command)) {
+            return AndroidFileExportBridge.handleCommand(this, b);
         }
         if(command.equals("fetch")){if(suspended)throw new IOException("App 已挂起。");streams.execute(()->{try{network.fetch(b,this::emitChat);}catch(Exception e){try{emitChat(new JSONObject().put("type","fetchError").put("id",b.optString("id")).put("error",cleanError(e)));}catch(Exception ignored){}}});return new JSONObject().put("started",true);}
         if(command.equals("abort")){network.abort(b.optString("id"));return new JSONObject().put("cancelled",true);}
@@ -667,12 +703,27 @@ public final class MainActivity extends Activity {
     @Override protected void onStart(){super.onStart();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready){resumedInForeground=true;if(recoveryHost==null||!recoveryHost.handleForegroundResume(surface))show(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");if(ready)applyHardwareBudget();}}
     @Override protected void onResume(){super.onResume();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready&&recoveryHost!=null){recoveryHost.handleForegroundResume(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String sid = AndroidTaskReminderBridge.extractSessionIdFromIntent(intent);
+        if (!sid.isEmpty()) {
+            show("chat");
+            script("chat", "window.QibanNative?.openAssistantSession?.(" + JSONObject.quote(sid) + ");");
+        }
+    }
+    @Override
     protected void onDestroy() {
         destroyed = true;
         CoreDiagnostics.uninstallMainThreadMonitor(this);
         if (pendingMediaPermission != null) {
             pendingMediaPermission.deny();
         }
+        if (toolProxy != null) {
+            toolProxy.shutdown();
+        }
+        AndroidAssistantMemoryBridge.closeAsync(this);
+        AndroidAssistantKbBridge.closeAsync(this);
         AndroidMainHostBridge.destroyHost(this);
         super.onDestroy();
     }

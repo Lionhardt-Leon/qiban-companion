@@ -1,0 +1,274 @@
+/* Wave 4D Office Widgets (checklist/flow/info-card) & chart diagnostics (Dual-theme 120Hz CSS, zero blur). */
+
+/* 1. Chart zero-fallback diagnostic banner */
+.qiban-chart-diag {
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface-elevated));
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border-hairline));
+}
+
+/* 3. Shared Office Widget Card Shell */
+.qw-office-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 14px 15px;
+  border-radius: 16px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-soft);
+  color: var(--text-primary);
+}
+.qw-office-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.qw-office-title-col {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.qw-office-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.qw-office-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+.qw-office-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.qw-office-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  flex-shrink: 0;
+}
+.qw-office-badge.is-subtle {
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  border-color: var(--border-hairline);
+}
+
+/* 4. Checklist Widget */
+.qw-chk-count {
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  flex-shrink: 0;
+}
+.qw-chk-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.qw-chk-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+  transition: transform 160ms var(--motion-ease);
+}
+.qw-chk-fill.is-done { background: var(--success); }
+.qw-chk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.qw-chk-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 11px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-elevated);
+  text-align: left;
+  transition: opacity var(--motion-fast) var(--motion-ease), background-color var(--motion-fast) var(--motion-ease);
+}
+.qw-chk-box {
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: 999px;
+  border: 1.8px solid var(--border-strong);
+  background: var(--surface-card);
+  color: transparent;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.qw-chk-item.is-checked { opacity: 0.72; background: transparent; }
+.qw-chk-item.is-checked .qw-chk-box {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.qw-chk-body {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.qw-chk-text-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.qw-chk-label { font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--text-primary); }
+.qw-chk-item.is-checked .qw-chk-label { text-decoration: line-through; color: var(--text-secondary); }
+.qw-chk-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.45; }
+.qw-chk-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+.qw-chk-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-hairline);
+}
+.qw-chk-todo-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-hairline));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+}
+.qw-chk-todo-btn:disabled { opacity: 0.45; cursor: default; }
+
+/* 5. Mobile Portrait Flow & Architecture Widget */
+.qw-flow-steps { display: flex; flex-direction: column; gap: 4px; }
+.qw-flow-node {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+}
+.qw-flow-node.is-accent {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-elevated));
+}
+.qw-flow-node.is-success { border-color: color-mix(in srgb, var(--success) 45%, var(--border-hairline)); }
+.qw-flow-node.is-warn { border-color: color-mix(in srgb, var(--warning) 45%, var(--border-hairline)); }
+.qw-flow-node-top { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+.qw-flow-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.qw-flow-node-meta { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+.qw-flow-node-label { font-size: 13.5px; font-weight: 700; line-height: 1.35; color: var(--text-primary); }
+.qw-flow-node-desc { font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+.qw-flow-node-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.qw-flow-grid-wrap { display: flex; flex-direction: column; gap: 6px; }
+.qw-flow-grid-title { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); padding-left: 2px; }
+.qw-flow-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.qw-flow-grid.is-cols-1 { grid-template-columns: minmax(0, 1fr); }
+.qw-flow-node.is-cell { padding: 9px 10px; }
+.qw-flow-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  padding: 1px 0;
+}
+.qw-flow-arrow-lbl { font-size: 11px; color: var(--text-secondary); }
+
+/* 6. Minimalist Info & Comparison Card Widget */
+.qw-info-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 8px;
+}
+.qw-info-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+}
+.qw-info-metric-lbl { font-size: 11px; color: var(--text-secondary); }
+.qw-info-metric-val { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.qw-info-metric.is-accent .qw-info-metric-val { color: var(--accent); }
+.qw-info-metric.is-up .qw-info-metric-val { color: var(--success); }
+.qw-info-metric.is-down .qw-info-metric-val { color: var(--danger); }
+.qw-info-metric-delta { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.qw-info-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.qw-info-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.qw-info-table th,
+.qw-info-table td {
+  padding: 8px 6px;
+  border: none;
+  border-bottom: 1px solid var(--border-hairline);
+  text-align: left;
+  vertical-align: top;
+}
+.qw-info-table th { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+.qw-info-table tbody tr:last-child td { border-bottom: none; }
+.qw-info-table .is-num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.qw-info-table .is-center { text-align: center; }
+.qw-info-table .is-key { font-weight: 600; color: var(--text-primary); }
+.qw-info-bullets { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+.qw-info-footnote { margin: 0; font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; }

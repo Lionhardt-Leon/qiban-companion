@@ -4,6 +4,7 @@ import { escapeHtml } from './markdown.js';
 import { flushNativeSettings, getCompanionGlobalPrompt, saveCompanionGlobalPrompt } from './settings.js';
 import { getRpgDefaultSystemPrompt, saveRpgDefaultSystemPrompt } from './rpg_store.js';
 import { refreshAllRpgEpochs } from './rpg_prompt.js';
+import { bindOfficePromptCardEvents, renderOfficePromptCard } from './ui_office_prompt_card.js';
 
 export function openSystemPromptsModal(modal, { onUpdated, showToast } = {}) {
   if (!modal) return;
@@ -39,7 +40,7 @@ export function openSystemPromptsModal(modal, { onUpdated, showToast } = {}) {
       <div class="sheet-body">
         <section class="card-section">
           <div class="row-inline" style="justify-content:space-between;flex-wrap:wrap">
-            <h3>伴侣全局系统提示词</h3>
+            <h3>系统提示词（伴侣模式）</h3>
             <span class="conv-item-badge" id="sp-companion-len">${companionText.length} 字</span>
           </div>
           <p class="hint-text">${escapeHtml(syncNote)} · 对所有伴侣私聊生效，修改后立即与 3D 主页「全局系统提示词」双向同步。</p>
@@ -62,6 +63,7 @@ export function openSystemPromptsModal(modal, { onUpdated, showToast } = {}) {
             <button type="button" class="btn btn-danger" id="btn-sp-clr-rpg">清空</button>
           </div>
         </section>
+        ${renderOfficePromptCard()}
       </div>
     </div>`;
 
@@ -138,6 +140,7 @@ export function openSystemPromptsModal(modal, { onUpdated, showToast } = {}) {
       onUpdated?.();
       render();
     };
+    bindOfficePromptCardEvents(modal, { onUpdated, showToast });
   };
 
   modal.onclick = e => { if (e.target === modal) closeModal(); };

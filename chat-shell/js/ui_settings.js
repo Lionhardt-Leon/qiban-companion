@@ -13,6 +13,9 @@ import { canExtractPdfNative } from './pdf_service.js';
 import { iconSvg } from './ui_icons.js';
 import { getMcpSummaryLabel } from './ui_mcp.js';
 import { getWebDavSummaryLabel } from './ui_webdav.js';
+import { refreshRichBlockThemes } from './ui_rich_blocks.js';
+import { bindRichToolSettingsEvents, renderRichToolSettingsSection } from './ui_tool_settings.js';
+import { bindOfficePromptCardEvents, renderOfficePromptCard } from './ui_office_prompt_card.js';
 
 export async function applyTheme(theme = getThemeSettings(), { syncNative = true } = {}) {
   if (typeof document === 'undefined') return;
@@ -23,6 +26,7 @@ export async function applyTheme(theme = getThemeSettings(), { syncNative = true
   root.style.setProperty('--accent-ink', vis.accentInk);
   root.style.setProperty('--bg-scrim-alpha', String(theme.bgOpacity));
   root.style.setProperty('--bg-blur', `${theme.bgBlur}px`);
+  refreshRichBlockThemes();
   const toggleBtn = document.getElementById('btn-sidebar-theme');
   if (toggleBtn) {
     const isPaper = vis.mode === 'paper';
@@ -43,7 +47,16 @@ export async function applyTheme(theme = getThemeSettings(), { syncNative = true
   document.body.classList.remove('has-bg');
 }
 
-export function openSettingsModal(container, { onUpdated, showToast, onOpenPrompts, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics } = {}) {
+export function toggleQuickTheme(showToast) {
+  const cur = getThemeSettings();
+  const nextMode = cur.mode === 'obsidian' ? 'paper' : 'obsidian';
+  const saved = saveThemeSettings({ mode: nextMode, accentId: pairedAccentForMode(cur.accentId, nextMode) });
+  flushNativeSettings();
+  void applyTheme(saved);
+  showToast?.(nextMode === 'paper' ? '已切换至暖调宣纸（Paper）' : '已切换至暗夜丝绒（Obsidian）');
+}
+
+export function openSettingsModal(container, { onUpdated, showToast, onOpenPrompts, onOpenRegex, onOpenInspector, onOpenMcp, onOpenWebDav, onOpenSummary, onOpenDiagnostics, onOpenAssistTasks, onOpenAssistMemory } = {}) {
   let settings = getSettings(), advanced = getAdvancedSettings(), theme = getThemeSettings(), depth0 = loadDepth0Config(), proCfg = getProOverrideConfig();
   let editingId = settings.defaultChatProviderId || settings.chatProviders[0]?.id || '';
   let pendingSettingsPatch = null, pendingThemePatch = null, pendingDepth0 = null, sliderTimer = 0;
@@ -141,21 +154,25 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenPromp
           <label class="field-label">背景遮罩透明度：<strong id="val-op">${Math.round(theme.bgOpacity * 100)}%</strong><input id="set-op" type="range" min="0.2" max="0.96" step="0.02" value="${theme.bgOpacity}"></label>
           <label class="field-label">底层壁纸模糊度：<strong id="val-blur">${theme.bgBlur}px</strong><input id="set-blur" type="range" min="0" max="28" step="1" value="${theme.bgBlur}"></label>
         </section>
+        ${renderRichToolSettingsSection()}
         <section class="card-section"><h3>全能办公与效率套件</h3>
           <div class="row-inline">
             <button type="button" class="btn" id="btn-set-mcp">远程 MCP 工具（${escapeHtml(getMcpSummaryLabel())}）</button>
             <button type="button" class="btn" id="btn-set-webdav">WebDAV 同步（${escapeHtml(getWebDavSummaryLabel())}）</button>
             <button type="button" class="btn" id="btn-set-summary">上下文压缩摘要</button>
+            <button type="button" class="btn" id="btn-set-assist-tasks">计划与备忘录</button>
+            <button type="button" class="btn" id="btn-set-assist-memory">助理长期记忆</button>
           </div>
           <p class="hint-text">PDF 文档解析：${canExtractPdfNative() ? 'iOS 原生 PDFKit 已就绪（点击输入框附件按钮即可选择 .pdf 提取纯文本）。' : '当前平台暂不支持本地 PDF 提取（仅 iOS 原生 PDFKit 支持）。'}</p>
         </section>
         <section class="card-section"><h3>系统提示词与 RP 净化诊断</h3>
           <div class="row-inline">
-            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词管理（伴侣 / RPG）</button>
+            <button type="button" class="btn btn-primary" id="btn-set-prompts">系统提示词（伴侣模式 / RPG）</button>
             <button type="button" class="btn" id="btn-set-regex">展示 / 语音正则规则</button>
             <button type="button" class="btn" id="btn-set-inspector">发包 &amp; KV-Cache 透视</button>
           </div>
         </section>
+        ${renderOfficePromptCard(settings)}
         <section class="card-section"><h3>真机自检与性能实验室</h3>
           <p class="hint-text">内置黑匣子运行遥测、本地存储/语音/摄像头/API 专项体检、白名单命令台与一键脱敏日志导出（绝不泄露任何密钥）。</p>
           <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-set-diag">打开自检日志与测试台</button></div>
@@ -260,9 +277,13 @@ export function openSettingsModal(container, { onUpdated, showToast, onOpenPromp
     q('#set-op').onchange = () => commitPendingNow();
     q('#set-blur').oninput = e => { const v = Number(e.target.value); q('#val-blur').textContent = `${v}px`; theme = { ...theme, bgBlur: v }; pendingThemePatch = { ...(pendingThemePatch || {}), bgBlur: v }; void applyTheme(theme); scheduleSliderCommit(); };
     q('#set-blur').onchange = () => commitPendingNow();
+    bindRichToolSettingsEvents(container, { onUpdated, showToast });
+    bindOfficePromptCardEvents(container, { onUpdated, showToast });
     if (q('#btn-set-mcp')) q('#btn-set-mcp').onclick = () => { commitPendingNow(); container.hidden = true; onOpenMcp?.(); };
     if (q('#btn-set-webdav')) q('#btn-set-webdav').onclick = () => { commitPendingNow(); container.hidden = true; onOpenWebDav?.(); };
     if (q('#btn-set-summary')) q('#btn-set-summary').onclick = () => { commitPendingNow(); container.hidden = true; onOpenSummary?.(); };
+    if (q('#btn-set-assist-tasks')) q('#btn-set-assist-tasks').onclick = () => { commitPendingNow(); container.hidden = true; onOpenAssistTasks?.(); };
+    if (q('#btn-set-assist-memory')) q('#btn-set-assist-memory').onclick = () => { commitPendingNow(); container.hidden = true; onOpenAssistMemory?.(); };
     if (q('#btn-set-prompts')) q('#btn-set-prompts').onclick = () => { commitPendingNow(); container.hidden = true; onOpenPrompts?.(); };
     if (q('#btn-set-regex')) q('#btn-set-regex').onclick = () => { commitPendingNow(); container.hidden = true; onOpenRegex?.(); };
     if (q('#btn-set-inspector')) q('#btn-set-inspector').onclick = () => { commitPendingNow(); container.hidden = true; onOpenInspector?.(); };

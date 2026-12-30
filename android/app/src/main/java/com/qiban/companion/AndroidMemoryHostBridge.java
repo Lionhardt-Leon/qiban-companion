@@ -28,7 +28,12 @@ final class AndroidMemoryHostBridge {
                         "unifiedMemory", true,
                         "localMemoryApi", true,
                         "chatMessageStore", true,
-                        "streamingTts", true
+                        "streamingTts", true,
+                        "nativeToolProxy", true,
+                        "nativeFileExport", true,
+                        "assistantTasks", true,
+                        "assistantLongTermMemory", true,
+                        "assistantFolderKb", true
                 ));
         CoreDiagnostics.recordTiming("chatBootstrapMs", (System.nanoTime() - bs0) / 1_000_000.0);
         return prof;

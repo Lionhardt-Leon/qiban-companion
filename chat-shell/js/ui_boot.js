@@ -21,6 +21,7 @@ import { syncHeaderTtsMute } from './ui_header.js';
 import { applyTheme } from './ui_settings.js';
 import { mountStateCard } from './ui_state_card.js';
 import { interruptStreamingTts, refreshStreamingNativeVoices } from './tts_stream_service.js';
+import { hydrateAssistantCoreMemory } from './assistant_memory_client.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
 onStoreUpdated(detail => {
@@ -80,6 +81,11 @@ function attachGalBridgeEntries() {
   }
   if (typeof api.resumeSurface !== 'function') {
     api.resumeSurface = () => applyChatVisible(true);
+  }
+  if (typeof api.openAssistantSession !== 'function') {
+    api.openAssistantSession = sessionId => {
+      document.dispatchEvent(new CustomEvent('qiban-open-assistant-session', { detail: { sessionId: String(sessionId || '') } }));
+    };
   }
 }
 attachGalBridgeEntries();
@@ -149,9 +155,21 @@ window.addEventListener('pageshow', () => {
 try {
   if (window.QibanNative?.initialize) await window.QibanNative.initialize();
   attachGalBridgeEntries();
+  if (!window.QibanNative?.available) {
+    window.QibanProfile = window.QibanProfile || {};
+    window.QibanProfile.capabilities = {
+      assistantDocGen: true, assistantTasks: true, assistantLongTermMemory: true, assistantFolderKb: true,
+      ...(window.QibanProfile.capabilities || {})
+    };
+  }
   await hydrateChatStore();
-  const { initApp } = await import('./ui.js');
+  await hydrateAssistantCoreMemory().catch(() => {});
+  const { initApp, openAssistantSessionById } = await import('./ui.js');
   await initApp();
+  document.addEventListener('qiban-open-assistant-session', ev => {
+    const sid = String(ev.detail?.sessionId || '').trim();
+    if (sid) openAssistantSessionById(sid);
+  });
   void reconcileUnifiedChatMemory();
   mountStateCard();
   if (window.QibanNative?.available) await window.QibanNative.call('ready');

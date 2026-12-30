@@ -4,10 +4,15 @@ import { getConversationMessages } from './storage.js';
 import { getConversationPagingState } from './chat_store_paging.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationSummaryInfo } from './context_summary.js';
-import { buildActionBarEl, buildLoadMoreBtnEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
+import { appendListPreamble, buildActionBarEl, buildLoadMoreBtnEl, buildMessageRow, buildToolCallsEl, msgSignature } from './ui_message_row.js';
 import { maskStreamingState } from './state_card.js';
 import { maskStreamingRpgBlocks } from './rpg_state.js';
 import { renderStreamingRpHtml } from './rp_typography.js';
+import { patchStreamingContentHtml, transferMountedRichBlocks } from './ui_rich_blocks.js';
+import {
+  attachScrollAnchor, captureViewportAnchor, pinScrollToBottom,
+  restoreViewportAnchor, syncStreamingRowMinHeight
+} from './ui_scroll_anchor.js';
 
 export const MESSAGE_PAGE_SIZE = 50;
 const visibleLimitByConv = new Map();
@@ -37,18 +42,20 @@ function toggleMessageMenu(listEl, mid) {
   row.appendChild(buildActionBarEl(msg, row.dataset.isLastAssistant === '1', ctx.conv.type === 'group'));
 }
 
-export function renderMessageList(box, { store, conv, character, hydrateMedia, forceFull = false, preserveScroll = false } = {}) {
+export function renderMessageList(box, { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast, forceFull = false, preserveScroll = false } = {}) {
   if (!box) return;
   cancelPendingLiveDeltas(box);
-  box._lastCtx = { store, conv, character, hydrateMedia };
+  box._lastCtx = { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
   if (!conv) {
     activeMenuMsgId = '';
     box._renderMeta = null;
+    box.classList?.toggle?.('chat-mode-assistant', false);
     box.innerHTML = '<div class="empty-state"><h2>欢迎来到栖伴新版通讯</h2><p>极简原生架构，共用现有历史记录与媒体库。</p></div>';
     return;
   }
 
   const isAssistant = conv.mode === 'assistant', isRpg = conv.mode === 'rpg';
+  box.classList?.toggle?.('chat-mode-assistant', Boolean(isAssistant && conv.type === 'private'));
   const msgs = getConversationMessages(store, conv.id);
   const sumInfo = conv.type === 'private' ? getConversationSummaryInfo(conv, msgs) : null;
   const scenarioSig = !isAssistant && !isRpg && character?.scenario?.trim() ? character.scenario.trim().slice(0, 120) : '';
@@ -79,55 +86,40 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
       }
     }
     if (prefixMatch) {
-      const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 180;
+      const snap = captureViewportAnchor(box);
+      const userAppended = windowMsgs.length > oldLen && lastMsg?.role === 'user';
       const newIds = [], newSigs = [];
       for (let i = 0; i < windowMsgs.length; i++) {
         const m = windowMsgs[i], isLastA = m.id === lastMsg?.id && m.role === 'assistant', sig = msgSignature(m, isLastA);
         newIds.push(m.id); newSigs.push(sig);
-        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia };
+        const rowOpts = { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast };
         if (i < oldLen) {
           if (prev.ids[i] !== m.id || prev.sigs[i] !== sig) {
             const oldEl = box.querySelector(`article.message-row[data-message-id="${escCss(prev.ids[i])}"]`);
             const nextEl = buildMessageRow(m, rowOpts);
-            if (oldEl) oldEl.replaceWith(nextEl); else box.appendChild(nextEl);
+            if (oldEl) { transferMountedRichBlocks(oldEl, nextEl); oldEl.replaceWith(nextEl); } else box.appendChild(nextEl);
+            syncStreamingRowMinHeight(nextEl, m.status === 'typing');
           }
         } else {
-          box.appendChild(buildMessageRow(m, rowOpts));
+          const appended = buildMessageRow(m, rowOpts);
+          box.appendChild(appended);
+          syncStreamingRowMinHeight(appended, m.status === 'typing');
         }
       }
       box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids: newIds, sigs: newSigs };
-      if (!preserveScroll && (wasNearBottom || windowMsgs.length > oldLen)) box.scrollTop = box.scrollHeight;
+      if (!preserveScroll) {
+        if (userAppended) pinScrollToBottom(box, { force: true });
+        else restoreViewportAnchor(box, snap);
+      }
       return;
     }
   }
 
   if (prev?.convId !== conv.id) activeMenuMsgId = '';
   box.innerHTML = '';
-  if (scenarioSig) {
-    const sc = character.scenario.trim().replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, k) =>
-      (k.toLowerCase() === 'char' ? character.name : (window.QibanProfile?.userName || '你')));
-    const b = document.createElement('div');
-    b.className = 'scenario-banner';
-    b.innerHTML = `<strong>背景引子</strong>${escapeHtml(sc)}`;
-    box.appendChild(b);
-  }
-  if (sumInfo?.hasSummary) {
-    const sb = document.createElement('div');
-    sb.className = 'summary-banner';
-    const note = sumInfo.compressedCount > 0 ? `已将较早 ${sumInfo.compressedCount} 条消息压缩为摘要锚点发包（原消息完整保留）` : '已启用手动上下文摘要锚点';
-    sb.innerHTML = `<div class="summary-banner-text"><strong>上下文摘要</strong>${escapeHtml(note)}</div><button type="button" class="btn" data-open-summary>查看 / 编辑</button>`;
-    box.appendChild(sb);
-  }
-  if (!msgs.length) {
+  const isEmpty = appendListPreamble(box, { conv, character, store, scenarioSig, sumInfo, isAssistant, isRpg, msgs, paging });
+  if (isEmpty) {
     box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx: 0, totalCount: 0, ids: [], sigs: [] };
-    if (paging && (paging.loading || paging.hasMore)) {
-      box.innerHTML += '<div class="empty-state"><p>正在加载历史消息…</p></div>';
-      return;
-    }
-    const membersText = conv.type === 'group'
-      ? `成员：${(conv.memberIds || []).map(id => (store.characters || []).find(c => c.id === id)?.name).filter(Boolean).join('、') || '暂无'} · 输入 @ 可快速点名发言，右上角可开启群通话与群设置。`
-      : (isAssistant ? '纯净办公模式：已跳过 Depth 0、伴侣正则与伴侣记忆，适合写代码与文档。' : (isRpg ? 'RPG 剧本模式：独立世界账本与状态追踪已就绪，输入行动或对白开启冒险。' : '发送第一条消息开始对话。'));
-    box.innerHTML += `<div class="empty-state"><h2>${escapeHtml(isRpg ? conv.title : (character?.name || conv.title))}</h2><p>${escapeHtml(membersText)}</p></div>`;
     return;
   }
   const moreBtn = buildLoadMoreBtnEl({ startIdx, loadedCount: msgs.length, paging, pageSize: MESSAGE_PAGE_SIZE });
@@ -137,11 +129,11 @@ export function renderMessageList(box, { store, conv, character, hydrateMedia, f
   for (const m of windowMsgs) {
     const isLastA = m.id === lastMsg?.id && m.role === 'assistant';
     ids.push(m.id); sigs.push(msgSignature(m, isLastA));
-    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia }));
+    frag.appendChild(buildMessageRow(m, { conv, character, isAssistant, isLastAssistant: isLastA, menuOpen: activeMenuMsgId === m.id, hydrateMedia, onOpenAssistTasks, onJumpSession, showToast }));
   }
   box.appendChild(frag);
   box._renderMeta = { convId: conv.id, mode: conv.mode, scenarioSig, summarySig, pagingSig, startIdx, totalCount: msgs.length, ids, sigs };
-  if (!preserveScroll) box.scrollTop = box.scrollHeight;
+  if (!preserveScroll) pinScrollToBottom(box, { force: prev?.convId !== conv.id });
 }
 
 const pendingLiveDeltas = new Map();
@@ -161,12 +153,10 @@ function flushLiveDeltas() {
   if (!pendingLiveDeltas.size) return;
   const entries = [...pendingLiveDeltas.entries()];
   pendingLiveDeltas.clear();
-  // Read phase before any DOM mutation to avoid forced synchronous reflow.
-  const scrollState = new Map();
+  // Read phase before any DOM mutation to capture viewport anchor & avoid forced reflow.
+  const anchors = new Map();
   for (const [, { listEl }] of entries) {
-    if (listEl && !scrollState.has(listEl)) {
-      scrollState.set(listEl, listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180);
-    }
+    if (listEl && !anchors.has(listEl)) anchors.set(listEl, captureViewportAnchor(listEl));
   }
   // Write phase: mutate all pending streaming bubbles in a single frame batch.
   for (const [mid, { delta, listEl }] of entries) {
@@ -175,7 +165,9 @@ function flushLiveDeltas() {
     const bubble = row.querySelector('.msg-bubble'), content = row.querySelector('.message-content');
     if (!bubble || !content) continue;
     if (delta.toolCalls?.length) {
-      const oldTools = bubble.querySelector('.tool-call-list'), nextTools = buildToolCallsEl(delta.toolCalls);
+      const ctx = listEl?._lastCtx || {};
+      const oldTools = bubble.querySelector('.tool-call-list');
+      const nextTools = buildToolCallsEl(delta.toolCalls, { onOpenAssistTasks: ctx.onOpenAssistTasks, onJumpSession: ctx.onJumpSession, showToast: ctx.showToast });
       if (oldTools && nextTools) oldTools.replaceWith(nextTools);
       else if (nextTools) bubble.prepend(nextTools);
     }
@@ -190,20 +182,17 @@ function flushLiveDeltas() {
       if (pill) pill.textContent = `思考中…（已思考 ${delta.reasoningLen} 字）`;
     }
     if (delta.text) {
-      const convMode = listEl?._lastCtx?.conv?.mode;
-      const isAssist = convMode === 'assistant';
+      const convMode = listEl?._lastCtx?.conv?.mode, isAssist = convMode === 'assistant';
       const masked = isAssist ? String(delta.text) : (convMode === 'rpg' ? maskStreamingRpgBlocks(delta.text) : maskStreamingState(delta.text));
-      const clean = masked.replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart();
-      const nextText = clean || masked;
+      const nextText = masked.replace(/\[(?:sticker|expr|expression):[^\]]*\]/gi, '').trimStart() || masked;
       if (content._lastLiveRaw !== nextText) {
         content._lastLiveRaw = nextText;
-        content.innerHTML = renderStreamingRpHtml(nextText, { isAssistant: isAssist });
+        patchStreamingContentHtml(content, renderStreamingRpHtml(nextText, { isAssistant: isAssist }), { onNotice: listEl?._lastCtx?.showToast });
       }
     }
+    syncStreamingRowMinHeight(row, true);
   }
-  for (const [listEl, wasNearBottom] of scrollState) {
-    if (wasNearBottom) listEl.scrollTop = listEl.scrollHeight;
-  }
+  for (const [listEl, snap] of anchors) restoreViewportAnchor(listEl, snap);
 }
 
 export function updateLiveMessageDelta(mid, delta, listEl) {
@@ -215,6 +204,7 @@ export function updateLiveMessageDelta(mid, delta, listEl) {
 
 export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, onOpenSummary, onLoadEarlier } = {}) {
   if (!listEl) return;
+  attachScrollAnchor(listEl);
   let lpTimer = 0, lpStartX = 0, lpStartY = 0, lpFired = false, lastScrollTop = 0;
   const clearLp = () => { clearTimeout(lpTimer); lpTimer = 0; };
   const triggerLoadEarlier = () => {
@@ -249,7 +239,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
   }, { passive: true });
   listEl.addEventListener('touchstart', e => {
     const row = e.target.closest?.('article.message-row[data-message-id]');
-    if (!row || e.target.closest?.('button,a,summary')) return;
+    if (!row || e.target.closest?.('button,a,summary,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) return;
     const t = e.touches?.[0]; if (!t) return;
     lpStartX = t.clientX; lpStartY = t.clientY; lpFired = false;
     clearLp();
@@ -279,7 +269,7 @@ export function bindMessageListEvents(listEl, { onCopyCode, onSwipe, onAction, o
     const menuBtn = e.target.closest?.('[data-msg-menu]');
     if (menuBtn) { toggleMessageMenu(listEl, menuBtn.dataset.msgMenu); return; }
     const bubble = e.target.closest?.('.msg-bubble');
-    if (bubble && !e.target.closest?.('a,button,summary,details')) {
+    if (bubble && !e.target.closest?.('a,button,summary,details,input,canvas,label,.qiban-rich-host,.qiban-media-card,.qiban-sources-bar')) {
       if (!window.getSelection?.()?.toString()) {
         const row = bubble.closest('article.message-row[data-message-id]');
         if (row) toggleMessageMenu(listEl, row.dataset.messageId);
