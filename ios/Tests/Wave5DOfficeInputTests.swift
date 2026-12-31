@@ -11,7 +11,7 @@ final class Wave5DOfficeInputTests: XCTestCase {
     }
 
     private func renderTextPdf(pages: [String]) -> Data {
-        let bounds = CGRect(x: 0, y: 0, width: 420, height: 320)
+        let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
         let renderer = UIGraphicsPDFRenderer(bounds: bounds)
         return renderer.pdfData { ctx in
             let attrs: [NSAttributedString.Key: Any] = [
@@ -21,7 +21,7 @@ final class Wave5DOfficeInputTests: XCTestCase {
             for text in pages {
                 ctx.beginPage()
                 if !text.isEmpty {
-                    NSString(string: text).draw(in: CGRect(x: 24, y: 24, width: 372, height: 272), withAttributes: attrs)
+                    NSString(string: text).draw(in: CGRect(x: 36, y: 36, width: 540, height: 720), withAttributes: attrs)
                 } else {
                     UIColor.systemGray.setFill()
                     ctx.fill(CGRect(x: 40, y: 40, width: 120, height: 80))
@@ -84,9 +84,12 @@ final class Wave5DOfficeInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let pdfData = renderTextPdf(pages: [
-            "第1章 栖伴办公蓝图\n离线 PDF 文本自动进入文件夹知识库分章与 FTS5 索引。",
-            "第2章 质量验收\n确保三端纯离线测试全绿且零第三方包体膨胀。"
+            "第1章 栖伴办公蓝图\n离线文档自动进入文件夹知识库分章与全文检索。",
+            "第2章 质量验收\nBlueprint 确保三端纯离线测试全绿且零第三方包体膨胀。"
         ])
+        let extractedPreview = try OfflinePdfExtractor.extract(data: pdfData)
+        XCTAssertTrue(extractedPreview.text.contains("栖伴办公蓝图"))
+        XCTAssertTrue(extractedPreview.text.contains("Blueprint"))
         let pdfFile = root.appendingPathComponent("handbook.pdf")
         try pdfData.write(to: pdfFile, options: .atomic)
 
@@ -123,9 +126,13 @@ final class Wave5DOfficeInputTests: XCTestCase {
         XCTAssertEqual(folder?["format"] as? String, "pdf")
         XCTAssertGreaterThanOrEqual((folder?["chapterCount"] as? Int) ?? 0, 1)
 
-        let searchRes = try store.search(["folderId": folderId, "query": "FTS5"])
-        let hits = searchRes["hits"] as? [[String: Any]] ?? []
-        XCTAssertFalse(hits.isEmpty)
+        let cjkRes = try store.search(["folderId": folderId, "query": "栖伴办公蓝图"])
+        let cjkHits = cjkRes["hits"] as? [[String: Any]] ?? []
+        XCTAssertFalse(cjkHits.isEmpty, "Expected CJK FTS5 hit in extracted PDF: \(extractedPreview.text)")
+
+        let asciiRes = try store.search(["folderId": folderId, "query": "Blueprint"])
+        let asciiHits = asciiRes["hits"] as? [[String: Any]] ?? []
+        XCTAssertFalse(asciiHits.isEmpty, "Expected ASCII FTS5 hit in extracted PDF: \(extractedPreview.text)")
     }
 
     func testOfflineVisionOcrGeometricRowClusteringAndColumnAlignment() throws {

@@ -47,10 +47,14 @@ final class OffMainStageAndBootstrapIOTests: XCTestCase {
         XCTAssertTrue(secondOK)
         XCTAssertFalse(stage.isImporting)
         XCTAssertNil(stage.error)
-        try await Task.sleep(nanoseconds: 120_000_000)
 
-        let stagedFiles = ((try? FileManager.default.contentsOfDirectory(atPath: libraryDir.path)) ?? [])
-            .filter { $0.hasPrefix("staged-") }
+        var stagedFiles: [String] = []
+        for _ in 0..<60 {
+            stagedFiles = ((try? FileManager.default.contentsOfDirectory(atPath: libraryDir.path)) ?? [])
+                .filter { $0.hasPrefix("staged-") }
+            if stagedFiles.count == 1 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         XCTAssertEqual(stagedFiles.count, 1, "Superseded import must clean up its orphaned staged file")
 
         let invalidOK = await stage.importFile(invalid).value

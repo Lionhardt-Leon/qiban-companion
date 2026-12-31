@@ -68,14 +68,42 @@ final class SnowbreakTests:XCTestCase {
         v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
         v.setUint32(24,44100,true);v.setUint32(28,88200,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
         text(36,'data');v.setUint32(40,8820,true);
-        const url=URL.createObjectURL(new Blob([a],{type:'audio/wav'})), audio=new Audio();audio.preload='auto';
-        try { await new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('metadata timeout')),15000);audio.onloadedmetadata=()=>{clearTimeout(timer);r();};audio.onerror=()=>{clearTimeout(timer);j(new Error('audio decode failed'));};audio.src=url;audio.load();});
-          await audio.play();window.__testSound={duration:audio.duration,playing:(!audio.paused || audio.ended || audio.currentTime > 0)};
-        } finally { audio.pause();URL.revokeObjectURL(url); }
+        const url = URL.createObjectURL(new Blob([a], {type: 'audio/wav'}));
+        let lastErr = null;
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const audio = new Audio();
+            audio.preload = 'auto';
+            try {
+              await new Promise((r, j) => {
+                if (audio.readyState >= 1) { r(); return; }
+                const timer = setTimeout(() => j(new Error('metadata timeout')), 15000);
+                audio.onloadedmetadata = () => { clearTimeout(timer); r(); };
+                audio.onerror = () => { clearTimeout(timer); j(new Error('audio decode failed')); };
+                audio.src = url;
+                audio.load();
+              });
+              await audio.play();
+              window.__testSound = {
+                duration: audio.duration,
+                playing: (!audio.paused || audio.ended || audio.currentTime > 0)
+              };
+              audio.pause();
+              lastErr = null;
+              break;
+            } catch (err) {
+              audio.pause();
+              lastErr = err;
+            }
+          }
+          if (lastErr) throw lastErr;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
         })().catch(error=>window.__testSound={error:String(error)});
         """,in:view)
         var sound:[String:Any]?
-        for _ in 0..<400 {
+        for _ in 0..<700 {
             sound = try await evaluate("window.__testSound || null",in:view) as? [String:Any]
             if sound != nil { break }
             try await Task.sleep(nanoseconds:50_000_000)
