@@ -87,7 +87,9 @@ extension LocalStore {
                 "assistantTasks": true,
                 "assistantLongTermMemory": true,
                 "assistantFolderKb": true,
-                "lanTransfer": true
+                "lanTransfer": true,
+                "offlinePdf": true,
+                "localOcr": true
             ]
         ]
     }

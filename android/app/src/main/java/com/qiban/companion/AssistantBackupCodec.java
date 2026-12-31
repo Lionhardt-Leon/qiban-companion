@@ -123,10 +123,12 @@ final class AssistantBackupCodec {
         }
 
         List<AssistantTaskModels.TaskRecord> rawTasks = (source != null && source.taskStore() != null)
-                ? source.taskStore().list("all", "all", "").tasks : List.of();
+                ? source.taskStore().list("all", "all", "", CompanionReminderSupport.DOMAIN_ALL, "").tasks : List.of();
         JSONArray tasksArr = new JSONArray();
         for (AssistantTaskModels.TaskRecord task : rawTasks) {
-            if (containsForbiddenSecret(task.title) || containsForbiddenSecret(task.notes)) {
+            if (containsForbiddenSecret(task.title)
+                    || containsForbiddenSecret(task.notes)
+                    || containsForbiddenSecret(task.characterName)) {
                 continue;
             }
             JSONObject row = new JSONObject()
@@ -136,9 +138,16 @@ final class AssistantBackupCodec {
                     .put("kind", task.kind.wire)
                     .put("repeatRule", task.repeatRule.wire)
                     .put("status", task.status.wire)
+                    .put("domain", task.domain)
                     .put("sessionId", task.sessionId)
                     .put("createdAtMs", task.createdAtMs)
                     .put("updatedAtMs", task.updatedAtMs);
+            if (!task.characterId.isEmpty()) {
+                row.put("characterId", task.characterId);
+            }
+            if (!task.characterName.isEmpty()) {
+                row.put("characterName", task.characterName);
+            }
             if (task.dueAtMs != null && task.dueAtMs > 0L) {
                 row.put("dueAtMs", task.dueAtMs);
             }
@@ -226,7 +235,10 @@ final class AssistantBackupCodec {
             clean.remove("eventIdentifier");
             clean.remove("alarmRequestCode");
             AssistantTaskModels.TaskRecord rec = AssistantTaskModels.TaskRecord.fromJson(clean, now);
-            if (rec == null || containsForbiddenSecret(rec.title) || containsForbiddenSecret(rec.notes)) continue;
+            if (rec == null
+                    || containsForbiddenSecret(rec.title)
+                    || containsForbiddenSecret(rec.notes)
+                    || containsForbiddenSecret(rec.characterName)) continue;
             tasks.add(rec.withoutDeviceHandles());
         }
 

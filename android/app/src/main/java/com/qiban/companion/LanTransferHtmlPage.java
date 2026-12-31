@@ -68,7 +68,7 @@ final class LanTransferHtmlPage {
                 <div class="seg">
                   <button id="tab-kb" class="active" type="button">
                     <strong>导入知识库（直传分章）</strong>
-                    <span>.txt / .md / .docx / .zip（≤ 32 MiB）</span>
+                    <span>.txt / .md / .docx / .zip / .pdf（≤ 32 MiB）</span>
                   </button>
                   <button id="tab-inbox" type="button">
                     <strong>传到手机收件箱（离线包 / 备份）</strong>
@@ -81,7 +81,7 @@ final class LanTransferHtmlPage {
                 <div id="drop-zone" class="drop">
                   <input id="file-input" type="file" multiple hidden>
                   <strong>拖拽文件到此处，或点击选择多个文件</strong>
-                  <span id="accept-hint">当前目标：知识库直传（.txt / .md / .docx / .zip）</span>
+                  <span id="accept-hint">当前目标：知识库直传（.txt / .md / .docx / .zip / .pdf）</span>
                 </div>
                 <div id="queue" class="list"></div>
               </div>
@@ -101,7 +101,7 @@ final class LanTransferHtmlPage {
                 tabKb.className=next==='kb'?'active':'';
                 tabInbox.className=next==='inbox'?'active':'';
                 kbRow.style.display=next==='kb'?'flex':'none';
-                acceptHint.textContent=next==='kb'?'当前目标：知识库直传（.txt / .md / .docx / .zip，单文件 ≤ 32 MiB）':'当前目标：手机收件箱（.qbackup / .qchat / .qvoice / .snowbreak / .qstage / .qmotion / .qcards）';
+                acceptHint.textContent=next==='kb'?'当前目标：知识库直传（.txt / .md / .docx / .zip / .pdf，单文件 ≤ 32 MiB）':'当前目标：手机收件箱（.qbackup / .qchat / .qvoice / .snowbreak / .qstage / .qmotion / .qcards）';
               }
               tabKb.onclick=function(){setTarget('kb');};
               tabInbox.onclick=function(){setTarget('inbox');};

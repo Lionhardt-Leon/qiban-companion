@@ -4,8 +4,6 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import org.json.JSONException;
@@ -66,6 +64,9 @@ final class AssistantTaskModels {
         final Long dueAtMs;
         final RepeatRule repeatRule;
         final TaskStatus status;
+        final String domain;
+        final String characterId;
+        final String characterName;
         final String sessionId;
         final String osEventId;
         final boolean calendarSynced;
@@ -77,6 +78,17 @@ final class AssistantTaskModels {
                 RepeatRule repeatRule, TaskStatus status, String sessionId,
                 String osEventId, boolean calendarSynced, long createdAtMs, long updatedAtMs
         ) {
+            this(id, title, notes, kind, dueAtMs, repeatRule, status,
+                    CompanionReminderSupport.DOMAIN_OFFICE, "", "",
+                    sessionId, osEventId, calendarSynced, createdAtMs, updatedAtMs);
+        }
+
+        TaskRecord(
+                String id, String title, String notes, TaskKind kind, Long dueAtMs,
+                RepeatRule repeatRule, TaskStatus status, String domain,
+                String characterId, String characterName, String sessionId,
+                String osEventId, boolean calendarSynced, long createdAtMs, long updatedAtMs
+        ) {
             this.id = id;
             this.title = title;
             this.notes = notes == null ? "" : notes;
@@ -84,6 +96,9 @@ final class AssistantTaskModels {
             this.dueAtMs = (dueAtMs != null && dueAtMs > 0L) ? dueAtMs : null;
             this.repeatRule = repeatRule == null ? RepeatRule.NONE : repeatRule;
             this.status = status == null ? TaskStatus.PENDING : status;
+            this.domain = CompanionReminderSupport.normalizeDomain(domain);
+            this.characterId = cleanText(characterId, CompanionReminderSupport.MAX_CHARACTER_ID_LEN);
+            this.characterName = cleanText(characterName, CompanionReminderSupport.MAX_CHARACTER_NAME_LEN);
             this.sessionId = sessionId == null ? "" : sessionId.trim();
             this.osEventId = osEventId == null ? "" : osEventId.trim();
             this.calendarSynced = calendarSynced;
@@ -98,6 +113,7 @@ final class AssistantTaskModels {
         TaskRecord withCalendarSynced(String nextOsEventId, long nextUpdatedAtMs) {
             return new TaskRecord(
                     id, title, notes, kind, dueAtMs, repeatRule, status,
+                    domain, characterId, characterName,
                     sessionId, nextOsEventId, true, createdAtMs, nextUpdatedAtMs
             );
         }
@@ -107,6 +123,7 @@ final class AssistantTaskModels {
                     ? this
                     : new TaskRecord(
                             id, title, notes, kind, dueAtMs, repeatRule, status,
+                            domain, characterId, characterName,
                             sessionId, "", false, createdAtMs, updatedAtMs
                     );
         }
@@ -129,6 +146,7 @@ final class AssistantTaskModels {
                     nextDue,
                     has && patch.has("repeatRule") && !patch.isNull("repeatRule") ? RepeatRule.normalize(patch.optString("repeatRule", "")) : repeatRule,
                     has && patch.has("status") && !patch.isNull("status") ? TaskStatus.normalize(patch.optString("status", "")) : status,
+                    domain, characterId, characterName,
                     sessionId, osEventId, calendarSynced, createdAtMs, nextUpdatedAtMs);
         }
 
@@ -141,6 +159,9 @@ final class AssistantTaskModels {
                     .put("dueAtMs", dueAtMs == null ? JSONObject.NULL : dueAtMs)
                     .put("repeatRule", repeatRule.wire)
                     .put("status", status.wire)
+                    .put("domain", domain)
+                    .put("characterId", characterId)
+                    .put("characterName", characterName)
                     .put("sessionId", sessionId)
                     .put("osEventId", osEventId)
                     .put("calendarSynced", calendarSynced)
@@ -172,6 +193,9 @@ final class AssistantTaskModels {
                     dueAtMs,
                     RepeatRule.normalize(obj.optString("repeatRule", "")),
                     TaskStatus.normalize(obj.optString("status", "")),
+                    CompanionReminderSupport.normalizeDomain(obj.optString("domain", "")),
+                    obj.optString("characterId", "").trim(),
+                    obj.optString("characterName", "").trim(),
                     obj.optString("sessionId", "").trim(),
                     osEventId,
                     obj.optBoolean("calendarSynced", !osEventId.isEmpty()),
@@ -307,28 +331,6 @@ final class AssistantTaskModels {
     }
 
     static List<TaskRecord> sortTasks(List<TaskRecord> records) {
-        List<TaskRecord> out = new ArrayList<>(records);
-        out.sort(TASK_COMPARATOR);
-        return out;
+        return CompanionReminderSupport.sortTasks(records);
     }
-
-    private static final Comparator<TaskRecord> TASK_COMPARATOR = (lhs, rhs) -> {
-        if (lhs.status != rhs.status) {
-            return lhs.status == TaskStatus.PENDING ? -1 : 1;
-        }
-        if (lhs.status == TaskStatus.PENDING) {
-            if (lhs.dueAtMs != null && rhs.dueAtMs != null) {
-                int cmp = Long.compare(lhs.dueAtMs, rhs.dueAtMs);
-                if (cmp != 0) {
-                    return cmp;
-                }
-            } else if (lhs.dueAtMs != null) {
-                return -1;
-            } else if (rhs.dueAtMs != null) {
-                return 1;
-            }
-        }
-        int updCmp = Long.compare(rhs.updatedAtMs, lhs.updatedAtMs);
-        return updCmp != 0 ? updCmp : lhs.id.compareTo(rhs.id);
-    };
 }

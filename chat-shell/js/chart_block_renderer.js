@@ -81,7 +81,8 @@ export function mountChartBlock(hostEl, rawOrSpec, options = {}) {
   diagBar.hidden = true;
 
   const { exportWrap } = buildChartExportButtons(doc, {
-    spec, state, canvas, redraw: () => redraw(), onNotice: options.onNotice
+    spec, state, canvas, redraw: () => redraw(), onNotice: options.onNotice,
+    sourceContext: options.sourceContext, archiveFile: options.archiveFile
   });
   tools.appendChild(exportWrap);
   head.append(titleWrap, tools);

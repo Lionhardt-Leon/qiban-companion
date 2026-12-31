@@ -148,7 +148,7 @@ enum LanTransferPolicy {
     static let inboxBackupMaxBytes: UInt64 = 64 * 1024 * 1024
     static let inboxPackMaxBytes: UInt64 = 512 * 1024 * 1024
 
-    static let kbAllowedExtensions: Set<String> = ["txt", "md", "docx", "zip"]
+    static let kbAllowedExtensions: Set<String> = ["txt", "md", "docx", "zip", "pdf"]
     static let inboxAllowedExtensions: Set<String> = [
         "qbackup", "qchat", "qvoice", "snowbreak", "qstage", "qmotion", "qcards"
     ]
@@ -241,7 +241,7 @@ enum LanTransferPolicy {
         switch target {
         case .kb:
             guard kbAllowedExtensions.contains(lower) else {
-                throw LanTransferError(httpStatus: "400 Bad Request", code: .unsupportedExtension, message: "知识库仅支持 .txt / .md / .docx / .zip 文件。")
+                throw LanTransferError(httpStatus: "400 Bad Request", code: .unsupportedExtension, message: "知识库仅支持 .txt / .md / .docx / .zip / .pdf 文件。")
             }
             return kbMaxBytes
         case .inbox:
@@ -279,6 +279,10 @@ enum LanTransferPolicy {
         case "txt", "md":
             guard target == .kb, !bytes.contains(0x00) else {
                 throw LanTransferError(httpStatus: "400 Bad Request", code: .invalidMagic, message: "文本文件包含非法二进制字节，已拒绝。")
+            }
+        case "pdf":
+            guard target == .kb, OfflinePdfExtractor.isValidPdfHeader(prefix) else {
+                throw LanTransferError(httpStatus: "400 Bad Request", code: .invalidMagic, message: ".pdf 文件魔数校验失败（需有效 %PDF- 头）。")
             }
         default:
             throw LanTransferError(httpStatus: "400 Bad Request", code: .unsupportedExtension, message: "不支持的文件扩展名。")

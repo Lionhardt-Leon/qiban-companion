@@ -46,7 +46,10 @@ final class AndroidBridgeRegistry {
             "localToolProxyApi", "localAssistantTasksApi", "localAssistantMemoryApi",
             "localAssistantKbApi", "lanTransferStart", "lanTransferStatus",
             "lanTransferStop", "lanTransferRotatePin", "lanTransferImportItem",
-            "lanTransferDeleteItem"
+            "lanTransferDeleteItem", "officeFilesSave", "officeFilesList",
+            "officeFilesRead", "officeFilesShare", "officeFilesDelete",
+            "officeFilesClear", "officeExtractPdf", "officeOcrImage", "extractPdfText",
+            "kbAudiobookUpdateNowPlaying", "kbAudiobookClearNowPlaying"
     );
 
     static final Set<String> GAME_COMMANDS = Set.of(
@@ -65,14 +68,12 @@ final class AndroidBridgeRegistry {
         AndroidAssistantMemoryBridge.attach(app, privateRoot, app.packs);
         AndroidAssistantKbBridge.attach(app, privateRoot, app.getCacheDir());
         AndroidLanTransferBridge.attach(app, app.getCacheDir());
+        AndroidOfficeFilesBridge.attach(app, app.getFilesDir());
+        AndroidAudiobookSessionBridge.attach(app);
     }
 
     static void handleAssistantNewIntent(MainActivity app, Intent intent) {
-        String sid = AndroidTaskReminderBridge.extractSessionIdFromIntent(intent);
-        if (!sid.isEmpty()) {
-            app.show("chat");
-            app.script("chat", "window.QibanNative?.openAssistantSession?.(" + JSONObject.quote(sid) + ");");
-        }
+        AndroidTaskReminderBridge.handleNotificationIntent(app, intent);
     }
 
     static void releaseAllBridges(MainActivity app) {
@@ -86,6 +87,7 @@ final class AndroidBridgeRegistry {
         AndroidAssistantMemoryBridge.closeAsync(app);
         AndroidAssistantKbBridge.closeAsync(app);
         AndroidLanTransferBridge.closeAsync(app);
+        AndroidAudiobookSessionBridge.release(app);
         AndroidMainHostBridge.destroyHost(app);
     }
 
@@ -259,6 +261,15 @@ final class AndroidBridgeRegistry {
         }
         if (AndroidLanTransferBridge.handlesCommand(command)) {
             return AndroidLanTransferBridge.handleCommand(app, command, b);
+        }
+        if (AndroidOfficeFilesBridge.handlesCommand(command)) {
+            return AndroidOfficeFilesBridge.handleCommand(app, command, b);
+        }
+        if (AndroidOfficeInputBridge.handlesCommand(command)) {
+            return AndroidOfficeInputBridge.handleCommand(command, b);
+        }
+        if (KbAudiobookSessionPolicy.handlesCommand(command)) {
+            return AndroidAudiobookSessionBridge.handleCommand(app, command, b);
         }
         if ("exportFile".equals(command)) {
             return AndroidFileExportBridge.handleCommand(app, b);

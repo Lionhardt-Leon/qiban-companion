@@ -42,6 +42,11 @@ final class AssistantKbZipSupport {
             }
             return;
         }
+        if ("pdf".equals(ext)) {
+            titles.add(displayName);
+            texts.add(OfflinePdfExtractor.extractForKnowledgeBase(filePath, contentBase64, inlineText));
+            return;
+        }
         String text;
         if (inlineText != null) {
             text = inlineText;
@@ -76,7 +81,8 @@ final class AssistantKbZipSupport {
             for (int i = 0; i < targets.size(); i++) {
                 StreamingZipModels.ScannedEntry entry = targets.get(i);
                 String title = AssistantKbModels.stripExtension(entry.name());
-                if ("docx".equals(AssistantKbModels.fileExtension(entry.name()))) {
+                String entryExt = AssistantKbModels.fileExtension(entry.name());
+                if ("docx".equals(entryExt)) {
                     File nested = new File(tempDir, "nested_" + i + ".docx");
                     try {
                         StreamingZipModels.ReadSummary s = reader.extractEntry(entry.name(), nested);
@@ -85,6 +91,9 @@ final class AssistantKbZipSupport {
                     } finally {
                         nested.delete();
                     }
+                } else if ("pdf".equals(entryExt)) {
+                    consumer.accept(entry.name(), title,
+                            OfflinePdfExtractor.extractForKnowledgeBase(readEntryGuarded(reader, entry, cumulative)));
                 } else {
                     consumer.accept(entry.name(), title, decodeTextBytes(readEntryGuarded(reader, entry, cumulative)));
                 }

@@ -9,6 +9,7 @@ struct AppearanceAndTapticConsoleView: View {
     let onThemeChanged: () -> Void
 
     @ObservedObject private var taptic = TapticPreferences.shared
+    @State private var showingRailEditor = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -72,6 +73,27 @@ struct AppearanceAndTapticConsoleView: View {
                 }
             }
             .padding(16)
+
+            Divider().padding(.leading, 16)
+
+            Button {
+                TapticAudioEngine.shared.play(.tick(slotIndex: 1))
+                showingRailEditor = true
+            } label: {
+                HStack {
+                    Label("自定义侧滑快切栏（排序 / 显示隐藏）", systemImage: "slider.horizontal.3")
+                        .foregroundStyle(palette.primaryText)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .padding(16)
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $showingRailEditor) {
+                EdgeQuickRailEditorSheet(palette: palette)
+            }
 
             Divider().padding(.leading, 16)
 

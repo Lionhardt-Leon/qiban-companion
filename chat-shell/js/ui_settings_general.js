@@ -9,6 +9,7 @@ import { deleteMedia, saveBlobAsMedia } from './media_store.js';
 import { escapeHtml } from './markdown.js';
 import { bindRichToolSettingsEvents, renderRichToolSettingsSection } from './ui_tool_settings.js';
 import { openLanTransferModal } from './ui_lan_transfer_modal.js';
+import { openOfficeFilesModal } from './ui_office_files_modal.js';
 
 export function resolveEditingProvider(settings, editingId) {
   return (settings.chatProviders || []).find(p => p.id === editingId)
@@ -82,9 +83,12 @@ export function renderGeneralSettingsSections({ settings, theme, proCfg, editing
     <label class="field-label">背景遮罩透明度：<strong id="val-op">${Math.round(theme.bgOpacity * 100)}%</strong><input id="set-op" type="range" min="0.2" max="0.96" step="0.02" value="${theme.bgOpacity}"></label>
     <label class="field-label">底层壁纸模糊度：<strong id="val-blur">${theme.bgBlur}px</strong><input id="set-blur" type="range" min="0" max="28" step="1" value="${theme.bgBlur}"></label>
   </section>
-  <section class="card-section"><h3>局域网网页快传（电脑传书 / 离线包）</h3>
-    <p class="hint-text">开启独立临时端口与 6 位 PIN，电脑浏览器免装软件拖拽直传知识库与离线素材包，15 分钟空闲自动关闭。</p>
-    <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-open-lan-transfer">局域网网页快传（电脑传书/传包）</button></div>
+  <section class="card-section"><h3>局域网网页快传与办公文件目录</h3>
+    <p class="hint-text">开启独立临时端口与 6 位 PIN 免装软件电脑传书/传包；所有 AI 生成的 Word / Excel / ZIP / TXT 均自动归档于办公文件目录。</p>
+    <div class="row-inline">
+      <button type="button" class="btn btn-primary" id="btn-open-lan-transfer">局域网网页快传（电脑传书/传包）</button>
+      <button type="button" class="btn" id="btn-open-office-files-gen">办公文件目录</button>
+    </div>
   </section>
   ${renderRichToolSettingsSection()}`;
 }
@@ -263,6 +267,12 @@ export function bindGeneralSettingsEvents(container, {
     q('#btn-open-lan-transfer').onclick = () => {
       const lanModal = container.ownerDocument?.getElementById?.('lan-transfer-modal');
       if (lanModal) openLanTransferModal(lanModal, { showToast, onUpdated });
+    };
+  }
+  if (q('#btn-open-office-files-gen')) {
+    q('#btn-open-office-files-gen').onclick = () => {
+      const filesModal = container.ownerDocument?.getElementById?.('office-files-modal');
+      if (filesModal) openOfficeFilesModal(filesModal, { showToast });
     };
   }
   bindRichToolSettingsEvents(container, { onUpdated, showToast });

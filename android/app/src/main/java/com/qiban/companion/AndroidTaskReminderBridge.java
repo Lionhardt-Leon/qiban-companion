@@ -37,6 +37,9 @@ final class AndroidTaskReminderBridge {
     static final String EXTRA_TASK_KIND = "qiban_task_kind";
     static final String EXTRA_TASK_REPEAT = "qiban_task_repeat";
     static final String EXTRA_TASK_DUE_MS = "qiban_task_due_ms";
+    static final String EXTRA_TASK_DOMAIN = "qiban_task_domain";
+    static final String EXTRA_CHARACTER_ID = "qiban_character_id";
+    static final String EXTRA_CHARACTER_NAME = "qiban_character_name";
 
     private static final Map<MainActivity, AndroidTaskReminderBridge> INSTANCES = new WeakHashMap<>();
 
@@ -92,11 +95,33 @@ final class AndroidTaskReminderBridge {
     }
 
     static String extractSessionIdFromIntent(Intent intent) {
+        CompanionReminderSupport.DeepLinkTarget target = extractDeepLinkFromIntent(intent);
+        return (target != null && !target.isCompanion()) ? target.sessionId() : "";
+    }
+
+    static CompanionReminderSupport.DeepLinkTarget extractDeepLinkFromIntent(Intent intent) {
         if (intent == null) {
-            return "";
+            return null;
         }
-        String raw = intent.getStringExtra(EXTRA_OPEN_SESSION_ID);
-        return raw == null ? "" : raw.trim();
+        return CompanionReminderSupport.resolveDeepLink(
+                intent.getStringExtra(EXTRA_TASK_DOMAIN),
+                intent.getStringExtra(EXTRA_OPEN_SESSION_ID),
+                intent.getStringExtra(EXTRA_CHARACTER_ID),
+                intent.getStringExtra(EXTRA_TASK_ID)
+        );
+    }
+
+    static boolean handleNotificationIntent(MainActivity app, Intent intent) {
+        if (app == null || app.isDestroyedState()) {
+            return false;
+        }
+        CompanionReminderSupport.DeepLinkTarget target = extractDeepLinkFromIntent(intent);
+        String js = CompanionReminderSupport.buildJsNavigationScript(target);
+        if (js.isEmpty()) {
+            return false;
+        }
+        app.dispatchNotificationRoute(js);
+        return true;
     }
 
     JSONObject handleLocalApi(JSONObject body) throws Exception {
@@ -145,14 +170,8 @@ final class AndroidTaskReminderBridge {
             return new ScheduleOutcome(false, "系统闹钟服务不可用，任务已保存至应用内清单。");
         }
         PendingIntent pi = buildAlarmPendingIntent(
-                context,
-                task.id,
-                task.title,
-                task.notes,
-                task.kind.wire,
-                task.repeatRule.wire,
-                fireAtMs,
-                task.sessionId
+                context, task.id, task.title, task.notes, task.kind.wire, task.repeatRule.wire,
+                fireAtMs, task.sessionId, task.domain, task.characterId, task.characterName
         );
         try {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAtMs, pi);
@@ -205,6 +224,9 @@ final class AndroidTaskReminderBridge {
         RepeatRule rule = RepeatRule.normalize(sourceIntent.getStringExtra(EXTRA_TASK_REPEAT));
         long prevDueMs = sourceIntent.getLongExtra(EXTRA_TASK_DUE_MS, 0L);
         String sessionId = sourceIntent.getStringExtra(EXTRA_OPEN_SESSION_ID);
+        String domain = sourceIntent.getStringExtra(EXTRA_TASK_DOMAIN);
+        String charId = sourceIntent.getStringExtra(EXTRA_CHARACTER_ID);
+        String charName = sourceIntent.getStringExtra(EXTRA_CHARACTER_NAME);
         if (taskId == null || taskId.trim().isEmpty() || rule == RepeatRule.NONE || prevDueMs <= 0L) {
             return;
         }
@@ -221,14 +243,9 @@ final class AndroidTaskReminderBridge {
             return;
         }
         PendingIntent pi = buildAlarmPendingIntent(
-                context,
-                taskId,
-                title == null ? "" : title,
-                notes == null ? "" : notes,
-                kindRaw == null ? "reminder" : kindRaw,
-                rule.wire,
-                nextFireMs,
-                sessionId == null ? "" : sessionId
+                context, taskId, title == null ? "" : title, notes == null ? "" : notes,
+                kindRaw == null ? "reminder" : kindRaw, rule.wire, nextFireMs,
+                sessionId == null ? "" : sessionId, domain, charId, charName
         );
         try {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextFireMs, pi);
@@ -283,14 +300,8 @@ final class AndroidTaskReminderBridge {
     }
 
     private static PendingIntent buildAlarmPendingIntent(
-            Context context,
-            String taskId,
-            String title,
-            String notes,
-            String kindWire,
-            String repeatWire,
-            long fireAtMs,
-            String sessionId
+            Context context, String taskId, String title, String notes, String kindWire,
+            String repeatWire, long fireAtMs, String sessionId, String domain, String charId, String charName
     ) {
         Intent intent = new Intent(context, AssistantTaskAlarmReceiver.class);
         intent.setAction(ACTION_TASK_ALARM);
@@ -301,10 +312,11 @@ final class AndroidTaskReminderBridge {
         intent.putExtra(EXTRA_TASK_REPEAT, repeatWire);
         intent.putExtra(EXTRA_TASK_DUE_MS, fireAtMs);
         intent.putExtra(EXTRA_OPEN_SESSION_ID, sessionId == null ? "" : sessionId);
+        intent.putExtra(EXTRA_TASK_DOMAIN, CompanionReminderSupport.normalizeDomain(domain));
+        intent.putExtra(EXTRA_CHARACTER_ID, charId == null ? "" : charId);
+        intent.putExtra(EXTRA_CHARACTER_NAME, charName == null ? "" : charName);
         return PendingIntent.getBroadcast(
-                context,
-                requestCodeForTask(taskId),
-                intent,
+                context, requestCodeForTask(taskId), intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
     }

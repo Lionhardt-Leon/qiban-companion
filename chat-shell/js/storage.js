@@ -59,11 +59,15 @@ export function normalizeGroupSettings(raw = {}) {
 export function normalizeCharacterRecord(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const ts = now();
-  const { mode: rawMode, ...rest } = raw;
+  const { mode: rawMode, isBuiltinAssistant: rawBuiltin, ...rest } = raw;
+  const id = clamp(String(raw.id || createId('char')), 80);
+  const isBuiltin = rawBuiltin === true || id === 'qiban_builtin_office_assistant';
+  const isAssistant = isBuiltin || rawMode === 'assistant';
   return {
     ...rest,
-    ...(rawMode === 'assistant' ? { mode: 'assistant' } : {}),
-    id: clamp(String(raw.id || createId('char')), 80),
+    ...(isAssistant ? { mode: 'assistant' } : {}),
+    ...(isBuiltin ? { isBuiltinAssistant: true } : {}),
+    id,
     name: clamp(String(raw.name || '未命名角色').trim() || '未命名角色', 120),
     description: clamp(raw.description || '', 260),
     prompt: clamp(raw.prompt || '', 4_000_000),

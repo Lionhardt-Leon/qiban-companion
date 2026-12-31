@@ -35,7 +35,7 @@ export {
   saveStructuredItems
 };
 
-const LEGACY_GRAPH_MEM_KEY = 'fritia_long_term_memory';
+export const LEGACY_GRAPH_MEM_KEY = 'fritia_long_term_memory';
 
 export const isLockedMemory = item => Boolean(item && (item.source === 'manual' || item.source === 'user-edit'));
 
@@ -251,7 +251,12 @@ export async function extractChatMemoryWithAi({
 
 /* One-time manual migration import from legacy graph memory key into structured memory (read-only; never auto-injected). */
 export function migrateLegacyGraphMemories({ character = null, storage = globalThis.localStorage } = {}) {
-  const raw = JSON.parse(storage?.getItem?.(LEGACY_GRAPH_MEM_KEY) || 'null');
+  let raw = null;
+  try {
+    raw = JSON.parse(storage?.getItem?.(LEGACY_GRAPH_MEM_KEY) || 'null');
+  } catch {
+    return { added: 0, updated: 0, totalLegacy: 0 };
+  }
   const list = Array.isArray(raw?.memories) ? raw.memories : [];
   if (!list.length) return { added: 0, updated: 0, totalLegacy: 0 };
   const fallbackScope = character?.qibanId || character?.id || 'global';

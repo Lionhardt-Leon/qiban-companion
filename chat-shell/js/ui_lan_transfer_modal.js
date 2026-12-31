@@ -81,7 +81,7 @@ export function openLanTransferModal(modal, {
     const statusLabel = st.running ? '运行中' : (st.lanUnavailable ? '未连 Wi-Fi' : '已关闭');
     const statusCls = st.running ? 'is-live' : (st.lanUnavailable ? 'is-warn' : '');
     const hintText = initialHint === 'kb'
-      ? '在电脑浏览器打开下方地址，输入 6 位 PIN 即可拖拽 .txt / .md / .docx / .zip 直接入库。'
+      ? '在电脑浏览器打开下方地址，输入 6 位 PIN 即可拖拽 .txt / .md / .docx / .zip / .pdf 直接入库。'
       : '独立临时端口 + 6 位 PIN + 15 分钟空闲自动关停；收件箱离线包需您在手机端手动点击导入。';
     const kbHtml = st.kbRecords.length
       ? st.kbRecords.map(r => `<div class="lan-row-card"><div class="lan-row-main"><strong>《${escapeHtml(r.folderName || r.filename || '未命名')}》</strong><span class="lan-meta">${Number(r.chapterCount) || 0} 章 · ${Number(r.totalChars) || 0} 字${r.receivedAtMs ? ` · ${escapeHtml(formatLanTime(r.receivedAtMs))}` : ''}</span></div><span class="lan-tag is-ok">已入库</span></div>`).join('')

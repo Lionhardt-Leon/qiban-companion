@@ -34,7 +34,9 @@ final class AndroidMemoryHostBridge {
                         "assistantTasks", true,
                         "assistantLongTermMemory", true,
                         "assistantFolderKb", true,
-                        "lanTransfer", true
+                        "lanTransfer", true,
+                        "offlinePdf", true,
+                        "localOcr", false
                 ));
         CoreDiagnostics.recordTiming("chatBootstrapMs", (System.nanoTime() - bs0) / 1_000_000.0);
         return prof;

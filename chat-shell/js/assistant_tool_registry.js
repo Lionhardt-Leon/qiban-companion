@@ -42,6 +42,7 @@ export function shouldEnableAssistantCoreTools({ conversation = null, nativeAvai
 export function buildAssistantCoreTools({
   conversation = null,
   store = null,
+  messageId = '',
   storage = globalThis.localStorage,
   fetchImpl = globalThis.fetch,
   enabled = null
@@ -51,7 +52,7 @@ export function buildAssistantCoreTools({
     return [];
   }
   return [
-    ...buildDocLocalTools({ conversation, enabled: true }),
+    ...buildDocLocalTools({ conversation, messageId, enabled: true }),
     ...buildAssistantTaskTools({ conversation, storage, fetchImpl, enabled: true }),
     ...buildAssistantMemoryTools({ conversation, store, storage, fetchImpl, enabled: true }),
     ...buildAssistantKbTools({ conversation, storage, fetchImpl, enabled: true })

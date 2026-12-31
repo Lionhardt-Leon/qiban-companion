@@ -1,61 +1,19 @@
 import SwiftUI
 import UIKit
 
-enum EdgeQuickRailSlot: Int, CaseIterable, Identifiable {
-    case chat = 0
-    case partner = 1
-    case stage = 2
-    case ar = 3
-    case table = 4
-    case settings = 5
-
-    var id: Int { rawValue }
-
-    var title: String {
-        switch self {
-        case .chat: return "通讯"
-        case .partner: return "伙伴"
-        case .stage: return "舞台"
-        case .ar: return "AR"
-        case .table: return "牌桌"
-        case .settings: return "设置"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .chat: return "bubble.left.and.bubble.right.fill"
-        case .partner: return "person.crop.circle.fill"
-        case .stage: return "figure.dance"
-        case .ar: return "arkit"
-        case .table: return "suit.spade.fill"
-        case .settings: return "gearshape.fill"
-        }
-    }
-
-    var accessibilityID: String {
-        switch self {
-        case .chat: return "railSlot_chat"
-        case .partner: return "railSlot_partner"
-        case .stage: return "railSlot_stage"
-        case .ar: return "railSlot_ar"
-        case .table: return "railSlot_table"
-        case .settings: return "railSlot_settings"
-        }
-    }
-}
-
 /// Independent Edge Quick Rail overlay:
 /// - Hot zone strictly <= 26pt on configured edge(s); center 3D model interaction 100% untouched.
 /// - Takes over only when |dx| >= 14pt and |dx| > |dy| * 1.25.
-/// - Anchors slot 1 ("通讯") at touch-down Y0 (clamped to safe area), 54pt slot height + 6pt hysteresis.
+/// - Dynamic customizable slots (default 7: 通讯 / 办公 / 伙伴 / 舞台 / AR / 牌桌 / 设置), anchored at touch-down Y0 (54pt + 6pt hysteresis).
 /// - Retreating <= 15pt from active edge enters cancel ("松手取消") regret zone.
 struct EdgeQuickRailView: View {
     let palette: QibanThemePalette
     let enabled: Bool
     let onSelect: (EdgeQuickRailSlot) -> Void
+    var onCustomize: (() -> Void)? = nil
 
     @ObservedObject private var prefs = TapticPreferences.shared
+    @ObservedObject private var railStore = EdgeQuickRailStore.shared
     @State private var isRevealed = false
     @State private var isTapMenuOpen = false
     @State private var activeSide: EdgeTriggerSide = .right
@@ -66,6 +24,10 @@ struct EdgeQuickRailView: View {
 
     private let slotHeight: CGFloat = 54
     private let inwardOffset: CGFloat = 14
+
+    private var visibleSlots: [EdgeQuickRailSlot] {
+        railStore.visibleSlots
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -98,6 +60,7 @@ struct EdgeQuickRailView: View {
                     // Transparent UIKit edge-zone gesture host (returns nil hitTest outside <= 26pt strips!)
                     EdgeQuickRailTouchHost(
                         triggerEdge: prefs.triggerEdge,
+                        visibleSlots: visibleSlots,
                         safeTop: geo.safeAreaInsets.top,
                         safeBottom: geo.safeAreaInsets.bottom,
                         onReveal: { side, topY in
@@ -105,7 +68,7 @@ struct EdgeQuickRailView: View {
                             isTapMenuOpen = false
                             activeSide = side
                             anchorTopY = topY
-                            activeSlot = .chat
+                            activeSlot = visibleSlots.first
                             isCancelling = false
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
                                 isRevealed = true
@@ -135,11 +98,13 @@ struct EdgeQuickRailView: View {
                                 rawY: tapY,
                                 containerHeight: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom,
                                 safeTop: geo.safeAreaInsets.top,
-                                safeBottom: geo.safeAreaInsets.bottom
+                                safeBottom: geo.safeAreaInsets.bottom,
+                                slotCount: visibleSlots.count,
+                                includeCustomizeFooter: onCustomize != nil
                             )
                             activeSide = side
                             anchorTopY = clamped
-                            activeSlot = .chat
+                            activeSlot = visibleSlots.first
                             isCancelling = false
                             TapticAudioEngine.shared.play(.reveal)
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
@@ -170,11 +135,13 @@ struct EdgeQuickRailView: View {
                 rawY: geo.size.height * 0.42,
                 containerHeight: geo.size.height,
                 safeTop: geo.safeAreaInsets.top,
-                safeBottom: geo.safeAreaInsets.bottom
+                safeBottom: geo.safeAreaInsets.bottom,
+                slotCount: visibleSlots.count,
+                includeCustomizeFooter: onCustomize != nil
             )
             activeSide = side
             anchorTopY = clamped
-            activeSlot = .chat
+            activeSlot = visibleSlots.first
             isCancelling = false
             TapticAudioEngine.shared.play(.reveal)
             withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
@@ -214,7 +181,7 @@ struct EdgeQuickRailView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
             VStack(spacing: 0) {
-                ForEach(EdgeQuickRailSlot.allCases) { slot in
+                ForEach(visibleSlots) { slot in
                     let selected = !isCancelling && activeSlot == slot
                     railRow(slot: slot, selected: selected, isLeft: isLeft)
                         .frame(height: slotHeight)
@@ -233,6 +200,34 @@ struct EdgeQuickRailView: View {
                         .accessibilityAddTraits(.isButton)
                         .accessibilityLabel(slot.title)
                         .accessibilityIdentifier(slot.accessibilityID)
+                }
+                if isTapMenuOpen, let onCustomize {
+                    Divider()
+                        .overlay(palette.borderHairline)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 2)
+                    Button {
+                        TapticAudioEngine.shared.play(.tick(slotIndex: 1))
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                            isTapMenuOpen = false
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
+                            onCustomize()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("自定义")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(height: 36)
+                        .padding(.horizontal, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("railSlot_customize")
                 }
             }
             .padding(.vertical, 6)
@@ -280,8 +275,17 @@ struct EdgeQuickRailView: View {
         .animation(.spring(response: 0.22, dampingFraction: 0.80), value: selected)
     }
 
-    static func clampAnchorTopY(rawY: CGFloat, containerHeight: CGFloat, safeTop: CGFloat, safeBottom: CGFloat) -> CGFloat {
-        let totalHeight = CGFloat(EdgeQuickRailSlot.allCases.count) * 54.0 + 16.0
+    static func clampAnchorTopY(
+        rawY: CGFloat,
+        containerHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        slotCount: Int = EdgeQuickRailSlot.defaultOrder.count,
+        includeCustomizeFooter: Bool = false
+    ) -> CGFloat {
+        let count = max(1, slotCount)
+        let footerHeight: CGFloat = includeCustomizeFooter ? 40.0 : 0.0
+        let totalHeight = CGFloat(count) * 54.0 + 16.0 + footerHeight
         let minTop = safeTop + 20.0
         let maxTop = max(minTop, containerHeight - safeBottom - totalHeight - 20.0)
         // Anchor slot 1 center near touch-down Y0
@@ -294,6 +298,7 @@ struct EdgeQuickRailView: View {
 
 private struct EdgeQuickRailTouchHost: UIViewRepresentable {
     let triggerEdge: EdgeTriggerSide
+    let visibleSlots: [EdgeQuickRailSlot]
     let safeTop: CGFloat
     let safeBottom: CGFloat
     let onReveal: (EdgeTriggerSide, CGFloat) -> Void
@@ -315,6 +320,7 @@ private struct EdgeQuickRailTouchHost: UIViewRepresentable {
 
     private func update(_ view: EdgeRailOverlayUIView) {
         view.triggerEdge = triggerEdge
+        view.visibleSlots = visibleSlots.isEmpty ? [.chat] : visibleSlots
         view.safeTop = safeTop
         view.safeBottom = safeBottom
         view.onReveal = onReveal
@@ -326,6 +332,7 @@ private struct EdgeQuickRailTouchHost: UIViewRepresentable {
 
 private final class EdgeRailOverlayUIView: UIView {
     var triggerEdge: EdgeTriggerSide = .right
+    var visibleSlots: [EdgeQuickRailSlot] = EdgeQuickRailSlot.defaultOrder
     var safeTop: CGFloat = 44
     var safeBottom: CGFloat = 34
     var onReveal: ((EdgeTriggerSide, CGFloat) -> Void)?
@@ -350,9 +357,13 @@ private final class EdgeRailOverlayUIView: UIView {
     private var revealed = false
     private var cancelledBySlope = false
     private var anchorTopY: CGFloat = 200
-    private var currentSlot: EdgeQuickRailSlot? = .chat
+    private var currentSlotIndex: Int? = 0
     private var inCancelZone = false
     private var hitBoundary = false
+
+    private var activeSlotList: [EdgeQuickRailSlot] {
+        visibleSlots.isEmpty ? [.chat] : visibleSlots
+    }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01, bounds.width > 0 else { return nil }
@@ -379,7 +390,7 @@ private final class EdgeRailOverlayUIView: UIView {
         cancelledBySlope = false
         inCancelZone = false
         hitBoundary = false
-        currentSlot = .chat
+        currentSlotIndex = 0
         TapticAudioEngine.shared.prepare()
     }
 
@@ -389,6 +400,7 @@ private final class EdgeRailOverlayUIView: UIView {
         let dx = pt.x - startPoint.x
         let dy = pt.y - startPoint.y
         let inwardDx = touchSide == .right ? -dx : dx
+        let slots = activeSlotList
 
         if !revealed {
             if abs(dy) > 18 && abs(dx) <= abs(dy) * directionalSlope {
@@ -401,9 +413,10 @@ private final class EdgeRailOverlayUIView: UIView {
                     rawY: startPoint.y,
                     containerHeight: bounds.height,
                     safeTop: safeTop,
-                    safeBottom: safeBottom
+                    safeBottom: safeBottom,
+                    slotCount: slots.count
                 )
-                currentSlot = .chat
+                currentSlotIndex = 0
                 inCancelZone = false
                 hitBoundary = false
                 TapticAudioEngine.shared.play(.reveal)
@@ -417,7 +430,7 @@ private final class EdgeRailOverlayUIView: UIView {
         if distFromEdge <= cancelEdgeDistance {
             if !inCancelZone {
                 inCancelZone = true
-                currentSlot = nil
+                currentSlotIndex = nil
                 TapticAudioEngine.shared.play(.cancel)
                 onSlotChanged?(nil, true)
             }
@@ -430,17 +443,17 @@ private final class EdgeRailOverlayUIView: UIView {
 
         // Compute slot index with 6pt hysteresis dead-zone & boundary detection
         let relY = pt.y - anchorTopY
-        let count = EdgeQuickRailSlot.allCases.count
+        let count = slots.count
         let maxY = CGFloat(count) * slotHeight
         if relY < 0 || relY > maxY {
             if !hitBoundary {
                 hitBoundary = true
                 TapticAudioEngine.shared.play(.boundary)
             }
-            let clampedSlot: EdgeQuickRailSlot = relY < 0 ? .chat : .settings
-            if currentSlot != clampedSlot {
-                currentSlot = clampedSlot
-                onSlotChanged?(clampedSlot, false)
+            let clampedIdx = relY < 0 ? 0 : count - 1
+            if currentSlotIndex != clampedIdx {
+                currentSlotIndex = clampedIdx
+                onSlotChanged?(slots[clampedIdx], false)
             }
             lastY = pt.y
             lastTime = touch.timestamp
@@ -450,10 +463,8 @@ private final class EdgeRailOverlayUIView: UIView {
         }
 
         let rawIdx = max(0, min(count - 1, Int(floor(relY / slotHeight))))
-        let nextSlot = EdgeQuickRailSlot(rawValue: rawIdx) ?? .chat
-
-        if let prev = currentSlot, prev != nextSlot {
-            let boundaryY = CGFloat(nextSlot.rawValue > prev.rawValue ? prev.rawValue + 1 : prev.rawValue) * slotHeight
+        if let prevIdx = currentSlotIndex, prevIdx != rawIdx {
+            let boundaryY = CGFloat(rawIdx > prevIdx ? prevIdx + 1 : prevIdx) * slotHeight
             if abs(relY - boundaryY) < hysteresis {
                 lastY = pt.y
                 lastTime = touch.timestamp
@@ -461,16 +472,16 @@ private final class EdgeRailOverlayUIView: UIView {
             }
         }
 
-        if currentSlot != nextSlot {
+        if currentSlotIndex != rawIdx {
             let dt = max(0.008, touch.timestamp - lastTime)
             let velocity = (pt.y - lastY) / CGFloat(dt)
-            currentSlot = nextSlot
-            if nextSlot == .chat {
+            currentSlotIndex = rawIdx
+            if rawIdx == 0 {
                 TapticAudioEngine.shared.play(.homeAnchor)
             } else {
-                TapticAudioEngine.shared.play(.tick(slotIndex: nextSlot.rawValue, velocity: velocity))
+                TapticAudioEngine.shared.play(.tick(slotIndex: rawIdx, velocity: velocity))
             }
-            onSlotChanged?(nextSlot, false)
+            onSlotChanged?(slots[rawIdx], false)
         }
         lastY = pt.y
         lastTime = touch.timestamp
@@ -484,9 +495,10 @@ private final class EdgeRailOverlayUIView: UIView {
         defer { resetTracking() }
 
         if revealed {
-            if !inCancelZone, let slot = currentSlot {
+            let slots = activeSlotList
+            if !inCancelZone, let idx = currentSlotIndex, idx >= 0, idx < slots.count {
                 TapticAudioEngine.shared.play(.confirm)
-                onFinish?(slot)
+                onFinish?(slots[idx])
             } else {
                 onFinish?(nil)
             }

@@ -214,6 +214,14 @@ export async function getKbFolderTree(params = {}, opts = {}) {
   for (const list of [groups.index, groups.archive]) list.sort((a, b) => a.name.localeCompare(b.name));
   return { ok: true, folder: { ...rec.meta }, groups };
 }
+const SORT_CMPS = Object.freeze({
+  chapter_asc: (a, b) => (a.chapterIndex - b.chapterIndex) || a.path.localeCompare(b.path) || (a.matchOffset - b.matchOffset),
+  chapter_desc: (a, b) => (b.chapterIndex - a.chapterIndex) || b.path.localeCompare(a.path) || (a.matchOffset - b.matchOffset),
+  relevance: (a, b) => (b.score - a.score) || (a.chapterIndex - b.chapterIndex)
+});
+export const isKbSummaryMarkdownPath = p => /^(?:索引|档案)\/.+\.md$/i.test(String(p || '').trim());
+export const resolveKbReadDefaultLimit = p => (isKbSummaryMarkdownPath(p) ? 12000 : 8000);
+export const normalizeKbSearchSort = raw => (Object.hasOwn(SORT_CMPS, String(raw || '').trim().toLowerCase()) ? String(raw).trim().toLowerCase() : 'relevance');
 export async function readKbFileRange(params = {}, opts = {}) {
   if (useNative(opts)) return postKbApi('read-range', params, opts);
   const { folderId, rec, error } = getRec(params);
@@ -228,7 +236,7 @@ export async function readKbFileRange(params = {}, opts = {}) {
   if (!file) return { ok: false, error: `文件不存在：${check.path}` };
   const chars = Array.from(file.content);
   const offset = Math.max(0, Math.round(Number(params?.offset) || 0));
-  const limit = clampInt(params?.limit, 1, 32000, 8000);
+  const limit = clampInt(params?.limit, 1, 32000, resolveKbReadDefaultLimit(check.path));
   const nextOffset = Math.min(chars.length, offset + limit);
   return {
     ok: true, folderId, path: check.path, title: chMeta?.title || check.path.split('/').pop(),
@@ -259,13 +267,14 @@ export async function writeKbFile(params = {}, opts = {}) {
   return { ok: true, folderId, path: check.path, charCount: content.length, updatedAtMs: now };
 }
 export async function searchKbFolder(params = {}, opts = {}) {
-  if (useNative(opts)) return postKbApi('search', params, opts);
+  const sort = normalizeKbSearchSort(params?.sort);
+  if (useNative(opts)) return postKbApi('search', { ...params, ...(params?.sort != null ? { sort } : {}) }, opts);
   const t0 = Date.now();
   const { folderId, rec, error } = getRec(params);
   if (error) return error;
   const query = String(params?.query || '').trim();
   const tokens = tokenizeQuery(query);
-  if (!tokens.length) return { ok: true, folderId, engine: 'local-fallback', elapsedMs: 0, totalChapters: rec.chapters.length, hits: [] };
+  if (!tokens.length) return { ok: true, folderId, engine: 'local-fallback', sort, elapsedMs: 0, totalChapters: rec.chapters.length, hits: [] };
   const fromIdx = Number(params?.chapterFrom) > 0 ? Math.round(Number(params.chapterFrom)) : 1;
   const toIdx = Number(params?.chapterTo) > 0 ? Math.round(Number(params.chapterTo)) : Number.MAX_SAFE_INTEGER;
   const lowerQ = query.toLowerCase();
@@ -279,9 +288,9 @@ export async function searchKbFolder(params = {}, opts = {}) {
       const score = Math.round(((matched / tokens.length) * 10 + (lower.includes(lowerQ) ? 1.5 : 0)) * 1000) / 1000;
       return [{ chapterIndex: ch.index, path: ch.path, title: ch.title, score, ...buildSnippet(text, tokens, lowerQ) }];
     })
-    .sort((a, b) => (b.score - a.score) || (a.chapterIndex - b.chapterIndex))
+    .sort(SORT_CMPS[sort])
     .slice(0, clampInt(params?.limit, 1, 20, 8));
-  return { ok: true, folderId, engine: 'local-fallback', elapsedMs: Date.now() - t0, totalChapters: rec.chapters.length, hits };
+  return { ok: true, folderId, engine: 'local-fallback', sort, elapsedMs: Date.now() - t0, totalChapters: rec.chapters.length, hits };
 }
 export async function deleteKbFolder(params = {}, opts = {}) {
   const folderId = resolveFolderIdArg(params);

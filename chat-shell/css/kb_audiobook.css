@@ -1,0 +1,121 @@
+/* Wave 5D-2 Portable KB Audiobook Control Bar & Resume Strip (Obsidian / Paper dual theme tokens). */
+
+.kb-ab-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-soft);
+}
+
+.kb-ab-bar.is-playing {
+  border-color: var(--accent);
+}
+
+.kb-ab-head,
+.kb-ab-controls,
+.kb-ab-sleep-row,
+.kb-ab-pills,
+.kb-ab-resume,
+.kb-ab-resume-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-ab-head,
+.kb-ab-resume {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.kb-ab-controls,
+.kb-ab-sleep-row,
+.kb-ab-pills {
+  flex-wrap: wrap;
+}
+
+.kb-ab-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.kb-ab-titles strong {
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-ab-ch {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-ab-countdown {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.kb-ab-countdown:empty {
+  display: none;
+}
+
+.kb-ab-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.kb-ab-pill.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.kb-ab-resume {
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.kb-ab-resume.is-saved {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-subtle));
+}
+
+.kb-ab-resume-text {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  min-width: 0;
+  flex: 1 1 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-ab-resume-btns {
+  flex-shrink: 0;
+}

@@ -29,12 +29,16 @@ enum AssistantKbZipUnpacker {
             }
             for (idx, entry) in targets.enumerated() {
                 let title = AssistantKbPathGuard.stripExtension(entry.name)
-                if AssistantKbPathGuard.fileExtension(entry.name) == "docx" {
+                let entryExt = AssistantKbPathGuard.fileExtension(entry.name)
+                if entryExt == "docx" {
                     let nested = tempDir.appendingPathComponent("nested_\(idx).docx")
                     defer { try? FileManager.default.removeItem(at: nested) }
                     let summary = try reader.extractEntry(entry, to: nested)
                     try addCumulative(&cumulative, delta: summary.bytesRead)
                     try consume(entry.name, title, try extractDocx(url: nested, cumulative: &cumulative))
+                } else if entryExt == "pdf" {
+                    let raw = try readEntryGuarded(reader: reader, entry: entry, cumulative: &cumulative)
+                    try consume(entry.name, title, try OfflinePdfExtractor.extractForKnowledgeBase(data: raw))
                 } else {
                     let raw = try readEntryGuarded(reader: reader, entry: entry, cumulative: &cumulative)
                     try consume(entry.name, title, AssistantKbTextDecoder.decodeTextData(raw))

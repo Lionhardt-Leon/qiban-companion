@@ -17,7 +17,7 @@ import org.json.JSONObject;
  * derived sidecar SQLite WAL index in {@code <cacheRoot>/QibanKbIndex/kb-index.sqlite3}
  * with automatic FTS5 -> FTS4 -> LIKE downgrade and corruption self-healing.
  */
-final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
+final class AndroidAssistantKbBridge implements AssistantKbQuerySupport.SortableKbSearchIndex {
     private static final Map<MainActivity, AndroidAssistantKbBridge> ATTACHED =
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final List<String> DDL = List.of(
@@ -171,10 +171,21 @@ final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
             String folderId, String query, List<String> tokens,
             Integer chapterFrom, Integer chapterTo, int limit
     ) {
+        return searchSorted(folderId, query, tokens, chapterFrom, chapterTo, limit,
+                AssistantKbQuerySupport.SearchSort.RELEVANCE);
+    }
+
+    @Override
+    public synchronized List<AssistantKbModels.SearchHit> searchSorted(
+            String folderId, String query, List<String> tokens,
+            Integer chapterFrom, Integer chapterTo, int limit,
+            AssistantKbQuerySupport.SearchSort sort
+    ) {
         SQLiteDatabase d = requireOpen();
         List<AssistantKbModels.IndexedChapter> candidates = new ArrayList<>();
         List<String> args = new ArrayList<>();
         StringBuilder where = new StringBuilder();
+        String order = AssistantKbQuerySupport.sqlOrderClause(engine, sort);
         String sql;
         if ("fts5".equals(engine)) {
             args.add(UnifiedMemoryTextRanker.buildFts5MatchExpr(tokens));
@@ -182,14 +193,14 @@ final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
             args.add(folderId);
             appendRangeFilter(where, args, chapterFrom, chapterTo);
             sql = "SELECT " + COLS + " FROM kb_chapters_fts JOIN kb_chapters d ON d.doc_id = kb_chapters_fts.rowid"
-                    + where + " ORDER BY bm25(kb_chapters_fts) LIMIT 120;";
+                    + where + order;
         } else if ("fts4".equals(engine)) {
             args.add(UnifiedMemoryTextRanker.buildFts4MatchExpr(tokens));
             where.append(" WHERE kb_chapters_fts4 MATCH ? AND d.folder_id = ?");
             args.add(folderId);
             appendRangeFilter(where, args, chapterFrom, chapterTo);
             sql = "SELECT " + COLS + " FROM kb_chapters_fts4 JOIN kb_chapters d ON d.doc_id = kb_chapters_fts4.docid"
-                    + where + " ORDER BY d.chapter_index ASC LIMIT 160;";
+                    + where + order;
         } else {
             StringBuilder like = new StringBuilder();
             int cap = Math.min(8, tokens.size());
@@ -203,7 +214,7 @@ final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
             where.append(" WHERE (").append(like).append(") AND d.folder_id = ?");
             args.add(folderId);
             appendRangeFilter(where, args, chapterFrom, chapterTo);
-            sql = "SELECT " + COLS + " FROM kb_chapters d" + where + " ORDER BY d.chapter_index ASC LIMIT 160;";
+            sql = "SELECT " + COLS + " FROM kb_chapters d" + where + order;
         }
         try (Cursor c = d.rawQuery(sql, args.toArray(new String[0]))) {
             while (c.moveToNext()) {
@@ -215,7 +226,7 @@ final class AndroidAssistantKbBridge implements AssistantKbStore.KbSearchIndex {
             resetCorruptDatabase();
             return List.of();
         }
-        return AssistantKbSplitter.rankChapterCandidates(candidates, tokens, chapterFrom, chapterTo, limit);
+        return AssistantKbQuerySupport.rankChapterCandidates(candidates, tokens, chapterFrom, chapterTo, limit, sort);
     }
 
     private void appendRangeFilter(

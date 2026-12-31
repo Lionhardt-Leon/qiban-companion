@@ -438,6 +438,7 @@
     const hStr=Number(t.hapticStrength??0.75),sVol=Number(t.soundVolume??0.35);
     const swatchHtml=`<div class="tuning-block"><span style="font-size:15px">主题强调色</span><div class="swatch-grid">${ACCENT_PRESETS.map(p=>`<button type="button" class="swatch-btn${uiAccent===p.id?' active':''}" data-accent="${p.id}" aria-label="${p.name}"><span class="swatch-dot" style="background:${p.color}"></span><small>${p.name}</small></button>`).join('')}</div></div>`;
     const tapticHtml=`${options('trigger-edge','边缘快切触发侧',[['right','右边缘'],['left','左边缘'],['both','双侧边缘']],t.triggerEdge||'right')}`
+      +`${nav('customize-rail','自定义侧滑快切栏','slider.horizontal.3','自由排序或显示 / 隐藏（含「办公」直达）')}`
       +`${check('taptic-haptic-on','交互震动反馈（六段式）',t.hapticEnabled!==false)}`
       +`<div class="tuning-block">${slider('taptic-haptic-str','震动强度',hStr,0,1,.05)}<div class="preset-row">${[['轻盈 0.45',0.45],['均衡 0.75',0.75],['机械 1.00',1.0]].map(([lbl,val])=>`<button type="button" class="preset-pill${Math.abs(hStr-val)<0.04?' active':''}" data-haptic-preset="${val}">${lbl}</button>`).join('')}</div></div>`
       +`${check('taptic-sound-on','交互微音效（与音乐共存 · 播音自动静默）',t.soundEnabled!==false)}`
@@ -739,6 +740,8 @@
       }
       case 'close':
         return close();
+      case 'customize-rail':
+        return call('openQuickRailEditor');
       case 'chat':
       case 'game':
         close();

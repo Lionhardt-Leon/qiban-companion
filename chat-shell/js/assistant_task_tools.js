@@ -268,7 +268,7 @@ export function buildAssistantTaskTools({
       return { text: `共 ${res.tasks.length} 条任务（逾期 ${res.overdueCount} 条）：\n${lines.join('\n')}`, isError: false };
     }),
     makeTool(TASK_UPDATE_TOOL, TOOL_DEFS.update, async (args = {}, ctx = {}) => {
-      const patch = { id: args.id };
+      const patch = { id: args.id, domain: 'office' };
       for (const k of ['title', 'notes', 'kind', 'repeatRule', 'status']) {
         if (args[k] !== undefined) patch[k] = args[k];
       }

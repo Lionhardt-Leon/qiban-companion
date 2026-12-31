@@ -145,7 +145,9 @@ enum SpeechWAV {
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
             if rawType == AVAudioSession.InterruptionType.began.rawValue {
                 Task { @MainActor [weak self] in
-                    guard let self, self.busy else { return }
+                    guard let self else { return }
+                    self.lifecycle?.setAudiobookPlaying(false)
+                    guard self.busy else { return }
                     self.stop()
                     self.status = "语音播放被系统中断"
                 }
@@ -154,6 +156,7 @@ enum SpeechWAV {
         mediaResetObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lifecycle?.setAudiobookPlaying(false)
                 self.stop()
                 self.system = nil
                 self.status = "系统音频服务已重置"
@@ -170,6 +173,9 @@ enum SpeechWAV {
     }
     func setVoiceCallActive(_ active: Bool, keepAliveInBackground: Bool = false) {
         lifecycle?.setVoiceCallState(active: active, keepAliveInBackground: keepAliveInBackground)
+    }
+    func setAudiobookPlaying(_ playing: Bool) {
+        lifecycle?.setAudiobookPlaying(playing)
     }
     func reload(){
         let packs=library.allInstalledPacks()

@@ -4,7 +4,9 @@ import {
   getKbFolderTree,
   getMountedKbFolder,
   listKbFolders,
+  normalizeKbSearchSort,
   readKbFileRange,
+  resolveKbReadDefaultLimit,
   searchKbFolder,
   writeKbFile
 } from './assistant_kb_client.js';
@@ -49,26 +51,31 @@ const KB_LIST_DEF = makeDef(
 
 const KB_SEARCH_DEF = makeDef(
   ASSISTANT_KB_SEARCH_TOOL,
-  '在知识库原著分章中执行全文检索（支持章节范围过滤），返回命中章号、路径、匹配偏移与上下文摘录。',
+  '在知识库原著分章中执行全文检索（支持章节范围与排序），返回命中章号、路径、匹配偏移与上下文摘录。遇到“第一个/最早/首次”等顺序考据问题时务必传 sort: "chapter_asc"，遇到“最后/结局”传 sort: "chapter_desc"。',
   {
     query: strProp('检索关键词或专有名词（2~50字）'),
     folderId: strProp('可选：目标文件夹 ID；省略时自动使用当前会话已挂载文件夹'),
     chapterFrom: intProp('可选：起始章号（1-indexed）'),
     chapterTo: intProp('可选：结束章号（1-indexed）'),
-    limit: intProp('可选：返回命中条数（1~20，默认 8）')
+    limit: intProp('可选：返回命中条数（1~20，默认 8）'),
+    sort: Object.freeze({
+      type: 'string',
+      enum: Object.freeze(['relevance', 'chapter_asc', 'chapter_desc']),
+      description: '可选：排序方式（relevance 默认相关度；chapter_asc 按章号升序查首次/最早；chapter_desc 按章号倒序查最后/结局）'
+    })
   },
   ['query']
 );
 
 const KB_READ_DEF = makeDef(
   ASSISTANT_KB_READ_TOOL,
-  '按字符偏移零截断分页精读知识库文件（索引、档案或原著分章），返回 hasMore 与 nextOffset 以便续读。',
+  '按字符偏移零截断分页精读知识库文件（索引、档案或原著分章），返回 totalChars、hasMore 与 nextOffset 以便续读。',
   {
     folderId: strProp('可选：目标文件夹 ID；省略时自动使用当前会话已挂载文件夹'),
     path: strProp('相对路径（如「索引/分卷与分章梗概.md」「原著分章/0001_第一章.txt」），与 chapterIndex 二选一'),
     chapterIndex: intProp('可选：直接按章号（1-indexed）读取对应原著分章'),
     offset: intProp('可选：起始字符偏移（默认 0）'),
-    limit: intProp('可选：单次读取字符数（默认 8000，上限 32000）')
+    limit: intProp('可选：单次读取字符数（索引/*.md 与档案/*.md 默认 12000 一次读全不腰斩；原著分章默认 8000；上限 32000）')
   }
 );
 
@@ -159,24 +166,28 @@ export async function runKbSearchTool(args = {}, opts = {}) {
   if (!folderId) return { text: '未指定 folderId，且当前会话尚未挂载知识库文件夹。请先调用 qiban_kb_list 查看可用文件夹。', isError: true };
   const query = String(args?.query || '').trim();
   if (!query) return { text: '缺少检索关键词 query。', isError: true };
+  const sort = args?.sort != null ? normalizeKbSearchSort(args.sort) : '';
   const res = await searchKbFolder({
     folderId,
     query,
     ...(args?.chapterFrom != null ? { chapterFrom: args.chapterFrom } : {}),
     ...(args?.chapterTo != null ? { chapterTo: args.chapterTo } : {}),
+    ...(sort ? { sort } : {}),
     limit: args?.limit || 8
   }, makeClientOpts(opts));
   if (!res?.ok) return { text: `知识库检索失败：${res?.error || '未知错误'}`, isError: true };
   const hits = Array.isArray(res.hits) ? res.hits : [];
   if (!hits.length) {
-    return { text: `在知识库（${folderId}，共 ${res.totalChapters || 0} 章）中未检索到与「${query}」匹配的片段。`, isError: false, folderId, hits: [] };
+    return { text: `在知识库（${folderId}，共 ${res.totalChapters || 0} 章）中未检索到与「${query}」匹配的片段。`, isError: false, folderId, sort: res.sort || sort || 'relevance', hits: [] };
   }
-  const lines = [`【知识库检索命中（共 ${hits.length} 条，引擎：${res.engine || 'fts5'}）】`];
+  const appliedSort = res.sort || sort || 'relevance';
+  const sortLabel = appliedSort === 'chapter_asc' ? ' · 排序：按章号升序' : (appliedSort === 'chapter_desc' ? ' · 排序：按章号倒序' : '');
+  const lines = [`【知识库检索命中（共 ${hits.length} 条，引擎：${res.engine || 'fts5'}${sortLabel}）】`];
   hits.forEach((h, idx) => {
     lines.push(`${idx + 1}. 第${h.chapterIndex}章《${h.title}》（path: ${h.path}，offset: ${h.matchOffset}）\n   ${h.snippet}`);
   });
   lines.push('提示：可调用 qiban_kb_read_range 传入 path/chapterIndex 与 offset 精读完整原文。');
-  return { text: lines.join('\n'), isError: false, folderId, hits };
+  return { text: lines.join('\n'), isError: false, folderId, sort: appliedSort, hits };
 }
 
 export async function runKbReadRangeTool(args = {}, opts = {}) {
@@ -185,12 +196,13 @@ export async function runKbReadRangeTool(args = {}, opts = {}) {
   const hasPath = Boolean(String(args?.path || '').trim());
   const hasIdx = Number(args?.chapterIndex) >= 1;
   if (!hasPath && !hasIdx) return { text: '请提供待读取的文件 path 或章号 chapterIndex。', isError: true };
+  const pathStr = hasPath ? String(args.path).trim() : '';
   const res = await readKbFileRange({
     folderId,
-    ...(hasPath ? { path: String(args.path).trim() } : {}),
+    ...(hasPath ? { path: pathStr } : {}),
     ...(hasIdx ? { chapterIndex: Math.round(Number(args.chapterIndex)) } : {}),
     offset: args?.offset ?? 0,
-    limit: args?.limit ?? 8000
+    limit: args?.limit ?? resolveKbReadDefaultLimit(pathStr)
   }, makeClientOpts(opts));
   if (!res?.ok) {
     return { text: `读取失败：${res?.error || '未知错误'}`, isError: true, blocked: Boolean(res?.blocked), code: res?.code || '' };

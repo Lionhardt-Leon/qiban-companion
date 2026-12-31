@@ -168,7 +168,10 @@ export function buildMessageRow(m, { conv, character, isAssistant, isLastAssista
       ? renderSafeDisplayHtml(m.text || '', { isAssistant })
       : renderUserMessageHtml(m.text || ''));
   if (m.role === 'assistant' && m.text) {
-    hydrateRichBlocks(content, { onNotice: showToast });
+    hydrateRichBlocks(content, {
+      onNotice: showToast,
+      sourceContext: { conversationId: conv?.id || '', conversationTitle: conv?.title || '', messageId: m.id }
+    });
   }
   bubble.appendChild(content);
   appendOfficeGuardBanners(bubble, m, { conv, isLastAssistant, onQuickAction, onForceKbVerify });

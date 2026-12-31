@@ -36,7 +36,7 @@ final class AssistantKbModels {
     static final int DEFAULT_SEARCH_LIMIT = 8;
     static final int MAX_SEARCH_LIMIT = 20;
 
-    static final Set<String> TEXT_EXTENSIONS = Set.of("txt", "md", "csv", "json", "docx");
+    static final Set<String> TEXT_EXTENSIONS = Set.of("txt", "md", "csv", "json", "docx", "pdf");
     static final Set<String> SUMMARY_STATUSES = Set.of("idle", "running", "paused", "completed", "partial");
 
     enum ErrorCode {

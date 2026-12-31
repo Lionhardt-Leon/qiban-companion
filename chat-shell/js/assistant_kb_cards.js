@@ -51,7 +51,7 @@ export function renderKbTreeGroupsHtml(folderId, groups, query) {
   }).join('');
 }
 
-export function renderKbCardHtml(folder, { live, mountedId, canMount, expandedId, tree, filter, armedDel, importing, busy }) {
+export function renderKbCardHtml(folder, { live, mountedId, canMount, expandedId, tree, filter, armedDel, importing, busy, resumeHtml = '' }) {
   const id = escapeHtml(folder.folderId);
   const p = resolveKbProgress(folder, live);
   const isMounted = mountedId === folder.folderId;
@@ -78,6 +78,7 @@ export function renderKbCardHtml(folder, { live, mountedId, canMount, expandedId
       <div class="kb-prog-track"><div class="kb-prog-fill ${tone}" data-kb-prog-fill="${id}" style="transform:scaleX(${scale})"></div></div>
       ${p.running ? '<div class="kb-wake-hint">建档中保持亮屏更快（随时支持暂停续跑）</div>' : ''}
     </div>
+    ${resumeHtml}
     <div class="kb-card-actions">
       ${actionMain}${retryBtn}
       <button type="button" class="btn kb-mini-btn kb-mount-btn ${isMounted ? 'is-mounted' : ''}" data-kb-mount="${id}" ${canMount ? '' : 'disabled title="仅助理私聊支持挂载"'}>${isMounted ? '已挂载' : '挂载到当前对话'}</button>

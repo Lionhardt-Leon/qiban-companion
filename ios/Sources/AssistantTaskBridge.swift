@@ -57,13 +57,7 @@ final class UserNotificationTaskScheduler: AssistantTaskNotificationScheduling, 
             return AssistantTaskNotificationResult(scheduled: false, permissionNote: "未授予系统通知权限，任务已保存至应用内清单。")
         }
         let content = UNMutableNotificationContent()
-        content.title = task.kind == .plan ? "栖伴计划" : "栖伴提醒"
-        content.body = task.title
-        if !task.notes.isEmpty {
-            content.subtitle = String(task.notes.prefix(80))
-        }
-        content.sound = .default
-        content.userInfo = ["kind": "assistantTask", "taskId": task.id, "sessionId": task.sessionId ?? ""]
+        CompanionReminderSupport.populateNotificationContent(content, task: task)
         let comps = AssistantTaskSchedule.triggerDateComponents(dueAtMs: dueAtMs, repeatRule: task.repeatRule, calendar: calendar)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: task.repeatRule != .none)
         let req = UNNotificationRequest(identifier: Self.notificationIdentifier(for: task.id), content: content, trigger: trigger)
@@ -195,9 +189,10 @@ final class AssistantTaskBridge: @unchecked Sendable {
     }
 
     static func extractSessionId(fromNotificationUserInfo userInfo: [AnyHashable: Any]) -> String? {
-        guard (userInfo["kind"] as? String) == "assistantTask" else { return nil }
-        let sid = (userInfo["sessionId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return sid.isEmpty ? nil : sid
+        guard case let .office(sessionId, _) = CompanionReminderSupport.extractNotificationRoute(from: userInfo) else {
+            return nil
+        }
+        return sessionId
     }
 
     func handlePost(relative: String, reqBody: Data) async -> (String, Data)? {
@@ -231,7 +226,9 @@ final class AssistantTaskBridge: @unchecked Sendable {
         let filter = AssistantTaskFilter(
             status: body["status"] as? String,
             kind: body["kind"] as? String,
-            sessionId: body["sessionId"] as? String
+            sessionId: body["sessionId"] as? String,
+            domain: body["domain"] as? String,
+            characterId: body["characterId"] as? String
         )
         let now = store.currentNowMs()
         let result = await store.list(filter: filter)
@@ -251,6 +248,9 @@ final class AssistantTaskBridge: @unchecked Sendable {
             kind: kind,
             dueAtMs: dueAtMs,
             repeatRule: AssistantTaskRepeatRule.normalize(body["repeatRule"] as? String),
+            domain: AssistantTaskDomain.normalize(body["domain"] as? String),
+            characterId: body["characterId"] as? String,
+            characterName: body["characterName"] as? String,
             sessionId: body["sessionId"] as? String
         ))
         let notif = await scheduler.schedule(task: task)
@@ -264,9 +264,13 @@ final class AssistantTaskBridge: @unchecked Sendable {
         let kind: AssistantTaskKind? = (body["kind"] as? String).map { AssistantTaskKind.normalize($0, hasDueAt: dueAtMs != nil) }
         let repeatRule: AssistantTaskRepeatRule? = (body["repeatRule"] as? String).map { AssistantTaskRepeatRule.normalize($0) }
         let status: AssistantTaskStatus? = (body["status"] as? String).map { AssistantTaskStatus.normalize($0) }
+        let expectedDomain: AssistantTaskDomain? = (body["domain"] as? String).flatMap { raw in
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : AssistantTaskDomain.normalize(raw)
+        }
         guard let task = try await store.update(AssistantTaskUpdatePatch(
             id: id, title: body["title"] as? String, notes: body["notes"] as? String,
-            kind: kind, dueAtMs: dueAtMs, clearDueAt: clearDueAt, repeatRule: repeatRule, status: status
+            kind: kind, dueAtMs: dueAtMs, clearDueAt: clearDueAt, repeatRule: repeatRule, status: status,
+            expectedDomain: expectedDomain
         )) else {
             return errorJSON("404 Not Found", "task not found")
         }
@@ -311,8 +315,13 @@ final class AssistantTaskBridge: @unchecked Sendable {
 
     private func handleDelete(_ body: [String: Any]) async throws -> (String, Data) {
         let id = try requireId(body)
-        let deleted = try await store.delete(id: id)
-        await scheduler.cancel(taskId: id)
+        let expectedDomain: AssistantTaskDomain? = (body["domain"] as? String).flatMap { raw in
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : AssistantTaskDomain.normalize(raw)
+        }
+        let deleted = try await store.delete(id: id, expectedDomain: expectedDomain)
+        if deleted {
+            await scheduler.cancel(taskId: id)
+        }
         return ("200 OK", AssistantTaskCodec.encodeJSON(["ok": true, "deleted": deleted, "id": id]))
     }
 

@@ -64,11 +64,12 @@ export function buildContactsDirectory(store = null, searchQuery = '') {
   for (const ch of charById.values()) {
     const threads = privateByChar.get(ch.id) || [];
     const latest = threads[0] || null;
-    const mode = latest?.mode === 'assistant' || (!latest && ch.mode === 'assistant') ? 'assistant' : 'companion';
-    const badge = mode === 'assistant' ? '办公' : '伴侣';
+    const isBuiltin = ch.isBuiltinAssistant === true || ch.id === 'qiban_builtin_office_assistant';
+    const mode = isBuiltin || latest?.mode === 'assistant' || (!latest && ch.mode === 'assistant') ? 'assistant' : 'companion';
+    const badge = isBuiltin ? '内置办公' : (mode === 'assistant' ? '办公' : '伴侣');
     const desc = compactSnippet(ch.description) || compactSnippet((ch.tags || []).join(' · ')) || compactSnippet(ch.scenario) || compactSnippet(ch.prompt) || '点击开始对话';
     const updatedAt = Math.max(Number(latest?.updatedAt) || 0, Number(ch.updatedAt) || 0);
-    const haystack = `${ch.name || ''} ${ch.description || ''} ${(ch.tags || []).join(' ')} ${badge}`.toLowerCase();
+    const haystack = `${ch.name || ''} ${ch.description || ''} ${(ch.tags || []).join(' ')} ${badge} 办公助手`.toLowerCase();
     charEntries.push({
       kind: 'character',
       id: ch.id,
@@ -77,6 +78,7 @@ export function buildContactsDirectory(store = null, searchQuery = '') {
       avatar: ch.avatar || latest?.avatar || '',
       description: desc,
       mode,
+      isBuiltinAssistant: isBuiltin,
       badge,
       latestConvId: latest?.id || '',
       threadCount: threads.length,

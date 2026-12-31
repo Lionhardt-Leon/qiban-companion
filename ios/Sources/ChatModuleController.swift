@@ -35,6 +35,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var server:ChatModuleServer?
     var isMounted: Bool { webView != nil }
     var isSuspended: Bool { suspended }
+    var isAudiobookPlaying: Bool { bridgeRegistry.audiobookRemote.isAudiobookPlaying }
     var recoveryState: WebContentRecoveryState { webLifecycle.recoveryState }
     var recoveryDiagnostics: [String: Any] { recoveryCoordinator.diagnosticsSnapshot() }
     var serverDiagnostics: [String: Any] {
@@ -212,11 +213,14 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func suspend(_ value: Bool) {
         webLifecycle.setSuspended(value, webView: webView) {
             cancelRequests()
-            stopSpeech()
+            if !bridgeRegistry.audiobookRemote.isAudiobookPlaying {
+                stopSpeech()
+            }
         }
     }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
     func stopSpeech(){
+        bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "speech_stopped")
         speechRevision=UUID()
         speechQueue=[]
         currentSpeechID=""
@@ -326,6 +330,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func openAssistantSession(_ sessionId: String) {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        bridgeRegistry.pendingOpenAssistantHome = false
         guard ready, let view = webView else {
             bridgeRegistry.pendingAssistantSessionId = trimmed
             return
@@ -339,6 +344,33 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 contentWorld: .page
             )
         }
+    }
+    func openAssistantHome() {
+        bridgeRegistry.pendingAssistantSessionId = nil
+        bridgeRegistry.pendingCompanionTarget = nil
+        guard ready, let view = webView else {
+            bridgeRegistry.pendingOpenAssistantHome = true
+            return
+        }
+        bridgeRegistry.pendingOpenAssistantHome = false
+        Task {
+            _ = try? await view.callAsyncJavaScript(
+                "window.QibanNative?.openAssistantHome?.();",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+        }
+    }
+    func openCompanionChat(_ target: CompanionNotificationTarget) {
+        bridgeRegistry.pendingAssistantSessionId = nil
+        bridgeRegistry.pendingOpenAssistantHome = false
+        guard ready, let view = webView else {
+            bridgeRegistry.pendingCompanionTarget = target
+            return
+        }
+        bridgeRegistry.pendingCompanionTarget = nil
+        CompanionReminderSupport.invokeOpenCompanionChat(target, in: view)
     }
     func conversationMenu(new:Bool){Task{do{stopSpeech();guard let view=webView else{return};_ = try await view.callAsyncJavaScript("if(!window.QibanNative?.conversationSessions)throw Error('通讯页面尚未就绪，请重新打开'); await window.QibanNative.conversationSessions(action);",arguments:["action":new ? "new":"history"],in:nil,contentWorld:.page)}catch{self.error=error.localizedDescription}}}
     func openPane(_ value:ChatNativePane) {
@@ -368,8 +400,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             status = ""
             error = nil
             webLifecycle.markPageReady(webView: webView)
-            if let sid = bridgeRegistry.pendingAssistantSessionId ?? CompanionAppDelegate.consumePendingAssistantSessionId() {
+            if let target = bridgeRegistry.pendingCompanionTarget ?? CompanionAppDelegate.consumePendingCompanionTarget() {
+                openCompanionChat(target)
+            } else if let sid = bridgeRegistry.pendingAssistantSessionId ?? CompanionAppDelegate.consumePendingAssistantSessionId() {
                 openAssistantSession(sid)
+            } else if bridgeRegistry.pendingOpenAssistantHome {
+                openAssistantHome()
             }
             return ["ready": true]
         case "pageError":status="";error=body["message"] as? String ?? "通讯模块启动失败。";return ["shown":true]
@@ -427,7 +463,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 do{try await self.fetch(body,id:id)}catch{try? await self.emit(["type":"fetchError","id":id,"error":error.localizedDescription])}
             };return ["started":true]
         case "abort":if let id=body["id"] as? String{requests[id]?.cancel()};return ["cancelled":true]
-        case "speak":return try await speak(body)
+        case "speak":
+            bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "companion_speech")
+            return try await speak(body)
         case "listVoices":return ChatModuleBridgeRegistry.listVoices(store: store, speech: speech)
         case "prewarmVoices":
             let ids=body["voiceIDs"] as? [String] ?? []
@@ -488,8 +526,22 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "finishFile":return try await finishFile(body)
         case "exportFile":
             return try await ChatExportBridge.handleCommand(body, presenter: ChatModuleBridgeRegistry.topPresenter())
+        case _ where OfficeFilesBridge.handlesCommand(command):
+            return try await bridgeRegistry.officeFilesBridge.handle(command, body: body, presenter: ChatModuleBridgeRegistry.topPresenter())
+        case _ where OfficeInputBridge.handlesCommand(command):
+            return try await bridgeRegistry.officeInputBridge.handle(command, body: body, suspended: suspended)
+        case _ where KbAudiobookRemoteController.handlesCommand(command):
+            return bridgeRegistry.audiobookRemote.handle(command, body: body, speech: speech) { [weak self] action in
+                self?.dispatchAudiobookRemoteCommand(action)
+            }
         case "cancelFile":bridgeRegistry.cancelFile(body);return ["cancelled":true]
         case "clipboard":return ["text":UIPasteboard.general.string ?? ""]
+        case "copyText":
+            guard let text = body["text"] as? String, text.count <= 65_536 else {
+                throw CompanionError.message("复制内容过长。")
+            }
+            UIPasteboard.general.string = text
+            return ["copied": true]
         case "analyzeSticker":return try await ChatModuleBridgeRegistry.analyzeSticker(body, suspended: suspended, store: store)
         case "extractPdfText":return try await extractPdfText(body)
         case "setOrientation":
@@ -532,6 +584,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             await UIApplication.shared.open(url);return ["opened":true]
         default:throw CompanionError.message("当前 iOS 不支持此本地进程功能，请使用远程 HTTP MCP 服务。")
         }
+    }
+    private func dispatchAudiobookRemoteCommand(_ action: String) {
+        guard let script = KbAudiobookRemoteController.jsCommandDispatchScript(for: action) else { return }
+        webView?.evaluateJavaScript(script, completionHandler: nil)
     }
     private func emit(_ event:[String:Any]) async throws {
         guard let view=webView else{throw CancellationError()}
@@ -682,46 +738,28 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private func extractPdfText(_ body:[String:Any]) async throws -> [String:Any] {
         guard !suspended else { throw CompanionError.message("App 已挂起。") }
         let rawB64 = (body["dataBase64"] as? String) ?? (body["data"] as? String) ?? ""
-        guard !rawB64.isEmpty, rawB64.utf8.count <= 44_739_310 else {
-            throw CompanionError.message("PDF 文件为空或超过 32MB 大小上限。")
-        }
         let maxPages = max(1, min(200, (body["maxPages"] as? NSNumber)?.intValue ?? 200))
         let maxChars = max(1_000, min(120_000, (body["maxChars"] as? NSNumber)?.intValue ?? 120_000))
         let res = try await Task.detached(priority: .userInitiated) {
-            guard let data = Data(base64Encoded: rawB64), !data.isEmpty, data.count <= 32 * 1024 * 1024 else {
-                throw CompanionError.message("PDF 数据解码失败或超过 32MB 大小上限。")
-            }
+            let data = try OfflinePdfExtractor.decodeBase64Guarded(rawB64)
             return try Self.extractPdfTextData(data, maxPages: maxPages, maxChars: maxChars)
         }.value
         return ["text": res.text, "pageCount": res.pageCount, "extractedPages": res.extractedPages, "charCount": res.charCount, "truncated": res.truncated]
     }
     nonisolated static func extractPdfTextData(_ data:Data, maxPages:Int = 200, maxChars:Int = 120_000) throws -> ChatPdfExtractionResult {
-        let pageLimit = max(1, min(200, maxPages))
-        let charLimit = max(1_000, min(120_000, maxChars))
-        guard let doc = PDFDocument(data: data) else {
-            throw CompanionError.message("无法解析该 PDF 文件，请确认文件未损坏。")
-        }
-        if doc.isLocked && !doc.unlock(withPassword: "") {
-            throw CompanionError.message("该 PDF 受密码保护，暂无法提取文本。")
-        }
-        let totalPages = doc.pageCount
-        var output = "", extractedPages = 0, truncated = totalPages > pageLimit
-        for idx in 0..<min(totalPages, pageLimit) {
-            let pageText = (doc.page(at: idx)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            extractedPages += 1
-            guard !pageText.isEmpty else { continue }
-            let block = (totalPages > 1 ? "\n--- 第 \(idx + 1) 页 ---\n" : "") + pageText
-            let sep = output.isEmpty ? "" : "\n"
-            if output.count + sep.count + block.count > charLimit {
-                let remain = max(0, charLimit - output.count - sep.count)
-                if remain > 0 { output += sep + String(block.prefix(remain)) }
-                truncated = true
-                break
-            }
-            output += sep + block
-        }
-        let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ChatPdfExtractionResult(text: cleaned, pageCount: totalPages, extractedPages: extractedPages, charCount: cleaned.count, truncated: truncated)
+        let res = try OfflinePdfExtractor.extract(
+            data: data,
+            maxPages: max(1, min(200, maxPages)),
+            maxChars: max(1_000, min(120_000, maxChars)),
+            includePageMarkers: true
+        )
+        return ChatPdfExtractionResult(
+            text: res.text,
+            pageCount: res.pageCount,
+            extractedPages: res.extractedPages,
+            charCount: res.charCount,
+            truncated: res.truncated
+        )
     }
     func emitCallTurn(conversationID: String, userID: UUID, userText: String, assistantID: UUID, assistantText: String, spokenChinese: String?, spokenJapanese: String?, expressionId: String?) {
         var payload: [String: Any] = [

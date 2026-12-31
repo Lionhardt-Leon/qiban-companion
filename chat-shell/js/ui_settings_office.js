@@ -5,6 +5,8 @@ import { normalizeAssistantParams } from './mode_params.js';
 import { THINKING_LABELS, getThinkingLevelsForProvider, normalizeEffortForProvider } from './llm_request.js';
 import { bindOfficePromptCardEvents, renderOfficePromptCard } from './ui_office_prompt_card.js';
 import { bindOfficeCompactionEvents, renderOfficeCompactionSection } from './ui_settings_office_comp.js';
+import { listOfficeFiles } from './office_files_client.js';
+import { openOfficeFilesModal } from './ui_office_files_modal.js';
 
 export function renderOfficeSettingsSections({ settings, activeProvider }) {
   const ap = normalizeAssistantParams(settings?.assistantParams);
@@ -15,6 +17,16 @@ export function renderOfficeSettingsSections({ settings, activeProvider }) {
     <strong>办公助手模式专属参数</strong>
     <span>仅作用于办公助手及所有办公模式角色，与情感伴侣参数 1:1 物理隔离、互不串扰。</span>
   </div>
+  <section class="card-section">
+    <div class="of-entry-row">
+      <div style="min-width:0;flex:1">
+        <h3 style="margin:0 0 4px">办公文件目录（全部 AI 生成的 Word / Excel / ZIP / TXT）</h3>
+        <p class="hint-text" style="margin:0">自动归档每次生成的交付文档与图表导出文件，独立存放且不计入 .qbackup 备份体积。</p>
+      </div>
+      <span class="of-stat-pill" id="off-files-count-badge">读取中…</span>
+    </div>
+    <div class="row-inline"><button type="button" class="btn btn-primary" id="btn-open-office-files">打开办公文件目录</button></div>
+  </section>
   ${renderOfficePromptCard(settings)}
   <section class="card-section"><h3>办公采样、思考与双档输出上限</h3>
     <label class="field-label">办公温度 Temperature（默认 0.25，严谨事实与工具调用）：<strong id="val-off-temp">${ap.temperature.toFixed(2)}</strong><input id="off-temp" type="range" min="0" max="2" step="0.05" value="${ap.temperature}"></label>
@@ -113,6 +125,17 @@ export function bindOfficeSettingsEvents(container, {
   });
   bindOfficeCompactionEvents(container, { onSettingsSaved, showToast });
 
+  if (q('#btn-open-office-files')) {
+    const badge = q('#off-files-count-badge');
+    const syncBadge = total => {
+      if (badge) badge.textContent = `已存 ${Number(total) || 0} 个文件`;
+    };
+    void listOfficeFiles().then(res => syncBadge(res?.totalCount ?? res?.items?.length ?? 0)).catch(() => syncBadge(0));
+    q('#btn-open-office-files').onclick = () => {
+      const filesModal = container.ownerDocument?.getElementById?.('office-files-modal');
+      if (filesModal) openOfficeFilesModal(filesModal, { showToast, onChanged: s => syncBadge(s?.totalCount) });
+    };
+  }
   if (q('#btn-off-assist-tasks')) q('#btn-off-assist-tasks').onclick = () => onOpenAssistTasks?.();
   if (q('#btn-off-assist-memory')) q('#btn-off-assist-memory').onclick = () => onOpenAssistMemory?.();
   if (q('#btn-reset-office-params')) {

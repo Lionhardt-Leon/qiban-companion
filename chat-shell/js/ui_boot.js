@@ -23,6 +23,7 @@ import { mountStateCard } from './ui_state_card.js';
 import { interruptStreamingTts, refreshStreamingNativeVoices } from './tts_stream_service.js';
 import { hydrateAssistantCoreMemory } from './assistant_memory_client.js';
 import { refreshStateAfterBackupRestore } from './backup_restore_refresh.js';
+import { isAudiobookPlaybackActive } from './kb_audiobook_store.js';
 
 // 1. Forward pure-JS store/settings subscriptions to legacy document CustomEvents for Phase 2/3 chat-adapter compatibility.
 onStoreUpdated(detail => {
@@ -36,7 +37,7 @@ onSettingsUpdated(detail => {
 function applyChatVisible(visible) {
   const next = Boolean(visible);
   setChatHostVisible(next);
-  if (!next) {
+  if (!next && !isAudiobookPlaybackActive()) {
     void interruptStreamingTts('backgrounded');
     void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
   }
@@ -45,7 +46,9 @@ function applyChatVisible(visible) {
 
 function onHostSuspend() {
   setChatHostVisible(false);
-  void interruptStreamingTts('backgrounded');
+  if (!isAudiobookPlaybackActive()) {
+    void interruptStreamingTts('backgrounded');
+  }
   void flushChatStoreSync().catch(() => {});
   handleSuspend();
 }
@@ -67,6 +70,10 @@ window.QibanGalStage = {
   performance: () => getGalStagePerformance()
 };
 
+let pendingAssistantSessionId = '';
+let pendingAssistantHome = false;
+let pendingCompanionTarget = null;
+
 function attachGalBridgeEntries() {
   const api = window.QibanNative;
   if (!api) return;
@@ -85,7 +92,34 @@ function attachGalBridgeEntries() {
   }
   if (typeof api.openAssistantSession !== 'function') {
     api.openAssistantSession = sessionId => {
-      document.dispatchEvent(new CustomEvent('qiban-open-assistant-session', { detail: { sessionId: String(sessionId || '') } }));
+      pendingAssistantSessionId = String(sessionId || '').trim();
+      pendingAssistantHome = false;
+      pendingCompanionTarget = null;
+      document.dispatchEvent(new CustomEvent('qiban-open-assistant-session', { detail: { sessionId: pendingAssistantSessionId } }));
+    };
+  }
+  if (typeof api.openAssistantHome !== 'function') {
+    api.openAssistantHome = () => {
+      pendingAssistantSessionId = '';
+      pendingAssistantHome = true;
+      pendingCompanionTarget = null;
+      document.dispatchEvent(new CustomEvent('qiban-open-assistant-home'));
+    };
+  }
+  if (typeof api.openCompanionChat !== 'function') {
+    api.openCompanionChat = target => {
+      const detail = typeof target === 'string'
+        ? { characterId: target.trim(), sessionId: '' }
+        : {
+          characterId: String(target?.characterId || '').trim(),
+          sessionId: String(target?.sessionId || '').trim(),
+          taskId: String(target?.taskId || '').trim()
+        };
+      if (!detail.characterId && !detail.sessionId) return;
+      pendingAssistantSessionId = '';
+      pendingAssistantHome = false;
+      pendingCompanionTarget = detail;
+      document.dispatchEvent(new CustomEvent('qiban-open-companion-chat', { detail }));
     };
   }
   if (typeof api.onBackupRestored !== 'function') {
@@ -146,7 +180,9 @@ document.addEventListener('visibilitychange', () => {
   const hidden = Boolean(document.hidden);
   setGalDocumentHidden(hidden);
   if (hidden) {
-    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    if (!isAudiobookPlaybackActive()) {
+      void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    }
     void flushChatStoreSync().catch(() => {});
     void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
   }
@@ -174,12 +210,30 @@ try {
   }
   await hydrateChatStore();
   await hydrateAssistantCoreMemory().catch(() => {});
-  const { initApp, openAssistantSessionById } = await import('./ui.js');
+  const { initApp, openAssistantSessionById, openAssistantHome } = await import('./ui.js');
   await initApp();
+  attachGalBridgeEntries();
   document.addEventListener('qiban-open-assistant-session', ev => {
     const sid = String(ev.detail?.sessionId || '').trim();
+    pendingAssistantSessionId = '';
     if (sid) openAssistantSessionById(sid);
   });
+  document.addEventListener('qiban-open-assistant-home', () => {
+    pendingAssistantHome = false;
+    openAssistantHome();
+  });
+  if (pendingCompanionTarget) {
+    const target = pendingCompanionTarget;
+    pendingCompanionTarget = null;
+    document.dispatchEvent(new CustomEvent('qiban-open-companion-chat', { detail: target }));
+  } else if (pendingAssistantSessionId) {
+    const sid = pendingAssistantSessionId;
+    pendingAssistantSessionId = '';
+    openAssistantSessionById(sid);
+  } else if (pendingAssistantHome) {
+    pendingAssistantHome = false;
+    openAssistantHome();
+  }
   void reconcileUnifiedChatMemory();
   mountStateCard();
   if (window.QibanNative?.available) await window.QibanNative.call('ready');

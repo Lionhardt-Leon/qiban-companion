@@ -33,6 +33,7 @@ struct CompanionHome: View {
     @State private var captionExpanded = false
     @State private var showingStageSheet = false
     @State private var showingPartnerSheet = false
+    @State private var showingRailEditor = false
     @State private var stageSheetPresented = false
     @State private var partnerSheetPresented = false
     @State private var cachedHasNativeCharacter = false
@@ -181,6 +182,9 @@ struct CompanionHome: View {
     private func handleRailSlot(_ slot: EdgeQuickRailSlot) {
         switch slot {
         case .chat: openHotChat()
+        case .office:
+            openHotChat()
+            hotChatController?.openAssistantHome()
         case .partner: showingPartnerSheet = true
         case .stage: showingStageSheet = true
         case .ar:
@@ -356,7 +360,8 @@ struct CompanionHome: View {
             EdgeQuickRailView(
                 palette: hudPalette,
                 enabled: visibility.showsEdgeQuickRail(hasModalSheet: sheet != nil),
-                onSelect: handleRailSlot
+                onSelect: handleRailSlot,
+                onCustomize: { showingRailEditor = true }
             )
             .zIndex(30)
         }
@@ -374,6 +379,9 @@ struct CompanionHome: View {
                 if isSnowbreak {await snowbreak.refreshBodyState()}
                 return (isPortrait ? portrait.bodyState : isSnowbreak ? snowbreak.bodyState:stage.bodyState).summary
             }
+        }
+        .sheet(isPresented: $showingRailEditor) {
+            EdgeQuickRailEditorSheet(palette: activePalette)
         }
         .sheet(isPresented:$photoPicker) {ChatPhotoPicker {result in photoPicker = false;do{if let image = try result.get(){attachedImage = image}}catch{store.error = error.localizedDescription}}}
         .sheet(isPresented:$imageFilePicker) {
@@ -674,7 +682,7 @@ struct CompanionHome: View {
             case .background:
                 wasBackgrounded = true
                 clearTouches();camera.stop();ar.pauseSession();senses.suspend()
-                if !(callManager.active && callManager.mode == .fullPhone) { speech.stop() }
+                if !(callManager.active && callManager.mode == .fullPhone) && !(hotChatController?.isAudiobookPlaying ?? false) { speech.stop() }
                 stage.stop();snowbreak.pause();portrait.pause()
             @unknown default:
                 break
@@ -682,7 +690,10 @@ struct CompanionHome: View {
         }
         .overlay { if sheet == nil && !chatVisible { ZStack { VoiceCallOverlay(); AssistantApprovalOverlay() } } }
         .onAppear {
-            if let sid = CompanionAppDelegate.consumePendingAssistantSessionId() {
+            if let target = CompanionAppDelegate.consumePendingCompanionTarget() {
+                openHotChat()
+                hotChatController?.openCompanionChat(target)
+            } else if let sid = CompanionAppDelegate.consumePendingAssistantSessionId() {
                 openHotChat()
                 hotChatController?.openAssistantSession(sid)
             }
@@ -692,6 +703,14 @@ struct CompanionHome: View {
             if let sid, !sid.isEmpty {
                 openHotChat()
                 hotChatController?.openAssistantSession(sid)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CompanionAppDelegate.openCompanionChatNotification)) { note in
+            let target = CompanionAppDelegate.consumePendingCompanionTarget()
+                ?? CompanionReminderSupport.companionTarget(fromNotification: note)
+            if let target {
+                openHotChat()
+                hotChatController?.openCompanionChat(target)
             }
         }
     }

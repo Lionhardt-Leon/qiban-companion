@@ -22,7 +22,11 @@
   <link rel="stylesheet" href="css/assistant_tasks.css">
   <link rel="stylesheet" href="css/assistant_memory.css">
   <link rel="stylesheet" href="css/assistant_kb.css">
+  <link rel="stylesheet" href="css/kb_audiobook.css">
   <link rel="stylesheet" href="css/lan_transfer.css">
+  <link rel="stylesheet" href="css/office_files.css">
+  <link rel="stylesheet" href="css/office_input.css">
+  <link rel="stylesheet" href="css/companion_hub.css">
 </head>
 <body>
   <div id="app-bg" aria-hidden="true"></div>
@@ -97,12 +101,14 @@
           <button type="button" id="pill-controls" class="tool-pill" aria-expanded="false" aria-controls="composer-controls-popover" title="展开本轮 Pro、模式、MCP 与续写">🎛️ 调控</button>
         </div>
         <div id="mention-popover" class="mention-popover" hidden role="listbox" aria-label="选择要 @ 的群成员"></div>
+        <div id="slash-popover" class="slash-popover" hidden role="listbox" aria-label="办公快捷指令"></div>
+        <div id="office-input-bar" class="office-input-bar" hidden></div>
         <div id="attach-preview" class="attach-preview" hidden></div>
         <div id="rpg-choices-bar" class="rpg-choices-bar" hidden></div>
         <div id="rpg-dice-pending" class="rpg-dice-pending" hidden></div>
         <div id="rpg-dice-popover" class="rpg-dice-popover" hidden role="dialog" aria-label="1d100 真随机检定"></div>
         <form id="composer-form" class="composer-row">
-          <input id="file-picker" type="file" accept="image/*,.pdf,.txt,.md,.markdown,.json,.csv" multiple hidden>
+          <input id="file-picker" type="file" accept="image/*,.pdf,.docx,.xlsx,.txt,.md,.markdown,.json,.csv" multiple hidden>
           <button type="button" id="btn-attach" class="icon-btn" title="添加图片、PDF 或文本文件" aria-label="添加附件"></button>
           <button type="button" id="btn-stickers" class="icon-btn" title="角色表情包" aria-label="角色表情包"></button>
           <button type="button" id="btn-rpg-dice" class="icon-btn rpg-dice-btn" title="RPG 真随机 1d100 检定" aria-label="RPG 真随机 1d100 检定" hidden>🎲</button>
@@ -133,6 +139,10 @@
   <div id="assistant-memory-modal" class="sheet-backdrop" hidden></div>
   <div id="assistant-kb-modal" class="sheet-backdrop" hidden></div>
   <div id="lan-transfer-modal" class="sheet-backdrop" hidden></div>
+  <div id="office-files-modal" class="sheet-backdrop" hidden></div>
+  <div id="office-input-modal" class="sheet-backdrop" hidden></div>
+  <div id="companion-memory-modal" class="sheet-backdrop" hidden></div>
+  <div id="companion-reminders-modal" class="sheet-backdrop" hidden></div>
   <div id="gal-overlay" class="gal-overlay" hidden></div>
   <div id="group-call-overlay" class="qgc-overlay" hidden></div>
   <div id="toast-box" class="toast-box" hidden></div>

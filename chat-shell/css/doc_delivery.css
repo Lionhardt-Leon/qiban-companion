@@ -40,6 +40,20 @@
   border-color: color-mix(in srgb, #22C55E 36%, var(--border-hairline));
   color: #4ADE80;
 }
+.qiban-doc-icon.is-zip,
+.qiban-doc-badge.is-zip {
+  background: color-mix(in srgb, #D97706 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, #F59E0B 36%, var(--border-hairline));
+  color: #FBBF24;
+}
+.qiban-doc-icon.is-txt,
+.qiban-doc-badge.is-txt,
+.qiban-doc-icon.is-md,
+.qiban-doc-badge.is-md {
+  background: color-mix(in srgb, #7C3AED 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, #8B5CF6 36%, var(--border-hairline));
+  color: #A78BFA;
+}
 :root[data-theme="paper"] .qiban-doc-icon.is-docx,
 :root[data-theme="light"] .qiban-doc-icon.is-docx,
 :root[data-theme="paper"] .qiban-doc-badge.is-docx,

@@ -8,18 +8,40 @@ import {
 } from './chart_block_controls.js';
 import { buildDocxBytes, normalizeDocxSpec } from './doc_docx_builder.js';
 import { buildXlsxBytes, normalizeXlsxSpec } from './doc_xlsx_builder.js';
+import {
+  buildTextDocBytes,
+  buildZipBundleBytes,
+  normalizeTextDocSpec,
+  normalizeZipBundleSpec
+} from './doc_text_zip_builder.js';
 import { formatByteSize } from './doc_zip_builder.js';
 import { openDocPreviewModal } from './doc_card_preview.js';
+
+const FORMAT_LABELS = Object.freeze({
+  docx: ['DOCX', '文档'],
+  xlsx: ['XLSX', '表格'],
+  zip: ['ZIP', '压缩包'],
+  txt: ['TXT', '文本'],
+  md: ['MD', '文档']
+});
 
 function inferDocFormat(obj) {
   const fmt = String(obj?.format || '').toLowerCase().trim();
   if (fmt === 'docx' || fmt === 'word' || fmt === 'doc') return 'docx';
   if (fmt === 'xlsx' || fmt === 'excel' || fmt === 'xls' || fmt === 'sheet') return 'xlsx';
+  if (fmt === 'zip' || fmt === 'archive' || fmt === 'bundle') return 'zip';
+  if (fmt === 'txt' || fmt === 'text') return 'txt';
+  if (fmt === 'md' || fmt === 'markdown') return 'md';
   const name = String(obj?.filename || '').toLowerCase();
   if (name.endsWith('.xlsx')) return 'xlsx';
   if (name.endsWith('.docx')) return 'docx';
+  if (name.endsWith('.zip')) return 'zip';
+  if (name.endsWith('.txt')) return 'txt';
+  if (name.endsWith('.md')) return 'md';
+  if (Array.isArray(obj?.files) || Array.isArray(obj?.entries)) return 'zip';
   if (Array.isArray(obj?.sheets) || obj?.sheet) return 'xlsx';
   if (obj?.doc || Array.isArray(obj?.blocks) || Array.isArray(obj?.sections)) return 'docx';
+  if (typeof obj?.content === 'string' || typeof obj?.text === 'string') return 'txt';
   return '';
 }
 
@@ -47,7 +69,21 @@ export function parseDocFilePayload(rawText) {
     }
     return { ok: true, spec, warnings: parsed.warnings, error: '' };
   }
-  return { ok: false, spec: null, warnings: parsed.warnings, error: '未识别的文件格式（仅支持 docx 或 xlsx）' };
+  if (format === 'zip') {
+    const spec = normalizeZipBundleSpec(obj);
+    if (!spec.files.length) {
+      return { ok: false, spec: null, warnings: parsed.warnings, error: 'ZIP 压缩包至少需要 1 个打包文件' };
+    }
+    return { ok: true, spec, warnings: parsed.warnings, error: '' };
+  }
+  if (format === 'txt' || format === 'md') {
+    const spec = normalizeTextDocSpec(obj, format);
+    if (!spec.content.trim()) {
+      return { ok: false, spec: null, warnings: parsed.warnings, error: `${format.toUpperCase()} 文件缺少正文内容` };
+    }
+    return { ok: true, spec, warnings: parsed.warnings, error: '' };
+  }
+  return { ok: false, spec: null, warnings: parsed.warnings, error: '未识别的文件格式（支持 docx / xlsx / zip / txt / md）' };
 }
 
 export function buildDocumentArtifact(spec) {
@@ -56,9 +92,11 @@ export function buildDocumentArtifact(spec) {
   }
   if (spec.format === 'xlsx') return buildXlsxBytes(spec);
   if (spec.format === 'docx') return buildDocxBytes(spec);
+  if (spec.format === 'zip') return buildZipBundleBytes(spec);
+  if (spec.format === 'txt' || spec.format === 'md') return buildTextDocBytes(spec);
   const parsed = parseDocFilePayload(spec);
   if (!parsed.ok) throw new Error(parsed.error);
-  return parsed.spec.format === 'xlsx' ? buildXlsxBytes(parsed.spec) : buildDocxBytes(parsed.spec);
+  return buildDocumentArtifact(parsed.spec);
 }
 
 function triggerBrowserBlobDownload(artifact, doc) {
@@ -81,19 +119,17 @@ function buildStructureChips(doc, spec) {
   const row = createDomNode(doc, 'div', 'qiban-doc-chips');
   if (spec.format === 'docx') {
     const headings = spec.doc.blocks.filter(b => b.type === 'heading').slice(0, 3);
-    for (const h of headings) {
-      row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', h.text.slice(0, 22)));
-    }
-    if (!headings.length) {
-      row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', '标准 OOXML Word 文档'));
-    }
-  } else {
-    for (const sh of spec.sheets.slice(0, 3)) {
-      row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', sh.name));
-    }
+    for (const h of headings) row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', h.text.slice(0, 22)));
+    if (!headings.length) row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', '标准 OOXML Word 文档'));
+  } else if (spec.format === 'xlsx') {
+    for (const sh of spec.sheets.slice(0, 3)) row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', sh.name));
     if (spec.stats.formulaCount > 0) {
       row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip is-formula', `fx ${spec.stats.formulaCount} 条实时公式`));
     }
+  } else if (spec.format === 'zip') {
+    for (const f of (spec.files || []).slice(0, 3)) row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', f.name.slice(0, 24)));
+  } else {
+    row.appendChild(createDomNode(doc, 'span', 'qiban-doc-chip', spec.format === 'md' ? 'UTF-8 Markdown' : 'UTF-8 纯文本'));
   }
   return row;
 }
@@ -111,7 +147,7 @@ export function mountDocCard(hostEl, rawText, { doc: optDoc, onNotice, exportBri
 
   const spec = parsed.spec;
   const artifact = buildDocumentArtifact(spec);
-  const isXlsx = spec.format === 'xlsx';
+  const [extLabel, kindLabel] = FORMAT_LABELS[spec.format] || [spec.format.toUpperCase(), '文件'];
   let activeModal = null;
 
   const card = createDomNode(doc, 'section', `qiban-doc-card is-${spec.format}`);
@@ -120,13 +156,13 @@ export function mountDocCard(hostEl, rawText, { doc: optDoc, onNotice, exportBri
   const top = createDomNode(doc, 'div', 'qiban-doc-top');
   const iconBox = createDomNode(doc, 'div', `qiban-doc-icon is-${spec.format}`);
   iconBox.append(
-    createDomNode(doc, 'span', 'qiban-doc-ext', isXlsx ? 'XLSX' : 'DOCX'),
-    createDomNode(doc, 'span', 'qiban-doc-kind', isXlsx ? '表格' : '文档')
+    createDomNode(doc, 'span', 'qiban-doc-ext', extLabel),
+    createDomNode(doc, 'span', 'qiban-doc-kind', kindLabel)
   );
 
   const info = createDomNode(doc, 'div', 'qiban-doc-info');
   info.appendChild(createDomNode(doc, 'h4', 'qiban-doc-filename', artifact.filename));
-  if (spec.title && spec.title !== artifact.filename.replace(/\.(docx|xlsx)$/i, '')) {
+  if (spec.title && spec.title !== artifact.filename.replace(/\.(docx|xlsx|zip|txt|md)$/i, '')) {
     info.appendChild(createDomNode(doc, 'div', 'qiban-doc-title', spec.title));
   }
   const meta = createDomNode(doc, 'div', 'qiban-doc-meta');

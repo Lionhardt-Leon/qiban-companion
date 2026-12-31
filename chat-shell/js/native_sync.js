@@ -251,7 +251,10 @@ export async function initNativeSync(callbacks = {}) {
   attachStreamingTtsHooks(api);
   const hidden = new Set(readJson(HIDDEN_KEY, []));
   api.reconcileStore = s => decorateIdentities(s, readJson(MIRROR_KEY, {}), profile.userName);
-  api.markDeletedContact = id => { const s = new Set(readJson(HIDDEN_KEY, [])); s.add(id); localStorage.setItem(HIDDEN_KEY, JSON.stringify([...s])); };
+  api.markDeletedContact = id => {
+    if (String(id || '').trim() === 'qiban_builtin_office_assistant') return;
+    const s = new Set(readJson(HIDDEN_KEY, [])); s.add(id); localStorage.setItem(HIDDEN_KEY, JSON.stringify([...s]));
+  };
   let store = loadAppStore(), mirrors = readJson(MIRROR_KEY, {});
   const repair = repairContactBindings(store, mirrors);
   if (repair.changed) { store = repair.store; mirrors = repair.mirrors; }

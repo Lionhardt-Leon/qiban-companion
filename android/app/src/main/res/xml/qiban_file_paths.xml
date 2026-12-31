@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="qiban_exports" path="QibanExports/" />
+    <files-path name="qiban_office_files" path="QibanOfficeFiles/" />
 </paths>

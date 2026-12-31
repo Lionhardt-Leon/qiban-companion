@@ -92,11 +92,7 @@ export function renderContactsDirectory(listEl, { store, searchQuery = '', onOpe
       body.innerHTML = `<div class="conv-item-top"><span class="conv-item-title">${escapeHtml(item.name)}</span><span class="dir-badges"><span class="conv-item-badge">${escapeHtml(item.badge)}</span>${countTag}</span></div><div class="conv-item-preview">${escapeHtml(item.description)}</div>`;
       mainBtn.append(av, body);
       mainBtn.onclick = () => onOpenCharacter?.(item.id);
-      const newBtn = document.createElement('button');
-      newBtn.type = 'button';
-      newBtn.className = 'dir-new-btn';
-      newBtn.title = `与 ${item.name} 新建对话`;
-      newBtn.textContent = '新对话';
+      const newBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'dir-new-btn', title: `与 ${item.name} 新建对话`, textContent: '新对话' });
       newBtn.onclick = e => { e.stopPropagation(); onNewThread?.(item.id); };
       row.append(mainBtn, newBtn);
       listEl.appendChild(row);
@@ -210,18 +206,19 @@ export function openThreadsModal(modal, { getStore, getActiveConv, onSelect, onN
 
 export function openContactModal(modal, { existing = null, onSave, showToast } = {}) {
   if (!modal) return;
+  const isBuiltin = existing?.isBuiltinAssistant === true || existing?.id === 'qiban_builtin_office_assistant';
   let avatarRef = existing?.avatar || '';
-  let selectedMode = existing?.mode === 'assistant' ? 'assistant' : 'companion';
+  let selectedMode = isBuiltin || existing?.mode === 'assistant' ? 'assistant' : 'companion';
   modal.innerHTML = `<div class="sheet-panel" role="dialog" aria-label="角色编辑">
-    <div class="sheet-head"><h2>${existing ? '编辑角色人设' : '新建私聊角色'}</h2><button type="button" class="btn" data-close>取消</button></div>
+    <div class="sheet-head"><h2>${isBuiltin ? '编辑内置办公助手' : (existing ? '编辑角色人设' : '新建私聊角色')}</h2><button type="button" class="btn" data-close>取消</button></div>
     <form id="contact-form" class="sheet-body">
       <label class="field-label">角色名称<input id="cf-name" type="text" maxlength="120" required value="${escapeHtml(existing?.name || '')}" placeholder="如：恩雅 / 办公助手"></label>
       <div class="field-label">功能模式
         <div class="contact-mode-seg" role="radiogroup" aria-label="角色功能模式">
-          <button type="button" class="contact-mode-btn ${selectedMode === 'companion' ? 'is-active' : ''}" data-contact-mode="companion" aria-pressed="${selectedMode === 'companion'}">情感伴侣</button>
+          <button type="button" class="contact-mode-btn ${selectedMode === 'companion' ? 'is-active' : ''}" data-contact-mode="companion" aria-pressed="${selectedMode === 'companion'}" ${isBuiltin ? 'disabled' : ''}>情感伴侣</button>
           <button type="button" class="contact-mode-btn ${selectedMode === 'assistant' ? 'is-active' : ''}" data-contact-mode="assistant" aria-pressed="${selectedMode === 'assistant'}">办公助手</button>
         </div>
-        <span class="hint-text">办公助手启用搜图/图表/文档/提醒/知识库工具并隔离伴侣记忆</span>
+        <span class="hint-text">${isBuiltin ? '内置固定人设：始终为办公模式且不可彻底删除，自动挂接默认办公提示词与 20 项独立办公参数' : '办公助手启用搜图/图表/文档/提醒/知识库工具并隔离伴侣记忆'}</span>
       </div>
       <div class="row-inline"><input id="cf-av" type="file" accept="image/*" hidden><button type="button" class="btn" id="cf-av-btn">选择头像（存 IDB）</button><span id="cf-av-note" class="hint-text">${avatarRef ? '已设置头像' : '未设置头像'}</span></div>
       <label class="field-label">人设 Prompt（最高 400 万字）<textarea id="cf-prompt" rows="5" maxlength="4000000"></textarea></label>
@@ -235,6 +232,7 @@ export function openContactModal(modal, { existing = null, onSave, showToast } =
   modal.querySelector('#cf-examples').value = existing?.examples || '';
   modal.querySelectorAll('[data-contact-mode]').forEach(btn => {
     btn.onclick = () => {
+      if (isBuiltin) return;
       selectedMode = btn.dataset.contactMode === 'assistant' ? 'assistant' : 'companion';
       modal.querySelectorAll('[data-contact-mode]').forEach(b => {
         const active = b.dataset.contactMode === selectedMode;
@@ -247,7 +245,8 @@ export function openContactModal(modal, { existing = null, onSave, showToast } =
   modal.onclick = e => { if (e.target === modal) modal.hidden = true; };
   modal.querySelector('#cf-av-btn').onclick = () => modal.querySelector('#cf-av').click();
   modal.querySelector('#cf-av').onchange = async e => {
-    const f = e.target.files?.[0]; if (!f) return;
+    const f = e.target.files?.[0];
+    if (!f) return;
     try {
       const s = await saveBlobAsMedia(f, { name: f.name, mime: f.type, category: 'avatar' });
       avatarRef = s.dataRef;
@@ -259,7 +258,8 @@ export function openContactModal(modal, { existing = null, onSave, showToast } =
     const card = normalizeCharacterRecord({
       ...existing,
       name: modal.querySelector('#cf-name').value.trim(),
-      mode: selectedMode,
+      mode: isBuiltin ? 'assistant' : selectedMode,
+      ...(isBuiltin ? { isBuiltinAssistant: true } : {}),
       avatar: avatarRef,
       prompt: modal.querySelector('#cf-prompt').value,
       scenario: modal.querySelector('#cf-scenario').value,

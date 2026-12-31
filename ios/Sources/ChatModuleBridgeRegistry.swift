@@ -19,8 +19,13 @@ final class ChatModuleBridgeRegistry {
     private(set) var assistantTaskBridge: AssistantTaskBridge?
     private var streamingTtsBridge: StreamingTtsBridgeHandler?
     let lanTransferBridge = LanTransferBridge()
+    let officeFilesBridge = OfficeFilesBridge()
+    let officeInputBridge = OfficeInputBridge()
+    let audiobookRemote = KbAudiobookRemoteController()
     private var writes: [String: WriteSession] = [:]
     var pendingAssistantSessionId: String?
+    var pendingCompanionTarget: CompanionNotificationTarget?
+    var pendingOpenAssistantHome = false
 
     func makeServer(
         siteRoot: URL,
@@ -161,8 +166,11 @@ final class ChatModuleBridgeRegistry {
 
     func dispose() {
         lanTransferBridge.stop()
+        audiobookRemote.clearNowPlaying(reason: "dispose")
         streamingTtsBridge = nil
         pendingAssistantSessionId = nil
+        pendingCompanionTarget = nil
+        pendingOpenAssistantHome = false
         for write in writes.values {
             try? write.handle.close()
         }

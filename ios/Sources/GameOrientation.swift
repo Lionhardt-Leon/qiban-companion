@@ -49,13 +49,21 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
 
 @MainActor final class CompanionAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     nonisolated static let openAssistantSessionNotification = Notification.Name("QibanOpenAssistantSession")
+    nonisolated static let openCompanionChatNotification = Notification.Name("QibanOpenCompanionChat")
     static var orientation: UIInterfaceOrientationMask = AppOrientationMode.saved.mask
     static var pendingAssistantSessionId: String?
+    static var pendingCompanionTarget: CompanionNotificationTarget?
 
     static func consumePendingAssistantSessionId() -> String? {
         let sid = pendingAssistantSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingAssistantSessionId = nil
         return (sid?.isEmpty == false) ? sid : nil
+    }
+
+    static func consumePendingCompanionTarget() -> CompanionNotificationTarget? {
+        let target = pendingCompanionTarget
+        pendingCompanionTarget = nil
+        return target
     }
 
     func application(
@@ -84,14 +92,30 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
-        if let sid = AssistantTaskBridge.extractSessionId(fromNotificationUserInfo: userInfo) {
+        if let route = CompanionReminderSupport.extractNotificationRoute(from: userInfo) {
             Task { @MainActor in
-                CompanionAppDelegate.pendingAssistantSessionId = sid
-                NotificationCenter.default.post(
-                    name: CompanionAppDelegate.openAssistantSessionNotification,
-                    object: nil,
-                    userInfo: ["sessionId": sid]
-                )
+                switch route {
+                case let .companion(target):
+                    CompanionAppDelegate.pendingAssistantSessionId = nil
+                    CompanionAppDelegate.pendingCompanionTarget = target
+                    NotificationCenter.default.post(
+                        name: CompanionAppDelegate.openCompanionChatNotification,
+                        object: nil,
+                        userInfo: [
+                            "characterId": target.characterId,
+                            "sessionId": target.sessionId,
+                            "taskId": target.taskId
+                        ]
+                    )
+                case let .office(sid, _):
+                    CompanionAppDelegate.pendingCompanionTarget = nil
+                    CompanionAppDelegate.pendingAssistantSessionId = sid
+                    NotificationCenter.default.post(
+                        name: CompanionAppDelegate.openAssistantSessionNotification,
+                        object: nil,
+                        userInfo: ["sessionId": sid]
+                    )
+                }
             }
         }
         completionHandler()

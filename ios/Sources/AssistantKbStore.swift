@@ -211,7 +211,7 @@ final class AssistantKbStore: @unchecked Sendable {
             let scalars = Array(String(decoding: data, as: UTF8.self).unicodeScalars)
             let total = scalars.count
             let off = min(max(0, (req["offset"] as? NSNumber)?.intValue ?? 0), total)
-            let lim = max(1, min(AssistantKbLimits.maxReadLimit, (req["limit"] as? NSNumber)?.intValue ?? AssistantKbLimits.defaultReadLimit))
+            let lim = AssistantKbQuerySupport.resolveReadLimit(path: relPath, requested: (req["limit"] as? NSNumber)?.intValue)
             let take = min(lim, total - off)
             let title = matched?.title ?? AssistantKbPathGuard.stripExtension(relPath)
             let slice = String(String.UnicodeScalarView(scalars[off..<(off + take)]))
@@ -244,23 +244,7 @@ final class AssistantKbStore: @unchecked Sendable {
 
     func search(_ req: [String: Any]) throws -> [String: Any] {
         try withLock {
-            let t0 = DispatchTime.now().uptimeNanoseconds
-            let folderId = try AssistantKbPathGuard.validateFolderId(req["folderId"] as? String)
-            let query = ((req["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !query.isEmpty else { throw AssistantKbError.badRequest("missing query") }
-            let dir = try requireFolderDirLocked(folderId)
-            let meta = try requireMetaLocked(folderDir: dir)
-            let from = (req["chapterFrom"] as? NSNumber)?.intValue
-            let to = (req["chapterTo"] as? NSNumber)?.intValue
-            let lim = max(1, min(AssistantKbLimits.maxSearchLimit, (req["limit"] as? NSNumber)?.intValue ?? AssistantKbLimits.defaultSearchLimit))
-            let tokens = Self.extractSearchTokens(query)
-            if meta.chapterCount > 0 && countIndexedFolderLocked(folderId: folderId) == 0 {
-                rebuildFolderIndexLocked(dir: dir, folderId: folderId)
-            }
-            let hits = tokens.isEmpty ? [] : searchFtsLocked(folderId: folderId, tokens: tokens, chapterFrom: from, chapterTo: to, limit: lim)
-            let elapsedMs = (Double(DispatchTime.now().uptimeNanoseconds - t0) / 10_000.0).rounded() / 100.0
-            return ["ok": true, "folderId": folderId, "engine": "fts5", "elapsedMs": elapsedMs,
-                    "totalChapters": meta.chapterCount, "hits": hits.map { $0.toDictionary() }]
+            try searchQueryLocked(req)
         }
     }
 
@@ -317,6 +301,11 @@ final class AssistantKbStore: @unchecked Sendable {
                 titles.append(displayName)
                 texts.append(try AssistantKbZipUnpacker.extractDocx(url: archiveURL))
             }
+            return
+        }
+        if ext == "pdf" {
+            titles.append(displayName)
+            texts.append(try OfflinePdfExtractor.extractForKnowledgeBase(fileURL: fileURL, b64: b64, inlineText: inlineText))
             return
         }
         let text: String

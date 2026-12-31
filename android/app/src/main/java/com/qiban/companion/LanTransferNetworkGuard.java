@@ -126,6 +126,12 @@ final class LanTransferNetworkGuard {
                             "文本文件包含非法二进制字节，已拒绝。", null, null);
                 }
             }
+            case "pdf" -> {
+                if (target != LanTransferPolicy.Target.KB || !OfflinePdfExtractor.isValidPdfHeader(buf, read)) {
+                    throw new LanTransferPolicy.TransferException(400, "Bad Request", "INVALID_MAGIC",
+                            ".pdf 文件魔数校验失败（需有效 %PDF- 头）。", null, null);
+                }
+            }
             default -> throw new LanTransferPolicy.TransferException(
                     400, "Bad Request", "UNSUPPORTED_EXTENSION", "不支持的文件扩展名。", null, null);
         }

@@ -1,0 +1,145 @@
+/* Companion whitebox memory audit & light reminder hub (Obsidian & Paper, 120Hz safe). */
+
+.chub-summary-bar,
+.chub-filter-row,
+.chub-stat-row,
+.chub-rem-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chub-summary-bar,
+.chub-legacy-box,
+.chub-mem-card,
+.chub-rem-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+}
+.chub-summary-bar,
+.chub-legacy-box {
+  background: var(--bg-elevated);
+}
+.chub-summary-bar {
+  justify-content: space-between;
+}
+.chub-stat-pill,
+.chub-badge,
+.chub-rem-chip {
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+}
+.chub-stat-pill {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.chub-search-input,
+.chub-select,
+.chub-input {
+  font-size: 16px;
+  line-height: 1.35;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.chub-search-input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.chub-mem-list,
+.chub-rem-list,
+.chub-legacy-box,
+.chub-mem-card,
+.chub-rem-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chub-mem-card,
+.chub-rem-card {
+  gap: 6px;
+  background: var(--bg-surface);
+}
+.chub-mem-card.is-pinned {
+  border-left: 3px solid var(--accent);
+}
+.chub-badge,
+.chub-rem-chip {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.chub-badge {
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+.chub-badge.is-pin {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-hairline));
+}
+.chub-badge.is-lock {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 32%, var(--border-hairline));
+}
+.chub-mem-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chub-mem-why,
+.chub-rem-preview {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  padding: 6px 9px;
+  border-radius: 8px;
+}
+.chub-mem-why {
+  border-left: 2px solid var(--accent);
+}
+.chub-rem-preview {
+  border: 1px dashed var(--border-hairline);
+}
+.chub-legacy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.chub-legacy-metric {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.chub-rem-chip {
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.chub-rem-chip.is-active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+.chub-rem-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.chub-rem-card.is-done {
+  opacity: 0.7;
+}

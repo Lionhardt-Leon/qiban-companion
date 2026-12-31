@@ -7,6 +7,7 @@ import { requestLlmCompletion } from './llm_request.js';
 import { flushNativeSettings, getSettings, resolveBackgroundLightProvider } from './settings.js';
 import { recordDiagEvent } from './diag_logger.js';
 import { hasMemoryTombstone, loadSoulPrefs, loadSoulVault, memoryFingerprint, personaIdOf, saveSoulVault } from './soul_store.js';
+import { FUSION_FACET_FROM_CAT, parseFusionJsonPayload } from './companion_memory_hygiene.js';
 
 export const FUSION_MIN_ROLLOUTS = 4, FUSION_INTERVAL_MS = 7 * 24 * 3600 * 1000, MAX_FUSION_ROLLOUTS = 8;
 export const MAX_FUSION_MEMORIES = 60, MAX_FUSION_OPS = 12, MAX_DIR_CHARS = 900, CONCERN_TTL_MS = 21 * 24 * 3600 * 1000;
@@ -26,10 +27,6 @@ export const FUSION_SYSTEM_PROMPT = `你是伴侣长期记忆档案整理器。�
    其中【共同回忆索引】每条使用“YYYY-MM-DD 事件名”格式，便于后续按日期查档。
 5. 若当前总目录注明为用户手工修订版，尽量保留用户原话与语气，仅在必要处做增补与微调。`;
 
-const FACET_FROM_CAT = Object.freeze({
-  雷区: 'taboo', 称呼雷区: 'taboo', taboo: 'taboo', 偏好: 'habit', 偏好习惯: 'habit', habit: 'habit',
-  回忆: 'bond', 共同回忆: 'bond', bond: 'bond', 心事: 'concern', 近期心事: 'concern', concern: 'concern'
-});
 const FACET_LABELS = Object.freeze({ taboo: '雷区', habit: '偏好', bond: '回忆', concern: '心事' });
 const FACET_DEFAULTS = Object.freeze({
   taboo: { category: 'preference', weight: 90, activation: 'always' },
@@ -112,7 +109,9 @@ export function parseFusionOutput(rawText = '') {
   const cleaned = String(rawText || '').replace(/<(?:think|reasoning)>[\s\S]*?<\/(?:think|reasoning)>/gi, '')
     .trim().replace(/^```[a-zA-Z0-9_-]*\s*/i, '').replace(/\s*```$/, '').trim();
   const sep = cleaned.match(/^\s*===目录===\s*$/m);
-  if (!sep || sep.index == null) return null;
+  if (!sep || sep.index == null) {
+    return parseFusionJsonPayload(cleaned, { directorySections: DIRECTORY_SECTIONS, maxOps: MAX_FUSION_OPS, maxDirChars: MAX_DIR_CHARS, truncateFn: truncateAtSentence });
+  }
 
   const opsPart = cleaned.slice(0, sep.index).trim();
   const dirRaw = cleaned.slice(sep.index + sep[0].length).trim();
@@ -128,7 +127,7 @@ export function parseFusionOutput(rawText = '') {
     if (!line || /^(?:无|无变更|（无）|\(无\)|none)$/i.test(line)) continue;
     if (line.startsWith('+')) {
       const p = line.slice(1).split(/[|｜]/).map(s => s.trim());
-      const facet = FACET_FROM_CAT[p[0]?.toLowerCase?.()] || FACET_FROM_CAT[p[0]] || '';
+      const facet = FUSION_FACET_FROM_CAT[p[0]?.toLowerCase?.()] || FUSION_FACET_FROM_CAT[p[0]] || '';
       const title = clamp(p[1], 80), content = clamp(p[2], 600), why = clamp(p[3], 160);
       if (facet && title && content) ops.push({ op: 'add', facet, title, content, why });
     } else if (line.startsWith('~')) {

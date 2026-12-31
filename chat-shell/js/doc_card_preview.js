@@ -2,6 +2,7 @@
 
 import { createDomNode } from './chart_block_controls.js';
 import { columnIndexToLetter } from './doc_xlsx_builder.js';
+import { buildTextZipPreviewBody } from './doc_text_zip_builder.js';
 import { formatByteSize, tokenizeInlineMarkup } from './doc_zip_builder.js';
 
 const INLINE_TAG_MAP = Object.freeze({
@@ -207,7 +208,10 @@ export function openDocPreviewModal(doc, spec, artifact, { onExport } = {}) {
   header.append(metaWrap, actions);
 
   const body = createDomNode(doc, 'div', 'qiban-doc-preview-body');
-  body.appendChild(spec.format === 'xlsx' ? buildXlsxPreviewBody(doc, spec) : buildDocxPreviewBody(doc, spec));
+  const previewNode = spec.format === 'xlsx'
+    ? buildXlsxPreviewBody(doc, spec)
+    : (spec.format === 'docx' ? buildDocxPreviewBody(doc, spec) : buildTextZipPreviewBody(doc, spec, artifact));
+  body.appendChild(previewNode);
   sheet.append(header, body);
   backdrop.appendChild(sheet);
 

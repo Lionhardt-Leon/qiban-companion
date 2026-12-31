@@ -10,8 +10,9 @@ import { buildKbImportPayload } from './assistant_kb_upload.js';
 import { openKbFilePreview, stopKbChapterAudio } from './ui_kb_preview.js';
 import { patchKbProgressInPlace, renderKbCardHtml, renderKbTreeGroupsHtml } from './assistant_kb_cards.js';
 import { openLanTransferModal } from './ui_lan_transfer_modal.js';
+import { createKbAudiobookUi } from './ui_kb_audiobook_bar.js';
 
-const ACCEPT_EXTS = '.zip,.txt,.md,.csv,.json,.docx';
+const ACCEPT_EXTS = '.zip,.txt,.md,.csv,.json,.docx,.pdf';
 const stripFileExt = name => String(name || '').replace(/\.[^.]+$/, '').trim() || '未命名知识库';
 
 export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpdated, showToast, deps = {} } = {}) {
@@ -88,6 +89,30 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     }
   };
 
+  const openEntryPreview = (folder, entry) => {
+    audiobook.recordChapterOpened(folder, entry);
+    kb.openKbFilePreview(modal, {
+      folder, entry, conversation: getActiveConv?.() || null, character: getCharacter?.() || null, showToast,
+      deps: { ...deps, readKbFileRange: kb.readKbFileRange, writeKbFile: kb.writeKbFile, api },
+      onSaved: () => {
+        void loadTree(folder.folderId, true);
+        void reloadFolders();
+      },
+      onBack: () => {
+        modal.onclick = handleClick;
+        render();
+      }
+    });
+  };
+  const audiobook = createKbAudiobookUi({
+    modal, getActiveConv, getCharacter, readKbFileRange: kb.readKbFileRange, getKbFolderTree: kb.getKbFolderTree,
+    showToast, onOpenChapter: openEntryPreview,
+    onRender: () => {
+      if (!modal.hidden) render();
+    },
+    deps: { ...deps, api, stopKbChapterAudio: kb.stopKbChapterAudio }
+  });
+
   const render = () => {
     const assistConv = getAssistantConv();
     const mountedId = assistConv ? (kb.getMountedKbFolder(assistConv.id)?.folderId || '') : '';
@@ -101,10 +126,11 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
         filter: st.filter,
         armedDel: st.armedDel,
         importing: st.importing,
-        busy: st.busy
+        busy: st.busy,
+        resumeHtml: audiobook.renderBookResumeHtml(f)
       })).join('')
-      : '<div class="kb-empty">尚未导入任何文件夹知识库。点击上方按钮导入百万字小说或文档包（支持 ZIP / TXT / MD / CSV / JSON / DOCX）。</div>';
-    modal.innerHTML = `<div class="sheet-panel kb-sheet" role="dialog" aria-label="本地文件夹知识库"><div class="sheet-head"><div class="kb-head-title"><strong>本地文件夹知识库</strong><span class="kb-badge">离线分章检索 · 独立存储不入云备份</span></div><button type="button" class="btn" data-kb-close>完成</button></div><div class="sheet-body kb-body"><div class="kb-import-bar"><input id="kb-file-input" type="file" accept="${ACCEPT_EXTS}" hidden><button type="button" class="btn btn-primary" data-kb-import ${st.importing ? 'disabled' : ''}>${st.importing ? '正在离主线程解压分章…' : '＋ 导入文档 / ZIP'}</button><button type="button" class="btn" data-kb-lan-transfer>📡 电脑局域网传书</button><span class="kb-meta-text">支持 .zip / .txt / .md / .csv / .json / .docx</span></div><div class="kb-status-banner ${st.isErr ? 'is-error' : ''}" data-kb-banner ${st.banner ? '' : 'hidden'}>${escapeHtml(st.banner)}</div><div class="kb-list">${cardsHtml}</div></div></div>`;
+      : '<div class="kb-empty">尚未导入任何文件夹知识库。点击上方按钮导入百万字小说或文档包（支持 ZIP / TXT / MD / CSV / JSON / DOCX / PDF）。</div>';
+    modal.innerHTML = `<div class="sheet-panel kb-sheet" role="dialog" aria-label="本地文件夹知识库"><div class="sheet-head"><div class="kb-head-title"><strong>本地文件夹知识库</strong><span class="kb-badge">离线分章检索 · 独立存储不入云备份</span></div><button type="button" class="btn" data-kb-close>完成</button></div><div class="sheet-body kb-body"><div class="kb-import-bar"><input id="kb-file-input" type="file" accept="${ACCEPT_EXTS}" hidden><button type="button" class="btn btn-primary" data-kb-import ${st.importing ? 'disabled' : ''}>${st.importing ? '正在离主线程解压分章…' : '＋ 导入文档 / ZIP'}</button><button type="button" class="btn" data-kb-lan-transfer>📡 电脑局域网传书</button><span class="kb-meta-text">支持 .zip / .txt / .md / .csv / .json / .docx / .pdf</span></div><div class="kb-status-banner ${st.isErr ? 'is-error' : ''}" data-kb-banner ${st.banner ? '' : 'hidden'}>${escapeHtml(st.banner)}</div>${audiobook.renderBarHtml()}<div class="kb-list">${cardsHtml}</div></div></div>`;
     const fileInput = modal.querySelector('#kb-file-input');
     if (fileInput) fileInput.onchange = e => void handleImportFile(e.target.files?.[0]);
     const filterInput = modal.querySelector('#kb-tree-filter');
@@ -158,6 +184,7 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     render();
     try {
       const res = await kb.deleteKbFolder(id);
+      audiobook.onFolderDeleted(id);
       const assistConv = getAssistantConv();
       if (assistConv && kb.getMountedKbFolder(assistConv.id)?.folderId === id) kb.setMountedKbFolder(assistConv.id, null);
       st.treeCache.delete(id);
@@ -174,10 +201,11 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
   const handleClick = async e => {
     if (e.target === modal || e.target.closest?.('[data-kb-close]')) {
       releaseWakeLock();
-      void kb.stopKbChapterAudio(api, deps);
+      if (!audiobook.isPlaying()) void kb.stopKbChapterAudio(api, deps);
       modal.hidden = true;
       return;
     }
+    if (await audiobook.handleClick(e, st)) return;
     if (e.target.closest?.('[data-kb-import]')) return void modal.querySelector('#kb-file-input')?.click?.();
     if (e.target.closest?.('[data-kb-lan-transfer]')) {
       const lanModal = deps.lanTransferModal ?? modal.ownerDocument?.getElementById?.('lan-transfer-modal');
@@ -237,18 +265,7 @@ export function openAssistantKbModal(modal, { getActiveConv, getCharacter, onUpd
     if (!folder) return;
     const groups = st.treeCache.get(folderId)?.groups || {};
     const entry = [...(groups.chapters || []), ...(groups.index || []), ...(groups.archive || [])].find(it => it.path === path) || { path, name: path };
-    kb.openKbFilePreview(modal, {
-      folder, entry, conversation: getActiveConv?.() || null, character: getCharacter?.() || null, showToast,
-      deps: { ...deps, readKbFileRange: kb.readKbFileRange, writeKbFile: kb.writeKbFile, api },
-      onSaved: () => {
-        void loadTree(folderId, true);
-        void reloadFolders();
-      },
-      onBack: () => {
-        modal.onclick = handleClick;
-        render();
-      }
-    });
+    openEntryPreview(folder, entry);
   };
 
   modal.onclick = handleClick;

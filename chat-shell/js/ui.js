@@ -1,6 +1,7 @@
 /* Kelivo minimalist mobile-first UI coordinator (Phase 4.5: Contacts tab, 44px header, More 9-grid, auto-summary). */
 
-import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, normalizeCharacterRecord, now, onStoreUpdated, saveAppStore } from './storage.js';
+import { appendMessage, createId, ensurePrivateConversation, getConversationMessages, loadAppStore, now, onStoreUpdated, saveAppStore } from './storage.js';
+import { ensureInitialStorePersonas } from './office_assistant_persona.js';
 import { getDefaultChatProvider, getSettings, setProOnceArmed } from './settings.js';
 import { completePrivateMessageReply, continuePrivateMessageReply } from './chat_engine.js';
 import { preemptRoundtable, runRoundtableTurn, sendGroupPlayerMessage } from './roundtable_engine.js';
@@ -73,10 +74,13 @@ function renderHeaderAndToolbar() {
   const sb = $('btn-send'); sb.innerHTML = iconSvg(state.busy ? 'stop' : 'send', 18); sb.classList.toggle('is-stop', state.busy);
 }
 
-const renderAttachments = () => renderAttachmentChips($('attach-preview'), state.pendingAttachments, id => {
-  state.pendingAttachments = state.pendingAttachments.filter(x => x.id !== id);
-  renderAttachments();
-});
+const renderAttachments = () => {
+  renderAttachmentChips($('attach-preview'), state.pendingAttachments.filter(a => !a?.officeMeta), id => {
+    state.pendingAttachments = state.pendingAttachments.filter(x => x.id !== id);
+    renderAttachments();
+  });
+  assistUi.syncOfficeInput();
+};
 
 function renderSidebar() {
   syncSidebarTabs();
@@ -84,7 +88,7 @@ function renderSidebar() {
   const commitConvSwitch = nextStore => {
     interruptStreamingTts('explicit_stop');
     const animating = drawerOpen();
-    toggleDrawer(false); mentionPicker?.hide(); setControlsPopoverOpen(false); hideProColdSwitchBar();
+    toggleDrawer(false); mentionPicker?.hide(); assistUi.hideOfficePopovers(); setControlsPopoverOpen(false); hideProColdSwitchBar();
     chatStoreUi.commitConversationSwitch(nextStore, { animating });
     renderAll();
   };
@@ -153,7 +157,7 @@ async function sendCurrentInput() {
     if (activeConv()?.type === 'group') preemptRoundtable(activeConv().id);
     return;
   }
-  mentionPicker?.hide();
+  mentionPicker?.hide(); assistUi.hideOfficePopovers();
   const input = $('composer-input'), rawText = input.value.trim();
   const dice = activeConv()?.mode === 'rpg' ? rpgUi.consumePendingDice(activeConv()?.id) : null;
   const text = dice ? (rawText ? `${dice.tag}\n${rawText}` : dice.tag) : rawText;
@@ -216,9 +220,11 @@ const chatStoreUi = createChatStoreUiBridge({
 });
 const assistUi = createAssistantUiBridge({
   getStore: () => state.store, activeConv, getTasksModal: () => $('assistant-tasks-modal'), getMemoryModal: () => $('assistant-memory-modal'),
+  attachmentState: state, onAttachmentsChanged: renderAttachments, sendText: t => dispatchUserMessage(t, []), isBusy: () => state.busy,
   commitSwitch: (next, opts) => chatStoreUi.commitConversationSwitch(next, opts), renderHeaderAndToolbar, renderAll, showToast
 });
 export const openAssistantSessionById = sid => assistUi.openSessionById(sid);
+export const openAssistantHome = () => assistUi.openAssistantHome();
 const openMoreDrawer = () => createMoreDrawerOpener({
   moreModal: $('more-modal'), kbModal: $('kb-memory-modal'), getStore: () => state.store, getActiveConv: activeConv,
   getCharacter: () => convChar(activeConv()), onStore: s => { state.store = s; renderAll(); }, showToast,
@@ -254,8 +260,9 @@ function bindEvents() {
   };
   const input = $('composer-input');
   mentionPicker = createAtMentionPicker({ popoverEl: $('mention-popover'), inputEl: input, getGroupMembers: () => groupMembers(activeConv()) });
+  assistUi.bindOfficeInput(input);
   input.oninput = () => { input.style.height = 'auto'; input.style.height = `${Math.min(132, input.scrollHeight)}px`; };
-  input.onkeydown = e => { if (mentionPicker.handleKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 860) { e.preventDefault(); void sendCurrentInput(); } };
+  input.onkeydown = e => { if (mentionPicker.handleKeyDown(e) || assistUi.handleComposerKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 860) { e.preventDefault(); void sendCurrentInput(); } };
   $('composer-form').onsubmit = e => { e.preventDefault(); void sendCurrentInput(); };
   bindMessageListEvents($('message-list'), {
     onCopyCode: async (code, btn) => { try { await navigator.clipboard.writeText(code); btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制'; }, 1400); } catch { showToast('复制失败'); } },
@@ -274,16 +281,9 @@ export async function initApp() {
     onOpenThreads: openThreadsSheet, onOpenGal: openGal, onOpenSmartKB: () => openKbSheet('kb'), onOpenSmartMemory: () => openKbSheet('memory'),
     onOpenGroupPool: openPoolSheet, onOpenGroupCall: openGroupCall, onOpenGroupTts: openGroupTtsSheet,
     onPresentationChanged: reloadGalCatalog, onPlayGalExpression: playGalExpression,
-    onSuspend: () => { chatStoreUi.flushPendingDrawerSave(); state.abortCtrl?.abort(); suspendGroupCall(); }
+    onSuspend: () => { chatStoreUi.flushPendingDrawerSave(); state.abortCtrl?.abort(); suspendGroupCall(); assistUi.stopOfficeVoice(); }
   });
-  state.store = loadAppStore();
-  if (!state.store.conversations.length) {
-    const starter = normalizeCharacterRecord({ id: 'qiban_assistant_default', name: '栖伴助手', prompt: '你是温柔细致、自然真诚的伙伴，也擅长高效解答日常与编程问题。' });
-    state.store.characters.push(starter);
-    const conv = ensurePrivateConversation(state.store, starter);
-    state.store.activeConversationId = conv.id;
-    state.store = saveAppStore(state.store);
-  }
+  state.store = ensureInitialStorePersonas(loadAppStore());
   bindEvents(); await applyTheme(); chatStoreUi.onConversationActivated(state.store.activeConversationId); renderAll();
   onStoreUpdated(next => { state.store = next; });
 }

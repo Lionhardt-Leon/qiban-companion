@@ -8,6 +8,8 @@ import { iconSvg } from './ui_icons.js';
 import { openStateCardPanel } from './ui_state_card.js';
 import { openMemoryArchiveModal } from './ui_memory_archive.js';
 import { openMemoryDirectoryModal } from './ui_memory_directory.js';
+import { openCompanionMemoryModal } from './ui_companion_memory_modal.js';
+import { openCompanionRemindersModal } from './ui_companion_reminders_modal.js';
 import { getGroupPoolChannelCount } from './ui_roundtable_pool.js';
 
 export function buildMoreGroups({
@@ -117,6 +119,8 @@ export function buildMoreGroups({
         { key: 'stateCard', icon: 'card', label: '状态卡' },
         { key: 'memoryArchive', icon: 'brain', label: '情绪印象档案' },
         { key: 'memoryDirectory', icon: 'mail', label: '总目录与羁绊手信', dot: unreadDiaries > 0 },
+        { key: 'companionMemory', icon: 'shield', label: '伴侣白盒记忆体检' },
+        { key: 'companionReminders', icon: 'calendar', label: '伴侣轻提醒' },
         { key: 'kb', icon: 'book', label: '知识库' },
         { key: 'editContact', icon: 'edit', label: '角色人设' }
       ]
@@ -202,6 +206,14 @@ export function createMoreDrawerOpener({
   const openDirectory = () => openMemoryDirectoryModal(kbModal, {
     getStore, getActiveConv, getCharacter, onStore, onBack: () => openKb('memory'), showToast
   });
+  const openCompanionMemory = () => openCompanionMemoryModal(
+    (typeof document !== 'undefined' && document.getElementById('companion-memory-modal')) || kbModal,
+    { getStore, getActiveConv, getCharacter, onStore, showToast }
+  );
+  const openCompanionReminders = () => openCompanionRemindersModal(
+    (typeof document !== 'undefined' && document.getElementById('companion-reminders-modal')) || kbModal,
+    { getStore, getActiveConv, getCharacter, showToast }
+  );
   const openCallAudio = () => {
     void window.QibanNative?.openCallTheme?.()
       .then(res => { if (res?.supported === false) openGroupTts(); })
@@ -223,7 +235,8 @@ export function createMoreDrawerOpener({
         voiceCall: () => void window.QibanNative?.startCall?.({ mode: 'full' }).catch(e => showToast?.(e?.message || '无法发起语音通话')),
         callAudio: openCallAudio, importPortrait: openImportPortrait,
         stateCard: () => { const r = openStateCardPanel(); if (!r.ok && r.reason) showToast?.(r.reason); },
-        memoryArchive: openArchive, memoryDirectory: openDirectory, kb: () => openKb('kb'),
+        memoryArchive: openArchive, memoryDirectory: openDirectory,
+        companionMemory: openCompanionMemory, companionReminders: openCompanionReminders, kb: () => openKb('kb'),
         newThread: onNewThread, threads: openThreads, summary: openSummary, regex: openRegex,
         stickers: openStickers, mcp: openMcp, inspector: openInspector, webdav: openWebDav, settings: openSettings,
         groupVoice: () => openGroupCall('voice'), groupVideo: () => openGroupCall('video'),

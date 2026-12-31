@@ -25,7 +25,7 @@ final class AssistantKbStore {
                 Integer chapterFrom, Integer chapterTo, int limit) throws Exception;
     }
 
-    static final class InMemoryKbSearchIndex implements KbSearchIndex {
+    static final class InMemoryKbSearchIndex implements AssistantKbQuerySupport.SortableKbSearchIndex {
         private final Map<String, List<AssistantKbModels.IndexedChapter>> byFolder = new HashMap<>();
 
         @Override public String engineName() { return "memory"; }
@@ -36,9 +36,14 @@ final class AssistantKbStore {
         @Override public synchronized int countFolder(String id) { return byFolder.getOrDefault(id, List.of()).size(); }
         @Override public synchronized List<AssistantKbModels.SearchHit> search(
                 String id, String q, List<String> toks, Integer from, Integer to, int limit) {
+            return searchSorted(id, q, toks, from, to, limit, AssistantKbQuerySupport.SearchSort.RELEVANCE);
+        }
+        @Override public synchronized List<AssistantKbModels.SearchHit> searchSorted(
+                String id, String q, List<String> toks, Integer from, Integer to, int limit,
+                AssistantKbQuerySupport.SearchSort sort) {
             List<AssistantKbModels.IndexedChapter> docs = byFolder.getOrDefault(id, List.of());
             return (docs.isEmpty() || toks.isEmpty())
-                    ? List.of() : AssistantKbSplitter.rankChapterCandidates(docs, toks, from, to, limit);
+                    ? List.of() : AssistantKbQuerySupport.rankChapterCandidates(docs, toks, from, to, limit, sort);
         }
     }
 
@@ -190,7 +195,7 @@ final class AssistantKbStore {
         String text = readUtf8(file);
         int total = AssistantKbModels.charCount(text);
         int off = Math.min(Math.max(0, req.optInt("offset", 0)), total);
-        int lim = Math.max(1, Math.min(AssistantKbModels.MAX_READ_LIMIT, req.optInt("limit", AssistantKbModels.DEFAULT_READ_LIMIT)));
+        int lim = AssistantKbQuerySupport.resolveReadLimit(relPath, req);
         int take = Math.min(lim, total - off);
         int sIdx = text.offsetByCodePoints(0, off);
         JSONObject out = AssistantKbModels.json("ok", true, "folderId", folderId, "path", relPath,
@@ -233,17 +238,7 @@ final class AssistantKbStore {
         if (meta.chapterCount() > 0 && searchIndex.countFolder(folderId) == 0) {
             rebuildFolderIndex(dir, folderId);
         }
-        Integer from = req.has("chapterFrom") && !req.isNull("chapterFrom") ? req.optInt("chapterFrom") : null;
-        Integer to = req.has("chapterTo") && !req.isNull("chapterTo") ? req.optInt("chapterTo") : null;
-        int lim = Math.max(1, Math.min(AssistantKbModels.MAX_SEARCH_LIMIT, req.optInt("limit", AssistantKbModels.DEFAULT_SEARCH_LIMIT)));
-        List<String> tokens = AssistantKbSplitter.extractSearchTokens(query);
-        JSONArray arr = new JSONArray();
-        if (!tokens.isEmpty()) {
-            searchIndex.search(folderId, query, tokens, from, to, lim).forEach(h -> arr.put(h.toJson()));
-        }
-        return AssistantKbModels.json("ok", true, "folderId", folderId, "engine", searchIndex.engineName(),
-                "elapsedMs", Math.round((System.nanoTime() - t0) / 10_000.0) / 100.0,
-                "totalChapters", meta.chapterCount(), "hits", arr);
+        return AssistantKbQuerySupport.runSearch(folderId, meta.chapterCount(), searchIndex, req, query, t0);
     }
 
     synchronized JSONObject deleteFolder(String rawFolderId) throws Exception {

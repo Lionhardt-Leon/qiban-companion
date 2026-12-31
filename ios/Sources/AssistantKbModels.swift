@@ -20,7 +20,7 @@ enum AssistantKbLimits {
     static let maxReadLimit = 32_000
     static let defaultSearchLimit = 8
     static let maxSearchLimit = 20
-    static let textExtensions: Set<String> = ["txt", "md", "csv", "json", "docx"]
+    static let textExtensions: Set<String> = ["txt", "md", "csv", "json", "docx", "pdf"]
     static let summaryStatuses: Set<String> = ["idle", "running", "paused", "completed", "partial"]
 }
 

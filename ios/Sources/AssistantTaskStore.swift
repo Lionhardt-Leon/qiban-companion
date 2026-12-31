@@ -91,6 +91,9 @@ final class AssistantTaskStore: @unchecked Sendable {
                 dueAtMs: dueAtMs,
                 repeatRule: input.repeatRule,
                 status: .pending,
+                domain: input.domain,
+                characterId: input.characterId,
+                characterName: input.characterName,
                 sessionId: cleanSession,
                 osEventId: "",
                 calendarSynced: false,
@@ -114,6 +117,9 @@ final class AssistantTaskStore: @unchecked Sendable {
                 return nil
             }
             var item = self.cache[idx]
+            if let expectedDomain = patch.expectedDomain, item.domain != expectedDomain {
+                return nil
+            }
             if let nextTitle = patch.title {
                 let cleanTitle = Self.cleanText(nextTitle, maxLen: Self.maxTitleLength)
                 guard !cleanTitle.isEmpty else {
@@ -145,7 +151,7 @@ final class AssistantTaskStore: @unchecked Sendable {
         }
     }
 
-    func delete(id: String) async throws -> Bool {
+    func delete(id: String, expectedDomain: AssistantTaskDomain? = nil) async throws -> Bool {
         try await runThrowingOnIO {
             self.loadIfNeededLocked()
             let targetId = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -153,7 +159,13 @@ final class AssistantTaskStore: @unchecked Sendable {
                 throw AssistantTaskStoreError.missingId
             }
             let before = self.cache.count
-            self.cache.removeAll { $0.id == targetId }
+            self.cache.removeAll { item in
+                guard item.id == targetId else { return false }
+                if let expectedDomain {
+                    return item.domain == expectedDomain
+                }
+                return true
+            }
             guard self.cache.count != before else { return false }
             try self.persistLocked()
             return true
@@ -256,12 +268,20 @@ final class AssistantTaskStore: @unchecked Sendable {
         let statusRaw = (filter.status ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let kindRaw = (filter.kind ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let sessionRaw = (filter.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let domainRaw = AssistantTaskDomain.normalizeFilter(filter.domain)
+        let charRaw = (filter.characterId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let scoped = cache.filter { item in
+            if domainRaw != "all" && item.domain.rawValue != domainRaw {
+                return false
+            }
             if !kindRaw.isEmpty && kindRaw != "all" && item.kind.rawValue != kindRaw {
                 return false
             }
             if !sessionRaw.isEmpty && (item.sessionId ?? "") != sessionRaw {
+                return false
+            }
+            if !charRaw.isEmpty && (item.characterId ?? "") != charRaw {
                 return false
             }
             return true

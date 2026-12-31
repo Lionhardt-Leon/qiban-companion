@@ -146,7 +146,7 @@ export async function buildPrivateMessages({
 }
 
 export async function requestCharacterReply({
-  store, conversation, character, userText = '', userMessage = null, chatSettings = null, reasoningEffort = '',
+  store, conversation, character, userText = '', userMessage = null, assistantMessageId = '', chatSettings = null, reasoningEffort = '',
   depth0Config = null, proOnce = null, proConfig = null, replyLength = '', mcpConfig = null, signal = null, onDelta = null, onTelemetry = null,
   searchMemory = searchUnifiedMemory, kbBuilder = buildStructuredPromptBlock,
   stickerPromptBuilder = buildCharacterStickerPrompt, galContextBuilder = getGalSystemContext,
@@ -171,7 +171,7 @@ export async function requestCharacterReply({
     ? buildRecallLocalTools({ conversation, character, storage, searchUnified: searchMemory })
     : [];
   const richTools = buildNativeRichTools({ conversation, storage, fetchImpl });
-  const assistTools = buildAssistantCoreTools({ conversation, store, storage, fetchImpl });
+  const assistTools = buildAssistantCoreTools({ conversation, store, messageId: assistantMessageId, storage, fetchImpl });
   const localTools = [...recallTools, ...richTools, ...assistTools];
   return runLlmWithMcpTools({
     settings, provider, messages, reasoningEffort: effEffort,
@@ -204,7 +204,7 @@ export async function completePrivateMessageReply({
     let lastTick = 0, sawText = false, turnTelem = null;
     const result = await requestCharacterReply({
       store: nextStore, conversation, character, userText: text || userMessage?.text || '',
-      userMessage, chatSettings, reasoningEffort, signal, fetchImpl, storage, onTelemetry: t => { turnTelem = t; },
+      userMessage, assistantMessageId: typingId, chatSettings, reasoningEffort, signal, fetchImpl, storage, onTelemetry: t => { turnTelem = t; },
       onDelta: delta => {
         if (streamTurnId && delta?.text) feedStreamingTtsAccumulated(streamTurnId, delta.text);
         const t = typeof performance !== 'undefined' ? performance.now() : Date.now();

@@ -3,6 +3,7 @@
 import { createId } from './storage.js';
 import { saveBlobAsMedia } from './media_store.js';
 import { canvasHasAlpha, encodeCanvas, isAnimatedImageBytes } from './sticker_ingest.js';
+import { parseOfficeDocumentFile } from './office_attachment_parser.js';
 
 export const PDF_MAX_BYTES = 24 * 1024 * 1024;
 export const PDF_MAX_PAGES = 200;
@@ -14,6 +15,7 @@ export const CHAT_IMAGE_JPEG_QUALITY = 0.72;
 export const CHAT_IMAGE_COMPRESS_BYTES = 200 * 1024;
 
 const TEXT_FILE_RE = /\.(txt|md|markdown|json|csv|log)$/i;
+const OFFICE_BIN_RE = /\.(docx|xlsx)$/i;
 const UNSUPPORTED_ERR_RE = /不支持|unsupported|unknown\s+command|not\s+implemented/i;
 
 export function isPdfFile(file = null) {
@@ -26,7 +28,9 @@ export function isPdfFile(file = null) {
 export function canExtractPdfNative(nativeApi = globalThis.window?.QibanNative) {
   if (!nativeApi?.available || typeof nativeApi.call !== 'function') return false;
   const isAndroid = nativeApi.platform === 'android' || Boolean(globalThis.window?.QibanAndroid);
-  if (isAndroid && nativeApi.supportsPdfExtract !== true) return false;
+  const runtimeOfflinePdf = nativeApi === globalThis.window?.QibanNative
+    && globalThis.window?.QibanProfile?.capabilities?.offlinePdf === true;
+  if (isAndroid && nativeApi.supportsPdfExtract !== true && !runtimeOfflinePdf) return false;
   return true;
 }
 
@@ -102,6 +106,15 @@ export async function extractPdfAttachment(file, {
 
 export function formatAttachmentChipLabel(att = {}) {
   const name = String(att?.name || '附件');
+  const om = att?.officeMeta;
+  if (om) {
+    const ext = om.ext ? om.ext.toUpperCase() : '';
+    const pages = om.pageCount ? `${om.extractedPages || om.pageCount}/${om.pageCount}页` : '';
+    const sheets = om.sheetCount ? `${om.sheetCount}表` : '';
+    const chars = om.charCount ? `${om.charCount >= 1000 ? `${(om.charCount / 1000).toFixed(1)}K` : om.charCount}字` : '';
+    const tail = [ext, pages, sheets, chars, om.truncated ? '已截断' : ''].filter(Boolean).join('·');
+    return tail ? `${name} (${tail})` : name;
+  }
   const meta = att?.pdfMeta;
   if (!meta) return name;
   const pages = meta.pageCount ? `${meta.extractedPages || meta.pageCount}/${meta.pageCount}页` : '';
@@ -190,6 +203,12 @@ export async function processSelectedFiles(files = [], {
         }
       } catch (err) {
         onNotice?.(err?.message || PDF_UNSUPPORTED_MSG);
+      }
+    } else if (OFFICE_BIN_RE.test(f.name || '')) {
+      try {
+        added.push(await parseOfficeDocumentFile(f, { nativeApi }));
+      } catch (err) {
+        onNotice?.(err?.message || `解析 ${f.name || '文档'} 失败`);
       }
     } else if (TEXT_FILE_RE.test(f.name || '')) {
       const text = (await f.text()).slice(0, TEXT_ATTACHMENT_MAX_CHARS);

@@ -38,29 +38,15 @@ final class AssistantTaskStore {
     }
 
     ListResult list(String statusFilter, String kindFilter, String sessionIdFilter) {
+        return list(statusFilter, kindFilter, sessionIdFilter, CompanionReminderSupport.DOMAIN_OFFICE, "");
+    }
+
+    ListResult list(String status, String kind, String sessionId, String domain, String characterId) {
         synchronized (lock) {
             loadIfNeededLocked();
-            long now = clockMs.getAsLong();
-            String statusRaw = normalizeFilter(statusFilter);
-            String kindRaw = normalizeFilter(kindFilter);
-            String sessionRaw = sessionIdFilter == null ? "" : sessionIdFilter.trim();
-            List<TaskRecord> filtered = new ArrayList<>();
-            int overdueCount = 0;
-            for (TaskRecord item : cache) {
-                if ((!"all".equals(kindRaw) && !kindRaw.isEmpty() && !item.kind.wire.equals(kindRaw))
-                        || (!sessionRaw.isEmpty() && !item.sessionId.equals(sessionRaw))) {
-                    continue;
-                }
-                if (item.isOverdue(now)) {
-                    overdueCount++;
-                }
-                if (("pending".equals(statusRaw) && item.status != TaskStatus.PENDING)
-                        || ("done".equals(statusRaw) && item.status != TaskStatus.DONE)) {
-                    continue;
-                }
-                filtered.add(item);
-            }
-            return new ListResult(AssistantTaskModels.sortTasks(filtered), overdueCount);
+            return CompanionReminderSupport.filterAndSort(
+                    cache, status, kind, sessionId, domain, characterId, clockMs.getAsLong()
+            );
         }
     }
 
@@ -76,6 +62,14 @@ final class AssistantTaskStore {
 
     TaskRecord create(String title, String notes, String kindRaw, Long dueAtMs, String repeatRaw, String sessionId)
             throws IOException {
+        return create(title, notes, kindRaw, dueAtMs, repeatRaw, sessionId,
+                CompanionReminderSupport.DOMAIN_OFFICE, "", "");
+    }
+
+    TaskRecord create(
+            String title, String notes, String kindRaw, Long dueAtMs, String repeatRaw, String sessionId,
+            String domainRaw, String characterId, String characterName
+    ) throws IOException {
         synchronized (lock) {
             loadIfNeededLocked();
             String cleanTitle = AssistantTaskModels.cleanText(title, 200);
@@ -88,7 +82,8 @@ final class AssistantTaskStore {
             TaskRecord record = new TaskRecord(
                     "task_" + now + "_" + suffix, cleanTitle, AssistantTaskModels.cleanText(notes, 2000),
                     TaskKind.normalize(kindRaw, due != null), due, RepeatRule.normalize(repeatRaw),
-                    TaskStatus.PENDING, AssistantTaskModels.cleanText(sessionId, 160), "", false, now, now);
+                    TaskStatus.PENDING, CompanionReminderSupport.normalizeDomain(domainRaw),
+                    characterId, characterName, AssistantTaskModels.cleanText(sessionId, 160), "", false, now, now);
             cache.add(record);
             persistLocked();
             return record;
@@ -101,7 +96,10 @@ final class AssistantTaskStore {
             loadIfNeededLocked();
             int idx = findIndexLocked(cleanId);
             if (idx < 0) return null;
-            TaskRecord updated = cache.get(idx).applyPatch(patch, clockMs.getAsLong());
+            TaskRecord existing = cache.get(idx);
+            String expected = patch != null ? CompanionReminderSupport.normalizeExpectedDomain(patch.optString("domain", "")) : "";
+            if (!expected.isEmpty() && !expected.equals(existing.domain)) return null;
+            TaskRecord updated = existing.applyPatch(patch, clockMs.getAsLong());
             cache.set(idx, updated);
             persistLocked();
             return updated;
@@ -109,11 +107,17 @@ final class AssistantTaskStore {
     }
 
     boolean delete(String id) throws IOException {
+        return delete(id, "");
+    }
+
+    boolean delete(String id, String expectedDomainRaw) throws IOException {
         String cleanId = requireId(id);
+        String expected = CompanionReminderSupport.normalizeExpectedDomain(expectedDomainRaw);
         synchronized (lock) {
             loadIfNeededLocked();
             int idx = findIndexLocked(cleanId);
             if (idx < 0) return false;
+            if (!expected.isEmpty() && !expected.equals(cache.get(idx).domain)) return false;
             cache.remove(idx);
             persistLocked();
             return true;
@@ -175,7 +179,10 @@ final class AssistantTaskStore {
     }
 
     private ApiResponse handleListApi(JSONObject body) throws JSONException {
-        ListResult res = list(body.optString("status", "all"), body.optString("kind", "all"), body.optString("sessionId", ""));
+        ListResult res = list(
+                body.optString("status", "all"), body.optString("kind", "all"),
+                body.optString("sessionId", ""), body.optString("domain", CompanionReminderSupport.DOMAIN_OFFICE),
+                body.optString("characterId", ""));
         long now = clockMs.getAsLong();
         JSONArray arr = new JSONArray();
         for (TaskRecord item : res.tasks) {
@@ -189,7 +196,9 @@ final class AssistantTaskStore {
         TaskRecord task = create(
                 body.optString("title", ""), body.optString("notes", ""), body.optString("kind", ""),
                 AssistantTaskModels.extractPositiveLong(body, "dueAtMs"),
-                body.optString("repeatRule", "none"), body.optString("sessionId", ""));
+                body.optString("repeatRule", "none"), body.optString("sessionId", ""),
+                body.optString("domain", CompanionReminderSupport.DOMAIN_OFFICE),
+                body.optString("characterId", ""), body.optString("characterName", ""));
         ScheduleOutcome out = (sched != null && task.dueAtMs != null) ? sched.schedule(task) : ScheduleOutcome.none();
         return finishWrite(task, out, body.optBoolean("syncToCalendar", false), calSync);
     }
@@ -238,8 +247,8 @@ final class AssistantTaskStore {
 
     private ApiResponse handleDeleteApi(JSONObject body, SchedulerHook sched) throws JSONException, IOException {
         String id = requireId(body.optString("id", ""));
-        boolean deleted = delete(id);
-        if (sched != null) {
+        boolean deleted = delete(id, body.optString("domain", ""));
+        if (deleted && sched != null) {
             sched.cancel(id);
         }
         return new ApiResponse(200, new JSONObject().put("ok", true).put("deleted", deleted).put("id", id));
@@ -327,17 +336,7 @@ final class AssistantTaskStore {
     }
 
     static String normalizeRoutePath(String rawPath) {
-        if (rawPath == null || rawPath.isEmpty() || rawPath.contains("..") || rawPath.indexOf('\\') >= 0) {
-            return "";
-        }
-        String trimmed = rawPath.trim();
-        trimmed = trimmed.startsWith("/") ? trimmed.substring(1) : trimmed;
-        int idx = trimmed.indexOf(ROUTE_PREFIX);
-        return idx >= 0 ? trimmed.substring(idx) : trimmed;
-    }
-
-    private static String normalizeFilter(String raw) {
-        return raw == null ? "all" : raw.trim().toLowerCase(Locale.ROOT);
+        return CompanionReminderSupport.normalizeRoutePath(rawPath, ROUTE_PREFIX);
     }
 
     static ApiResponse errorResponse(int status, String message) throws JSONException {

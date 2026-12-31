@@ -4,6 +4,7 @@ import { extractChartMediaId } from './chart_json_repair.js';
 import { buildChartCsv, createDomNode, exportChartCsv, exportChartPng } from './chart_block_controls.js';
 import { openMediaLightbox } from './media_gallery_renderer.js';
 import { isValidToolMediaId, resolveToolMediaUrl, toolMediaCache } from './tool_proxy_client.js';
+import { saveOfficeFile } from './office_files_client.js';
 
 export function buildCardHeroBanner(doc, {
   imgRef = '', title = '插图', cacheMedia = toolMediaCache, resolveUrl = resolveToolMediaUrl
@@ -83,7 +84,20 @@ export function buildEntityLegend(doc, spec, onToggleEntity) {
   return { legend, legendBtns };
 }
 
-export function buildChartExportButtons(doc, { spec, state, canvas, redraw, onNotice }) {
+function archiveChartExportSilently(payload, sourceContext = null, archiveFn = saveOfficeFile) {
+  if (typeof archiveFn !== 'function') return;
+  try {
+    void Promise.resolve(archiveFn({
+      ...payload,
+      conversationId: String(sourceContext?.conversationId || ''),
+      conversationTitle: String(sourceContext?.conversationTitle || ''),
+      messageId: String(sourceContext?.messageId || ''),
+      source: 'chart'
+    })).catch(() => {});
+  } catch {}
+}
+
+export function buildChartExportButtons(doc, { spec, state, canvas, redraw, onNotice, sourceContext = null, archiveFile = saveOfficeFile }) {
   const exportWrap = createDomNode(doc, 'div', 'qiban-chart-exports');
   const btnPng = createDomNode(doc, 'button', 'qiban-chart-export-btn', 'PNG');
   btnPng.type = 'button';
@@ -98,6 +112,10 @@ export function buildChartExportButtons(doc, { spec, state, canvas, redraw, onNo
       redraw();
     }
     const res = exportChartPng(canvas, spec.title, doc);
+    if (res.ok && res.dataUrl) {
+      const b64 = res.dataUrl.includes(',') ? res.dataUrl.slice(res.dataUrl.indexOf(',') + 1) : res.dataUrl;
+      archiveChartExportSilently({ fileName: res.filename, mimeType: 'image/png', base64: b64, summary: `图表截图 · ${spec.title}` }, sourceContext, archiveFile);
+    }
     const finish = ok => {
       btnPng.textContent = ok ? '已存 PNG' : '导出失败';
       onNotice?.(ok ? `已导出 ${res.filename}` : '当前环境不支持 PNG 导出');
@@ -110,6 +128,9 @@ export function buildChartExportButtons(doc, { spec, state, canvas, redraw, onNo
   btnCsv.addEventListener('click', () => {
     const csv = buildChartCsv(spec, state.evaluated, state.controls);
     const res = exportChartCsv(csv, spec.title, doc);
+    if (res.ok && csv) {
+      archiveChartExportSilently({ fileName: res.filename, mimeType: 'text/csv;charset=utf-8', text: csv, summary: `图表数据 · ${spec.title}` }, sourceContext, archiveFile);
+    }
     const finish = ok => {
       btnCsv.textContent = ok ? '已存 CSV' : '导出失败';
       onNotice?.(ok ? `已导出 ${res.filename}` : 'CSV 导出失败');

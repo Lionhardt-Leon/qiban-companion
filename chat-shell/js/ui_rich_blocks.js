@@ -194,7 +194,7 @@ function mountWidgetByKind(host, rawText, { doc, onNotice, storage, cacheMedia, 
   return mountWeatherWidget(host, rawText, { doc });
 }
 
-export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl, storage } = {}) {
+export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl, storage, sourceContext } = {}) {
   if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return 0;
   const doc = rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
   if (!doc) return 0;
@@ -210,7 +210,7 @@ export function hydrateRichBlocks(rootEl, { onNotice, cacheMedia, resolveUrl, st
     const key = computeRichHostKey(host);
     let ctrl = null;
     if (type === 'qiban-chart') {
-      ctrl = mountChartBlock(host, rawText, { doc, onNotice, cacheMedia, resolveUrl });
+      ctrl = mountChartBlock(host, rawText, { doc, onNotice, cacheMedia, resolveUrl, sourceContext });
     } else if (type === 'qiban-widget') {
       ctrl = mountWidgetByKind(host, rawText, { doc, onNotice, storage, cacheMedia, resolveUrl });
     } else if (type === 'qiban-file') {

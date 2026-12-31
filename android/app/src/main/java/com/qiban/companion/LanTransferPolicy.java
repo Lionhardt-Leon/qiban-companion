@@ -26,7 +26,7 @@ final class LanTransferPolicy {
     static final long INBOX_BACKUP_MAX_BYTES = 64L * 1024L * 1024L;
     static final long INBOX_PACK_MAX_BYTES = 512L * 1024L * 1024L;
 
-    static final Set<String> KB_ALLOWED_EXTS = Set.of("txt", "md", "docx", "zip");
+    static final Set<String> KB_ALLOWED_EXTS = Set.of("txt", "md", "docx", "zip", "pdf");
     static final Set<String> INBOX_ALLOWED_EXTS = Set.of(
             "qbackup", "qchat", "qvoice", "snowbreak", "qstage", "qmotion", "qcards"
     );
@@ -263,7 +263,7 @@ final class LanTransferPolicy {
         if (target == Target.KB) {
             if (!KB_ALLOWED_EXTS.contains(lower)) {
                 throw new TransferException(400, "Bad Request", "UNSUPPORTED_EXTENSION",
-                        "知识库仅支持 .txt / .md / .docx / .zip 文件。", null, null);
+                        "知识库仅支持 .txt / .md / .docx / .zip / .pdf 文件。", null, null);
             }
             return KB_MAX_BYTES;
         }

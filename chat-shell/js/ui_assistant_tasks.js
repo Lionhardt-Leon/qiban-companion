@@ -101,7 +101,7 @@ export function buildInlineTaskCardEl(task, { onOpenPanel, showToast, clientOpts
     const nextStatus = current.status === 'done' ? 'pending' : 'done';
     checkBtn.disabled = true;
     try {
-      const res = await updateAssistantTask({ id: current.id, status: nextStatus }, clientOpts);
+      const res = await updateAssistantTask({ id: current.id, status: nextStatus, domain: 'office' }, clientOpts);
       current = res.task || { ...current, status: nextStatus };
       syncVisual();
       showToast?.(nextStatus === 'done' ? '已完成该项任务' : '已恢复为待办');
@@ -222,7 +222,7 @@ export function openAssistantTasksModal(container, { getActiveConv, onJumpSessio
           };
           let msg = '任务已更新';
           if (editingId) {
-            await updateAssistantTask({ ...payload, id: editingId, clearDueAt: !dueRaw }, clientOpts);
+            await updateAssistantTask({ ...payload, id: editingId, domain: 'office', clearDueAt: !dueRaw }, clientOpts);
           } else {
             const conv = getActiveConv?.();
             const res = await createAssistantTask({ ...payload, sessionId: String(conv?.qibanSessionId || conv?.id || '') }, clientOpts);
@@ -259,7 +259,7 @@ export function openAssistantTasksModal(container, { getActiveConv, onJumpSessio
       if (!cur) return;
       const next = cur.status === 'done' ? 'pending' : 'done';
       void runAction(async () => {
-        await updateAssistantTask({ id: cur.id, status: next }, clientOpts);
+        await updateAssistantTask({ id: cur.id, status: next, domain: 'office' }, clientOpts);
         return next === 'done' ? '已完成任务' : '已恢复待办';
       }, '操作失败');
     });
@@ -273,7 +273,7 @@ export function openAssistantTasksModal(container, { getActiveConv, onJumpSessio
     });
     bindAll('[data-qtask-del]', btn => {
       void runAction(async () => {
-        await deleteAssistantTask(btn.dataset.qtaskDel, clientOpts);
+        await deleteAssistantTask(btn.dataset.qtaskDel, { ...clientOpts, domain: 'office' });
         return '已删除任务';
       }, '删除失败');
     });

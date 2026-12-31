@@ -5,6 +5,7 @@ export const ASSISTANT_TASKS_STORAGE_KEY = 'fritia_qiban_assistant_tasks_v1';
 const VALID_KINDS = new Set(['reminder', 'plan', 'memo']);
 const VALID_REPEATS = new Set(['none', 'daily', 'weekly', 'monthly']);
 const VALID_STATUSES = new Set(['pending', 'done']);
+const VALID_DOMAINS = new Set(['office', 'companion']);
 const REPEAT_LABELS = Object.freeze({ none: '', daily: '每天', weekly: '每周', monthly: '每月' });
 const listeners = new Set();
 
@@ -55,6 +56,9 @@ function normalizeTaskRecord(raw, fallbackNow = Date.now()) {
     dueAtMs,
     repeatRule: normIn(raw.repeatRule, VALID_REPEATS, 'none'),
     status,
+    domain: normIn(raw.domain, VALID_DOMAINS, 'office'),
+    characterId: String(raw.characterId || '').trim().slice(0, 120),
+    characterName: String(raw.characterName || '').trim().slice(0, 80),
     sessionId: String(raw.sessionId || '').trim().slice(0, 160),
     osEventId,
     calendarSynced: Boolean(raw.calendarSynced || osEventId),
@@ -130,10 +134,13 @@ function wrapNativeWrite(data, action, nowMs) {
 
 export async function listAssistantTasks(filter = {}, opts = {}) {
   const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  const rawDomain = String(filter?.domain || 'office').trim().toLowerCase();
   const cleanFilter = {
     status: String(filter?.status || 'all').trim().toLowerCase() || 'all',
     kind: String(filter?.kind || 'all').trim().toLowerCase() || 'all',
-    sessionId: String(filter?.sessionId || '').trim()
+    sessionId: String(filter?.sessionId || '').trim(),
+    domain: rawDomain === 'all' ? 'all' : normIn(rawDomain, VALID_DOMAINS, 'office'),
+    characterId: String(filter?.characterId || '').trim()
   };
   if (shouldUseNative(opts)) {
     const data = await postTaskApi('api/assistant-tasks/list', cleanFilter, opts);
@@ -144,8 +151,10 @@ export async function listAssistantTasks(filter = {}, opts = {}) {
     return { ok: true, tasks: sortTasks(tasks), overdueCount };
   }
   const scoped = readLocalTasks(opts.storage, nowMs).filter(t => (
-    (cleanFilter.kind === 'all' || t.kind === cleanFilter.kind)
+    (cleanFilter.domain === 'all' || t.domain === cleanFilter.domain)
+    && (cleanFilter.kind === 'all' || t.kind === cleanFilter.kind)
     && (!cleanFilter.sessionId || t.sessionId === cleanFilter.sessionId)
+    && (!cleanFilter.characterId || t.characterId === cleanFilter.characterId)
   ));
   const overdueCount = scoped.filter(t => t.status === 'pending' && t.dueAtMs !== null && t.dueAtMs < nowMs).length;
   const filtered = scoped.filter(t => (
@@ -166,6 +175,9 @@ export async function createAssistantTask(input = {}, opts = {}) {
     kind: normIn(input?.kind, VALID_KINDS, dueAtMs !== null ? 'reminder' : 'memo'),
     dueAtMs,
     repeatRule: normIn(input?.repeatRule, VALID_REPEATS, 'none'),
+    domain: normIn(input?.domain, VALID_DOMAINS, 'office'),
+    characterId: String(input?.characterId || '').trim().slice(0, 120),
+    characterName: String(input?.characterName || '').trim().slice(0, 80),
     sessionId: String(input?.sessionId || '').trim().slice(0, 160),
     syncToCalendar: Boolean(input?.syncToCalendar)
   };
@@ -203,6 +215,8 @@ export async function updateAssistantTask(patch = {}, opts = {}) {
   const idx = list.findIndex(t => t.id === id);
   if (idx < 0) throw new Error('未找到对应任务');
   const cur = list[idx];
+  const expectedDomain = patch.domain ? normIn(patch.domain, VALID_DOMAINS, '') : '';
+  if (expectedDomain && cur.domain !== expectedDomain) throw new Error('任务所属域不匹配');
   const nextTitle = patch.title !== undefined ? String(patch.title || '').trim().slice(0, 200) : cur.title;
   if (!nextTitle) throw new Error('任务标题不能为空');
   const clearDue = patch.clearDueAt === true || patch.dueAtMs === null;
@@ -226,13 +240,15 @@ export async function updateAssistantTask(patch = {}, opts = {}) {
 export async function deleteAssistantTask(id, opts = {}) {
   const cleanId = String(id || '').trim();
   if (!cleanId) throw new Error('缺少任务 ID');
+  const expectedDomain = opts?.domain ? normIn(opts.domain, VALID_DOMAINS, '') : '';
   if (shouldUseNative(opts)) {
-    const data = await postTaskApi('api/assistant-tasks/delete', { id: cleanId }, opts);
+    const reqBody = expectedDomain ? { id: cleanId, domain: expectedDomain } : { id: cleanId };
+    const data = await postTaskApi('api/assistant-tasks/delete', reqBody, opts);
     emitChanged({ action: 'delete', id: cleanId });
     return { ok: true, deleted: Boolean(data.deleted), id: cleanId };
   }
   const list = readLocalTasks(opts.storage);
-  const next = list.filter(t => t.id !== cleanId);
+  const next = list.filter(t => !(t.id === cleanId && (!expectedDomain || t.domain === expectedDomain)));
   const deleted = next.length !== list.length;
   if (deleted) writeLocalTasks(next, opts.storage);
   emitChanged({ action: 'delete', id: cleanId });

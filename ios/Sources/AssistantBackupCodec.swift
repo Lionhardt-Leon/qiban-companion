@@ -76,9 +76,11 @@ enum AssistantBackupCodec {
         let cleanItems = rawItems.filter { !containsForbiddenSecret($0.content) }
         let whitebox = cleanItems.map { "- [\($0.category)] \($0.content)" }.joined(separator: "\n")
 
-        let rawTasks = (await taskStore?.list(filter: AssistantTaskFilter()))?.tasks ?? []
+        let rawTasks = (await taskStore?.list(filter: AssistantTaskFilter(domain: "all")))?.tasks ?? []
         let cleanTasks: [[String: Any]] = rawTasks.compactMap { task in
-            guard !containsForbiddenSecret(task.title), !containsForbiddenSecret(task.notes) else {
+            guard !containsForbiddenSecret(task.title),
+                  !containsForbiddenSecret(task.notes),
+                  !containsForbiddenSecret(task.characterName ?? "") else {
                 return nil
             }
             var row: [String: Any] = [
@@ -88,10 +90,17 @@ enum AssistantBackupCodec {
                 "kind": task.kind.rawValue,
                 "repeatRule": task.repeatRule.rawValue,
                 "status": task.status.rawValue,
+                "domain": task.domain.rawValue,
                 "sessionId": task.sessionId ?? "",
                 "createdAtMs": task.createdAtMs,
                 "updatedAtMs": task.updatedAtMs
             ]
+            if let charId = task.characterId, !charId.isEmpty {
+                row["characterId"] = charId
+            }
+            if let charName = task.characterName, !charName.isEmpty {
+                row["characterName"] = charName
+            }
             if let due = task.dueAtMs, due > 0 {
                 row["dueAtMs"] = due
             }
@@ -172,7 +181,8 @@ enum AssistantBackupCodec {
                 stripped.removeValue(forKey: "alarmRequestCode")
                 guard var rec = AssistantTaskRecord.fromJSONDictionary(stripped),
                       !containsForbiddenSecret(rec.title),
-                      !containsForbiddenSecret(rec.notes) else { continue }
+                      !containsForbiddenSecret(rec.notes),
+                      !containsForbiddenSecret(rec.characterName ?? "") else { continue }
                 rec.osEventId = ""
                 rec.calendarSynced = false
                 tasks.append(rec)

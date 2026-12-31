@@ -1,0 +1,153 @@
+/* Wave 5C Office File Catalog Modal styles (obsidian/paper variables; zero blur or layout transitions). */
+
+.of-sheet {
+  max-width: 680px;
+}
+.of-head-title, .of-card-top, .of-cats, .of-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.of-head-title, .of-card-top, .of-card-info, .of-preview-meta {
+  min-width: 0;
+}
+.of-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--border-hairline);
+}
+.of-toolbar, .of-body, .of-list, .of-card, .of-preview-pane, .of-sheet-block {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.of-toolbar {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-card);
+}
+.of-search {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.of-cats {
+  gap: 6px;
+  overflow-x: auto;
+}
+.of-cat-pill {
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.of-cat-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.of-confirm-bar, .of-preview-head, .of-entry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.of-confirm-bar {
+  padding: 10px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid rgba(220, 38, 38, 0.35);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+.of-card, .of-zip-snip, .of-preview-img-wrap, .of-table-wrap,
+.of-preview-pre, .of-doc-article, .of-alert, .of-empty {
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+.of-card {
+  padding: 11px 12px;
+}
+.of-ext-badge {
+  min-width: 46px;
+  padding: 6px 7px;
+  border-radius: 9px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 800;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.of-ext-badge.is-word { color: #3B82F6; border-color: rgba(59, 130, 246, 0.38); }
+.of-ext-badge.is-excel { color: #16A34A; border-color: rgba(22, 163, 74, 0.38); }
+.of-ext-badge.is-zip { color: #D97706; border-color: rgba(217, 119, 6, 0.38); }
+.of-ext-badge.is-text { color: #8B5CF6; border-color: rgba(139, 92, 246, 0.38); }
+.of-ext-badge.is-chart { color: var(--accent); border-color: var(--border-strong); }
+.of-card-info, .of-preview-meta {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.of-name, .of-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.of-name { font-size: 13.5px; color: var(--text-primary); }
+.of-meta { font-size: 11.5px; color: var(--text-secondary); }
+.of-row-actions { gap: 6px; flex-wrap: wrap; }
+.of-preview-head { padding-bottom: 8px; border-bottom: 1px solid var(--border-hairline); }
+.of-preview-pre, .of-doc-article {
+  margin: 0;
+  padding: 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 54dvh;
+  overflow: auto;
+}
+.of-doc-article p { margin: 0 0 8px; }
+.of-table-wrap { overflow-x: auto; }
+.of-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.of-table th, .of-table td {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+  text-align: left;
+  white-space: nowrap;
+}
+.of-table th { background: var(--bg-elevated); font-weight: 700; }
+.of-num { text-align: right; font-variant-numeric: tabular-nums; }
+.of-sheet-name { font-size: 12px; font-weight: 700; color: var(--accent); }
+.of-zip-snip { margin-top: 8px; padding: 8px 10px; }
+.of-zip-snip summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+.of-preview-img-wrap { text-align: center; padding: 8px; }
+.of-preview-img { max-width: 100%; max-height: 52dvh; border-radius: 8px; }
+.of-alert, .of-empty {
+  padding: 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  border-style: dashed;
+}
+.of-alert { color: #ef4444; border-style: solid; border-color: rgba(220, 38, 38, 0.4); }

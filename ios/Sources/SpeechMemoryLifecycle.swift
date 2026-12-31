@@ -101,11 +101,16 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
 
     private var voiceCallActive = false
     private var voiceCallBackgroundKeepAlive = false
+    private var audiobookPlaying = false
     private var playbackInCall = false
     private var inBackground = false
 
     private var isCallActive: Bool {
         voiceCallActive || playbackInCall
+    }
+
+    var isBackgroundReclaimExempt: Bool {
+        voiceCallBackgroundKeepAlive || audiobookPlaying
     }
 
     init(
@@ -167,6 +172,16 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
         voiceCallActive = active
         voiceCallBackgroundKeepAlive = active && keepAliveInBackground
         if voiceCallActive {
+            audiobookPlaying = false
+            cancelTimers()
+        } else {
+            refreshTimers()
+        }
+    }
+
+    func setAudiobookPlaying(_ playing: Bool) {
+        audiobookPlaying = playing
+        if playing {
             cancelTimers()
         } else {
             refreshTimers()
@@ -208,7 +223,7 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
     func handleDidEnterBackground() {
         inBackground = true
         bag.replaceIdleTask(nil)
-        guard !voiceCallBackgroundKeepAlive else {
+        guard !isBackgroundReclaimExempt else {
             return
         }
         if !isCallActive && isSynthesisActive() {
@@ -226,7 +241,7 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
 
     func refreshTimers() {
         bag.replaceIdleTask(nil)
-        if inBackground && !voiceCallBackgroundKeepAlive {
+        if inBackground && !isBackgroundReclaimExempt {
             if !isPlaybackBusy() && !isSynthesisActive() && hasResidentResources() && !bag.hasBackgroundTask {
                 scheduleBackgroundReclaim()
             }
@@ -258,7 +273,7 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.bag.replaceBackgroundTask(nil)
-                    if self.inBackground && !self.voiceCallBackgroundKeepAlive && !self.isPlaybackBusy() && !self.isSynthesisActive() && self.hasResidentResources() {
+                    if self.inBackground && !self.isBackgroundReclaimExempt && !self.isPlaybackBusy() && !self.isSynthesisActive() && self.hasResidentResources() {
                         await self.onUnload(false, true, .backgroundReclaim)
                     }
                     self.endCurrentBackgroundTask()
@@ -280,7 +295,7 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
             }
             try? await Task.sleep(nanoseconds: delayNs)
             guard let self, !Task.isCancelled else { return }
-            guard self.inBackground, !self.voiceCallBackgroundKeepAlive, !self.isPlaybackBusy(), !self.isSynthesisActive() else {
+            guard self.inBackground, !self.isBackgroundReclaimExempt, !self.isPlaybackBusy(), !self.isSynthesisActive() else {
                 return
             }
             if self.hasResidentResources() {

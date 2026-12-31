@@ -44,11 +44,20 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
     var dueAtMs: Int64?
     var repeatRule: AssistantTaskRepeatRule
     var status: AssistantTaskStatus
+    var domain: AssistantTaskDomain
+    var characterId: String?
+    var characterName: String?
     var sessionId: String?
     var osEventId: String
     var calendarSynced: Bool
     let createdAtMs: Int64
     var updatedAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, notes, kind, dueAtMs, repeatRule, status
+        case domain, characterId, characterName, sessionId
+        case osEventId, calendarSynced, createdAtMs, updatedAtMs
+    }
 
     init(
         id: String,
@@ -58,6 +67,9 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
         dueAtMs: Int64? = nil,
         repeatRule: AssistantTaskRepeatRule = .none,
         status: AssistantTaskStatus = .pending,
+        domain: AssistantTaskDomain = .office,
+        characterId: String? = nil,
+        characterName: String? = nil,
         sessionId: String? = nil,
         osEventId: String = "",
         calendarSynced: Bool = false,
@@ -71,12 +83,34 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
         self.dueAtMs = dueAtMs
         self.repeatRule = repeatRule
         self.status = status
+        self.domain = domain
+        self.characterId = CompanionReminderSupport.cleanOptionalField(characterId, maxLen: CompanionReminderSupport.maxCharacterIdLength)
+        self.characterName = CompanionReminderSupport.cleanOptionalField(characterName, maxLen: CompanionReminderSupport.maxCharacterNameLength)
         let trimmedSession = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.sessionId = trimmedSession.isEmpty ? nil : trimmedSession
         self.osEventId = osEventId
         self.calendarSynced = calendarSynced
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        kind = try c.decodeIfPresent(AssistantTaskKind.self, forKey: .kind) ?? .reminder
+        dueAtMs = try c.decodeIfPresent(Int64.self, forKey: .dueAtMs)
+        repeatRule = try c.decodeIfPresent(AssistantTaskRepeatRule.self, forKey: .repeatRule) ?? .none
+        status = try c.decodeIfPresent(AssistantTaskStatus.self, forKey: .status) ?? .pending
+        domain = try c.decodeIfPresent(AssistantTaskDomain.self, forKey: .domain) ?? .office
+        characterId = CompanionReminderSupport.cleanOptionalField(try c.decodeIfPresent(String.self, forKey: .characterId), maxLen: CompanionReminderSupport.maxCharacterIdLength)
+        characterName = CompanionReminderSupport.cleanOptionalField(try c.decodeIfPresent(String.self, forKey: .characterName), maxLen: CompanionReminderSupport.maxCharacterNameLength)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        osEventId = try c.decodeIfPresent(String.self, forKey: .osEventId) ?? ""
+        calendarSynced = try c.decodeIfPresent(Bool.self, forKey: .calendarSynced) ?? !osEventId.isEmpty
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? createdAtMs
     }
 
     func isOverdue(nowMs: Int64) -> Bool {
@@ -99,6 +133,9 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
             "dueAtMs": dueValue,
             "repeatRule": repeatRule.rawValue,
             "status": status.rawValue,
+            "domain": domain.rawValue,
+            "characterId": characterId ?? "",
+            "characterName": characterName ?? "",
             "sessionId": sessionId ?? "",
             "osEventId": osEventId,
             "calendarSynced": calendarSynced,
@@ -120,6 +157,9 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
         let kind = AssistantTaskKind.normalize(dict["kind"] as? String, hasDueAt: dueAtMs != nil)
         let repeatRule = AssistantTaskRepeatRule.normalize(dict["repeatRule"] as? String)
         let status = AssistantTaskStatus.normalize(dict["status"] as? String)
+        let domain = AssistantTaskDomain.normalize(dict["domain"] as? String)
+        let characterId = CompanionReminderSupport.cleanOptionalField(dict["characterId"] as? String, maxLen: CompanionReminderSupport.maxCharacterIdLength)
+        let characterName = CompanionReminderSupport.cleanOptionalField(dict["characterName"] as? String, maxLen: CompanionReminderSupport.maxCharacterNameLength)
         let rawSession = (dict["sessionId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let osEventId = (dict["osEventId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let calendarSynced = (dict["calendarSynced"] as? Bool) ?? !osEventId.isEmpty
@@ -134,6 +174,9 @@ struct AssistantTaskRecord: Codable, Equatable, Identifiable, Sendable {
             dueAtMs: dueAtMs,
             repeatRule: repeatRule,
             status: status,
+            domain: domain,
+            characterId: characterId,
+            characterName: characterName,
             sessionId: rawSession.isEmpty ? nil : rawSession,
             osEventId: osEventId,
             calendarSynced: calendarSynced,
@@ -149,6 +192,9 @@ struct AssistantTaskCreateInput: Sendable {
     var kind: AssistantTaskKind? = nil
     var dueAtMs: Int64? = nil
     var repeatRule: AssistantTaskRepeatRule = .none
+    var domain: AssistantTaskDomain = .office
+    var characterId: String? = nil
+    var characterName: String? = nil
     var sessionId: String? = nil
 }
 
@@ -161,12 +207,15 @@ struct AssistantTaskUpdatePatch: Sendable {
     var clearDueAt: Bool = false
     var repeatRule: AssistantTaskRepeatRule? = nil
     var status: AssistantTaskStatus? = nil
+    var expectedDomain: AssistantTaskDomain? = nil
 }
 
 struct AssistantTaskFilter: Sendable {
     var status: String? = nil
     var kind: String? = nil
     var sessionId: String? = nil
+    var domain: String? = nil
+    var characterId: String? = nil
 }
 
 struct AssistantTaskListResult: Equatable, Sendable {
