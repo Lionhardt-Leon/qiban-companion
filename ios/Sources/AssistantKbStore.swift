@@ -323,6 +323,10 @@ final class AssistantKbStore: @unchecked Sendable {
     }
 
     private func decodeBase64Guarded(_ b64: String, maxBytes: UInt64) throws -> Data {
+        let maxEncoded = maxBytes / 3 * 4 + 4 + 64
+        if UInt64(b64.utf8.count) > maxEncoded && b64.utf8.filter({ $0 > 32 }).count > Int(min(maxEncoded, UInt64(Int.max))) {
+            throw AssistantKbError.blocked(.zipBomb, "decoded payload exceeds limit")
+        }
         guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
             throw AssistantKbError.badRequest("invalid base64 payload")
         }

@@ -50,7 +50,14 @@ final class ChatMessageStore: @unchecked Sendable {
     }
 
     deinit {
-        close()
+        if let closing = detachDatabaseHandle() {
+            let cp = walCheckpointer
+            DispatchQueue.global(qos: .utility).async {
+                cp?.closeHandleOnBackgroundQueue(closing)
+            }
+        } else {
+            walCheckpointer?.invalidateObservers()
+        }
     }
 
     func setOffMainObserverForTesting(_ observer: (@Sendable (String, Bool) -> Void)?) {
@@ -162,6 +169,7 @@ final class ChatMessageStore: @unchecked Sendable {
             throw ChatMessageStoreError.sqliteFailure(msg)
         }
         db = handle
+        sqlite3_busy_timeout(handle, 3000)
         guard execLocked(handle, Self.schemaDDL) else {
             let err = lastErrorLocked(handle)
             sqlite3_close(handle)

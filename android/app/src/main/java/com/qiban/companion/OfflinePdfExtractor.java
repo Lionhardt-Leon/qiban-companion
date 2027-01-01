@@ -33,6 +33,8 @@ final class OfflinePdfExtractor {
 
     private static final int MAX_STREAM_INFLATE_BYTES = 8 * 1024 * 1024;
     private static final int MAX_TOTAL_INFLATE_BYTES = 48 * 1024 * 1024;
+    private static final java.util.regex.Pattern FL_FILTER_RE =
+            java.util.regex.Pattern.compile("/Fl(?![A-Za-z])");
 
     private OfflinePdfExtractor() {}
 
@@ -261,7 +263,7 @@ final class OfflinePdfExtractor {
             boolean skipBinary = dict.contains("/Subtype /Image") || dict.contains("/Subtype/Image")
                     || dict.contains("/Length1") || dict.contains("/Subtype /OpenType");
             if (!skipBinary && bodyEnd > bodyStart && totalInflated < MAX_TOTAL_INFLATE_BYTES) {
-                boolean flate = dict.contains("/FlateDecode") || dict.contains("/Fl");
+                boolean flate = dict.contains("/FlateDecode") || FL_FILTER_RE.matcher(dict).find();
                 byte[] chunk = flate ? inflateSafe(data, bodyStart, bodyEnd - bodyStart)
                         : OfflinePdfTextParser.copyRange(data, bodyStart, Math.min(bodyEnd - bodyStart, MAX_STREAM_INFLATE_BYTES));
                 if (chunk != null && chunk.length > 0) {

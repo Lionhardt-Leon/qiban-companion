@@ -270,13 +270,11 @@ private final class SpeechLifecycleTokenBag: @unchecked Sendable {
         var startedBgID: UIBackgroundTaskIdentifier = .invalid
         if useUIKitBackgroundTask {
             let bgID = UIApplication.shared.beginBackgroundTask(withName: "QibanSpeechBackgroundReclaim") { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.bag.replaceBackgroundTask(nil)
-                    if self.inBackground && !self.isBackgroundReclaimExempt && !self.isPlaybackBusy() && !self.isSynthesisActive() && self.hasResidentResources() {
-                        await self.onUnload(false, true, .backgroundReclaim)
-                    }
-                    self.endCurrentBackgroundTask()
+                guard let self else { return }
+                self.bag.replaceBackgroundTask(nil)
+                let expiredID = self.bag.takeBackgroundTaskID()
+                if expiredID != .invalid {
+                    UIApplication.shared.endBackgroundTask(expiredID)
                 }
             }
             startedBgID = bgID

@@ -10,6 +10,7 @@ let audiobookPlaybackActive = false;
 
 export function setAudiobookPlaybackActive(playing) {
   audiobookPlaybackActive = Boolean(playing);
+  if (globalThis.window) globalThis.window.QibanAudiobookActive = audiobookPlaybackActive;
 }
 
 export function isAudiobookPlaybackActive() {
@@ -178,6 +179,10 @@ export function createTurnOutcomeWaiter(onEventHook) {
     if (waitingTurnId && (tid === waitingTurnId || (!tid && kind === 'interrupted'))) {
       resolveIf(out);
     } else if (tid) {
+      if (seen.size >= 64) {
+        const oldest = seen.keys().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
       seen.set(tid, out);
     }
   });

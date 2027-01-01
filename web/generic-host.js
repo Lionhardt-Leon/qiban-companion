@@ -172,6 +172,8 @@ window.SnowbreakHost={
   inspect:()=>embodiment?.snapshot()
 };
 bindStageVisibility(loop,{includeFocus:false});
+canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();loop.setPaused(true);status.textContent='3D 图形上下文已暂停，等待恢复…';});
+canvas.addEventListener('webglcontextrestored',()=>{if(ready){status.textContent='';loop.setPaused(false);}});
 window.addEventListener('resize',resize);
 emit({type:'pageReady'});
 loop.sync();

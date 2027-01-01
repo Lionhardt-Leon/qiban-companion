@@ -7,6 +7,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.json.JSONObject;
@@ -202,6 +203,9 @@ final class AndroidAssistantKbBridge implements AssistantKbQuerySupport.Sortable
             sql = "SELECT " + COLS + " FROM kb_chapters_fts4 JOIN kb_chapters d ON d.doc_id = kb_chapters_fts4.docid"
                     + where + order;
         } else {
+            if (tokens == null || tokens.isEmpty()) {
+                return List.of();
+            }
             StringBuilder like = new StringBuilder();
             int cap = Math.min(8, tokens.size());
             for (int i = 0; i < cap; i++) {
@@ -223,7 +227,11 @@ final class AndroidAssistantKbBridge implements AssistantKbQuerySupport.Sortable
                 ));
             }
         } catch (Throwable err) {
-            resetCorruptDatabase();
+            String msg = err.getMessage() == null ? "" : err.getMessage().toLowerCase(Locale.ROOT);
+            if (err instanceof android.database.sqlite.SQLiteDatabaseCorruptException
+                    || msg.contains("malformed") || msg.contains("corrupt")) {
+                resetCorruptDatabase();
+            }
             return List.of();
         }
         return AssistantKbQuerySupport.rankChapterCandidates(candidates, tokens, chapterFrom, chapterTo, limit, sort);

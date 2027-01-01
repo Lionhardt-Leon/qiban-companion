@@ -91,24 +91,30 @@ enum AssistantBackupRestoreOps {
 extension AssistantMemoryStore {
     func replaceProfileAndRebuildHistory(items: [AssistantCoreMemoryItem]) {
         _ = withLockedDB { db in
-            _ = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
-            _ = sqlite3_exec(db, "DELETE FROM assistant_core_memory;", nil, nil, nil)
-            let sql = "INSERT OR REPLACE INTO assistant_core_memory(id, scope, category, content, created_at_ms, updated_at_ms) VALUES(?1, 'assistant', ?2, ?3, ?4, ?5);"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                defer { sqlite3_finalize(stmt) }
-                for item in items {
-                    sqlite3_reset(stmt)
-                    sqlite3_clear_bindings(stmt)
-                    Self.bindText(stmt, 1, item.id)
-                    Self.bindText(stmt, 2, Self.normalizeCategory(item.category))
-                    Self.bindText(stmt, 3, item.content)
-                    sqlite3_bind_int64(stmt, 4, item.createdAtMs)
-                    sqlite3_bind_int64(stmt, 5, item.updatedAtMs)
-                    _ = sqlite3_step(stmt)
+            if sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK {
+                var ok = sqlite3_exec(db, "DELETE FROM assistant_core_memory;", nil, nil, nil) == SQLITE_OK
+                let sql = "INSERT OR REPLACE INTO assistant_core_memory(id, scope, category, content, created_at_ms, updated_at_ms) VALUES(?1, 'assistant', ?2, ?3, ?4, ?5);"
+                var stmt: OpaquePointer?
+                if ok && sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(stmt) }
+                    for item in items {
+                        sqlite3_reset(stmt)
+                        sqlite3_clear_bindings(stmt)
+                        Self.bindText(stmt, 1, item.id)
+                        Self.bindText(stmt, 2, Self.normalizeCategory(item.category))
+                        Self.bindText(stmt, 3, item.content)
+                        sqlite3_bind_int64(stmt, 4, item.createdAtMs)
+                        sqlite3_bind_int64(stmt, 5, item.updatedAtMs)
+                        if sqlite3_step(stmt) != SQLITE_DONE {
+                            ok = false
+                            break
+                        }
+                    }
+                } else {
+                    ok = false
                 }
+                _ = sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
             }
-            _ = sqlite3_exec(db, "COMMIT;", nil, nil, nil)
             _ = sqlite3_exec(
                 db,
                 "DELETE FROM assistant_history_fts; DELETE FROM assistant_history_docs; DELETE FROM assistant_history_convs;",

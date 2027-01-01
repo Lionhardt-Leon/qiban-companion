@@ -122,6 +122,10 @@ final class OfficeFileCatalogStore: @unchecked Sendable {
                 throw CompanionError.message("未找到该办公文件，可能已被删除。")
             }
             let fileURL = try resolvedChildURL(item.fileName)
+            let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard fileSize <= Self.maxFileBytes else {
+                throw CompanionError.message("文件超出 32 MiB 读取限制。")
+            }
             let data = try Data(contentsOf: fileURL)
             guard data.count <= Self.maxFileBytes else {
                 throw CompanionError.message("文件超出 32 MiB 读取限制。")

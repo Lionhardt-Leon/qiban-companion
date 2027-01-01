@@ -51,8 +51,7 @@ extension LanTransferServer {
         let rawPath = String(parts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
         let headers = LanTransferHttpSession.parseHeaders(lines)
 
-        if let origin = headers["origin"], let host = headers["host"],
-           !LanTransferHttpSession.isSameOrigin(origin: origin, host: host) {
+        if !isAllowedRequest(origin: headers["origin"], host: headers["host"]) {
             sendJSONLocked(session, status: "403 Forbidden", payload: ["ok": false, "error": "禁止跨站访问。"])
             return
         }
@@ -178,6 +177,7 @@ extension LanTransferServer {
         let inbox = inboxStore
         let stagingRoot = kbStagingRoot
         let importer = kbImporter
+        let startGen = currentGeneration
         workQueue.async { [weak self, weak session] in
             let res = LanTransferHttpSession.finalizeUploadOffQueue(
                 spec: spec,
@@ -187,6 +187,10 @@ extension LanTransferServer {
             )
             self?.queue.async {
                 guard let self, let session, !session.closed else { return }
+                guard self.currentGeneration == startGen else {
+                    self.closeSessionLocked(session)
+                    return
+                }
                 if res.status == "200 OK" {
                     self.gate?.touch(now: self.clock())
                 }

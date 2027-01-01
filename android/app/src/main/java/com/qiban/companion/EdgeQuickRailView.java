@@ -116,6 +116,10 @@ final class EdgeQuickRailView extends View {
             revealed = false;
             tapMenuOpen = false;
             tracking = false;
+            if (breatheAnim.isRunning()) breatheAnim.pause();
+        } else if (isAttachedToWindow()) {
+            if (breatheAnim.isPaused()) breatheAnim.resume();
+            else if (!breatheAnim.isRunning()) breatheAnim.start();
         }
         setVisibility(enabled ? VISIBLE : GONE);
         updateExclusionRects();

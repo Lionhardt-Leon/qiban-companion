@@ -39,7 +39,7 @@ final class AndroidBridgeRegistry {
             "stopSpeech", "streamStart", "streamAppend", "streamFinish", "streamCancel",
             "bargeIn", "enqueueSpeakerTurn", "setTTSEnabled", "toggleGlobalTtsMute",
             "getGlobalTtsState", "getGlobalPrompt", "setGlobalPrompt", "getCoreDiagnostics",
-            "openCallTheme", "setThemeMode", "playTaptic", "open", "clipboard", "copyText",
+            "openCallTheme", "setThemeMode", "setOrientation", "playTaptic", "open", "clipboard", "copyText",
             "openURL", "import", "importPortraits", "presentationCatalog",
             "returnToCompanion", "returnToHome", "beginFile", "fileChunk", "finishFile",
             "cancelFile", "exportFile", "localMemoryApi", "localChatStoreApi",
@@ -193,10 +193,12 @@ final class AndroidBridgeRegistry {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
                 app.runOnUiThread(() -> {
+                    Uri reqOrigin = request.getOrigin();
                     if (!"chat".equals(name)
                             || !"chat".equals(app.activeSurface())
-                            || !"https".equals(request.getOrigin().getScheme())
-                            || !Objects.equals(request.getOrigin().getHost(), "chat" + hostSuffix)
+                            || reqOrigin == null
+                            || !"https".equals(reqOrigin.getScheme())
+                            || !Objects.equals(reqOrigin.getHost(), "chat" + hostSuffix)
                             || app.pendingMediaPermission != null) {
                         request.deny();
                         return;
@@ -276,6 +278,12 @@ final class AndroidBridgeRegistry {
         }
         if (AndroidStreamingTtsBridge.handlesCommand(command)) {
             return app.streamingTts.handleCommand(command, b);
+        }
+        if ("setOrientation".equals(command)) {
+            boolean land = b.optBoolean("landscape", false);
+            int mode = land ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            app.runOnUiThread(() -> app.setRequestedOrientation(mode));
+            return MainActivity.json("ok", true, "landscape", land);
         }
         if ("audioRoute".equals(command)) {
             return configureAudioRoute(app, b);

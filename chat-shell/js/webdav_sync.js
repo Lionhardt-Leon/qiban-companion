@@ -8,6 +8,7 @@ import { REGEX_STORAGE_KEY } from './regex_engine.js';
 import { STICKER_STORAGE_KEY } from './sticker_service.js';
 import { SOUL_SYNC_KEYS } from './soul_store.js';
 import { RPG_STORE_KEY, mergeRpgStoreSnapshots } from './rpg_store.js';
+import { loadFullStoreForExport } from './chat_store_export.js';
 
 export const WEBDAV_CONFIG_KEY = 'fritia_archive_sync';
 export const WEBDAV_SNAPSHOT_FORMAT = 'qiban-webdav-sync';
@@ -110,12 +111,12 @@ export function sanitizeSnapshotValue(value, depth = 0) {
   return out;
 }
 
-export function buildWebDavSnapshot(storage = globalThis.localStorage) {
+export function buildWebDavSnapshot(storage = globalThis.localStorage, { storeOverride = null } = {}) {
   const data = {};
   for (const key of WEBDAV_ALLOWED_KEYS) {
     if (WEBDAV_FORBIDDEN_KEYS.includes(key)) continue;
-    if (key === STORAGE_KEY && isChatStoreBackendActive(storage)) {
-      data[key] = sanitizeSnapshotValue(loadAppStore(storage));
+    if (key === STORAGE_KEY && (storeOverride || isChatStoreBackendActive(storage))) {
+      data[key] = sanitizeSnapshotValue(storeOverride || loadAppStore(storage));
       continue;
     }
     const raw = storage?.getItem?.(key);
@@ -178,7 +179,10 @@ export async function testWebDavConnection(cfg = loadWebDavConfig(), { fetchImpl
 
 export async function uploadWebDavSnapshot(cfg = loadWebDavConfig(), { storage = globalThis.localStorage, fetchImpl = globalThis.fetch, signal = null } = {}) {
   const fileUrl = resolveWebDavFileUrl(cfg);
-  const snapshot = buildWebDavSnapshot(storage);
+  const storeOverride = isChatStoreBackendActive(storage)
+    ? await loadFullStoreForExport(loadAppStore(storage))
+    : null;
+  const snapshot = buildWebDavSnapshot(storage, { storeOverride });
   const body = assertSnapshotSafe(snapshot);
   const headers = buildWebDavHeaders(cfg, { 'Content-Type': 'application/json; charset=utf-8' });
   let resp = await fetchImpl(fileUrl, { method: 'PUT', headers, body, signal: signal || undefined });

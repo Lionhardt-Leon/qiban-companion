@@ -580,7 +580,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             TapticAudioEngine.shared.play(cue)
             return ["ok": true]
         case "openURL":
-            guard let raw=body["url"] as? String,let url=URL(string:raw),["https","http"].contains(url.scheme ?? "") else{throw CompanionError.message("外部链接无效。")}
+            guard let raw=body["url"] as? String,let url=URL(string:raw),["https","http"].contains((url.scheme ?? "").lowercased()) else{throw CompanionError.message("外部链接无效。")}
             await UIApplication.shared.open(url);return ["opened":true]
         default:throw CompanionError.message("当前 iOS 不支持此本地进程功能，请使用远程 HTTP MCP 服务。")
         }
@@ -610,10 +610,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         try await emit(["type":"fetchEnd","id":id])
     }
     private static func isBlockedLoopbackHost(_ rawHost:String) -> Bool {
-        let h=rawHost.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:"[]"))
-        if h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h.hasSuffix(".localhost") { return true }
-        if h.hasPrefix("127.") || h.hasPrefix("169.254.") { return true }
-        return false
+        LoopbackHostGuard.isBlocked(rawHost)
     }
     private func fetch(_ input:[String:Any],id:String) async throws {
         guard let raw=input["url"] as? String,raw.count<=8192,let url=URL(string:raw),
@@ -627,7 +624,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         guard ["GET","POST","PUT","DELETE","OPTIONS","PROPFIND","MKCOL","HEAD","PATCH"].contains(method) else{throw CompanionError.message("通讯网络方法不支持。")}
         let rawBodyB64=input["body"] as? String ?? ""
         guard rawBodyB64.utf8.count <= 44_739_310 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
-        let body=Data(base64Encoded:rawBodyB64) ?? Data()
+        let body: Data
+        if rawBodyB64.isEmpty { body = Data() }
+        else if let decoded = Data(base64Encoded: rawBodyB64) { body = decoded }
+        else { throw CompanionError.message("请求体 Base64 格式无效。") }
         guard body.count<=32*1024*1024 else{throw CompanionError.message("单次网络上传超过32MB，请缩小附件或备份。")}
         let isManagedHost = (host == "qiban.app" && scheme == "https")
         let rawHeaders=input["headers"] as? [String:String] ?? [:]
@@ -742,9 +742,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let maxChars = max(1_000, min(120_000, (body["maxChars"] as? NSNumber)?.intValue ?? 120_000))
         let res = try await Task.detached(priority: .userInitiated) {
             let data = try OfflinePdfExtractor.decodeBase64Guarded(rawB64)
-            return try Self.extractPdfTextData(data, maxPages: maxPages, maxChars: maxChars)
+            return try OfflinePdfExtractor.extract(data: data, maxPages: maxPages, maxChars: maxChars, includePageMarkers: true)
         }.value
-        return ["text": res.text, "pageCount": res.pageCount, "extractedPages": res.extractedPages, "charCount": res.charCount, "truncated": res.truncated]
+        return res.toDictionary()
     }
     nonisolated static func extractPdfTextData(_ data:Data, maxPages:Int = 200, maxChars:Int = 120_000) throws -> ChatPdfExtractionResult {
         let res = try OfflinePdfExtractor.extract(

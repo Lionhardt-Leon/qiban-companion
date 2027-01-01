@@ -31,6 +31,7 @@ final class AndroidAudiobookSessionBridge {
     private final MainActivity app;
     private final KbAudiobookSessionPolicy policy = new KbAudiobookSessionPolicy();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.atomic.AtomicLong sessionEpoch = new java.util.concurrent.atomic.AtomicLong();
     private MediaSession session = null;
     private Runnable pauseTimeoutTask = null;
 
@@ -91,20 +92,25 @@ final class AndroidAudiobookSessionBridge {
     }
 
     private KbAudiobookSessionPolicy.Snapshot clearSession(String reason) {
+        sessionEpoch.incrementAndGet();
         KbAudiobookSessionPolicy.Snapshot snap = policy.clear(reason);
         mainHandler.post(this::releaseSessionOnMain);
         return snap;
     }
 
     private void releaseInternal() {
+        sessionEpoch.incrementAndGet();
         policy.clear("release");
         mainHandler.post(this::releaseSessionOnMain);
     }
 
     private void applySnapshotOnMain(KbAudiobookSessionPolicy.Snapshot snap) {
+        long epoch = sessionEpoch.incrementAndGet();
         mainHandler.post(() -> {
-            if (app.isDestroyedState()) {
-                releaseSessionOnMain();
+            if (app.isDestroyedState() || sessionEpoch.get() != epoch || !policy.isSessionActive()) {
+                if (app.isDestroyedState() || !policy.isSessionActive()) {
+                    releaseSessionOnMain();
+                }
                 return;
             }
             cancelPauseTimeoutOnMain();

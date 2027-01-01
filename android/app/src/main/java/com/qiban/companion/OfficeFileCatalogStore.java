@@ -184,6 +184,7 @@ final class OfficeFileCatalogStore {
                 } catch (IOException ignored) {
                 }
             }
+            OfficeFileCatalogMaintenance.deleteOrphanFiles(rootDirectory, MANIFEST_FILE_NAME);
             if (rootDirectory.isDirectory()) {
                 writeManifestLocked(List.of());
             }
@@ -249,7 +250,16 @@ final class OfficeFileCatalogStore {
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
                     OfficeFileCatalogPolicy.Entry e = OfficeFileCatalogPolicy.Entry.fromJson(arr.optJSONObject(i));
-                    if (e == null || !resolveChildLocked(e.fileName()).isFile()) {
+                    if (e == null) {
+                        healed = true;
+                        continue;
+                    }
+                    try {
+                        if (!resolveChildLocked(e.fileName()).isFile()) {
+                            healed = true;
+                            continue;
+                        }
+                    } catch (IOException badPath) {
                         healed = true;
                         continue;
                     }
@@ -257,6 +267,8 @@ final class OfficeFileCatalogStore {
                 }
             }
         } catch (Exception ignored) {
+            OfficeFileCatalogMaintenance.quarantineCorruptManifest(
+                    rootDirectory, manifest, MANIFEST_FILE_NAME, clockMs.getAsLong());
             return kept;
         }
         kept.sort(Comparator.comparingLong(OfficeFileCatalogPolicy.Entry::createdAt).reversed());
@@ -285,17 +297,7 @@ final class OfficeFileCatalogStore {
     }
 
     private static void writeAtomic(File target, byte[] bytes) throws IOException {
-        File tmp = new File(target.getParentFile(), "." + target.getName() + "." + UUID.randomUUID() + ".tmp");
-        try {
-            Files.write(tmp.toPath(), bytes);
-            try {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            Files.deleteIfExists(tmp.toPath());
-        }
+        OfficeFileCatalogMaintenance.writeAtomic(target, bytes);
     }
 
     private static OfficeFileCatalogPolicy.Entry findEntryLocked(

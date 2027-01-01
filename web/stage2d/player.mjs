@@ -368,9 +368,9 @@ export class PortraitPlayer {
     this.paused = true;
     this.fps = 0;
     this.resize?.disconnect?.();
-    this.release(true);
     this.canvas?.removeEventListener?.('webglcontextlost', this.lost);
     this.canvas?.removeEventListener?.('webglcontextrestored', this.restored);
+    this.release(true);
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', this._onVisibility);
     }

@@ -58,7 +58,7 @@ export class RoomCore {
         if(r.game&&r.game.phase!=='finished')error('当前牌局已开始。');p.ready=!!input.ready;break;
       case 'appearance':
         p.appearance=cleanAppearance(input.appearance);p.name=text(input.name)||p.name;
-        if(r.game){r.game.players[p.seat].name=p.name;r.game.players[p.seat].character=p.appearance.id;}break;
+        if(r.game&&r.game.players[p.seat]){r.game.players[p.seat].name=p.name;r.game.players[p.seat].character=p.appearance.id;}break;
       case 'auto':
         if(!r.game||r.game.phase==='finished')error('当前无需托管。');r.autoPlay[p.seat]=!!input.enabled;break;
       case 'start':

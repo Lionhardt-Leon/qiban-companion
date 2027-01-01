@@ -120,6 +120,15 @@ actor StreamingTtsArbiter {
         return nil
     }
 
+    func hasPendingSynthWork() -> Bool {
+        guard activeSynthItem == nil, (readyChunks.count + (playingTurnId != nil ? 1 : 0)) < maxBufferedChunks, !turns.isEmpty else { return false }
+        return !turns[0].pendingChunks.isEmpty || (turns[0].inputFinished && turns.count >= 2 && !turns[1].pendingChunks.isEmpty)
+    }
+
+    func hasPendingPlaybackWork() -> Bool {
+        !readyChunks.isEmpty && playingTurnId == nil
+    }
+
     func completeSynthesis(
         request: StreamingTtsSynthRequest,
         output: StreamingTtsSynthOutput

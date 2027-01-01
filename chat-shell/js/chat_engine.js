@@ -202,8 +202,7 @@ export async function completePrivateMessageReply({
   const streamTurnId = beginReplyStreamingTts({ turnId: typingId, conversation, character, storage });
   try {
     let lastTick = 0, sawText = false, turnTelem = null;
-    const result = await requestCharacterReply({
-      store: nextStore, conversation, character, userText: text || userMessage?.text || '',
+    const result = await requestCharacterReply({ store: nextStore, conversation, character, userText: text || userMessage?.text || '',
       userMessage, assistantMessageId: typingId, chatSettings, reasoningEffort, signal, fetchImpl, storage, onTelemetry: t => { turnTelem = t; },
       onDelta: delta => {
         if (streamTurnId && delta?.text) feedStreamingTtsAccumulated(streamTurnId, delta.text);
@@ -245,7 +244,13 @@ export async function completePrivateMessageReply({
     const kbGuard = isAssistant
       ? evaluateKbGroundingGuard({ conversation, toolCalls: result.toolCalls, text: replyText, storage })
       : null;
+    if (streamTurnId) {
+      await finishStreamingTts(streamTurnId, {
+        rawReply, finalText: replyText, message: { id: typingId, text: replyText }, conversation, character, storage
+      }).catch(() => {});
+    }
     const loaded = loadAppStore(storage);
+    if (loaded.conversations.length > 0 && !loaded.conversations.some(c => c.id === conversation.id)) return finalText;
     const baseStore = loaded.conversations.some(c => c.id === conversation.id) ? loaded : store;
     const meta = buildCompletedAssistantMeta({
       result, replyText, trunc, kbGuard, savedTs,
@@ -259,11 +264,6 @@ export async function completePrivateMessageReply({
       if (cardOn && stateRes.patch) deriveStateCard(targetConv, getConversationMessages(mergedStore, conversation.id));
       if (conversation.qibanMemEpoch) targetConv.qibanMemEpoch = conversation.qibanMemEpoch;
     }
-    if (streamTurnId) {
-      await finishStreamingTts(streamTurnId, {
-        rawReply, finalText: replyText, message: { id: typingId, text: replyText }, conversation, character, storage
-      }).catch(() => {});
-    }
     nextStore = saveAppStore(mergedStore, storage);
     onStore?.(nextStore, { phase: 'final' });
     if (isCompanion && galRes.expressionId) globalThis.window?.QibanNative?.playGalExpression?.(galRes.expressionId);
@@ -273,7 +273,7 @@ export async function completePrivateMessageReply({
         assistantText: replyText, presetSticker: stickerRes.matchedSticker, chatSettings, onStore, storage
       });
     }
-    if (isCompanion && globalThis.window?.QibanNative?.available) {
+    if (isCompanion && globalThis.window?.QibanNative?.available && !globalThis.window?.QibanAndroid) {
       globalThis.window.QibanNative.call('recordInteraction', { cardID: character?.qibanId || '', characterName: character?.name || '', userText: text || userMessage?.text || '' }).catch(() => {});
     }
     const telemTag = turnTelem ? ` · tail:${turnTelem.tailChars} · base:${turnTelem.baseReason} · cd:-${turnTelem.cdKb}kb/-${turnTelem.cdFts}fts · len:${turnTelem.lenId}` : '';

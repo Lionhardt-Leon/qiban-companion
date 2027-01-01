@@ -157,6 +157,13 @@ final class SecretVault {
         }
         if(!(node instanceof JSONObject obj)) return false;
         String base=firstNonEmpty(obj,"","baseUrl","url","serverUrl");
+        if (base.isEmpty()) {
+            String h = FilesSupport.string(obj, "host").trim();
+            String hl = h.toLowerCase(Locale.ROOT);
+            if (hl.startsWith("http://") || hl.startsWith("https://")) {
+                base = h;
+            }
+        }
         for(Iterator<String> keys=obj.keys();keys.hasNext();) {
             String k=keys.next(),lk=k.toLowerCase(Locale.ROOT);
             Object item=obj.opt(k);
@@ -173,13 +180,20 @@ final class SecretVault {
                     String[] p=t.split("\\s*[|｜,，]\\s*",-1);
                     if(p.length>=1&&!p[0].trim().isEmpty()&&!p[0].trim().startsWith("qiban-vault:")&&!"qiban-app-managed".equals(p[0].trim()))return true;
                 }
-            } else if("serperapikey".equals(lk)&&item instanceof String s) {
+            } else if(("serperapikey".equals(lk)||"serper_api_key".equals(lk))&&item instanceof String s) {
                 String trimmed=s.trim();
                 if(!trimmed.isEmpty()&&!trimmed.startsWith("qiban-vault:"))return true;
             } else if((headers||SENSITIVE.contains(lk))&&item instanceof String s) {
                 String trimmed=s.trim();
                 if(!trimmed.isEmpty()&&!trimmed.startsWith("qiban-vault:")&&!trimmed.startsWith("Bearer qiban-vault:")) {
-                    boolean managed="qiban-app-managed".equals(trimmed)&&base.toLowerCase(Locale.ROOT).contains("qiban.app");
+                    boolean managed = false;
+                    if ("qiban-app-managed".equals(trimmed) && isValidHttpBase(base)) {
+                        try {
+                            String host = java.net.URI.create(base.trim()).getHost();
+                            managed = "qiban.app".equalsIgnoreCase(host);
+                        } catch (Exception ignored) {
+                        }
+                    }
                     if(!managed)return true;
                 }
             } else if(item instanceof String s&&(s.trim().startsWith("{")||s.trim().startsWith("["))) {
@@ -198,6 +212,13 @@ final class SecretVault {
         if (!(value instanceof JSONObject)) return value;
         JSONObject input=(JSONObject)value,out=new JSONObject();
         String base=headers ? owner : firstNonEmpty(input,owner,"baseUrl","url","serverUrl");
+        if (!headers && base.equals(owner)) {
+            String h = FilesSupport.string(input, "host").trim();
+            String hl = h.toLowerCase(Locale.ROOT);
+            if (hl.startsWith("http://") || hl.startsWith("https://")) {
+                base = h;
+            }
+        }
         for (Iterator<String> keys=input.keys();keys.hasNext();) {
             String key=keys.next();
             String lower=key.toLowerCase(Locale.ROOT);
@@ -206,7 +227,7 @@ final class SecretVault {
                 item=protectExtraTtsEndpointsText((String)item,write);
             } else if ("extrakeystext".equals(lower) && item instanceof String) {
                 item=protectExtraKeysText((String)item,defaultBase.isEmpty()?base:defaultBase,write);
-            } else if ("serperapikey".equals(lower) && item instanceof String) {
+            } else if (("serperapikey".equals(lower)||"serper_api_key".equals(lower)) && item instanceof String) {
                 item=tokenizeSecret((String)item,SERPER_CANONICAL_BASE,write);
             } else if ((headers || SENSITIVE.contains(lower)) && item instanceof String) {
                 item=tokenizeSecret((String)item,base,write);

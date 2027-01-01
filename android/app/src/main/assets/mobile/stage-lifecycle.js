@@ -133,7 +133,9 @@
   function restoreToBody() {
     const frame = getFrame();
     if (frame && document.body && frame.parentElement !== document.body) {
-      if (typeof document.body.prepend === 'function') {
+      if (typeof document.body.moveBefore === 'function') {
+        document.body.moveBefore(frame, document.body.firstChild);
+      } else if (typeof document.body.prepend === 'function') {
         document.body.prepend(frame);
       } else {
         document.body.appendChild(frame);

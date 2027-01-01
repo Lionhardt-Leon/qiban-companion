@@ -89,7 +89,7 @@ final class StreamingZipDirectoryScanner {
                 long locDisk = readU32(locator, 4);
                 long z64Offset = readU64(locator, 8);
                 long totalDisks = readU32(locator, 16);
-                if (locDisk != 0L || totalDisks != 1L || z64Offset < 0L || z64Offset + 56L > eocdAbsOffset - 20L) {
+                if (locDisk != 0L || totalDisks != 1L || z64Offset < 0L || eocdAbsOffset < 76L || z64Offset > eocdAbsOffset - 76L) {
                     throw new StreamingZipModels.StreamingZipException(
                             StreamingZipModels.ErrorCode.CORRUPT_ARCHIVE,
                             "ZIP 归档损坏：ZIP64 Locator 无效"

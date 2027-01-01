@@ -117,6 +117,10 @@ final class QibanBackupV1Restorer {
                 V1ChatWriteResult chatRes = writeV1ChatStorage(chatStorage, chatDir);
                 restoredKeys = chatRes.restoredKeys();
                 hasLegacyChatStore = chatRes.hasLegacyChatStore();
+                File prevStateDir = env.callbacks() != null ? env.callbacks().currentStateDir() : null;
+                AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
+                        prevStateDir, env.packsLock(), chatDir, null
+                );
                 gameState = (data.has("gameState") && !data.isNull("gameState"))
                         ? data.getString("gameState")
                         : null;

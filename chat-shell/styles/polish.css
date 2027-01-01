@@ -142,3 +142,12 @@ body.has-bg .scenario-banner, body.has-bg .summary-banner, body.has-bg .load-mor
 .diag-mini-btn { padding: 2px 8px; font-size: 11px; background: rgba(255, 255, 255, 0.08); color: var(--code-fg); border-color: rgba(255, 255, 255, 0.16); }
 .diag-term-pre { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .diag-term-empty { font-size: 12px; color: #94a3b8; line-height: 1.55; }
+
+/* Narrow-phone header refinement so "办公助手" never truncates next to 5 action buttons (375–393px). */
+@media (max-width: 440px) {
+  .chat-header { padding: 0 6px; gap: 5px; }
+  .chat-header .avatar-sm { width: 26px; height: 26px; border-radius: 8px; }
+  .chat-header .icon-btn { width: 29px; height: 29px; border-radius: 8px; }
+  .chat-header .header-actions { gap: 1px; }
+  .chat-header #header-mode-badge { display: none; }
+}

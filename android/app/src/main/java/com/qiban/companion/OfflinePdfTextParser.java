@@ -93,7 +93,10 @@ final class OfflinePdfTextParser {
                     Integer dst = parseHexInt(rm.group(3));
                     if (dst != null) {
                         for (int c = start; c <= end; c++) {
-                            cmap.put(c, new String(Character.toChars(dst + (c - start))));
+                            int cp = dst + (c - start);
+                            if (Character.isValidCodePoint(cp)) {
+                                cmap.put(c, new String(Character.toChars(cp)));
+                            }
                         }
                     }
                 } else if (rm.group(4) != null) {
@@ -323,7 +326,7 @@ final class OfflinePdfTextParser {
             return sb.toString();
         }
         Integer v = parseHexInt(clean);
-        return v == null ? "" : new String(Character.toChars(v));
+        return (v == null || !Character.isValidCodePoint(v)) ? "" : new String(Character.toChars(v));
     }
 
     private static Integer parseHexInt(String hex) {

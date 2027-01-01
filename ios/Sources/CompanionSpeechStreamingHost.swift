@@ -20,6 +20,7 @@ final class CompanionSpeechStreamingHost {
     private var activeInCall = false
     private var activeCompletion: ((Bool) -> Void)?
     private var opTask: Task<Void, Never>?
+    private var sessionEpoch: UInt64 = 0
     var pipelineFactoryForTesting: PipelineFactory?
 
     init(speech: CompanionSpeech) {
@@ -54,12 +55,14 @@ final class CompanionSpeechStreamingHost {
             statusText: statusText,
             completion: completion
         )
-        let pipe = ensurePipeline()
+        guard let pipe = ensurePipeline() else { return }
         let lang = preferences.language
         let speed = preferences.speed
         let vol = preferences.volume
         let intensity = preferences.effectiveActingIntensity
-        enqueueOp {
+        let turnEpoch = sessionEpoch
+        enqueueOp { [weak self] in
+            guard await self?.isSessionEpochCurrent(turnEpoch) == true else { return }
             await pipe.updateVolume(vol)
             _ = await pipe.speakFullText(
                 turnId: turnId,
@@ -99,12 +102,14 @@ final class CompanionSpeechStreamingHost {
             statusText: statusText,
             completion: completion
         )
-        let pipe = ensurePipeline()
+        guard let pipe = ensurePipeline() else { return }
         let lang = preferences.language
         let speed = preferences.speed
         let vol = preferences.volume
         let intensity = preferences.effectiveActingIntensity
-        enqueueOp {
+        let turnEpoch = sessionEpoch
+        enqueueOp { [weak self] in
+            guard await self?.isSessionEpochCurrent(turnEpoch) == true else { return }
             await pipe.updateVolume(vol)
             _ = await pipe.streamStart(
                 turnId: turnId,
@@ -136,22 +141,30 @@ final class CompanionSpeechStreamingHost {
 
     func stop(reason: StreamingTtsInterruptReason = .explicitStop) {
         let hadTurn = activeTurnId != nil || activeCompletion != nil
+        sessionEpoch &+= 1
         activeTurnId = nil
         activeMessageID = nil
         activeInCall = false
-        opTask?.cancel()
-        opTask = nil
+        let previousOp = opTask
+        previousOp?.cancel()
         let pending = activeCompletion
         activeCompletion = nil
         if let pipe = pipeline {
-            Task {
+            opTask = Task {
+                if let previousOp { _ = await previousOp.value }
                 _ = await pipe.bargeIn(reason: reason)
             }
+        } else {
+            opTask = nil
         }
         if hadTurn {
             speech?.completeStreamingHostTurn(success: false, errorMessage: nil)
             pending?(false)
         }
+    }
+
+    private func isSessionEpochCurrent(_ epoch: UInt64) -> Bool {
+        sessionEpoch == epoch
     }
 
     // MARK: - Internal Helpers
@@ -164,6 +177,7 @@ final class CompanionSpeechStreamingHost {
         statusText: String,
         completion: ((Bool) -> Void)?
     ) {
+        sessionEpoch &+= 1
         activeTurnId = turnId
         activeMessageID = messageID
         activePreferences = preferences
@@ -185,7 +199,7 @@ final class CompanionSpeechStreamingHost {
         }
     }
 
-    private func ensurePipeline() -> StreamingTtsPipeline {
+    private func ensurePipeline() -> StreamingTtsPipeline? {
         if let existing = pipeline {
             return existing
         }
@@ -225,7 +239,7 @@ final class CompanionSpeechStreamingHost {
                 }
             )
         } else {
-            fatalError("CompanionSpeechStreamingHost requires live CompanionSpeech or pipelineFactoryForTesting")
+            return nil
         }
         pipeline = created
         return created

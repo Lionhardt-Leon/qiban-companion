@@ -56,6 +56,7 @@ final class ToolMediaCacheStore {
     private final ConcurrentHashMap<String, CompletableFuture<ToolMediaCacheCodec.CacheResult>> inFlightById =
             new ConcurrentHashMap<>();
     private boolean indexLoaded = false;
+    private long lastAccessPersistMs = 0L;
 
     ToolMediaCacheStore(File directory) {
         this(directory, DEFAULT_MAX_ITEM_BYTES, DEFAULT_MAX_TOTAL_BYTES, System::currentTimeMillis);
@@ -209,8 +210,12 @@ final class ToolMediaCacheStore {
         }
         try {
             byte[] data = Files.readAllBytes(file.toPath());
-            entry.lastAccessMs = clockMs.getAsLong();
-            saveIndexLocked();
+            long now = clockMs.getAsLong();
+            entry.lastAccessMs = now;
+            if (now - lastAccessPersistMs >= 30_000L) {
+                lastAccessPersistMs = now;
+                saveIndexLocked();
+            }
             return new ToolMediaCacheCodec.CachedImage(entry.mime, data);
         } catch (IOException e) {
             return null;
@@ -266,7 +271,11 @@ final class ToolMediaCacheStore {
                 }
                 String id = row.optString("id", "");
                 String fileName = row.optString("fileName", "");
-                if (ToolMediaCacheCodec.isValidImageId(id) && !fileName.isEmpty()
+                if (ToolMediaCacheCodec.isValidImageId(id)
+                        && !fileName.isEmpty()
+                        && !fileName.contains("/")
+                        && !fileName.contains("\\")
+                        && !fileName.contains("..")
                         && new File(directory, fileName).isFile()) {
                     entries.put(id, new IndexEntry(
                             id, fileName, row.optString("mime", "image/png"),

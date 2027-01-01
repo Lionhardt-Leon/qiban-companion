@@ -162,13 +162,23 @@ final class LanTransferServer implements AutoCloseable {
 
     private void acceptLoop(ServerSocket listener) {
         while (!listener.isClosed()) {
+            Socket client;
             try {
-                Socket client = listener.accept();
+                client = listener.accept();
+            } catch (IOException e) {
+                break;
+            }
+            try {
                 client.setSoTimeout(30_000);
-                if (!slots.tryAcquire()) {
-                    client.close();
-                    continue;
-                }
+            } catch (IOException e) {
+                LanTransferHttpCodec.closeQuietly(client);
+                continue;
+            }
+            if (!slots.tryAcquire()) {
+                LanTransferHttpCodec.closeQuietly(client);
+                continue;
+            }
+            try {
                 workers.execute(() -> {
                     try (Socket c = client) {
                         handleConnection(c);
@@ -177,10 +187,15 @@ final class LanTransferServer implements AutoCloseable {
                         slots.release();
                     }
                 });
-            } catch (IOException e) {
-                break;
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                slots.release();
+                LanTransferHttpCodec.closeQuietly(client);
             }
         }
+    }
+
+    private synchronized boolean isAllowedHost(String host, String origin) {
+        return LanTransferHttpCodec.isAllowedHostAndOrigin(host, origin, activePort, activeIps);
     }
 
     private void handleConnection(Socket socket) throws Exception {
@@ -199,7 +214,7 @@ final class LanTransferServer implements AutoCloseable {
         Map<String, String> headers = req.headers();
         String origin = headers.get("origin");
         String host = headers.get("host");
-        if (origin != null && host != null && !LanTransferHttpCodec.isSameOrigin(origin, host)) {
+        if (!isAllowedHost(host, origin)) {
             LanTransferHttpCodec.sendJson(out, 403, "Forbidden", LanTransferHttpCodec.jsonError("禁止跨站访问。"), null);
             return;
         }

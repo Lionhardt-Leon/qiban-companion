@@ -143,6 +143,7 @@ export function openSystemPromptsModal(modal, { onUpdated, showToast } = {}) {
     bindOfficePromptCardEvents(modal, { onUpdated, showToast });
   };
 
+  modal._qibanOnDismiss = closeModal;
   modal.onclick = e => { if (e.target === modal) closeModal(); };
   modal.hidden = false;
   render();

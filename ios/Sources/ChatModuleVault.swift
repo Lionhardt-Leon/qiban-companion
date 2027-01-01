@@ -7,6 +7,7 @@ enum ChatModuleVault {
     private static let prefix="qiban-vault:"
     private static let defaultManagedBase="https://qiban.app/v1"
     private static let serperCanonicalBase="https://google.serper.dev"
+    private static let safeNonSecretHeaders:Set<String>=["content-type","accept","accept-language","user-agent","cache-control"]
     static let protectedKeys:Set<String>=[
         "fritia-settings","fritia_archive_sync","fritia_mcp_tool_config",
         "fritia_settings","fritia_archive_config","fritia_mcp_config","fritia_tool_config",
@@ -102,7 +103,7 @@ enum ChatModuleVault {
             return raw.range(of:#"\b(?:sk-[A-Za-z0-9._-]{6,}|rk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,})\b"#,options:.regularExpression) != nil
         }
         func scan(_ node:Any,inHeaders:Bool=false) -> Bool {
-            if let list=node as? [Any] { return list.contains{scan($0)} }
+            if let list=node as? [Any] { return list.contains{scan($0,inHeaders:inHeaders)} }
             guard let dict=node as? [String:Any] else { return false }
             let url=firstNonEmptyURL(dict) ?? ""
             for (name,item) in dict {
@@ -125,10 +126,10 @@ enum ChatModuleVault {
                         let parts=splitPipeLine(t,allowComma:true)
                         if let first=parts.first,!first.isEmpty,!first.hasPrefix(prefix),first != "qiban-app-managed" { return true }
                     }
-                } else if lower=="serperapikey",let secret=item as? String {
+                } else if lower=="serperapikey" || lower=="serper_api_key",let secret=item as? String {
                     let s=secret.trimmingCharacters(in:.whitespacesAndNewlines)
                     if !s.isEmpty,!s.hasPrefix(prefix) { return true }
-                } else if (inHeaders || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
+                } else if ((inHeaders && !safeNonSecretHeaders.contains(lower)) || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
                     let s=secret.trimmingCharacters(in:.whitespacesAndNewlines)
                     if !s.isEmpty,!s.hasPrefix(prefix),!(s=="qiban-app-managed" && normalizedOriginAndPath(url)?.host=="qiban.app") {
                         if !(s.hasPrefix("Bearer "+prefix)) { return true }
@@ -149,6 +150,10 @@ enum ChatModuleVault {
                 if !t.isEmpty { return t }
             }
         }
+        if let h = fields["host"] as? String {
+            let t = h.trimmingCharacters(in:.whitespacesAndNewlines)
+            if isHttpURL(t) { return t }
+        }
         return nil
     }
     private static func query(_ id:String)->[String:Any] {
@@ -167,7 +172,7 @@ enum ChatModuleVault {
         return (scheme, host, port, trimmed)
     }
     private static func token(_ value:String,base:String,store:((String,Data) throws -> Void)?=nil) throws -> String {
-        guard !value.isEmpty,!value.hasPrefix(prefix) else{return value}
+        guard !value.isEmpty,!value.hasPrefix(prefix),!value.hasPrefix("Bearer "+prefix) else{return value}
         guard let norm=normalizedOriginAndPath(base) else {
             throw CompanionError.message("保存通讯凭据需要有效的服务地址。")
         }
@@ -188,7 +193,7 @@ enum ChatModuleVault {
         guard !value.isEmpty, protectedKeys.contains(key) else{return value}
         let object=try JSONSerialization.jsonObject(with:Data(value.utf8))
         func walk(_ object:Any,base:String,headers:Bool=false) throws -> Any {
-            if let list=object as? [Any] {return try list.map{try walk($0,base:base)}}
+            if let list=object as? [Any] {return try list.map{try walk($0,base:base,headers:headers)}}
             guard var fields=object as? [String:Any] else{return object}
             let current=headers ? base : (firstNonEmptyURL(fields) ?? base)
             for (name,item) in fields {
@@ -197,9 +202,9 @@ enum ChatModuleVault {
                     fields[name]=try protectExtraTtsEndpointsText(text,store:store)
                 } else if lower=="extrakeystext",let text=item as? String {
                     fields[name]=try protectExtraKeysText(text,defaultBase:defaultBase.isEmpty ? current : defaultBase,store:store)
-                } else if lower=="serperapikey",let secret=item as? String {
+                } else if lower=="serperapikey" || lower=="serper_api_key",let secret=item as? String {
                     fields[name]=try token(secret,base:serperCanonicalBase,store:store)
-                } else if (headers || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
+                } else if ((headers && !safeNonSecretHeaders.contains(lower)) || ["apikey","api_key","password","webdavpassword","authorization","api-key","x-api-key"].contains(lower)),let secret=item as? String {
                     fields[name]=try token(secret,base:current,store:store)
                 } else if let text=item as? String {
                     let trimmed=text.trimmingCharacters(in:.whitespacesAndNewlines)

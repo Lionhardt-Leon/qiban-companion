@@ -413,6 +413,7 @@ struct VoiceCallStreamChunker {
 @MainActor private final class VoiceCallStreamingState {
     var chunker: VoiceCallStreamChunker
     var startedStreamingTTS = false
+    var streamingAttempted = false
     var playbackBlockedByBluetooth = false
     var streamedSpokenParts: [String] = []
     init(filter: SpeechSymbolFilter, targetLanguage: String) {
@@ -676,7 +677,8 @@ struct VoiceCallStreamChunker {
             keepSessionActive: mode == .fullPhone,
             preferEnhancedRecognition: theme.isEnhancedRecognitionEnabled,
             silenceSeconds: theme.effectiveSilenceSeconds,
-            contextualStrings: buildContextualStrings()
+            contextualStrings: buildContextualStrings(),
+            remoteKeyOverride: cachedASRKey
         )
     }
 
@@ -730,7 +732,8 @@ struct VoiceCallStreamChunker {
                 keepSessionActive: mode == .fullPhone,
                 preferEnhancedRecognition: theme.isEnhancedRecognitionEnabled,
                 silenceSeconds: theme.effectiveSilenceSeconds,
-                contextualStrings: buildContextualStrings()
+                contextualStrings: buildContextualStrings(),
+                remoteKeyOverride: cachedASRKey
             )
         }
     }
@@ -796,7 +799,8 @@ struct VoiceCallStreamChunker {
             keepSessionActive: mode == .fullPhone,
             preferEnhancedRecognition: theme.isEnhancedRecognitionEnabled,
             silenceSeconds: theme.effectiveSilenceSeconds,
-            contextualStrings: buildContextualStrings()
+            contextualStrings: buildContextualStrings(),
+            remoteKeyOverride: cachedASRKey
         )
     }
 
@@ -909,6 +913,8 @@ struct VoiceCallStreamChunker {
                             startedAt: Date(),
                             estimatedTotal: max(0.8, Double(sentence.count) / 4.8)
                         )
+                        if !streamState.startedStreamingTTS && streamState.streamingAttempted { return }
+                        streamState.streamingAttempted = true
                         let began = speech.beginStreamingSpeak(
                             messageID: assistantMessageID,
                             preferences: callPrefs,
@@ -1081,7 +1087,8 @@ struct VoiceCallStreamChunker {
                         keepSessionActive: self.mode == .fullPhone,
                         preferEnhancedRecognition: self.theme.isEnhancedRecognitionEnabled,
                         silenceSeconds: self.theme.effectiveSilenceSeconds,
-                        contextualStrings: self.buildContextualStrings()
+                        contextualStrings: self.buildContextualStrings(),
+                        remoteKeyOverride: self.cachedASRKey
                     )
                 }
             }

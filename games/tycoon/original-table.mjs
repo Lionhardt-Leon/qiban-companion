@@ -179,9 +179,9 @@ export class OriginalAudio {
 }
 
 export class OriginalPresentation {
-  constructor(audio,idle){this.audio=audio;this.idle=idle;this.previous=null;this.items=[];this.raf=0;this.until=0;this.calls=0;this.timers=new Set();}
+  constructor(audio,idle){this.audio=audio;this.idle=idle;this.previous=null;this.items=[];this.raf=0;this.epoch=0;this.until=0;this.calls=0;this.timers=new Set();}
   get busy(){return performance.now()<this.until;}
-  reset(){this.timers.forEach(clearTimeout);this.timers.clear();cancelAnimationFrame(this.raf);this.raf=0;this.items=[];this.until=0;this.previous=null;this.clear();}
+  reset(){this.epoch++;this.timers.forEach(clearTimeout);this.timers.clear();cancelAnimationFrame(this.raf);this.raf=0;this.items=[];this.until=0;this.previous=null;this.clear();}
   clear(){const c=document.querySelector('#table-effects');c?.getContext('2d').clearRect(0,0,1280,720);document.body.classList.remove('presenting');}
   observe(view,getCharacter){
     const v=JSON.parse(JSON.stringify(view)),old=this.previous;this.previous=v;
@@ -206,9 +206,11 @@ export class OriginalPresentation {
   later(callback,ms){const id=setTimeout(()=>{this.timers.delete(id);callback();},ms);this.timers.add(id);}
   add(item){const effects={cut:'cut_by_eight',counter:'counter',revolution:'revolution',reverse:'reverse_revolution',fallen:'dropout',win:'round_win',lose:'round_lose',placed:'finish'};if(effects[item.kind])this.later(()=>this.audio.cue(effects[item.kind]),(item.delay||0)*1000);const now=performance.now();this.items.push({...item,start:now+(item.delay||0)*1000});this.until=Math.max(this.until,now+((item.delay||0)+item.duration)*1000);if(!this.raf)this.raf=requestAnimationFrame(()=>this.draw());}
   async draw(){
-    const canvas=document.querySelector('#table-effects');if(!canvas){this.raf=0;return;}const ctx=canvas.getContext('2d');ctx.clearRect(0,0,1280,720);const now=performance.now();this.items=this.items.filter(i=>now<i.start+i.duration*1000);
+    const epoch=this.epoch;
+    const canvas=document.querySelector('#table-effects');if(!canvas||document.hidden){this.raf=0;return;}const ctx=canvas.getContext('2d');ctx.clearRect(0,0,1280,720);const now=performance.now();this.items=this.items.filter(i=>now<i.start+i.duration*1000);
     document.body.classList.toggle('presenting',this.items.some(i=>i.kind==='flight'&&now>=i.start));
-    for(const item of this.items){const t=(now-item.start)/1000;if(t<0)continue;if(item.kind==='flight')await this.flight(ctx,item,t);else await this.effect(ctx,item.kind,t,item.duration);}
+    for(const item of this.items){const t=(now-item.start)/1000;if(t<0)continue;if(item.kind==='flight')await this.flight(ctx,item,t);else await this.effect(ctx,item.kind,t,item.duration);if(epoch!==this.epoch)return;}
+    if(epoch!==this.epoch)return;
     if(this.items.length)this.raf=requestAnimationFrame(()=>this.draw());else{this.raf=0;this.until=0;this.clear();this.idle();}
   }
   async drawArt(ctx,key,x,y,h,angle=0,alpha=1){const i=await load(art(key));if(!i)return;ctx.save();ctx.globalAlpha=alpha;ctx.translate(x,y);ctx.rotate(angle);ctx.drawImage(i,-i.naturalWidth*h/i.naturalHeight/2,-h/2,i.naturalWidth*h/i.naturalHeight,h);ctx.restore();}

@@ -12,7 +12,10 @@ function createNode(doc, tag, className = '', text = '') {
 export function openMediaLightbox(doc, { src = '', caption = '', id = '' } = {}) {
   if (!doc?.body || !src) return null;
   let overlay = doc.querySelector('.qiban-lightbox');
-  if (overlay) overlay.remove();
+  if (overlay) {
+    if (typeof overlay._qibanClose === 'function') overlay._qibanClose();
+    else overlay.remove();
+  }
 
   let scale = 1;
   let pinchStartDist = 0;
@@ -51,6 +54,7 @@ export function openMediaLightbox(doc, { src = '', caption = '', id = '' } = {})
     doc.removeEventListener?.('keydown', onKeyDown);
     overlay.remove();
   };
+  overlay._qibanClose = close;
   const onKeyDown = e => {
     if (e.key === 'Escape') close();
   };

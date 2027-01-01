@@ -65,8 +65,14 @@ final class AcceleratedVoiceSession {
         catch {
             guard !backend.hasPrefix("CPU") else{throw error}
             let threads=mode.threadCount
-            session=nil;session=try autoreleasepool{try Self.makeCPU(env:env,model:model,threads:threads)};backend="CPU(\(threads)T)";fallback=true
-            return try session!.run(withInputs:inputs,outputNames:Set(outputs),runOptions:nil)
+            session = nil
+            let fallbackSession = try autoreleasepool {
+                try Self.makeCPU(env: env, model: model, threads: threads)
+            }
+            session = fallbackSession
+            backend = "CPU(\(threads)T)"
+            fallback = true
+            return try fallbackSession.run(withInputs: inputs, outputNames: Set(outputs), runOptions: nil)
         }
     }
     func resetMetrics(){calls=0;milliseconds=0}

@@ -83,6 +83,11 @@ enum QibanBackupV1Restorer {
         var priorStateURL: URL? = nil
         do {
             if let stagedStateDir = parsed.stagedStateDir {
+                try AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
+                    liveStateDir: environment.chatLibrary.stateDirectory,
+                    stagedStateDir: stagedStateDir,
+                    officePrefs: nil
+                )
                 priorStateURL = try QibanBackupFileSwap.replaceDirectoryAtomically(
                     stagedDir: stagedStateDir,
                     liveDir: environment.chatLibrary.stateDirectory,
@@ -94,7 +99,6 @@ enum QibanBackupV1Restorer {
                 preRestoreSnapshotData: preSnapshot,
                 previousEndpoint: previousEndpoint
             )
-            if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
         } catch {
             QibanBackupFileSwap.rollbackDirectory(
                 priorURL: priorStateURL,
@@ -109,21 +113,34 @@ enum QibanBackupV1Restorer {
         let chatStoreRestored: Bool
         let restoredConvs: Int
         let restoredMsgs: Int
-        if parsed.hasLegacyChatStore {
-            let migration = try await ChatMessageStoreMigrator.migrateAsync(
-                store: environment.chatStore,
-                chatLibrary: environment.chatLibrary,
-                force: true,
-                verifyRoundTrip: false
+        do {
+            if parsed.hasLegacyChatStore {
+                let migration = try await ChatMessageStoreMigrator.migrateAsync(
+                    store: environment.chatStore,
+                    chatLibrary: environment.chatLibrary,
+                    force: true,
+                    verifyRoundTrip: false
+                )
+                chatStoreRestored = (migration.status == .migrated)
+                restoredConvs = migration.conversationCount
+                restoredMsgs = migration.messageCount
+            } else {
+                try await environment.chatStore.resetDatabaseForRestoreAsync()
+                chatStoreRestored = false
+                restoredConvs = 0
+                restoredMsgs = 0
+            }
+            if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
+        } catch {
+            if let priorArchive = try? JSONDecoder().decode(LocalArchive.self, from: preSnapshot) {
+                try? await store.commitRestoredRollbackArchive(QibanBackupArchiveBox(archive: priorArchive))
+            }
+            QibanBackupFileSwap.rollbackDirectory(
+                priorURL: priorStateURL,
+                liveDir: environment.chatLibrary.stateDirectory,
+                locked: true
             )
-            chatStoreRestored = (migration.status == .migrated)
-            restoredConvs = migration.conversationCount
-            restoredMsgs = migration.messageCount
-        } else {
-            try await environment.chatStore.resetDatabaseForRestoreAsync()
-            chatStoreRestored = false
-            restoredConvs = 0
-            restoredMsgs = 0
+            throw error
         }
 
         if let memoryIndex = environment.memoryIndex {

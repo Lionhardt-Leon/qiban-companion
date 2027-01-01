@@ -24,7 +24,31 @@ final class NetworkBroker {
         return s;
     }
     private static URI parseURI(String raw)throws IOException {try{return URI.create(raw);}catch(IllegalArgumentException e){throw new IOException("网络地址格式无效。");}}
-    private static boolean isBlockedHost(String host){if(host==null)return true;String h=host.toLowerCase(Locale.ROOT);if(h.startsWith("[")&&h.endsWith("]"))h=h.substring(1,h.length()-1);return h.equals("localhost")||h.endsWith(".localhost")||h.equals("0.0.0.0")||h.equals("::1")||h.equals("::")||h.startsWith("127.")||h.startsWith("169.254.");}
+    private static boolean isBlockedHost(String host) {
+        if (host == null) return true;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        int zone = h.indexOf('%');
+        if (zone >= 0) h = h.substring(0, zone);
+        while (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        if (h.isEmpty() || h.equals("localhost") || h.endsWith(".localhost")
+                || h.equals("metadata.google.internal") || h.equals("metadata.goog")
+                || h.equals("0.0.0.0") || h.equals("::1") || h.equals("::")
+                || h.startsWith("127.") || h.startsWith("169.254.")
+                || h.startsWith("fe80:") || h.startsWith("0:")) {
+            return true;
+        }
+        if (h.startsWith("::ffff:") && isBlockedHost(h.substring(7))) {
+            return true;
+        }
+        boolean numericLike = h.matches("^(?:0x[0-9a-f]+|\\d+)(?:\\.(?:0x[0-9a-f]+|\\d+)){0,3}$");
+        boolean canonicalIpv4 = h.matches("^([1-9]\\d?|1\\d\\d|2[0-4]\\d|25[0-5]|0)(\\.([1-9]\\d?|1\\d\\d|2[0-4]\\d|25[0-5]|0)){3}$");
+        return numericLike && !canonicalIpv4;
+    }
     private static Map<String,String> jsonAuthHeaders(String key){Map<String,String> out=new LinkedHashMap<>();out.put("Content-Type","application/json");if(key!=null&&!key.isEmpty())out.put("Authorization","Bearer "+key);return out;}
     static String endpoint(String address,String path)throws Exception {String trimmed=address==null?"":address.trim();String value=trimmed.replaceAll("/+$","");URI u=parseURI(value);if(!"https".equalsIgnoreCase(u.getScheme())||u.getHost()==null||isBlockedHost(u.getHost())||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null)throw new IOException("接口请使用有效 HTTPS 地址，密钥单独填写。");String p=u.getPath()==null?"":u.getPath();if(p.isEmpty())return value+"/v1/"+path;if(p.equals("/v1")||p.endsWith("/v1"))return value+"/"+path;return value;}
     String mainURL()throws Exception{return endpoint(store().settings().getString("endpoint"),"chat/completions");}
@@ -51,7 +75,7 @@ final class NetworkBroker {
             if(data.length>max)throw new IOException("接口响应超过大小上限。");
             // Stream completely drained and closed: keep underlying OkHttp HTTP/2 Keep-Alive connection pooled.
             keepAlive=!Thread.currentThread().isInterrupted()&&connections.get(ticket)==c;
-            if(status>=400){String detail=new String(data,StandardCharsets.UTF_8).replaceAll("(?i)(Bearer\\s+|sk-)[A-Za-z0-9._-]+","$1***");throw new IOException("接口返回 HTTP "+status+"："+detail.substring(0,Math.min(200,detail.length())));}
+            if(status>=400){String detail=new String(data,StandardCharsets.UTF_8).replaceAll("(?i)(Bearer\\s+|Basic\\s+|sk-|rk-|AIza|qiban-vault:)[A-Za-z0-9._~+/=-]+","$1***");throw new IOException("接口返回 HTTP "+status+"："+detail.substring(0,Math.min(200,detail.length())));}
             return data;
         }finally{connections.remove(ticket,c);if(!keepAlive)c.disconnect();}
     }
@@ -68,7 +92,12 @@ final class NetworkBroker {
         if("https".equalsIgnoreCase(uri.getScheme())&&"qiban.app".equalsIgnoreCase(uri.getHost())){
             String reqPath=uri.getPath()==null?"":uri.getPath();
             if(reqPath.endsWith("/tools/search")){byte[] data=new JSONObject().put("results",search(new JSONObject(new String(body,StandardCharsets.UTF_8)).optString("query"))).toString().getBytes(StandardCharsets.UTF_8);events.send(new JSONObject().put("type","fetchHeaders").put("id",id).put("status",200).put("headers",new JSONObject().put("content-type","application/json")));events.send(new JSONObject().put("type","fetchChunk").put("id",id).put("data",Base64.getEncoder().encodeToString(data)));events.send(new JSONObject().put("type","fetchEnd").put("id",id));return;}
-            if(!reqPath.endsWith("/chat/completions"))throw new IOException("此功能请配置对应的远程接口。");JSONObject p=reqPath.startsWith("/vision/")?service("vision"):null;if(p!=null&&!p.optBoolean("enabled"))p=null;JSONObject st=store().settings();String managedTargetUrl=url;url=p==null?mainURL():serviceURL(p);JSONObject data=resolveManagedPayload(new JSONObject(new String(body,StandardCharsets.UTF_8)),p==null?st.optString("model"):p.optString("model"),st.optDouble("temperature",0.7));body=data.toString().getBytes(StandardCharsets.UTF_8);String overrideKey="";for(var it=headers.entrySet().iterator();it.hasNext();){var e=it.next();String lk=e.getKey().toLowerCase(Locale.ROOT);if("x-qiban-api-key".equals(lk)){overrideKey=e.getValue()==null?"":e.getValue().trim();it.remove();}else if(List.of("authorization","api-key").contains(lk))it.remove();}if(!overrideKey.isEmpty()&&overrideKey.startsWith("qiban-vault:"))overrideKey=vault.resolve(overrideKey,managedTargetUrl);String authKey=(p==null&&!overrideKey.isEmpty())?overrideKey:(p==null?vault.get("main:"+url):key(p));if(!authKey.isEmpty())headers.put("Authorization","Bearer "+authKey);
+            if(!reqPath.endsWith("/chat/completions"))throw new IOException("此功能请配置对应的远程接口。");JSONObject p=reqPath.startsWith("/vision/")?service("vision"):null;if(p!=null&&!p.optBoolean("enabled"))p=null;JSONObject st=store().settings();String managedTargetUrl=url;url=p==null?mainURL():serviceURL(p);JSONObject data=resolveManagedPayload(new JSONObject(new String(body,StandardCharsets.UTF_8)),p==null?st.optString("model"):p.optString("model"),st.optDouble("temperature",0.7));body=data.toString().getBytes(StandardCharsets.UTF_8);String overrideKey="";for(var it=headers.entrySet().iterator();it.hasNext();){var e=it.next();String lk=e.getKey().toLowerCase(Locale.ROOT);if("x-qiban-api-key".equals(lk)){overrideKey=e.getValue()==null?"":e.getValue().trim();it.remove();}else if(List.of("authorization","api-key").contains(lk))it.remove();}            if (!overrideKey.isEmpty() && overrideKey.startsWith("qiban-vault:")) {
+                URI tUri = parseURI(url);
+                boolean targetManaged = "qiban.app".equalsIgnoreCase(tUri.getHost())
+                        && "https".equalsIgnoreCase(tUri.getScheme());
+                overrideKey = targetManaged ? vault.resolve(overrideKey, managedTargetUrl) : "";
+            }String authKey=(p==null&&!overrideKey.isEmpty())?overrideKey:(p==null?vault.get("main:"+url):key(p));if(!authKey.isEmpty())headers.put("Authorization","Bearer "+authKey);
         }
         if(connections.size()>=16)throw new IOException("当前网络任务过多。");HttpURLConnection c=connection(url,method,headers);if(connections.putIfAbsent(id,c)!=null){c.disconnect();throw new IOException("请求标识冲突。");}
         boolean keepAlive=false;

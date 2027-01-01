@@ -77,6 +77,12 @@ function clearMaterialTextureRefs(material, preserveTextures) {
     for (const entry of Object.values(bag)) {
       if (entry?.value?.isTexture && !preserveTextures.has(entry.value)) {
         entry.value = null;
+      } else if (Array.isArray(entry?.value)) {
+        for (let i = 0; i < entry.value.length; i++) {
+          if (entry.value[i]?.isTexture && !preserveTextures.has(entry.value[i])) {
+            entry.value[i] = null;
+          }
+        }
       }
     }
   }

@@ -44,6 +44,10 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
             notificationCenter.removeObserver(obs)
         }
         observers.removeAll()
+        idlePauseWorkItem?.cancel()
+        idlePauseWorkItem = nil
+        playerNode?.stop()
+        engine?.stop()
         for done in syncState.drainAll() {
             done(false)
         }
@@ -202,12 +206,20 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         }
 
         let startVolume = node.volume
+        let fadeEpoch = syncState.currentEpoch()
         let steps = 4
         let stepInterval = Double(fadeMs) / Double(steps) / 1000.0
         for step in 1...steps {
             let delay = stepInterval * Double(step)
             audioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
+                guard self.syncState.currentEpoch() == fadeEpoch else {
+                    if step == steps {
+                        let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
+                        done(elapsedMs)
+                    }
+                    return
+                }
                 let ratio = Float(steps - step) / Float(steps)
                 self.playerNode?.volume = startVolume * ratio
                 if step == steps {

@@ -216,8 +216,7 @@ actor StreamingTtsPipeline {
 
     @discardableResult
     func bargeIn(reason: StreamingTtsInterruptReason = .userBargeIn) async -> Double {
-        let res = await bargeInWithStatus(reason: reason)
-        return res.cancelMs
+        (await bargeInWithStatus(reason: reason)).cancelMs
     }
 
     private func kickPumps() {
@@ -227,16 +226,12 @@ actor StreamingTtsPipeline {
 
     private func ensureSynthPumpRunning() {
         guard synthPumpTask == nil else { return }
-        synthPumpTask = Task {
-            await self.runSynthPump()
-        }
+        synthPumpTask = Task { await self.runSynthPump() }
     }
 
     private func ensurePlayPumpRunning() {
         guard playPumpTask == nil else { return }
-        playPumpTask = Task {
-            await self.runPlayPump()
-        }
+        playPumpTask = Task { await self.runPlayPump() }
     }
 
     private func runSynthPump() async {
@@ -281,6 +276,7 @@ actor StreamingTtsPipeline {
         }
         synthPumpTask = nil
         await syncBusyState()
+        if await arbiter.hasPendingSynthWork() { ensureSynthPumpRunning() }
     }
 
     private func runPlayPump() async {
@@ -306,6 +302,7 @@ actor StreamingTtsPipeline {
         }
         playPumpTask = nil
         await syncBusyState()
+        if await arbiter.hasPendingPlaybackWork() { ensurePlayPumpRunning() }
     }
 
     private func handlePlaybackStarted(

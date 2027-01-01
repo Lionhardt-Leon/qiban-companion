@@ -570,6 +570,7 @@ struct SnowbreakTouchEvent {
         if webView === view {
             commitTask?.cancel()
             loadTask?.cancel()
+            arFrameInFlight = false
             schemeHandler?.clearCache()
             schemeHandler = nil
             webView = nil

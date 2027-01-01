@@ -208,6 +208,9 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
             return existing;
         }
         synchronized (initLock) {
+            if (closed) {
+                return null;
+            }
             if (pipeline != null) {
                 return pipeline;
             }

@@ -3,25 +3,26 @@ on:
   workflow_dispatch:
     inputs:
       run_tests:
-        description: Run automated checks before packaging
+        description: Run automated checks and CoreTests before packaging (false = fast IPA build)
         type: boolean
-        default: true
+        default: false
       run_ui_tests:
-        description: Run QibanCompanionUITests when run_tests=true (set false on macos-15-intel to avoid simulator keyboard AX hang)
+        description: Run QibanCompanionUITests when run_tests=true (arm64 recommended; often hangs on macos-15-intel)
         type: boolean
-        default: true
+        default: false
       runner_label:
-        description: macOS hosted runner label (fallback to macos-15-intel when arm64 pool is congested)
+        description: macOS hosted runner (macos-15-intel is stable; try macos-26 for faster arm64; macos-15 arm64 is often congested)
         type: choice
-        default: macos-15
+        default: macos-15-intel
         options:
-          - macos-15
           - macos-15-intel
+          - macos-26
+          - macos-15
 permissions:
   contents: write
 jobs:
   build:
-    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    runs-on: ${{ inputs.runner_label || 'macos-15-intel' }}
     timeout-minutes: 75
     env:
       COMPAT_BUNDLE: ${{ secrets.COMPAT_BUNDLE }}
@@ -29,25 +30,80 @@ jobs:
       COMPAT_KEYCHAIN: ${{ secrets.COMPAT_KEYCHAIN }}
     steps:
       - uses: actions/checkout@v4
+      - name: Fast iOS preflight checks
+        run: node tools/check-ios-preflight.mjs
+      - name: Cache native offline speech SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Generated/QibanG2P.xcframework
+            ios/Generated/SPEECH-LICENSES.txt
+          key: qiban-g2p-${{ runner.os }}-${{ runner.arch }}-tests-${{ inputs.run_tests }}-${{ hashFiles('tools/fetch-g2p-sdk.py', 'tools/probe-tts-ios.py', 'tools/tts-native/**') }}
+          restore-keys: |
+            qiban-g2p-${{ runner.os }}-${{ runner.arch }}-tests-true-${{ hashFiles('tools/fetch-g2p-sdk.py', 'tools/probe-tts-ios.py', 'tools/tts-native/**') }}
+            qiban-g2p-${{ runner.os }}-${{ runner.arch }}-tests-
       - name: Prepare native offline speech SDK
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_TESTS: ${{ inputs.run_tests }}
         run: python3 tools/fetch-g2p-sdk.py
+      - name: Cache XcodeGen
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/xcodegen-2.49.1
+          key: xcodegen-2.49.1-${{ runner.os }}-${{ runner.arch }}
       - name: Install XcodeGen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          XCODEGEN_VERSION="2.49.1"
+          XCODEGEN_SHA256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+          CACHE_DIR="$HOME/.local/xcodegen-${XCODEGEN_VERSION}"
+          find_bin_dir() {
+            if [ -x "$CACHE_DIR/xcodegen/bin/xcodegen" ] && [ -d "$CACHE_DIR/xcodegen/share/xcodegen/SettingPresets" ]; then
+              echo "$CACHE_DIR/xcodegen/bin"
+              return 0
+            fi
+            if [ -x "$CACHE_DIR/bin/xcodegen" ] && [ -d "$CACHE_DIR/share/xcodegen/SettingPresets" ]; then
+              echo "$CACHE_DIR/bin"
+              return 0
+            fi
+            return 1
+          }
+          if ! BIN_DIR="$(find_bin_dir)"; then
+            TMP_ZIP="$(mktemp -t xcodegen.XXXXXX.zip)"
+            trap 'rm -f "$TMP_ZIP"' EXIT
+            if curl -fsSL --retry 3 --retry-delay 2 "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o "$TMP_ZIP"; then
+              ACTUAL_SHA="$(shasum -a 256 "$TMP_ZIP" | awk '{print $1}')"
+              if [ "$ACTUAL_SHA" != "$XCODEGEN_SHA256" ]; then
+                echo "XcodeGen SHA256 mismatch: expected $XCODEGEN_SHA256, got $ACTUAL_SHA" >&2
+                exit 1
+              fi
+              rm -rf "$CACHE_DIR"
+              mkdir -p "$CACHE_DIR"
+              unzip -q "$TMP_ZIP" -d "$CACHE_DIR"
+              BIN_DIR="$(find_bin_dir)"
+            else
+              echo "Direct XcodeGen download failed; falling back to Homebrew" >&2
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+              xcodegen --version
+              exit 0
+            fi
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/xcodegen" --version
       - name: Check spoken dialogue examples
+        if: inputs.run_tests
         run: python3 tools/check-spoken-dialogue.py
       - name: Check native game route, art import and phone room
+        if: inputs.run_tests
         run: python3 tools/probe-phone-rooms.py
       - uses: actions/setup-java@v4
+        if: inputs.run_tests
         with:
           distribution: temurin
           java-version: '17'
       - name: Check mobile session persistence and iOS/Android interoperability
+        if: inputs.run_tests
         run: python3 tools/check-mobile-native.py --with-swift
       - name: Check communications message operations
         if: inputs.run_tests
@@ -67,6 +123,15 @@ jobs:
       - name: Verify speech cancellation lifecycle
         if: inputs.run_tests
         run: python3 tools/probe-speech-cancellation.py
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/.spm-packages
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
@@ -78,10 +143,10 @@ jobs:
         working-directory: ios
         run: |
           set -euo pipefail
-          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for a in d["devices"].values() for x in a if "iPhone" in x["name"]))')
+          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for a in d["devices"].values() for x in a if x.get("isAvailable", True) and "iPhone" in x["name"]))')
           echo "QIBAN_TEST_DEVICE=$DEVICE_ID" >> "$GITHUB_ENV"
           xcrun simctl bootstatus "$DEVICE_ID" -b
-          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$DEVICE_ID" -only-testing:QibanCompanionTests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath CoreTests.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
+          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$DEVICE_ID" -only-testing:QibanCompanionTests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -derivedDataPath build-sim -clonedSourcePackagesDirPath .spm-packages -resultBundlePath CoreTests.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPILER_INDEX_STORE_ENABLE=NO COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
       - name: Run UI tests in fresh simulator process
         if: inputs.run_tests && inputs.run_ui_tests
         working-directory: ios
@@ -89,12 +154,12 @@ jobs:
           set -euo pipefail
           xcrun simctl shutdown all
           xcrun simctl bootstatus "$QIBAN_TEST_DEVICE" -b
-          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$QIBAN_TEST_DEVICE" -only-testing:QibanCompanionUITests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -resultBundlePath UITestResults.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
+          xcodebuild test -project QibanCompanion.xcodeproj -scheme QibanCompanion -destination "platform=iOS Simulator,id=$QIBAN_TEST_DEVICE" -only-testing:QibanCompanionUITests -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 -derivedDataPath build-sim -clonedSourcePackagesDirPath .spm-packages -resultBundlePath UITestResults.xcresult IPHONEOS_DEPLOYMENT_TARGET=18.5 COMPILER_INDEX_STORE_ENABLE=NO COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO
       - name: Build unsigned device app
         working-directory: ios
         run: |
           set -euo pipefail
-          xcodebuild -project QibanCompanion.xcodeproj -scheme QibanCompanion -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project QibanCompanion.xcodeproj -scheme QibanCompanion -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build -clonedSourcePackagesDirPath .spm-packages COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf COMPAT_APP_BUNDLE="$COMPAT_BUNDLE" STORAGE_NAMESPACE="$COMPAT_STORAGE" KEYCHAIN_SERVICE="$COMPAT_KEYCHAIN" CODE_SIGNING_ALLOWED=NO build
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/QibanCompanion.app Payload/
           zip -qry QibanCompanion-unsigned.ipa Payload

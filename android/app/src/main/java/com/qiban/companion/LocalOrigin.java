@@ -191,6 +191,13 @@ final class LocalOrigin {
 
     WebResourceResponse open(String surface,String raw)throws Exception {
         String path=raw.startsWith("/")?raw.substring(1):raw;if(path.isEmpty())path="index.html";if(!FilesSupport.safe(path))return error(403,"路径无效");
+        if ("favicon.ico".equals(path)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "public, max-age=86400");
+            return new WebResourceResponse(
+                    "image/x-icon", null, 204, "No Content", headers, new ByteArrayInputStream(new byte[0])
+            );
+        }
         if(path.startsWith("pkg-index/")){if(!surface.equals("home"))return error(403,"无权访问");return streamIndex(path.substring(10));}
         if(path.startsWith("pkg-entry/")){
             if(!surface.equals("home"))return error(403,"无权访问");

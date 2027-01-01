@@ -55,7 +55,13 @@ export function createRoomServer({key='',service=new RoomService(),allowedOrigin
         if(data.method==='tools/list'){reply({tools:toolDefs.map(([name,description,op,properties])=>({name,description,inputSchema:{type:'object',properties,required:op==='create'?['requestId','capacity']:op==='join'?['requestId','code']:op==='state'?['code','token']:['code','token','revision','actionId','op'],additionalProperties:false}}))});return;}
         if(data.method==='tools/call'){
           const def=toolDefs.find(d=>d[0]===data.params?.name);if(!def){send(200,{jsonrpc:'2.0',id:data.id,error:{code:-32602,message:'Unknown tool'}});return;}
-          try {const args=data.params.arguments||{},result=service.request({...args,op:def[2]==='action'?args.op:def[2]});reply({content:[{type:'text',text:JSON.stringify(result)}],isError:false});}
+          try {
+            const args=data.params.arguments||{};
+            const op=def[2]==='action'?args.op:def[2];
+            if(def[2]==='action'&&!['ready','start','act','auto','next','leave'].includes(op))throw new Error('未知或不允许的房间操作。');
+            const result=service.request({...args,op});
+            reply({content:[{type:'text',text:JSON.stringify(result)}],isError:false});
+          }
           catch(e){reply({content:[{type:'text',text:e.message}],isError:true});}return;
         }
         send(200,{jsonrpc:'2.0',id:data.id,error:{code:-32601,message:'Method not found'}});return;

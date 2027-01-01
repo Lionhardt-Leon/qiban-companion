@@ -738,9 +738,11 @@ export class GroupTtsEngine {
       audio.volume = volume;
       return await new Promise(resolve => {
         let finished = false;
+        const safety = setTimeout(() => cleanup(false), 60_000);
         const cleanup = ok => {
           if (finished) return;
           finished = true;
+          clearTimeout(safety);
           URL.revokeObjectURL(url);
           this.activeTracks.delete(id);
           this.stats.playing = this.activeTracks.size;

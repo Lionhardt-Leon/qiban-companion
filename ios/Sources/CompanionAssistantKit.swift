@@ -19,6 +19,25 @@ struct ProactiveMessageRecord: Equatable, Sendable {
     let fireAt: Int64
 }
 
+private final class BgTaskIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ next: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        value = next
+        lock.unlock()
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        let cur = value
+        value = .invalid
+        lock.unlock()
+        return cur
+    }
+}
+
 @MainActor final class CompanionAssistantKit: ObservableObject {
     static let shared = CompanionAssistantKit()
     private static let enabledKey = "qiban.assistant.proactive.enabled"
@@ -40,7 +59,7 @@ struct ProactiveMessageRecord: Equatable, Sendable {
     private var lastChatAt: Date?
     private var lastPersonaID = "default", lastCharacterName = "伙伴"
     private var noticeTask: Task<Void, Never>?, pregenTask: Task<Void, Never>?
-    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private let bgTaskBox = BgTaskIDBox()
     var inChatModule = false
 
     private init() {
@@ -221,7 +240,12 @@ struct ProactiveMessageRecord: Equatable, Sendable {
         }
     }
 
-    private func endBgTask() { if bgTaskID != .invalid { UIApplication.shared.endBackgroundTask(bgTaskID); bgTaskID = .invalid } }
+    private func endBgTask() {
+        let id = bgTaskBox.take()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
 
     func handleEnterBackground(store: LocalStore) {
         guard proactiveEnabled, pregenTask == nil, let recentAt = lastChatAt, Date().timeIntervalSince(recentAt) < 1800,
@@ -234,10 +258,18 @@ struct ProactiveMessageRecord: Equatable, Sendable {
         let recent = store.archive.messages.suffix(6).map { "\($0.role == "user" ? "用户" : name)：\($0.displayContent.prefix(90))" }.joined(separator: "\n")
         guard !recent.isEmpty else { return }
         let today = DailyInteractionTracker.shared.todayRecord(cardID: card?.id, characterName: name).summaryLine, redacted = privacyRedacted
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "qiban.proactive.pregen") { [weak self] in
-            Task { @MainActor in self?.pregenTask?.cancel(); self?.endBgTask() }
+        let box = self.bgTaskBox
+        let newBgID = UIApplication.shared.beginBackgroundTask(withName: "qiban.proactive.pregen") { [weak self] in
+            let id = box.take()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+            Task { @MainActor [weak self] in
+                self?.pregenTask?.cancel()
+            }
         }
-        guard bgTaskID != .invalid else { return }
+        box.set(newBgID)
+        guard newBgID != .invalid else { return }
         pregenTask = Task { [weak self] in
             defer { Task { @MainActor in self?.pregenTask = nil; self?.endBgTask() } }
             do {

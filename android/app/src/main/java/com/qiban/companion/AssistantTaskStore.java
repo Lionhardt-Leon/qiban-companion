@@ -260,6 +260,10 @@ final class AssistantTaskStore {
         if (task == null) {
             return errorResponse(404, "task not found");
         }
+        String reqDomain = body.optString("domain", "").trim();
+        if (!reqDomain.isEmpty() && !CompanionReminderSupport.normalizeDomain(reqDomain).equals(task.domain)) {
+            return errorResponse(403, "task domain mismatch");
+        }
         String fallback = task.kind == TaskKind.PLAN ? "event" : "reminder";
         String target = body.optString("target", fallback).trim();
         CalendarSyncOutcome cal = calSync != null
@@ -293,33 +297,12 @@ final class AssistantTaskStore {
             }
         } catch (Exception ignored) {
             cache.clear();
+            AssistantTaskFileIo.quarantineCorruptFile(file, clockMs.getAsLong());
         }
     }
 
     private void persistLocked() throws IOException {
-        if (file == null) return;
-        File parent = file.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            throw new IOException("failed to create task storage directory");
-        }
-        try {
-            JSONArray arr = new JSONArray();
-            long now = clockMs.getAsLong();
-            for (TaskRecord item : AssistantTaskModels.sortTasks(cache)) {
-                arr.put(item.toJson(now));
-            }
-            Path target = file.toPath();
-            Path tmp = target.resolveSibling(file.getName() + ".tmp." + UUID.randomUUID());
-            byte[] bytes = new JSONObject().put("version", 1).put("tasks", arr).toString().getBytes(StandardCharsets.UTF_8);
-            Files.write(tmp, bytes);
-            try {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException fallback) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (JSONException je) {
-            throw new IOException("failed to encode tasks json", je);
-        }
+        AssistantTaskFileIo.writeTasksAtomic(file, cache, clockMs.getAsLong());
     }
 
     private int findIndexLocked(String id) {

@@ -470,8 +470,16 @@ final class AndroidAR implements SensorEventListener, AutoCloseable {
                 session.capture(b.build(), null, worker);
             } catch (Exception e) { req.completeExceptionally(e); }
         });
-        try { return req.get(8, TimeUnit.SECONDS); }
-        catch (TimeoutException e) { return null; }
+        try {
+            return req.get(8, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            worker.post(() -> {
+                if (pendingCapture == req) {
+                    pendingCapture = null;
+                }
+            });
+            return null;
+        }
     }
 
     private void onImageAvailable(ImageReader source) {

@@ -133,8 +133,8 @@ final class ToolUrlGuard {
                 rawList.add(addr.getAddress());
             }
             return validateResolvedIps(host, rawList);
-        } catch (Exception ignored) {
-            return new DnsValidationResult(null, false);
+        } catch (Exception e) {
+            return new DnsValidationResult("DNS lookup failed: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), false);
         }
     }
 
@@ -305,12 +305,11 @@ final class ToolUrlGuard {
         }
         int first = b[0] & 0xff;
         int second = b[1] & 0xff;
-        if ((first & 0xfe) == 0xfc) {
-            return false;
-        }
-        if (first == 0xfe && (second & 0xc0) == 0x80) {
-            return false;
-        }
+        if ((first & 0xfe) == 0xfc) return false;
+        if (first == 0xfe && ((second & 0xc0) == 0x80 || (second & 0xc0) == 0xc0)) return false;
+        if (first == 0x20 && second == 0x02) return false;
+        if (first == 0x20 && second == 0x01 && (b[2] & 0xff) == 0x00 && (b[3] & 0xff) == 0x00) return false;
+        if (first == 0x00 && second == 0x64 && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b && (b[4] & 0xff) == 0x00 && (b[5] & 0xff) == 0x01) return false;
         return first != 0xff;
     }
 

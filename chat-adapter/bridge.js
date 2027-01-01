@@ -247,7 +247,7 @@
     },
     async returnToHome(){
       if(!available)return {ok:false};
-      await window.QibanNative.stopAllSpeech?.().catch?.(()=>{});
+      if(!window.QibanAudiobookActive)await window.QibanNative.stopAllSpeech?.().catch?.(()=>{});
       await window.QibanNative.flush?.().catch?.(()=>{});
       try{return await call('returnToHome');}
       catch{return call('returnToCompanion');}

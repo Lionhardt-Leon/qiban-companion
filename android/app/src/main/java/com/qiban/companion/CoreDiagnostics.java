@@ -86,12 +86,13 @@ final class CoreDiagnostics {
     private static final Pattern LONG_B64_RE = Pattern.compile("\\b[A-Za-z0-9+/]{512,}={0,2}\\b");
     private static final Pattern URL_CRED_RE = Pattern.compile("((?:https?|wss?|ftp)://)([^/\\s:@\"'`<>]+):([^/\\s@\"'`<>]+)@", Pattern.CASE_INSENSITIVE);
     private static final Pattern QUERY_SECRET_RE = Pattern.compile("([?&][^=&\\s\"'`<>#]*(?:key|token|secret|auth|password|sig)[^=&\\s\"'`<>#]*=)([^&#\\s\"'`<>]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern JSON_SECRET_RE = Pattern.compile("(\"(?:authorization|x-qiban-api-key|x-api-key|api[-_]?key|password|webdavpassword|token|access[-_]?token|refresh[-_]?token|secret|auth|extrakeystext|extrattsendpointstext)\"\\s*:\\s*\")([^\"]*)(\")", Pattern.CASE_INSENSITIVE);
+    private static final Pattern JSON_SECRET_RE = Pattern.compile("(\"(?:authorization|x-qiban-api-key|x-api-key|x-qw-api-key|api[-_]?key|serper[-_]?api[-_]?key|qweather[-_]?api[-_]?key|password|webdavpassword|token|access[-_]?token|refresh[-_]?token|secret|auth|extrakeystext|extrattsendpointstext)\"\\s*:\\s*\")([^\"]*)(\")", Pattern.CASE_INSENSITIVE);
     private static final Pattern VAULT_RE = Pattern.compile("qiban-vault:[A-Za-z0-9._-]+", Pattern.CASE_INSENSITIVE);
     private static final Pattern BEARER_RE = Pattern.compile("\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{6,}", Pattern.CASE_INSENSITIVE);
     private static final Pattern SK_KEY_RE = Pattern.compile("\\b(?:sk-[A-Za-z0-9._-]{4,}|rk-[A-Za-z0-9._-]{8,}|gh[pou]_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,})\\b");
     private static final Set<String> SENSITIVE_KEYS = Set.of(
-            "authorization", "x-qiban-api-key", "x-api-key", "apikey", "api_key", "api-key",
+            "authorization", "x-qiban-api-key", "x-api-key", "x-qw-api-key", "apikey", "api_key", "api-key",
+            "serperapikey", "serper_api_key", "qweatherapikey",
             "password", "webdavpassword", "passphrase", "secret", "client_secret", "token",
             "access_token", "refresh_token", "extrakeystext", "extrattsendpointstext", "cookie"
     );

@@ -26,6 +26,12 @@ import WebKit
     private let discovery=PhoneCardRoomBrowser()
     private var joinedRoute:(id:String,token:String,endpoint:NWEndpoint)?
     private static var idleBeforeHosting:Bool?
+    static func restoreIdleTimer() {
+        if let previous = idleBeforeHosting {
+            UIApplication.shared.isIdleTimerDisabled = previous
+            idleBeforeHosting = nil
+        }
+    }
     private var importTicket=UUID()
     init(store:LocalStore){self.store=store;super.init()}
     func start() async {
@@ -238,7 +244,7 @@ import WebKit
         case "copyText":guard let text=body["text"] as? String,text.count<=4096 else{throw CompanionError.message("复制内容过长。")};UIPasteboard.general.string=text;return ["copied":true]
         case "request":
             guard !suspended,networkTasks.count<=4,let address=body["url"] as? String,address.utf8.count<=2048,let url=URL(string:address),
-                  ["http","https"].contains(url.scheme?.lowercased() ?? ""),url.host != nil,url.user==nil,url.password==nil,url.query==nil,url.fragment==nil,url.path.hasSuffix("/api"),
+                  ["http","https"].contains(url.scheme?.lowercased() ?? ""),let host=url.host,!host.isEmpty,!LoopbackHostGuard.isBlocked(host),url.user==nil,url.password==nil,url.query==nil,url.fragment==nil,url.path.hasSuffix("/api"),
                   let key=body["key"] as? String,key.count<=4096,!key.contains("\r"),!key.contains("\n"),let object=body["body"] as? [String:Any] else{throw CompanionError.message("房间服务地址或请求无效。")}
             let bytes=try JSONSerialization.data(withJSONObject:object);guard bytes.count<=1_700_000 else{throw CompanionError.message("联机图片或请求过大。")}
             var request=URLRequest(url:url);request.httpMethod="POST";request.httpBody=bytes;request.timeoutInterval=12
@@ -288,7 +294,22 @@ private final class CardGameNoRedirect:NSObject,URLSessionTaskDelegate,@unchecke
                 if let error=controller.error{HStack{Text(error).font(.caption);Button("关闭提示"){controller.error=nil};Button("返回陪伴"){finish()}}.padding(10).background(.ultraThinMaterial).foregroundStyle(.red)}
             }.padding(.horizontal,24).padding(.bottom,12)
         }.background(.black).preferredColorScheme(.dark).tint(.white).statusBarHidden(true)
-        .interactiveDismissDisabled().task{GameOrientation.setGame(true);await controller.start()}.onDisappear{if !controller.importing && !controller.importingBusy{controller.dispose();GameOrientation.setGame(false)}}.onChange(of:scenePhase){controller.suspend($0 == .background)}
+        .interactiveDismissDisabled()
+        .task {
+            GameOrientation.setGame(true)
+            await controller.start()
+        }
+        .onDisappear {
+            if !controller.importing && !controller.importingBusy {
+                controller.dispose()
+                Task { await PhoneCardRoomServer.shared.stop() }
+                CardGameController.restoreIdleTimer()
+                GameOrientation.setGame(false)
+            }
+        }
+        .onChange(of: scenePhase) {
+            controller.suspend($0 == .background)
+        }
         .onChange(of:controller.returnRequested){if $0{finish()}}
         .sheet(isPresented:$controller.importing){CharacterDocumentPicker{result in controller.importing=false;do{if let url=try result.get(){controller.install(url)}}catch{controller.error=error.localizedDescription}}}
     }

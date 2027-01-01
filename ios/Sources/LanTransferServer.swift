@@ -22,6 +22,8 @@ final class LanTransferServer: @unchecked Sendable {
     var gate: LanTransferPinGate?
     private var activePort: UInt16 = 0
     private var activeIPs: [String] = []
+    private var isStarting = false
+    private var generation: UInt64 = 0
     private var clients: [UUID: LanTransferHttpSession] = [:]
     private var backgroundObserver: NSObjectProtocol?
 
@@ -51,8 +53,18 @@ final class LanTransferServer: @unchecked Sendable {
     deinit {
         if let obs = backgroundObserver {
             NotificationCenter.default.removeObserver(obs)
+            backgroundObserver = nil
         }
-        stopSync()
+        idleTimer?.cancel()
+        idleTimer = nil
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        listener = nil
+        for session in clients.values {
+            session.cancelAndCleanup()
+        }
+        clients.removeAll()
     }
 
     func start(preferredPorts: [UInt16] = LanTransferPolicy.preferredPorts) async throws -> LanTransferStatusSnapshot {
@@ -75,6 +87,15 @@ final class LanTransferServer: @unchecked Sendable {
                     cont.resume(returning: self.statusLocked())
                     return
                 }
+                if self.isStarting {
+                    cont.resume(throwing: LanTransferError(
+                        httpStatus: "409 Conflict",
+                        code: .importFailed,
+                        message: "局域网快传服务正在启动中，请稍候重试。"
+                    ))
+                    return
+                }
+                self.isStarting = true
                 self.tryBindLocked(candidates: candidates, index: 0, targetIPs: targetIPs, continuation: cont)
             }
         }
@@ -126,6 +147,7 @@ final class LanTransferServer: @unchecked Sendable {
         continuation: CheckedContinuation<LanTransferStatusSnapshot, Error>
     ) {
         guard index < candidates.count else {
+            isStarting = false
             continuation.resume(throwing: LanTransferError(
                 httpStatus: "500 Internal Server Error",
                 code: .importFailed,
@@ -175,6 +197,7 @@ final class LanTransferServer: @unchecked Sendable {
             case .cancelled:
                 settled = true
                 timeout.cancel()
+                self.isStarting = false
                 continuation.resume(throwing: CancellationError())
             default:
                 break
@@ -186,6 +209,8 @@ final class LanTransferServer: @unchecked Sendable {
 
     private func activateListenerLocked(_ candidate: NWListener, fallbackPort: UInt16, targetIPs: [String]) {
         stopLocked()
+        isStarting = false
+        generation &+= 1
         listener = candidate
         activePort = candidate.port?.rawValue ?? fallbackPort
         activeIPs = targetIPs
@@ -211,6 +236,8 @@ final class LanTransferServer: @unchecked Sendable {
     }
 
     func stopLocked() {
+        isStarting = false
+        generation &+= 1
         idleTimer?.cancel()
         idleTimer = nil
         listener?.stateUpdateHandler = nil
@@ -264,6 +291,32 @@ final class LanTransferServer: @unchecked Sendable {
         session.timeoutItem = item
         queue.asyncAfter(deadline: .now() + seconds, execute: item)
     }
+
+    func isAllowedRequest(origin: String?, host: String?) -> Bool {
+        Self.isAllowedRequest(origin: origin, host: host, activePort: activePort, activeIPs: activeIPs)
+    }
+
+    static func isAllowedRequest(
+        origin: String?,
+        host: String?,
+        activePort: UInt16,
+        activeIPs: [String]
+    ) -> Bool {
+        guard let hostClean = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !hostClean.isEmpty else {
+            return origin == nil
+        }
+        let allowedHosts = Set((activeIPs + ["127.0.0.1", "localhost"]).map { "\($0):\(activePort)".lowercased() })
+        guard allowedHosts.contains(hostClean) else {
+            return false
+        }
+        if let origin {
+            return LanTransferHttpSession.isSameOrigin(origin: origin, host: hostClean)
+        }
+        return true
+    }
+
+    var currentGeneration: UInt64 { generation }
 
     func closeSessionLocked(_ session: LanTransferHttpSession) {
         session.cancelAndCleanup()

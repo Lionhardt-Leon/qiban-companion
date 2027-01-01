@@ -226,6 +226,10 @@ enum OfflinePdfExtractor {
             return inlineText
         }
         if let fileURL {
+            let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size > maxBytes {
+                throw AssistantKbError.blocked(.zipBomb, OfflinePdfError.fileTooLarge.localizedDescription)
+            }
             let data = try Data(contentsOf: fileURL)
             return try extractForKnowledgeBase(data: data)
         }

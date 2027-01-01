@@ -236,7 +236,7 @@ export function handleSuspend() {
   suspendGroupCall();
   hooks.onSuspend?.();
   for (const fn of suspendListeners) { try { fn(); } catch {} }
-  void globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+  if (!globalThis.window?.QibanAudiobookActive) void globalThis.window?.QibanNative?.stopAllSpeech?.().catch?.(() => {});
 }
 
 export function handleBecameVisible() {

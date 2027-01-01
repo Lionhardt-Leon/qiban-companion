@@ -36,7 +36,48 @@ public final class PhoneRooms implements AutoCloseable {
         if(all!=null)while(all.hasMoreElements()){NetworkInterface n=all.nextElement();if(!n.isUp()||n.isLoopback())continue;Enumeration<InetAddress> list=n.getInetAddresses();while(list.hasMoreElements()){InetAddress a=list.nextElement();if(a instanceof Inet4Address&&!a.isLoopbackAddress())addresses.put(new JSONObject().put("label",n.getName().startsWith("tun")?"VPN／UU":"Wi-Fi／热点").put("url","http://"+a.getHostAddress()+":"+port));}}
         return new JSONObject().put("hosting",s!=null).put("port",port).put("room",code).put("code",code).put("name",name).put("addresses",addresses).put("localAddress","http://127.0.0.1:"+port).put("id",instance);
     }
-    private void accept(ServerSocket s){while(!s.isClosed())try{Socket c=s.accept();c.setSoTimeout(10000);if(!slots.tryAcquire()){c.close();continue;}clients.execute(()->{try(c){serve(c);}catch(Exception ignored){}finally{slots.release();}});}catch(IOException e){break;}}
+    private void accept(ServerSocket s) {
+        while (!s.isClosed()) {
+            Socket c;
+            try {
+                c = s.accept();
+            } catch (IOException e) {
+                break;
+            }
+            try {
+                c.setSoTimeout(10000);
+            } catch (IOException e) {
+                try {
+                    c.close();
+                } catch (IOException ignored) {
+                }
+                continue;
+            }
+            if (!slots.tryAcquire()) {
+                try {
+                    c.close();
+                } catch (IOException ignored) {
+                }
+                continue;
+            }
+            try {
+                clients.execute(() -> {
+                    try (c) {
+                        serve(c);
+                    } catch (Exception ignored) {
+                    } finally {
+                        slots.release();
+                    }
+                });
+            } catch (RejectedExecutionException rejected) {
+                slots.release();
+                try {
+                    c.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
     private void serve(Socket socket)throws Exception {
         InputStream in=socket.getInputStream();ByteArrayOutputStream h=new ByteArrayOutputStream();int match=0;
         while(match<4){int b=in.read();if(b<0)return;h.write(b);if(h.size()>16384)throw new IOException("Header too large");match=(b==new int[]{13,10,13,10}[match])?match+1:(b==13?1:0);}

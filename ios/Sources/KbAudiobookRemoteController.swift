@@ -10,10 +10,41 @@ protocol KbAudiobookMediaDriver: AnyObject {
     func setRemoteCommandsEnabled(_ enabled: Bool, onCommand: @escaping @MainActor @Sendable (String) -> Void)
 }
 
+private final class RemoteCommandTokenBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [(MPRemoteCommand, Any)] = []
+
+    func replace(_ next: [(MPRemoteCommand, Any)]) {
+        lock.lock()
+        let old = tokens
+        tokens = next
+        lock.unlock()
+        for (cmd, token) in old {
+            cmd.removeTarget(token)
+            cmd.isEnabled = false
+        }
+    }
+
+    deinit {
+        lock.lock()
+        let old = tokens
+        tokens.removeAll()
+        lock.unlock()
+        guard !old.isEmpty else { return }
+        DispatchQueue.main.async {
+            for (cmd, token) in old {
+                cmd.removeTarget(token)
+                cmd.isEnabled = false
+            }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
+    }
+}
+
 /// System `MediaPlayer` implementation (zero third-party libraries; preserves `AVAudioSession` routes).
 @MainActor
 final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
-    private var tokens: [(MPRemoteCommand, Any)] = []
+    private let tokenBag = RemoteCommandTokenBag()
 
     func applyNowPlaying(album: String, title: String, playbackRate: Double, chapterIndex: Int, chapterCount: Int) {
         var info: [String: Any] = [
@@ -43,12 +74,9 @@ final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
             (center.nextTrackCommand, "next"),
             (center.previousTrackCommand, "previous")
         ]
-        for (cmd, token) in tokens {
-            cmd.removeTarget(token)
-            cmd.isEnabled = false
-        }
-        tokens.removeAll()
+        tokenBag.replace([])
         guard enabled else { return }
+        var created: [(MPRemoteCommand, Any)] = []
         for (cmd, action) in commands {
             cmd.isEnabled = true
             let token = cmd.addTarget { _ in
@@ -57,8 +85,9 @@ final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
                 }
                 return .success
             }
-            tokens.append((cmd, token))
+            created.append((cmd, token))
         }
+        tokenBag.replace(created)
     }
 }
 

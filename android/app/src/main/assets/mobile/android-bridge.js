@@ -16,8 +16,15 @@
       }
       if(value.type==='arFrame'){window.SnowbreakHost?.arFrame?.(value.proj,value.mv,value.exposure,value.warmth);return;}
       if(value.type==='androidPortrait'){
-        try{window.SnowbreakHost?.receive({type:'resume'});await new Promise(resolve=>requestAnimationFrame(resolve));const dataURL=window.SnowbreakHost?.portrait();parent.postMessage({qibanPortrait:{ticket:value.ticket,dataURL}},location.origin);}
+        const wasPaused=document.querySelector('#stage')?.dataset?.snowbreakPaused==='true';
+        try{
+          if(wasPaused)window.SnowbreakHost?.receive({type:'resume'});
+          await new Promise(resolve=>requestAnimationFrame(resolve));
+          const dataURL=window.SnowbreakHost?.portrait();
+          parent.postMessage({qibanPortrait:{ticket:value.ticket,dataURL}},location.origin);
+        }
         catch(error){parent.postMessage({qibanPortrait:{ticket:value.ticket,error:error.message}},location.origin);}
+        finally{if(wasPaused)window.SnowbreakHost?.receive({type:'pause'});}
         return;
       }
       window.SnowbreakHost?.receive(value);

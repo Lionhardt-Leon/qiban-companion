@@ -165,6 +165,7 @@ final class AssistantMemoryStore: @unchecked Sendable {
             if let handle { sqlite3_close(handle) }
             return
         }
+        sqlite3_busy_timeout(handle, 3000)
         guard sqlite3_exec(handle, Self.schemaDDL, nil, nil, nil) == SQLITE_OK else {
             sqlite3_close(handle)
             return

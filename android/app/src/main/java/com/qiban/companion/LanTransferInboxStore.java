@@ -134,21 +134,27 @@ final class LanTransferInboxStore {
         InboxItem item = new InboxItem(id, filename, storedName, cleanExt, meta.kind(), meta.label(), sizeBytes, nowMs);
         List<InboxItem> existing = loadItemsLocked();
         existing.add(0, item);
-        while (existing.size() > MAX_INBOX_ITEMS) {
+        long maxTotalBytes = 2L * 1024L * 1024L * 1024L;
+        long totalBytes = 0L;
+        for (InboxItem it : existing) {
+            totalBytes += Math.max(0L, it.sizeBytes());
+        }
+        while (existing.size() > 1 && (existing.size() > MAX_INBOX_ITEMS || totalBytes > maxTotalBytes)) {
             InboxItem dropped = existing.remove(existing.size() - 1);
+            totalBytes -= Math.max(0L, dropped.sizeBytes());
             new File(rootDir, dropped.storedName()).delete();
         }
-        saveItemsLocked(existing);
+        try {
+            saveItemsLocked(existing);
+        } catch (IOException err) {
+            dest.delete();
+            throw err;
+        }
         return item;
     }
 
     synchronized List<InboxItem> listInboxItems() {
-        List<InboxItem> items = loadItemsLocked();
-        try {
-            saveItemsLocked(items);
-        } catch (IOException ignored) {
-        }
-        return items;
+        return loadItemsLocked();
     }
 
     synchronized ResolvedItem findItem(String id) {

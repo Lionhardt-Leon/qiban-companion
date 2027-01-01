@@ -20,7 +20,9 @@ import org.json.JSONObject;
  */
 final class QibanBackupV2ExportSections {
     private static final Set<String> ARCHIVE_SENSITIVE_KEYS = Set.of(
-            "apikey", "api_key", "api-key", "x-api-key", "password", "authorization", "webdavpassword"
+            "apikey", "api_key", "api-key", "x-api-key", "x-qw-api-key",
+            "serperapikey", "serper_api_key", "qweatherapikey",
+            "password", "authorization", "webdavpassword"
     );
 
     private QibanBackupV2ExportSections() {}

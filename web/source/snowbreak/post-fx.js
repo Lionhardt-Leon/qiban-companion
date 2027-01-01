@@ -255,59 +255,63 @@ export function createSnowbreakPostFX(renderer) {
   }
 
   function render(scene, camera) {
-    if (!enabled) {
-      renderer.render(scene, camera);
+    if (!enabled || gl.isContextLost?.()) {
+      if (!gl.isContextLost?.()) renderer.render(scene, camera);
       return;
     }
     const size = renderer.getDrawingBufferSize(drawingSize);
+    if (size.x <= 0 || size.y <= 0) return;
     ensureSize(size.x, size.y);
 
     const prevTone = renderer.toneMapping;
     const prevAutoClear = renderer.autoClear;
-    // 1. Render scene into MSAA HDR HalfFloat target (linear space, no premature tone mapping)
-    renderer.toneMapping = THREE.NoToneMapping;
-    renderer.setRenderTarget(sceneRT);
-    renderer.clear(true, true, false);
-    renderer.render(scene, camera);
+    try {
+      // 1. Render scene into MSAA HDR HalfFloat target (linear space, no premature tone mapping)
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.setRenderTarget(sceneRT);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
 
-    // 2. Extract HDR bloom peaks into mip 0
-    renderer.autoClear = false;
-    quad.material = thresholdMat;
-    thresholdMat.uniforms.tDiffuse.value = sceneRT.texture;
-    renderer.setRenderTarget(mips[0].a);
-    renderer.clear(true, false, false);
-    renderer.render(quadScene, quadCam);
+      // 2. Extract HDR bloom peaks into mip 0
+      renderer.autoClear = false;
+      quad.material = thresholdMat;
+      thresholdMat.uniforms.tDiffuse.value = sceneRT.texture;
+      renderer.setRenderTarget(mips[0].a);
+      renderer.clear(true, false, false);
+      renderer.render(quadScene, quadCam);
 
-    // 3. Separable Gaussian blur across 3 mip levels (1/2, 1/4, 1/8)
-    quad.material = blurMat;
-    for (let i = 0; i < mips.length; i++) {
-      const src = i === 0 ? mips[0].a.texture : mips[i - 1].a.texture;
-      // Horizontal -> b
-      blurMat.uniforms.tDiffuse.value = src;
-      blurMat.uniforms.uStep.value.set(1.0 / mips[i].w, 0.0);
-      renderer.setRenderTarget(mips[i].b);
+      // 3. Separable Gaussian blur across 3 mip levels (1/2, 1/4, 1/8)
+      quad.material = blurMat;
+      for (let i = 0; i < mips.length; i++) {
+        const src = i === 0 ? mips[0].a.texture : mips[i - 1].a.texture;
+        // Horizontal -> b
+        blurMat.uniforms.tDiffuse.value = src;
+        blurMat.uniforms.uStep.value.set(1.0 / mips[i].w, 0.0);
+        renderer.setRenderTarget(mips[i].b);
+        renderer.render(quadScene, quadCam);
+        // Vertical -> a
+        blurMat.uniforms.tDiffuse.value = mips[i].b.texture;
+        blurMat.uniforms.uStep.value.set(0.0, 1.0 / mips[i].h);
+        renderer.setRenderTarget(mips[i].a);
+        renderer.render(quadScene, quadCam);
+      }
+
+      // 4. Composite HDR scene + 3-tier optical bloom + UE4 ACES Filmic -> default framebuffer
+      quad.material = compositeMat;
+      compositeMat.uniforms.tScene.value = sceneRT.texture;
+      compositeMat.uniforms.tBloom1.value = mips[0].a.texture;
+      compositeMat.uniforms.tBloom2.value = mips[1].a.texture;
+      compositeMat.uniforms.tBloom3.value = mips[2].a.texture;
+      compositeMat.uniforms.uTexelSize.value.set(1.0 / width, 1.0 / height);
+      compositeMat.uniforms.uExposure.value = renderer.toneMappingExposure;
+      renderer.setRenderTarget(null);
+      renderer.clear(true, false, false);
       renderer.render(quadScene, quadCam);
-      // Vertical -> a
-      blurMat.uniforms.tDiffuse.value = mips[i].b.texture;
-      blurMat.uniforms.uStep.value.set(0.0, 1.0 / mips[i].h);
-      renderer.setRenderTarget(mips[i].a);
-      renderer.render(quadScene, quadCam);
+    } finally {
+      renderer.setRenderTarget(null);
+      renderer.toneMapping = prevTone;
+      renderer.autoClear = prevAutoClear;
     }
-
-    // 4. Composite HDR scene + 3-tier optical bloom + UE4 ACES Filmic -> default framebuffer
-    quad.material = compositeMat;
-    compositeMat.uniforms.tScene.value = sceneRT.texture;
-    compositeMat.uniforms.tBloom1.value = mips[0].a.texture;
-    compositeMat.uniforms.tBloom2.value = mips[1].a.texture;
-    compositeMat.uniforms.tBloom3.value = mips[2].a.texture;
-    compositeMat.uniforms.uTexelSize.value.set(1.0 / width, 1.0 / height);
-    compositeMat.uniforms.uExposure.value = renderer.toneMappingExposure;
-    renderer.setRenderTarget(null);
-    renderer.clear(true, false, false);
-    renderer.render(quadScene, quadCam);
-
-    renderer.toneMapping = prevTone;
-    renderer.autoClear = prevAutoClear;
   }
 
   return {

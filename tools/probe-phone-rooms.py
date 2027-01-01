@@ -18,7 +18,17 @@ with tempfile.TemporaryDirectory(prefix='qiban-phone-probe-') as tmp:
   z.writestr('catalog.json',json.dumps(theme_manifest));z.writestr(image,png);z.writestr(audio_path,audio)
  downgrade={**manifest,'id':'original-probe'}
  with zipfile.ZipFile(work/'downgrade.qcards','w',compression=zipfile.ZIP_STORED) as z:z.writestr('catalog.json',json.dumps(downgrade));z.writestr(image,png)
- cmd=['swiftc','-swift-version','5','-parse-as-library','-o',str(work/'probe'),'-framework','Network','-framework','JavaScriptCore','-framework','ImageIO','-framework','Security',str(root/'ios/Sources/ChatModuleServer.swift'),str(root/'ios/Sources/PhoneCardRooms.swift'),str(root/'ios/Sources/CardGameLibrary.swift'),str(root/'ios/Sources/VoicePackage.swift'),str(root/'tools/phone-room-probe/main.swift')]
+ cmd=[
+  'swiftc','-swift-version','5','-parse-as-library',
+  '-o',str(work/'probe'),
+  '-framework','Network','-framework','JavaScriptCore','-framework','ImageIO','-framework','Security',
+  str(root/'ios/Sources/ChatModuleServer.swift'),
+  str(root/'ios/Sources/ChatModuleServerHttpGuard.swift'),
+  str(root/'ios/Sources/PhoneCardRooms.swift'),
+  str(root/'ios/Sources/CardGameLibrary.swift'),
+  str(root/'ios/Sources/VoicePackage.swift'),
+  str(root/'tools/phone-room-probe/main.swift')
+ ]
  subprocess.run(cmd,check=True,cwd=root)
  # The build host may already use app-default ports; use two distinct OS-chosen free
  # ports. The old hard-coded Host check rejects both, so this still detects the bug.

@@ -93,7 +93,7 @@ export class Skeleton {
     }
     const draw=frameAt(raw.drawOrder||raw.draworder,t);
     if(draw){const arr=new Array(this.slots.length),unchanged=[];let from=0;
-      for(const offset of draw.a.offsets||[]){const sl=this.bySlot.get(offset.slot);if(!sl)continue;while(from<sl.index)unchanged.push(from++);arr[from+offset.offset]=this.slots[from++];}
+      for(const offset of draw.a.offsets||[]){const sl=this.bySlot.get(offset.slot);if(!sl)continue;while(from<sl.index&&from<this.slots.length)unchanged.push(from++);const dest=from+offset.offset;if(dest>=0&&dest<arr.length)arr[dest]=this.slots[from++];else from++;}
       while(from<this.slots.length)unchanged.push(from++);for(let i=arr.length-1;i>=0;i--)if(!arr[i])arr[i]=this.slots[unchanged.pop()];this.order=arr;
     }
     // Official assets supply separate closed/talking mouth groups. Selecting
@@ -162,7 +162,7 @@ export class Skeleton {
     let p=0,offset=0;
     for(let i=0;i<count;i++){
       const influences=[];if(weighted){const n=source[p++];if(!Number.isInteger(n)||n<1||n>64)throw Error('顶点权重无效。');for(let j=0;j<n;j++){const bone=source[p++],x=source[p++],y=source[p++],weight=source[p++];if(!this.bones[bone])throw Error('顶点骨骼无效。');influences.push({bone,x,y,weight,offset});offset+=2;}}
-      else {influences.push({bone:sl.bone.index,x:source[p++],y:source[p++],weight:1,offset});offset+=2;}
+      else {if(!sl.bone)throw Error('插槽缺少骨骼：'+sl.name);influences.push({bone:sl.bone.index,x:source[p++],y:source[p++],weight:1,offset});offset+=2;}
       vertices.push(influences);
     }
     cached={vertices,weighted,deformLength:offset,source:a};this.attachmentCache.set(a,cached);return cached;

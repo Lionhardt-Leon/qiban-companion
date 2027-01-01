@@ -254,11 +254,10 @@ final class AndroidToolProxyBridge {
                     searchProtocol,
                     searchKey
             );
-            if (!slots.isEmpty()) {
-                keyPool.reload(slots);
-            }
-            keyRefreshGate.finishRefresh(gen);
+            keyPool.reload(slots);
         } catch (Exception ignored) {
+        } finally {
+            keyRefreshGate.finishRefresh(gen);
         }
     }
 

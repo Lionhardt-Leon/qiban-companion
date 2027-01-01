@@ -74,6 +74,7 @@ extension AssistantMemoryStore {
         var stmt: OpaquePointer?
         let querySQL = "SELECT conv_id, title FROM chat_conversations WHERE mode = 'assistant' AND conv_type = 'private';"
         let openedRO = sqlite3_open_v2(chatStoreURL.path, &chatDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        if openedRO, let ro = chatDB { sqlite3_busy_timeout(ro, 3000) }
         var prepared = openedRO && chatDB != nil && sqlite3_prepare_v2(chatDB, querySQL, -1, &stmt, nil) == SQLITE_OK
         if !prepared {
             if let old = chatDB {
@@ -89,10 +90,7 @@ extension AssistantMemoryStore {
             if let stmt { sqlite3_finalize(stmt) }
             if let chatDB { sqlite3_close(chatDB) }
         }
-        guard prepared, let chatDB, let stmt else {
-            pruneDisallowedLocked(db, allowed: [])
-            return
-        }
+        guard prepared, let chatDB, let stmt else { return }
         var allowed: [String: String] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             allowed[Self.colText(stmt, 0)] = Self.colText(stmt, 1)
@@ -125,7 +123,7 @@ extension AssistantMemoryStore {
         let prev = queryConvStatsLocked(db, sql: "SELECT msg_count, last_seq, payload_bytes, title FROM assistant_history_convs WHERE conv_id = ?1;", convId: convId)
         let sameStats = prev.found && prev.count == cur.count && prev.seq == cur.seq && prev.bytes == cur.bytes
         if sameStats && prev.title == title { return }
-        _ = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
         if !sameStats {
             let appendOnly = prev.found && cur.seq > prev.seq
             if !appendOnly { deleteDocsLocked(db, whereClause: "conv_id = ?1", binds: [convId]) }
@@ -136,9 +134,8 @@ extension AssistantMemoryStore {
             }
         }
         execStepLocked(db, "UPDATE assistant_history_docs SET session_title = ?1 WHERE conv_id = ?2;", texts: [title, convId])
-        execStepLocked(db, "INSERT OR REPLACE INTO assistant_history_convs(conv_id, title, msg_count, last_seq, payload_bytes) VALUES(?1, ?2, ?3, ?4, ?5);",
-                       texts: [convId, title], ints: [cur.count, cur.seq, cur.bytes])
-        _ = sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        execStepLocked(db, "INSERT OR REPLACE INTO assistant_history_convs(conv_id, title, msg_count, last_seq, payload_bytes) VALUES(?1, ?2, ?3, ?4, ?5);", texts: [convId, title], ints: [cur.count, cur.seq, cur.bytes])
+        if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) }
     }
 
     private func indexRowsLocked(_ db: OpaquePointer, chatDB: OpaquePointer, convId: String, title: String, afterSeq: Int64) -> (rows: Int64, bytes: Int64) {

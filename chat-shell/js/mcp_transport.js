@@ -91,6 +91,14 @@ export async function postStreamableRpc(url, server, rpcBody, { sessionId = '', 
 export async function runLegacySseRpc(server, rpcRequests = [], { validateUrl, fetchImpl = globalThis.fetch, signal = null } = {}) {
   const check = validateUrl(server.url);
   if (!check.ok) throw new Error(check.error);
+  const baseOrigin = new URL(check.url).origin;
+  const raceWithTimeout = (promise, ms, msg) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(msg)), ms);
+    promise.then(
+      val => { clearTimeout(timer); resolve(val); },
+      err => { clearTimeout(timer); reject(err); }
+    );
+  });
   const sseCtrl = typeof AbortController === 'function' ? new AbortController() : null;
   const onAbort = () => sseCtrl?.abort();
   signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -117,7 +125,7 @@ export async function runLegacySseRpc(server, rpcRequests = [], { validateUrl, f
           for (const ev of parseSseEvents(block + '\n\n')) {
             if (ev.event === 'endpoint' && ev.data.trim()) {
               const target = new URL(ev.data.trim(), check.url);
-              if (validateUrl(target.toString()).ok) endpointResolve?.(target.toString());
+              if (target.origin === baseOrigin && validateUrl(target.toString()).ok) endpointResolve?.(target.toString());
             } else if (ev.data.trim().startsWith('{')) {
               try {
                 const msg = JSON.parse(ev.data);
@@ -133,7 +141,7 @@ export async function runLegacySseRpc(server, rpcRequests = [], { validateUrl, f
   })();
 
   try {
-    const resolved = await Promise.race([endpointPromise, new Promise((_, rej) => setTimeout(() => rej(new Error('等待 MCP SSE endpoint 超时。')), 10_000))]);
+    const resolved = await raceWithTimeout(endpointPromise, 10_000, '等待 MCP SSE endpoint 超时。');
     const results = [];
     for (const req of rpcRequests) {
       if (req.id === undefined) {
@@ -150,7 +158,7 @@ export async function runLegacySseRpc(server, rpcRequests = [], { validateUrl, f
         pending.delete(req.id);
         results.push(unwrapRpcMessage(await res.json()));
       } else {
-        const msg = await Promise.race([waitP, new Promise((_, rej) => setTimeout(() => rej(new Error('等待 MCP SSE 响应超时。')), 25_000))]);
+        const msg = await raceWithTimeout(waitP, 25_000, '等待 MCP SSE 响应超时。');
         results.push(unwrapRpcMessage(msg));
       }
     }

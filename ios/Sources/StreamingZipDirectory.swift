@@ -93,7 +93,8 @@ enum StreamingZipDirectoryParser {
                 )
             }
             if locSig == StreamingZipBinary.zip64LocatorSig {
-                guard locDisk == 0, totalDisks == 1, z64Offset + 56 <= eocdAbsOffset - 20 else {
+                let locatorEnd = eocdAbsOffset - 20
+                guard locDisk == 0, totalDisks == 1, locatorEnd >= 56, z64Offset <= locatorEnd - 56 else {
                     throw StreamingZipError.corruptArchive("invalid ZIP64 EOCD locator")
                 }
                 try handle.seek(toOffset: z64Offset)

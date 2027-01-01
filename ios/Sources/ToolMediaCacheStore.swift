@@ -22,6 +22,7 @@ final class ToolMediaCacheStore: @unchecked Sendable {
     private var entries: [String: IndexEntry] = [:]
     private var inFlightById: [String: Task<CacheStoreResult, Error>] = [:]
     private var indexLoaded = false
+    private var lastAccessPersistMs: Int64 = 0
 
     init(
         directory: URL? = nil,
@@ -236,9 +237,13 @@ final class ToolMediaCacheStore: @unchecked Sendable {
                 saveIndexLocked()
                 return nil
             }
-            entry.lastAccessMs = clockMs()
+            let now = clockMs()
+            entry.lastAccessMs = now
             entries[id] = entry
-            saveIndexLocked()
+            if now - lastAccessPersistMs >= 30_000 {
+                lastAccessPersistMs = now
+                saveIndexLocked()
+            }
             return (entry.mime, data)
         }
     }

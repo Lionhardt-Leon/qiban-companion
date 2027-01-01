@@ -90,7 +90,11 @@ function dispatchFilteredChunk(session, chunk) {
       }
       session.streamStartedOk = true;
       markNativeTurnActive(session.turnId);
-      if (session.cancelled || activeTurn !== session) return;
+      if (session.cancelled || activeTurn !== session) {
+        void session.api.streamCancel(session.turnId, 'cancelled_after_start').catch?.(() => {});
+        clearNativeTurns(session.turnId);
+        return;
+      }
       await session.api.streamAppend(session.turnId, chunk);
       session.appendedCount++;
     });
@@ -114,8 +118,11 @@ export function beginReplyStreamingTts({
   if (!quick.eligible) return '';
   attachStreamingTtsHooks(api, storage);
   if (activeTurn) {
-    activeTurn.cancelled = true;
+    const prev = activeTurn;
+    prev.cancelled = true;
     activeTurn = null;
+    if (prev.started && supportsStreamingTts(prev.api)) void prev.api.streamCancel(prev.turnId, 'replaced').catch?.(() => {});
+    clearNativeTurns(prev.turnId);
   }
   const session = {
     turnId: String(turnId),

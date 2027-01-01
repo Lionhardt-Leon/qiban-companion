@@ -32,7 +32,12 @@ final class WebMessageBridgeDispatcher {
             "hostRequest", "nearbyRequest", "request",
             "getCoreDiagnostics", "abort", "stopSpeech",
             "localMemoryApi", "localChatStoreApi", "localToolProxyApi",
-            "localAssistantTasksApi", "localAssistantMemoryApi", "localAssistantKbApi"
+            "localAssistantTasksApi", "localAssistantMemoryApi", "localAssistantKbApi",
+            "lanTransferStart", "lanTransferStatus", "lanTransferStop", "lanTransferRotatePin",
+            "lanTransferImportItem", "lanTransferDeleteItem",
+            "officeFilesSave", "officeFilesList", "officeFilesRead", "officeFilesShare",
+            "officeFilesDelete", "officeFilesClear", "officeExtractPdf", "officeOcrImage",
+            "extractPdfText"
     );
 
     interface ReplySink {
@@ -97,6 +102,10 @@ final class WebMessageBridgeDispatcher {
         }
         final String[] rawSlot = new String[] { rawMessage };
         ExecutorService queue = surfaceQueueFor(surface);
+        if (queue == null) {
+            rawSlot[0] = null;
+            return;
+        }
         try {
             queue.execute(() -> processOnSurfaceQueue(surface, webToken, rawSlot, reply));
         } catch (RuntimeException rejected) {
@@ -105,7 +114,12 @@ final class WebMessageBridgeDispatcher {
     }
 
     private ExecutorService surfaceQueueFor(String surface) {
-        return surfaceQueues.computeIfAbsent(surface, key -> Executors.newSingleThreadExecutor(new NamedThreadFactory("qiban-bridge-" + key + "-", threadCounter)));
+        synchronized (surfaceQueues) {
+            if (shutdown) {
+                return null;
+            }
+            return surfaceQueues.computeIfAbsent(surface, key -> Executors.newSingleThreadExecutor(new NamedThreadFactory("qiban-bridge-" + key + "-", threadCounter)));
+        }
     }
 
     private void processOnSurfaceQueue(String surface, Object webToken, String[] rawSlot, ReplySink reply) {

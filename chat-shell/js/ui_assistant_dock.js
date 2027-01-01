@@ -12,6 +12,7 @@ import { createSlashCommandPicker } from './ui_slash_commands.js';
 export function dismissOpenUiOverlays(doc = typeof document !== 'undefined' ? document : null) {
   if (!doc) return;
   for (const el of doc.querySelectorAll?.('.sheet-backdrop') || []) {
+    if (typeof el._qibanOnDismiss === 'function') el._qibanOnDismiss();
     el.hidden = true;
   }
   const gal = doc.getElementById?.('gal-overlay');

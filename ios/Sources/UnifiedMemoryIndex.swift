@@ -42,7 +42,14 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
     }
 
     deinit {
-        close()
+        if let closing = detachDatabaseHandle() {
+            let cp = walCheckpointer
+            DispatchQueue.global(qos: .utility).async {
+                cp?.closeHandleOnBackgroundQueue(closing)
+            }
+        } else {
+            walCheckpointer?.invalidateObservers()
+        }
     }
 
     func setOffMainObserverForTesting(_ observer: (@Sendable (String, Bool) -> Void)?) {
@@ -89,6 +96,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             return
         }
         db = handle
+        sqlite3_busy_timeout(handle, 3000)
         execLocked("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS memory_items (
@@ -406,17 +414,17 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         lock.lock()
         openIfNeededLocked()
         if let db {
-            var d1: OpaquePointer?, d2: OpaquePointer?
-            if sqlite3_prepare_v2(db, "DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_items WHERE persona_id=? AND scope=? AND source=?);", -1, &d1, nil) == SQLITE_OK,
-               sqlite3_prepare_v2(db, "DELETE FROM memory_items WHERE persona_id=? AND scope=? AND source=?;", -1, &d2, nil) == SQLITE_OK {
-                for s in [d1, d2] { Self.bindText(s, 1, key); Self.bindText(s, 2, normScope); Self.bindText(s, 3, source); _ = sqlite3_step(s) }
-            }
-            sqlite3_finalize(d1); sqlite3_finalize(d2)
+            UnifiedMemoryBatchOps.replaceLinesAtomic(
+                db: db,
+                lines: lines,
+                personaKey: key,
+                scope: normScope,
+                source: source,
+                importance: importance,
+                createdAt: createdAt
+            )
         }
         lock.unlock()
-        for (idx, line) in lines.prefix(200).enumerated() {
-            upsert(id: "\(source):\(key):\(idx)", personaID: key, scope: normScope, source: source, content: line, importance: importance, createdAt: createdAt)
-        }
     }
 
     func logLife(id: String = UUID().uuidString, personaID: String, category: String, detail: String, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {

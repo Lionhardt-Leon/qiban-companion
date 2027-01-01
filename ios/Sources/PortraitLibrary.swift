@@ -41,7 +41,12 @@ struct PortraitLibrary: Sendable {
         var models:[[String:Any]]=[],scenes:[[String:Any]]=[]
         for folder in try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil).sorted(by:{$0.lastPathComponent<$1.lastPathComponent}) where Self.validID(folder.lastPathComponent) {
             guard let bytes=try? Data(contentsOf:folder.appendingPathComponent("stage.json")),let m=try? JSONDecoder().decode(PortraitManifest.self,from:bytes) else{continue}
-            for asset in m.models {var row=try JSONSerialization.jsonObject(with:JSONEncoder().encode(asset)) as! [String:Any];row["id"]=m.id+"/"+asset.id;row["base"]="presentation-data/"+m.id+"/"+asset.directory+"/";models.append(row)}
+            for asset in m.models {
+                guard var row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(asset)) as? [String: Any] else { continue }
+                row["id"] = m.id + "/" + asset.id
+                row["base"] = "presentation-data/" + m.id + "/" + asset.directory + "/"
+                models.append(row)
+            }
             for scene in m.scenes ?? [] {scenes.append(["id":m.id+"/"+scene.id,"name":scene.name,"path":"presentation-data/"+m.id+"/"+scene.path])}
         }
         return ["models":models,"scenes":scenes]

@@ -191,7 +191,9 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => {
   setGalPageHidden(true);
   void flushChatStoreSync().catch(() => {});
-  void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+  if (!isAudiobookPlaybackActive()) {
+    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+  }
 });
 window.addEventListener('pageshow', () => {
   setGalPageHidden(false);

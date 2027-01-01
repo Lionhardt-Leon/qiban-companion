@@ -244,12 +244,17 @@ public final class MainActivity extends Activity {
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(recoveryHost!=null)recoveryHost.clearSafeModeOverlay();
-        speech.stop();network.cancelAll();String previous=surface;WebView prevView=views.get(previous);surface=name;
+        boolean keepAudiobook=AndroidAudiobookSessionBridge.isAudiobookPlaying(this);
+        if(!keepAudiobook)speech.stop();
+        network.cancelAll();String previous=surface;WebView prevView=views.get(previous);surface=name;
         hideKeyboard(prevView);
         if(!previous.equals(name)&&recoveryHost!=null)recoveryHost.markHidden(previous);
         if(previous.equals("home")&&!name.equals("home")){clearTouches();script("home","window.QibanHome?.suspend()");}
         if(previous.equals("game")&&!name.equals("game"))script("game","window.QibanCards?.suspend()");
-        if(previous.equals("chat")&&!name.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{});window.QibanAndroid?.suspend();window.QibanNative?.stopAllSpeech?.()");
+        if(previous.equals("chat")&&!name.equals("chat")){
+            String stopTail=keepAudiobook?"":"window.QibanNative?.stopAllSpeech?.()";
+            script("chat","window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{});window.QibanAndroid?.suspend();"+stopTail);
+        }
         WebView next=views.get(name);boolean createdNow=false;
         if(next==null){
             if(recoveryHost!=null&&recoveryHost.blockIfExhaustedForShow(name)){
@@ -549,6 +554,12 @@ public final class MainActivity extends Activity {
             case "touchPolicy":getPreferences(0).edit().putBoolean("touchAI",b.optBoolean("enabled")).commit();clearTouches();return new JSONObject();
             case "editing":stageEditing=b.optBoolean("value");if(stageEditing){speech.stop();clearTouches();}return new JSONObject();
             case "stopListening":runOnUiThread(()->sensors.stopListening());return new JSONObject();
+            case "setOrientation":{
+                boolean landscape=b.optBoolean("landscape",false);
+                int mode=landscape?android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                runOnUiThread(()->setRequestedOrientation(mode));
+                return json("landscape",landscape);
+            }
             case "renderQuality":{String prev=getPreferences(0).getString("renderQuality","balanced");String next=b.optString("value","balanced");if(!List.of("performance","balanced","powersave","automatic","economy").contains(next))next="balanced";if(next.equals("automatic"))next="balanced";if(next.equals("economy"))next="powersave";getPreferences(0).edit().putString("renderQuality",next).commit();applyHardwareBudget(!prev.equals(next));return json("value",next);}
             default:throw new IOException("此操作暂不可用。");
         }
@@ -589,7 +600,7 @@ public final class MainActivity extends Activity {
     private void applyHardwareBudget(boolean reloadOnTierChange){
         if(thermalGuard!=null){thermalGuard.applyCurrentBudget(reloadOnTierChange,true);}
     }
-    private void showMenu(View anchor){PopupMenu menu=new PopupMenu(this,anchor);String[] options=surface.equals("chat")?new String[]{"面对面对话","智能知识库","智能长期记忆","开启新对话","历史对话／切换对话","App 系统提示词／用户与 AI 人设","App 对话与独立接口","App 配音与 TTS","通讯使用 App 配音","通讯使用 MiMO 参考音色","停止朗读","导入素材包","重新打开页面"}:new String[]{"导入立绘／完整视听包","停止朗读","返回陪伴"};for(String s:options)menu.getMenu().add(s);menu.setOnMenuItemClickListener(item->{String s=item.getTitle().toString();safe(()->{if(s.equals("面对面对话"))script("chat","window.QibanNative?.openGal?.().catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("智能知识库"))script("chat","window.QibanNative?.openSmartKB?.()");else if(s.equals("智能长期记忆"))script("chat","window.QibanNative?.openSmartMemory?.()");else if(s.equals("开启新对话"))script("chat","window.QibanNative?.conversationSessions('new').catch(e=>window.QibanNative.notice(e.message))");else if(s.startsWith("历史对话"))script("chat","window.QibanNative?.conversationSessions('history').catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("通讯使用 App 配音")||s.equals("通讯使用 MiMO 参考音色"))script("chat","window.QibanNative?.receive("+json("type","ttsMode","enabled",s.equals("通讯使用 App 配音"))+")");else if(s.equals("停止朗读"))speech.stop();else if(s.startsWith("导入"))pickImport();else if(s.equals("重新打开页面"))views.get(surface).reload();else {show("home");homeEvent(json("type","settings","pane",s.contains("人设")?"persona":s.contains("TTS")?"speech":"api"));}});return true;});menu.show();}
+    private void showMenu(View anchor){PopupMenu menu=new PopupMenu(this,anchor);String[] options=surface.equals("chat")?new String[]{"面对面对话","智能知识库","智能长期记忆","开启新对话","历史对话／切换对话","App 系统提示词／用户与 AI 人设","App 对话与独立接口","App 配音与 TTS","通讯使用 App 配音","通讯使用 MiMO 参考音色","停止朗读","导入素材包","重新打开页面"}:new String[]{"导入立绘／完整视听包","停止朗读","返回陪伴"};for(String s:options)menu.getMenu().add(s);menu.setOnMenuItemClickListener(item->{String s=item.getTitle().toString();safe(()->{if(s.equals("面对面对话"))script("chat","window.QibanNative?.openGal?.().catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("智能知识库"))script("chat","window.QibanNative?.openSmartKB?.()");else if(s.equals("智能长期记忆"))script("chat","window.QibanNative?.openSmartMemory?.()");else if(s.equals("开启新对话"))script("chat","window.QibanNative?.conversationSessions('new').catch(e=>window.QibanNative.notice(e.message))");else if(s.startsWith("历史对话"))script("chat","window.QibanNative?.conversationSessions('history').catch(e=>window.QibanNative.notice(e.message))");else if(s.equals("通讯使用 App 配音")||s.equals("通讯使用 MiMO 参考音色"))script("chat","window.QibanNative?.receive("+json("type","ttsMode","enabled",s.equals("通讯使用 App 配音"))+")");else if(s.equals("停止朗读"))speech.stop();else if(s.startsWith("导入"))pickImport();else if(s.equals("重新打开页面")){WebView cur=views.get(surface);if(cur!=null)cur.reload();}else {show("home");homeEvent(json("type","settings","pane",s.contains("人设")?"persona":s.contains("TTS")?"speech":"api"));}});return true;});menu.show();}
     private void toggleTTS() {
         if (archiveCoordinator != null) setTTS(!archiveCoordinator.isTtsEnabled());
     }

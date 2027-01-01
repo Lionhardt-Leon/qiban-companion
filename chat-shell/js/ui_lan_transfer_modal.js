@@ -233,6 +233,10 @@ export function openLanTransferModal(modal, {
     }
   };
 
+  modal._qibanOnDismiss = () => {
+    closed = true;
+    stopTimers();
+  };
   modal.hidden = false;
   render();
   ensureTimers();

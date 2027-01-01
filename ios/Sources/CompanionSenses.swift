@@ -5,6 +5,26 @@ import SoundAnalysis
 
 struct SenseTextEvent { let id=UUID();let text:String }
 
+private final class AudioSessionEpochBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func bump() -> UInt64 {
+        lock.lock()
+        value &+= 1
+        let next = value
+        lock.unlock()
+        return next
+    }
+
+    func current() -> UInt64 {
+        lock.lock()
+        let cur = value
+        lock.unlock()
+        return cur
+    }
+}
+
 @MainActor final class CompanionSenses:NSObject,ObservableObject,SNResultsObserving {
     @Published var status=""
     @Published private(set) var liveTranscript=""
@@ -20,6 +40,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private var recognizer:SFSpeechRecognizer?
     private var resumeAmbientAfterPlayback=false
     private var remoteProfile:ServiceEndpoint?
+    private var remoteKeyOverride:String?
     private var remoteCapture:RemoteVoiceCapture?
     private var remoteTask:Task<Void,Never>?
     private var asrSession:URLSession?
@@ -43,6 +64,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private var forceOnDeviceFallback = false
     private var latestPartialText = ""
     private var audioSessionActivated = false
+    private let audioSessionEpochBox = AudioSessionEpochBox()
     private var configChangeObserver: NSObjectProtocol?
     var isActive: Bool { listening || environment || conversation || engine != nil || remoteTask != nil || audioSessionActivated }
     override init(){
@@ -93,7 +115,8 @@ struct SenseTextEvent { let id=UUID();let text:String }
         keepSessionActive:Bool=false,
         preferEnhancedRecognition:Bool=true,
         silenceSeconds:Double=1.4,
-        contextualStrings:[String]=[]
+        contextualStrings:[String]=[],
+        remoteKeyOverride:String?=nil
     ){
         self.speakerphone=speakerphone;self.bluetoothOnly=bluetoothOnly;self.keepSessionActive=keepSessionActive
         self.preferEnhancedRecognition=preferEnhancedRecognition
@@ -101,6 +124,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
         self.contextualStrings=contextualStrings
         self.autoRestartInCall=true
         self.forceOnDeviceFallback=false
+        self.remoteKeyOverride=remoteKeyOverride
         remoteProfile=remote?.enabled == true ? remote:nil;conversation=true
         Task{await startAudio(ambient:false)}
     }
@@ -129,6 +153,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
             let opts:AVAudioSession.CategoryOptions = (speakerphone && !bluetoothOnly) ? [.defaultToSpeaker,.allowBluetooth,.allowBluetoothA2DP] : [.allowBluetooth,.allowBluetoothA2DP]
             // Half-duplex turn-based listening uses wideband .default mode without telecom voice-processing
             // bandpass distortion so Mandarin tones and character names stay crisp for speech recognition.
+            _ = audioSessionEpochBox.bump()
             try audio.setCategory(.playAndRecord,mode:.default,options:opts);try audio.setActive(true)
             audioSessionActivated = true
             try? audio.overrideOutputAudioPort((speakerphone && !bluetoothOnly) ? .speaker : .none)
@@ -221,7 +246,8 @@ struct SenseTextEvent { let id=UUID();let text:String }
     private func finishRemote(_ capture:RemoteVoiceCapture,ticket:Int) {
         guard ticket==generation,conversation,let profile=remoteProfile else{return}
         do {
-            let wav=try capture.wav(),key=try ServiceClient.readKey(.asr,profile)
+            let cached = remoteKeyOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let wav=try capture.wav(),key=cached.isEmpty ? try ServiceClient.readKey(.asr,profile) : cached
             stopAudio(deactivateSession:false);let ticket=generation;status="正在通过独立 ASR 识别…"
             let session=activeASRSession()
             remoteTask=Task {
@@ -268,7 +294,10 @@ struct SenseTextEvent { let id=UUID();let text:String }
         listening=false;environment=false
         if audioSessionActivated && (deactivateSession || !keepSessionActive) {
             audioSessionActivated = false
+            let epochBox = self.audioSessionEpochBox
+            let epoch = epochBox.bump()
             DispatchQueue.global(qos: .utility).async {
+                guard epochBox.current() == epoch else { return }
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
@@ -286,7 +315,7 @@ struct SenseTextEvent { let id=UUID();let text:String }
     func replyFailed(){if conversation{stop();status="AI回复失败，请检查接口后重试"}}
     func stop(){
         guard isActive || !status.isEmpty || !liveTranscript.isEmpty || asrSession != nil else { return }
-        resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);resetASRSession();status=""
+        resumeAmbientAfterPlayback=false;keepSessionActive=false;autoRestartInCall=false;remoteKeyOverride=nil;latestPartialText="";liveTranscript="";conversation=false;stopAudio(deactivateSession:true);resetASRSession();status=""
     }
     func suspend(){stop()}
     nonisolated func request(_ request:SNRequest,didProduce result:SNResult){

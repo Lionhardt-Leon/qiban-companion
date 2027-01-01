@@ -190,24 +190,27 @@ final class StoredVoiceArchive {
     private let centralOffset:UInt64
     private static func number(_ data:Data,_ at:Int,_ bytes:Int)->UInt64 {data[at..<at+bytes].enumerated().reduce(UInt64(0)){$0 | UInt64($1.element)<<($1.offset*8)}}
     init(url:URL) throws {
-        handle=try FileHandle(forReadingFrom:url)
-        let size=try handle.seekToEnd();guard size>=22,size<=3_980_000_000 else {throw CompanionError.message("语音包大小无效。")}
-        let tailSize=Int(min(size,65_557));try handle.seek(toOffset:size-UInt64(tailSize));let tail=try Self.exact(handle,tailSize)
-        guard let end=(0...tailSize-22).reversed().first(where:{Self.number(tail,$0,4)==0x06054b50 && $0+22+Int(Self.number(tail,$0+20,2))==tailSize}),
-              Self.number(tail,end+4,2)==0,Self.number(tail,end+6,2)==0 else {throw CompanionError.message("语音包不是支持的单卷 ZIP。")}
-        let count=Int(Self.number(tail,end+10,2));let centralSize=Int(Self.number(tail,end+12,4));centralOffset=Self.number(tail,end+16,4)
-        guard count>0,count<=4097,Self.number(tail,end+8,2)==UInt64(count),centralSize<=4*1024*1024,centralOffset+UInt64(centralSize)<=size-UInt64(tailSize)+UInt64(end) else {throw CompanionError.message("语音包目录无效或使用了不支持的 ZIP64。")}
-        try handle.seek(toOffset:centralOffset);let central=try Self.exact(handle,centralSize);var at=0,list:[Entry]=[],seen=Set<String>()
-        for _ in 0..<count {
-            guard at+46<=central.count,Self.number(central,at,4)==0x02014b50 else {throw CompanionError.message("语音包目录损坏。")}
-            let n=Int(Self.number(central,at+28,2)),extra=Int(Self.number(central,at+30,2)),comment=Int(Self.number(central,at+32,2));let next=at+46+n+extra+comment
-            guard n>0,n<=1024,next<=central.count,Self.number(central,at+8,2)&(~UInt64(0x800))==0,Self.number(central,at+10,2)==0,
-                  let path=String(data:central.subdata(in:at+46..<at+46+n),encoding:.utf8),VoiceManifest.safePath(path),seen.insert(path).inserted else {throw CompanionError.message("仅支持未压缩、未加密、路径安全的栖伴语音包。")}
-            let length=Self.number(central,at+24,4)
-            guard length<=1536*1024*1024,length==Self.number(central,at+20,4) else {throw CompanionError.message("语音文件过大或经过压缩。")}
-            list.append(Entry(path:path,size:Int64(length),offset:Self.number(central,at+42,4),crc:UInt32(Self.number(central,at+16,4))));at=next
-        }
-        guard at==central.count else {throw CompanionError.message("语音包目录长度不匹配。")};entries=list
+        let opened=try FileHandle(forReadingFrom:url)
+        do {
+            let size=try opened.seekToEnd();guard size>=22,size<=3_980_000_000 else {throw CompanionError.message("语音包大小无效。")}
+            let tailSize=Int(min(size,65_557));try opened.seek(toOffset:size-UInt64(tailSize));let tail=try Self.exact(opened,tailSize)
+            guard let end=(0...tailSize-22).reversed().first(where:{Self.number(tail,$0,4)==0x06054b50 && $0+22+Int(Self.number(tail,$0+20,2))==tailSize}),
+                  Self.number(tail,end+4,2)==0,Self.number(tail,end+6,2)==0 else {throw CompanionError.message("语音包不是支持的单卷 ZIP。")}
+            let count=Int(Self.number(tail,end+10,2));let centralSize=Int(Self.number(tail,end+12,4));let cdOff=Self.number(tail,end+16,4)
+            guard count>0,count<=4097,Self.number(tail,end+8,2)==UInt64(count),centralSize<=4*1024*1024,cdOff+UInt64(centralSize)<=size-UInt64(tailSize)+UInt64(end) else {throw CompanionError.message("语音包目录无效或使用了不支持的 ZIP64。")}
+            try opened.seek(toOffset:cdOff);let central=try Self.exact(opened,centralSize);var at=0,list:[Entry]=[],seen=Set<String>()
+            for _ in 0..<count {
+                guard at+46<=central.count,Self.number(central,at,4)==0x02014b50 else {throw CompanionError.message("语音包目录损坏。")}
+                let n=Int(Self.number(central,at+28,2)),extra=Int(Self.number(central,at+30,2)),comment=Int(Self.number(central,at+32,2));let next=at+46+n+extra+comment
+                guard n>0,n<=1024,next<=central.count,Self.number(central,at+8,2)&(~UInt64(0x800))==0,Self.number(central,at+10,2)==0,
+                      let path=String(data:central.subdata(in:at+46..<at+46+n),encoding:.utf8),VoiceManifest.safePath(path),seen.insert(path).inserted else {throw CompanionError.message("仅支持未压缩、未加密、路径安全的栖伴语音包。")}
+                let length=Self.number(central,at+24,4)
+                guard length<=1536*1024*1024,length==Self.number(central,at+20,4) else {throw CompanionError.message("语音文件过大或经过压缩。")}
+                list.append(Entry(path:path,size:Int64(length),offset:Self.number(central,at+42,4),crc:UInt32(Self.number(central,at+16,4))));at=next
+            }
+            guard at==central.count else {throw CompanionError.message("语音包目录长度不匹配。")}
+            self.handle=opened;self.centralOffset=cdOff;self.entries=list
+        } catch { try? opened.close(); throw error }
     }
     deinit {try? handle.close()}
     private static func exact(_ handle:FileHandle,_ count:Int) throws -> Data {

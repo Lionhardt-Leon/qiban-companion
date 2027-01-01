@@ -66,7 +66,9 @@ final class OfficeFileCatalogPolicy {
             String id = obj.optString("id", "").trim();
             String fileName = obj.optString("fileName", "").trim();
             String ext = obj.optString("ext", "").trim().toLowerCase(Locale.ROOT);
-            if (id.isEmpty() || fileName.isEmpty() || !ALLOWED_EXTENSIONS.contains(ext)) {
+            if (id.isEmpty() || fileName.isEmpty()
+                    || fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")
+                    || !ALLOWED_EXTENSIONS.contains(ext)) {
                 return null;
             }
             return new Entry(

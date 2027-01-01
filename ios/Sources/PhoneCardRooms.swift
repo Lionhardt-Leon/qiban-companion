@@ -95,7 +95,10 @@ final class PhoneCardRoomServer:@unchecked Sendable {
                 guard let state=result["state"] as? [String:Any],let code=state["code"] as? String,let token=result["token"] as? String else{throw CompanionError.message("本机房间没有返回座位。")}
                 self.engine=engine;self.roomCode=code;self.hostName=String((input["name"] as? String ?? "房主").prefix(24));self.credential=["token":token]
                 let parameters=NWParameters(tls:nil,tcp:NWProtocolTCP.Options());parameters.includePeerToPeer=true
-                let listener=try NWListener(using:parameters,on:NWEndpoint.Port(rawValue:requestedPort)!)
+                guard let nwPort = NWEndpoint.Port(rawValue: requestedPort) else {
+                    throw CompanionError.message("本机房间端口无效。")
+                }
+                let listener=try NWListener(using:parameters,on:nwPort)
                 if advertise{listener.service=NWListener.Service(name:"Qiban-"+code+"-"+String(self.instance.prefix(8)),type:Self.serviceType,domain:nil,txtRecord:NWTXTRecord(["id":self.instance,"room":code,"name":self.hostName,"version":"1"]))}
                 self.listener=listener
                 self.pendingStart=done
@@ -153,7 +156,7 @@ final class PhoneCardRoomServer:@unchecked Sendable {
             if let range=data.range(of:Data("\r\n\r\n".utf8)){
                 guard range.lowerBound<=16384 else{self.close(client,id);return}
                 let lines=String(decoding:data[..<range.lowerBound],as:UTF8.self).components(separatedBy:"\r\n")
-                let headers=Self.headers(lines)
+                let headers=Self.parseResponseHeaders(lines)
                 let length=Int(headers["content-length"] ?? "0") ?? -1
                 guard length>=0,length<=1_700_000,headers["transfer-encoding"]==nil else{self.send(client,id:id,status:"400 Bad Request",object:["error":"无效请求长度。"]);return}
                 if data.count-range.upperBound>=length{self.respond(client,id:id,lines:lines,headers:headers,body:Data(data[range.upperBound..<range.upperBound+length]));return}
@@ -161,12 +164,12 @@ final class PhoneCardRoomServer:@unchecked Sendable {
             if complete{self.close(client,id)}else{self.read(client,id:id,data:data)}
         }
     }
-    private static func headers(_ lines:[String])->[String:String]{
+    static func parseResponseHeaders(_ lines:[String])->[String:String]{
         var result:[String:String]=[:]
         for line in lines.dropFirst() {
             let pair=line.split(separator:":",maxSplits:1)
             if pair.count==2 {
-                let key=pair[0].lowercased()
+                let key=pair[0].trimmingCharacters(in:.whitespaces).lowercased()
                 let val=pair[1].trimmingCharacters(in:.whitespaces)
                 if key == "content-length", result[key] != nil { result[key] = "-1" }
                 else { result[key] = val }
@@ -240,7 +243,12 @@ final class PhoneCardRoomBrowser:@unchecked Sendable {
             }
             self.endpoints=endpoints
             self.rows=rows.sorted{($0["code"] ?? "")<($1["code"] ?? "")};self.changed?(self.rows,nil)
-            let ready=self.waiters.filter{self.endpoints[$0.value.0] != nil};for (id,item) in ready{self.waiters.removeValue(forKey:id);item.1.resume(returning:self.endpoints[item.0]!)}
+            let ready=self.waiters.filter{self.endpoints[$0.value.0] != nil}
+            for (id,item) in ready {
+                guard let ep = self.endpoints[item.0] else { continue }
+                self.waiters.removeValue(forKey:id)
+                item.1.resume(returning: ep)
+            }
             self.stopIfIdle()
         }
         browser.stateUpdateHandler={[weak self,weak browser] state in
@@ -307,9 +315,9 @@ final class PhoneCardRoomRequest:@unchecked Sendable {
         guard self.received.count<=8*1024*1024 else{self.finish(.failure(CompanionError.message("手机房间响应过大。")));return}
         if let range=self.received.range(of:Data("\r\n\r\n".utf8)){
             let header=String(decoding:self.received[..<range.lowerBound],as:UTF8.self)
-            let line=header.components(separatedBy:"\r\n").first{$0.lowercased().hasPrefix("content-length:")}
-            let length=line.flatMap{Int($0.split(separator:":",maxSplits:1).last!.trimmingCharacters(in:.whitespaces))} ?? -1
-            guard range.lowerBound<=16384,length>=0,length<=8*1024*1024 else{self.finish(.failure(CompanionError.message("手机房间返回无效数据。")));return}
+            let headers = PhoneCardRoomServer.parseResponseHeaders(header.components(separatedBy:"\r\n"))
+            let length = Int(headers["content-length"] ?? "0") ?? -1
+            guard range.lowerBound<=16384, headers["transfer-encoding"] == nil, length>=0, length<=8*1024*1024 else{self.finish(.failure(CompanionError.message("手机房间返回无效数据。")));return}
             if self.received.count-range.upperBound>=length {
                 let body=Data(self.received[range.upperBound..<range.upperBound+length])
                 if let object=(try? JSONSerialization.jsonObject(with:body)) as? [String:Any]{self.finish(.success(object))}else{self.finish(.failure(CompanionError.message("手机房间响应不是 JSON。")))};return

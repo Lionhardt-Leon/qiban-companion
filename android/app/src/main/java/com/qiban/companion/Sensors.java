@@ -53,7 +53,10 @@ final class Sensors implements AutoCloseable {
         open(result);
     }
     private void open(CompletableFuture<Boolean> result){
-        if(cameraFrame!=null)return;
+        if(cameraFrame!=null){
+            result.complete(true);
+            return;
+        }
         opening=result;
         long generation=++cameraGeneration;
         main.postDelayed(()->{if(cameraGeneration==generation&&!result.isDone()){
@@ -178,12 +181,27 @@ final class Sensors implements AutoCloseable {
             throw e;
         }
     }
-    private void closeCameraResources(){
-        if(captured!=null){captured.cancel(false);captured=null;}
-        if(session!=null){session.close();session=null;}
-        if(camera!=null){camera.close();camera=null;}
-        if(reader!=null){reader.close();reader=null;}
-        if(previewSurface!=null){previewSurface.release();previewSurface=null;}
+    private void closeCameraResources() {
+        if (captured != null) {
+            captured.cancel(false);
+            captured = null;
+        }
+        if (session != null) {
+            try { session.close(); } catch (Exception ignored) {}
+            session = null;
+        }
+        if (camera != null) {
+            try { camera.close(); } catch (Exception ignored) {}
+            camera = null;
+        }
+        if (reader != null) {
+            try { reader.close(); } catch (Exception ignored) {}
+            reader = null;
+        }
+        if (previewSurface != null) {
+            try { previewSurface.release(); } catch (Exception ignored) {}
+            previewSurface = null;
+        }
     }
     private void pauseCamera(){
         cameraGeneration++;

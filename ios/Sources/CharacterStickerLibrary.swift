@@ -429,60 +429,67 @@ final class StickerZipArchive {
     }
 
     init(url: URL) throws {
-        handle = try FileHandle(forReadingFrom: url)
-        fileSize = try handle.seekToEnd()
-        guard fileSize >= 22, fileSize <= CharacterStickerLibrary.maxZipBytes else {
-            throw CompanionError.message("表情包压缩文件大小无效或超过 1GB 上限。")
-        }
-        let tailSize = Int(min(fileSize, 65_557))
-        try handle.seek(toOffset: fileSize - UInt64(tailSize))
-        let tail = try Self.exact(handle, tailSize)
-        guard let end = (0...(tailSize - 22)).reversed().first(where: {
-            Self.uint(tail, $0, 4) == 0x06054b50 && $0 + 22 + Int(Self.uint(tail, $0 + 20, 2)) == tailSize
-        }) else {
-            throw CompanionError.message("不是有效的 ZIP 表情包文件。")
-        }
-        let count = Int(Self.uint(tail, end + 10, 2))
-        let centralSize = Int(Self.uint(tail, end + 12, 4))
-        let centralOffset = Self.uint(tail, end + 16, 4)
-        guard count > 0, count <= 10_000, centralSize <= 16 * 1024 * 1024,
-              centralOffset + UInt64(centralSize) <= fileSize else {
-            throw CompanionError.message("ZIP 目录无效或文件数量过多。")
-        }
-        try handle.seek(toOffset: centralOffset)
-        let central = try Self.exact(handle, centralSize)
-        var at = 0
-        var parsed: [Entry] = []
-        for _ in 0..<count {
-            guard at + 46 <= central.count, Self.uint(central, at, 4) == 0x02014b50 else {
-                throw CompanionError.message("ZIP 目录已损坏。")
+        let opened = try FileHandle(forReadingFrom: url)
+        do {
+            let size = try opened.seekToEnd()
+            guard size >= 22, size <= CharacterStickerLibrary.maxZipBytes else {
+                throw CompanionError.message("表情包压缩文件大小无效或超过 1GB 上限。")
             }
-            let flags = UInt16(Self.uint(central, at + 8, 2))
-            let method = UInt16(Self.uint(central, at + 10, 2))
-            let crc = UInt32(Self.uint(central, at + 16, 4))
-            let compSize = Self.uint(central, at + 20, 4)
-            let uncompSize = Self.uint(central, at + 24, 4)
-            let nameLen = Int(Self.uint(central, at + 28, 2))
-            let extraLen = Int(Self.uint(central, at + 30, 2))
-            let commentLen = Int(Self.uint(central, at + 32, 2))
-            let localOffset = Self.uint(central, at + 42, 4)
-            let next = at + 46 + nameLen + extraLen + commentLen
-            guard next <= central.count else { throw CompanionError.message("ZIP 条目长度无效。") }
-            let nameData = central.subdata(in: (at + 46)..<(at + 46 + nameLen))
-            let name = Self.decodeFilename(nameData, utf8Flag: (flags & 0x0800) != 0)
-            if (flags & 0x0001) == 0 && (method == 0 || method == 8) {
-                parsed.append(Entry(
-                    name: name,
-                    method: method,
-                    compressedSize: compSize,
-                    uncompressedSize: uncompSize,
-                    localHeaderOffset: localOffset,
-                    crc: crc
-                ))
+            let tailSize = Int(min(size, 65_557))
+            try opened.seek(toOffset: size - UInt64(tailSize))
+            let tail = try Self.exact(opened, tailSize)
+            guard let end = (0...(tailSize - 22)).reversed().first(where: {
+                Self.uint(tail, $0, 4) == 0x06054b50 && $0 + 22 + Int(Self.uint(tail, $0 + 20, 2)) == tailSize
+            }) else {
+                throw CompanionError.message("不是有效的 ZIP 表情包文件。")
             }
-            at = next
+            let count = Int(Self.uint(tail, end + 10, 2))
+            let centralSize = Int(Self.uint(tail, end + 12, 4))
+            let centralOffset = Self.uint(tail, end + 16, 4)
+            guard count > 0, count <= 10_000, centralSize <= 16 * 1024 * 1024,
+                  centralOffset + UInt64(centralSize) <= size else {
+                throw CompanionError.message("ZIP 目录无效或文件数量过多。")
+            }
+            try opened.seek(toOffset: centralOffset)
+            let central = try Self.exact(opened, centralSize)
+            var at = 0
+            var parsed: [Entry] = []
+            for _ in 0..<count {
+                guard at + 46 <= central.count, Self.uint(central, at, 4) == 0x02014b50 else {
+                    throw CompanionError.message("ZIP 目录已损坏。")
+                }
+                let flags = UInt16(Self.uint(central, at + 8, 2))
+                let method = UInt16(Self.uint(central, at + 10, 2))
+                let crc = UInt32(Self.uint(central, at + 16, 4))
+                let compSize = Self.uint(central, at + 20, 4)
+                let uncompSize = Self.uint(central, at + 24, 4)
+                let nameLen = Int(Self.uint(central, at + 28, 2))
+                let extraLen = Int(Self.uint(central, at + 30, 2))
+                let commentLen = Int(Self.uint(central, at + 32, 2))
+                let localOffset = Self.uint(central, at + 42, 4)
+                let next = at + 46 + nameLen + extraLen + commentLen
+                guard next <= central.count else { throw CompanionError.message("ZIP 条目长度无效。") }
+                let nameData = central.subdata(in: (at + 46)..<(at + 46 + nameLen))
+                let name = Self.decodeFilename(nameData, utf8Flag: (flags & 0x0800) != 0)
+                if (flags & 0x0001) == 0 && (method == 0 || method == 8) {
+                    parsed.append(Entry(
+                        name: name,
+                        method: method,
+                        compressedSize: compSize,
+                        uncompressedSize: uncompSize,
+                        localHeaderOffset: localOffset,
+                        crc: crc
+                    ))
+                }
+                at = next
+            }
+            self.handle = opened
+            self.fileSize = size
+            self.entries = parsed
+        } catch {
+            try? opened.close()
+            throw error
         }
-        entries = parsed
     }
 
     deinit { try? handle.close() }

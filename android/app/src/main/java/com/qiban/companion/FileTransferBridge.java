@@ -55,7 +55,7 @@ final class FileTransferBridge implements AutoCloseable {
         switch (command) {
             case "beginFile": {
                 String id = sessions.begin(body.optString("name", "export.zip"), body.getLong("size"));
-                return new JSONObject().put("id", id);
+                return new JSONObject().put("id", id).put("chunkBytes", 65536);
             }
             case "fileChunk": {
                 long written = sessions.writeChunk(

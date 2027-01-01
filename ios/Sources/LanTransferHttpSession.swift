@@ -113,6 +113,7 @@ final class LanTransferHttpSession: @unchecked Sendable {
 
     static func isSameOrigin(origin: String, host: String) -> Bool {
         guard let url = URL(string: origin),
+              url.scheme?.lowercased() == "http",
               let originHost = url.host?.lowercased() else {
             return false
         }

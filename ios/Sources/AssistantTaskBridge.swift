@@ -327,17 +327,16 @@ final class AssistantTaskBridge: @unchecked Sendable {
 
     private func handleSyncCalendar(_ body: [String: Any]) async throws -> (String, Data) {
         let id = try requireId(body)
+        let rawDom = (body["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard var task = await store.get(id: id) else { return errorJSON("404 Not Found", "task not found") }
+        if !rawDom.isEmpty && task.domain != AssistantTaskDomain.normalize(rawDom) {
+            return errorJSON("403 Forbidden", "task domain mismatch")
+        }
         let fallback = task.kind == .plan ? "event" : "reminder"
         let rawTarget = (body["target"] as? String ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
         let calRes = await calendarSyncer.sync(task: task, target: rawTarget.isEmpty ? fallback : rawTarget, allowPrompt: true)
-        if calRes.synced, let updated = try? await store.markCalendarSynced(id: task.id, osEventId: calRes.osEventId) {
-            task = updated
-        }
-        var payload: [String: Any] = [
-            "ok": true, "synced": calRes.synced, "osEventId": calRes.osEventId,
-            "task": task.toJSONDictionary(nowMs: store.currentNowMs())
-        ]
+        if calRes.synced, let updated = try? await store.markCalendarSynced(id: task.id, osEventId: calRes.osEventId) { task = updated }
+        var payload: [String: Any] = ["ok": true, "synced": calRes.synced, "osEventId": calRes.osEventId, "task": task.toJSONDictionary(nowMs: store.currentNowMs())]
         if let reason = calRes.reason, !reason.isEmpty { payload["reason"] = reason }
         return ("200 OK", AssistantTaskCodec.encodeJSON(payload))
     }

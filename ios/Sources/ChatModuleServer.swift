@@ -60,6 +60,7 @@ final class ChatModuleServer: @unchecked Sendable {
     private var listener: NWListener?
     private var clients: [UUID: NWConnection] = [:]
     private var buffers: [UUID: Data] = [:]
+    private var largeBodyIDs: Set<UUID> = []
     private var restartWork: DispatchWorkItem?
     private var activeStartAttempt: StartAttempt?
     private let root: URL
@@ -134,6 +135,7 @@ final class ChatModuleServer: @unchecked Sendable {
             clients.values.forEach { $0.cancel() }
             clients.removeAll()
             buffers.removeAll()
+            largeBodyIDs.removeAll()
         }
     }
 
@@ -325,18 +327,23 @@ final class ChatModuleServer: @unchecked Sendable {
                 let headData = buffer.subdata(in: 0..<min(sep.lowerBound, 16_385))
                 let headText = String(decoding: headData, as: UTF8.self)
                 let maxBody = self.maxBodyBytes(forHeader: headText)
-                let contentLength = headText.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("content-length:") })
-                    .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+                guard case .success(let contentLength) = ChatModuleServerHttpGuard.parseAndValidateContentLength(headText: headText) else {
+                    self.sendResponse(Self.formatHTTP(status: "400 Bad Request", mime: "application/json; charset=utf-8", body: Data(#"{"ok":false,"error":"invalid headers"}"#.utf8)), to: client, id: id)
+                    return
+                }
                 let bodyBytes = buffer.count - sep.upperBound
                 if sep.lowerBound > 16_384 || contentLength < 0 || (contentLength <= maxBody && (bodyBytes > maxBody || (bodyBytes < contentLength && complete))) {
                     self.close(client, id)
                 } else if contentLength > maxBody {
                     let resp = Self.formatHTTP(status: "413 Payload Too Large", mime: "application/json; charset=utf-8", body: Data(#"{"ok":false,"error":"request body exceeds limit"}"#.utf8))
                     self.sendResponse(resp, to: client, id: id)
+                } else if contentLength > ChatModuleServerHttpGuard.largeBodyThresholdBytes, !self.largeBodyIDs.contains(id), self.largeBodyIDs.count >= ChatModuleServerHttpGuard.maxConcurrentLargeBodies {
+                    self.sendResponse(Self.formatHTTP(status: "429 Too Many Requests", mime: "application/json; charset=utf-8", body: Data(#"{"ok":false,"error":"too many concurrent uploads"}"#.utf8)), to: client, id: id)
                 } else if bodyBytes >= contentLength {
                     let reqBody = contentLength > 0 ? buffer.subdata(in: sep.upperBound..<(sep.upperBound + contentLength)) : Data()
                     self.dispatchRequest(client, id: id, header: headData, reqBody: reqBody)
                 } else {
+                    if contentLength > ChatModuleServerHttpGuard.largeBodyThresholdBytes { self.largeBodyIDs.insert(id) }
                     self.buffers[id] = buffer
                     self.read(client, id: id)
                 }
@@ -352,6 +359,7 @@ final class ChatModuleServer: @unchecked Sendable {
         client.cancel()
         clients.removeValue(forKey: id)
         buffers.removeValue(forKey: id)
+        largeBodyIDs.remove(id)
     }
 
     private func sendResponse(_ response: Data, to client: NWConnection, id: UUID) {
@@ -366,21 +374,24 @@ final class ChatModuleServer: @unchecked Sendable {
         let isHead = (request.first == "HEAD")
         let currentPort = activePort
         guard request.count == 3,
-              lines.contains(where: { $0.lowercased().replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines) == "host:127.0.0.1:\(currentPort)" }),
+              ChatModuleServerHttpGuard.isValidLoopbackHost(lines: lines, expectedPort: currentPort),
               let path = String(request[1]).components(separatedBy: "?").first?.removingPercentEncoding else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
             return
         }
         let method = String(request[0])
+        if ["GET", "HEAD"].contains(method), path == "/favicon.ico" {
+            sendResponse(Self.formatHTTP(status: "204 No Content", mime: "image/x-icon", body: Data(), isHead: isHead), to: client, id: id)
+            return
+        }
         let relative: String
         if path.hasPrefix("/" + token + "/") {
             let rawRelative = String(path.dropFirst(token.count + 2))
             let isMediaSubpath = ["GET", "HEAD"].contains(method)
                 && !rawRelative.contains("..")
+                && !rawRelative.contains("\\")
                 && rawRelative.hasSuffix("/api/tools/media-cache")
             relative = isMediaSubpath ? "api/tools/media-cache" : rawRelative
-        } else if ["GET", "HEAD"].contains(method), path == "/api/tools/media-cache" {
-            relative = "api/tools/media-cache"
         } else {
             sendResponse(Self.formatHTTP(isHead: isHead), to: client, id: id)
             return
@@ -436,7 +447,7 @@ final class ChatModuleServer: @unchecked Sendable {
         let name=isPresentation ? String(relative.dropFirst(18)) : isSticker ? String(relative.dropFirst(15)) : isArt ? String(relative.dropFirst(4)) : relative
         let ext=URL(fileURLWithPath:name).pathExtension.lowercased()
         let subRootAllowed:Bool
-        if isPresentation { subRootAllowed = !name.hasSuffix(".html") && !name.hasSuffix(".js") && !name.hasSuffix(".mjs") && !name.hasSuffix(".svg") }
+        if isPresentation { subRootAllowed = ChatModuleServerHttpGuard.isPresentationExtensionAllowed(ext) }
         else if isSticker { subRootAllowed = ["png","jpg","jpeg","webp","gif"].contains(ext) }
         else if isArt { subRootAllowed = ["png","jpg","jpeg","webp","gif","mp3","m4a","wav","json"].contains(ext) }
         else { subRootAllowed = true }
@@ -479,7 +490,7 @@ final class ChatModuleServer: @unchecked Sendable {
         rangeHeader: String = "",
         isHead: Bool = false
     ) -> Data {
-        let csp="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'"
+        let csp="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'self'"
         var response=Data("HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\n\(rangeHeader)Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: \(csp)\r\n\r\n".utf8)
         if !isHead { response.append(body) }
         return response

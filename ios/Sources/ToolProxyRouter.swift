@@ -295,9 +295,7 @@ final class ToolProxyRouter: @unchecked Sendable {
         }
         guard let targetGen = startGen else { return }
         let slots = await keyRefresher()
-        if !slots.isEmpty {
-            keyPool.reload(slots: slots)
-        }
+        keyPool.reload(slots: slots)
         let doneNow = clockMs()
         withRefreshLock {
             if dirtyGeneration == targetGen {

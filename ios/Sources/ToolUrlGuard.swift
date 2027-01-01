@@ -243,6 +243,10 @@ enum ToolUrlGuard {
         }
         if (b[0] & 0xfe) == 0xfc { return false }
         if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return false }
+        if b[0] == 0xfe && (b[1] & 0xc0) == 0xc0 { return false }
+        if b[0] == 0x20 && b[1] == 0x02 { return false }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 { return false }
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01 { return false }
         if b[0] == 0xff { return false }
         return true
     }

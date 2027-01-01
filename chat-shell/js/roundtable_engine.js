@@ -27,7 +27,7 @@ const MAX_QUEUE_SIZE = 24;
 const MAX_EVENTS_PER_DRAIN = 12;
 
 const rt = {
-  queue: [], processing: false, activeSpeakerId: '', lastSpeakerId: '',
+  queue: [], processing: false, activeRuns: 0, activeSpeakerId: '', lastSpeakerId: '',
   interBotDebt: 0, playerFloorLock: false, callHistory: [], preemptEpoch: 0,
   activeControllers: new Set()
 };
@@ -37,6 +37,7 @@ const isInterBot = ev => ['followup', 'mentionFollowUp', 'interBotChain'].includ
 export function resetRoundtableState() {
   rt.queue = [];
   rt.processing = false;
+  rt.activeRuns = 0;
   rt.activeSpeakerId = '';
   rt.lastSpeakerId = '';
   rt.interBotDebt = 0;
@@ -170,12 +171,14 @@ export async function runRoundtableTurn({
   const commitPersisted = msg => {
     activeTyping.delete(msg.id);
     const cur = loadAppStore(storage);
+    if (cur.conversations.length > 0 && !cur.conversations.some(c => c.id === conversation.id)) return persistedStore;
     const base = cur.conversations.some(c => c.id === conversation.id) ? cur : persistedStore;
     persistedStore = saveAppStore(upsertMessage(base, msg), storage);
     nextStore = withTyping(persistedStore);
     onStore?.(nextStore, { phase: 'turn' });
     return persistedStore;
   };
+  rt.activeRuns++;
   rt.processing = true;
   try {
     while (processed < MAX_EVENTS_PER_DRAIN && !signal?.aborted) {
@@ -259,7 +262,7 @@ export async function runRoundtableTurn({
       }));
       for (const r of results) {
         processed++;
-        if (!r.ok) continue;
+        if (!r.ok || signal?.aborted) continue;
         rt.lastSpeakerId = r.task.speaker.id;
         rt.interBotDebt = isInterBot(r.task.ev) ? Math.min(gs.botChainLimit, rt.interBotDebt + 1) : 0;
         scheduleFollowUp({ conversation, participants, speaker: r.task.speaker, groupSettings: gs, event: r.task.ev, payload: r.payload, text: r.text, epoch, storage });
@@ -267,8 +270,9 @@ export async function runRoundtableTurn({
     }
     return persistedStore;
   } finally {
-    rt.processing = false;
-    rt.activeSpeakerId = '';
+    rt.activeRuns = Math.max(0, rt.activeRuns - 1);
+    rt.processing = rt.activeRuns > 0;
+    if (!rt.processing) rt.activeSpeakerId = '';
     setProOnceArmed(false);
   }
 }

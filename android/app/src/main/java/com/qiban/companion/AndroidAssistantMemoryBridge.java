@@ -165,6 +165,9 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
         try {
             if (chatFile != null && chatFile.isFile()) {
                 chat = SQLiteDatabase.openDatabase(chatFile.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+                try (Cursor bc = chat.rawQuery("PRAGMA busy_timeout = 3000;", null)) {
+                    bc.moveToFirst();
+                }
                 try (Cursor c = chat.rawQuery("SELECT conv_id, title FROM chat_conversations WHERE mode = 'assistant' AND conv_type = 'private';", null)) {
                     while (c.moveToNext()) {
                         allowed.put(c.getString(0), c.getString(1) == null ? "" : c.getString(1));
@@ -176,9 +179,13 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
                 syncConversation(d, chat, e.getKey(), e.getValue());
             }
         } catch (Throwable err) {
-            pruneDisallowed(d, Set.of());
+            if (chatFile == null || !chatFile.isFile()) {
+                pruneDisallowed(d, Set.of());
+            }
         } finally {
-            if (chat != null) { chat.close(); }
+            if (chat != null) {
+                chat.close();
+            }
         }
     }
 

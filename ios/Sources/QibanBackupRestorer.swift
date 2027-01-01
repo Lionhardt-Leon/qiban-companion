@@ -306,16 +306,16 @@ enum QibanBackupRestorer {
             )
             do {
                 try await environment.chatStore.swapDatabaseFileForRestoreAsync(from: staged.stagedDbURL)
+                try await AssistantBackupRestoreOps.commitRestoredAssistantData(
+                    staged.assistantBundle,
+                    environment: environment
+                )
             } catch {
                 if let priorArchive = try? JSONDecoder().decode(LocalArchive.self, from: preSnapshot) {
                     try? await store.commitRestoredRollbackArchive(QibanBackupArchiveBox(archive: priorArchive))
                 }
                 throw error
             }
-            try await AssistantBackupRestoreOps.commitRestoredAssistantData(
-                staged.assistantBundle,
-                environment: environment
-            )
             if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
             if let priorStickersURL { try? FileManager.default.removeItem(at: priorStickersURL) }
         } catch {

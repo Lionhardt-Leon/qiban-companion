@@ -110,7 +110,13 @@ export async function continuePrivateMessageReply({
     if (isCompanion && rawExtra) {
       void dispatchAssistantActions({ text: rawExtra, personaId: personaIdOf(character), characterName: character?.name || '' });
     }
+    if (streamTurnId) {
+      await finishStreamingTts(streamTurnId, {
+        rawReply: String(rawExtra || ''), finalText: rpgRes.text, message: { id: target.id, text: rpgRes.text }, conversation, character, storage
+      }).catch(() => {});
+    }
     const loaded = loadAppStore(storage);
+    if (loaded.conversations.length > 0 && !loaded.conversations.some(c => c.id === conversation.id)) return baseText;
     const baseStore = getConversationMessages(loaded, conversation.id).some(m => m.id === target.id) ? loaded : store;
     let merged = updateMessage(baseStore, conversation.id, target.id, m => mergeContinuedReply(m, rpgRes.text, extraReasoning, stateRes.patch, rpgRes.patch, rpgRes.choices));
     if (conversation.qibanMemEpoch) {
@@ -118,11 +124,6 @@ export async function continuePrivateMessageReply({
         ...merged,
         conversations: (merged.conversations || []).map(c => (c.id === conversation.id ? { ...c, qibanMemEpoch: conversation.qibanMemEpoch } : c))
       };
-    }
-    if (streamTurnId) {
-      await finishStreamingTts(streamTurnId, {
-        rawReply: String(rawExtra || ''), finalText: rpgRes.text, message: { id: target.id, text: rpgRes.text }, conversation, character, storage
-      }).catch(() => {});
     }
     const updated = saveAppStore(merged, storage);
     onStore?.(updated, { phase: 'final' });

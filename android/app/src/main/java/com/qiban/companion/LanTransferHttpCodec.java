@@ -87,11 +87,42 @@ final class LanTransferHttpCodec {
         }
     }
 
+    static void closeQuietly(java.io.Closeable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    static boolean isAllowedHostAndOrigin(String host, String origin, int activePort, List<String> activeIps) {
+        if (host == null || host.trim().isEmpty()) {
+            return origin == null;
+        }
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        boolean hostAllowed = h.equals("127.0.0.1:" + activePort) || h.equals("localhost:" + activePort);
+        if (!hostAllowed && activeIps != null) {
+            for (String ip : activeIps) {
+                if (h.equals((ip + ":" + activePort).toLowerCase(Locale.ROOT))) {
+                    hostAllowed = true;
+                    break;
+                }
+            }
+        }
+        if (!hostAllowed) {
+            return false;
+        }
+        return origin == null || isSameOrigin(origin, h);
+    }
+
     static boolean isSameOrigin(String origin, String host) {
         try {
             URI uri = URI.create(origin);
+            String scheme = uri.getScheme();
             String h = uri.getHost();
-            if (h == null) {
+            if (h == null || scheme == null || !"http".equalsIgnoreCase(scheme)) {
                 return false;
             }
             String expected = uri.getPort() > 0 ? (h + ":" + uri.getPort()) : h;
@@ -111,8 +142,17 @@ final class LanTransferHttpCodec {
     ) throws Exception {
         byte[] buf = new byte[LanTransferPolicy.STREAM_CHUNK_BYTES];
         long written = 0L;
+        long startMs = clock.getAsLong();
+        long deadlineMs = startMs + 10L * 60_000L;
+        long lastTouchBytes = 0L;
+        activeGate.touch(startMs);
         try (FileOutputStream fos = new FileOutputStream(part)) {
             while (written < expected) {
+                long now = clock.getAsLong();
+                if (now > deadlineMs) {
+                    throw new LanTransferPolicy.TransferException(
+                            408, "Request Timeout", "UPLOAD_TIMEOUT", "上传总耗时超出上限。", null, null);
+                }
                 int want = (int) Math.min(buf.length, expected - written);
                 int n = in.read(buf, 0, want);
                 if (n < 0) {
@@ -124,7 +164,10 @@ final class LanTransferHttpCodec {
                             413, "Payload Too Large", "FILE_TOO_LARGE", "上传数据超出大小上限。", null, null);
                 }
                 fos.write(buf, 0, n);
-                activeGate.touch(clock.getAsLong());
+                if (written - lastTouchBytes >= 65_536L) {
+                    lastTouchBytes = written;
+                    activeGate.touch(now);
+                }
             }
         }
         return written;
