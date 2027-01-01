@@ -169,7 +169,7 @@ final class ChatMessageStore: @unchecked Sendable {
             throw ChatMessageStoreError.sqliteFailure(msg)
         }
         db = handle
-        sqlite3_busy_timeout(handle, 3000)
+        sqlite3_busy_timeout(handle, UnifiedMemoryWalCheckpointer.defaultBusyTimeoutMs)
         guard execLocked(handle, Self.schemaDDL) else {
             let err = lastErrorLocked(handle)
             sqlite3_close(handle)

@@ -61,6 +61,7 @@ private final class SendableResultBox: @unchecked Sendable {
 /// Never executes SQLite checkpoints on the main thread and degrades safely on SQLITE_BUSY.
 final class UnifiedMemoryWalCheckpointer: @unchecked Sendable {
     static let defaultPassiveThresholdBytes = 512 * 1024
+    static let defaultBusyTimeoutMs: Int32 = 3000
 
     private let queue: DispatchQueue
     private let queueKey = DispatchSpecificKey<UInt8>()
@@ -206,6 +207,9 @@ final class UnifiedMemoryWalCheckpointer: @unchecked Sendable {
 
     static func runPragmaCheckpoint(db: OpaquePointer, mode: WalCheckpointMode) -> WalCheckpointResult {
         let onMain = Thread.isMainThread
+        // Checkpoints must fail fast on SQLITE_BUSY rather than stalling behind normal 3s busy_timeout.
+        sqlite3_busy_timeout(db, 0)
+        defer { sqlite3_busy_timeout(db, Self.defaultBusyTimeoutMs) }
         let sql = mode == .truncate ? "PRAGMA wal_checkpoint(TRUNCATE);" : "PRAGMA wal_checkpoint(PASSIVE);"
         var stmt: OpaquePointer?
         let prepRc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)

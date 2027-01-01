@@ -137,7 +137,9 @@ final class QibanBackupCompatAndSafetyTests: XCTestCase {
 
         // Seed existing device Vault key that MUST survive v1 full restore.
         let deviceVaultValue = #"{"baseUrl":"https://api.example.com/v1","apiKey":"qiban-vault:device01"}"#
-        _ = try sb.chatLibrary.persist(key: "fritia_qiban_group_pool_v1", value: deviceVaultValue)
+        let savedDeviceVaultValue = try XCTUnwrap(
+            try sb.chatLibrary.persist(key: "fritia_qiban_group_pool_v1", value: deviceVaultValue)
+        )
 
         let resFull = try await QibanBackupRestorer.restoreAsync(from: v1FullURL, store: sb.store, environment: sb.env)
         XCTAssertEqual(resFull.detectedFormat, .v1Json)
@@ -147,7 +149,12 @@ final class QibanBackupCompatAndSafetyTests: XCTestCase {
 
         let afterFullState = try sb.chatLibrary.state()
         XCTAssertEqual(afterFullState["fritia_qiban_rpg_store_v1"], #"{"campaigns":{}}"#)
-        XCTAssertEqual(afterFullState["fritia_qiban_group_pool_v1"], deviceVaultValue, "Device Vault key must survive v1 restore and ignore forged backup key")
+        let restoredVaultRaw = try XCTUnwrap(
+            afterFullState["fritia_qiban_group_pool_v1"],
+            "Device Vault key must survive v1 restore and ignore forged backup key"
+        )
+        XCTAssertEqual(restoredVaultRaw, savedDeviceVaultValue, "Device Vault key must survive v1 restore byte-for-byte")
+        XCTAssertFalse(restoredVaultRaw.contains("sk-forged-must-drop"), "Forged backup Vault key must be ignored")
         let exportedAfterV1 = try sb.chatStore.exportLegacyStoreJSONData()
         let exportedText = String(decoding: exportedAfterV1, as: UTF8.self)
         XCTAssertTrue(exportedText.contains("LEGACY_V1_MSG"))

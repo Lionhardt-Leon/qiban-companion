@@ -96,7 +96,7 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             return
         }
         db = handle
-        sqlite3_busy_timeout(handle, 3000)
+        sqlite3_busy_timeout(handle, UnifiedMemoryWalCheckpointer.defaultBusyTimeoutMs)
         execLocked("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS memory_items (
