@@ -66,7 +66,7 @@ final class VmSlice5RegressionsTests: XCTestCase {
 
     func testPipelineStreamCancelQueuedTurnDoesNotFadeOutActiveTurn() async {
         let synth = StreamingTtsMockSynthesizer(chunkDelayMs: 15, stageCheckpoints: 2)
-        let sink = StreamingTtsMockPcmSink(chunkDurationMs: 220)
+        let sink = StreamingTtsMockPcmSink(chunkDurationMs: 500)
         let log = StreamingTtsMockEventLog()
         let pipeline = StreamingTtsPipeline(
             synthesizer: synth,

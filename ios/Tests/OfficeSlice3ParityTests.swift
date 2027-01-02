@@ -125,52 +125,59 @@ final class OfficeSlice3ParityTests: XCTestCase {
         index.logLife(id: "log_1", personaID: "enya", category: "工作", detail: "完成切片3复盘", createdAt: now - 300)
         let handler = UnifiedMemoryLoopback.makeAsyncHandler(memoryIndex: index)
 
-        let upsertBad = try XCTUnwrap(await handler(
+        let upsertBadRaw = await handler(
             "api/memory/upsert",
             Data(#"{"id":"m1","content":"secret","scope":"  ASSISTANT  "}"#.utf8)
-        ))
+        )
+        let upsertBad = try XCTUnwrap(upsertBadRaw)
         XCTAssertEqual(upsertBad.0, "400 Bad Request")
 
-        let mixedBad = try XCTUnwrap(await handler(
+        let mixedBadRaw = await handler(
             "api/memory/upsert",
             Data(#"{"items":[{"id":"ok1","content":"hello","scope":"private"},{"id":"bad1","content":"no","scope":"assistant"}]}"#.utf8)
-        ))
+        )
+        let mixedBad = try XCTUnwrap(mixedBadRaw)
         XCTAssertEqual(mixedBad.0, "400 Bad Request")
         XCTAssertEqual(index.count(), 0)
 
-        let replaceBad = try XCTUnwrap(await handler(
+        let replaceBadRaw = await handler(
             "api/memory/replace_chat",
             Data(#"{"items":[{"id":"c1","content":"hi","scope":"assistant"}]}"#.utf8)
-        ))
+        )
+        let replaceBad = try XCTUnwrap(replaceBadRaw)
         XCTAssertEqual(replaceBad.0, "400 Bad Request")
 
-        let searchBad = try XCTUnwrap(await handler(
+        let searchBadRaw = await handler(
             "api/memory/search",
             Data(#"{"query":"切片","persona_id":"enya","scope":"assistant"}"#.utf8)
-        ))
+        )
+        let searchBad = try XCTUnwrap(searchBadRaw)
         XCTAssertEqual(searchBad.0, "400 Bad Request")
 
-        let emptyScopeResp = try XCTUnwrap(await handler(
+        let emptyScopeRespRaw = await handler(
             "api/memory/search",
             Data(#"{"query":"复盘","persona_id":"enya","scope":""}"#.utf8)
-        ))
+        )
+        let emptyScopeResp = try XCTUnwrap(emptyScopeRespRaw)
         XCTAssertEqual(emptyScopeResp.0, "200 OK")
         let emptyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: emptyScopeResp.1) as? [String: Any])
         let emptyLogs = try XCTUnwrap(emptyObj["life_logs"] as? [[String: Any]])
         XCTAssertEqual(emptyLogs.count, 1)
 
-        let spacedResp = try XCTUnwrap(await handler(
+        let spacedRespRaw = await handler(
             "api/memory/search",
             Data(#"{"query":"复盘","persona_id":"enya","scope":"  private  "}"#.utf8)
-        ))
+        )
+        let spacedResp = try XCTUnwrap(spacedRespRaw)
         let spacedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: spacedResp.1) as? [String: Any])
         let spacedLogs = try XCTUnwrap(spacedObj["life_logs"] as? [[String: Any]])
         XCTAssertEqual(spacedLogs.count, 1)
 
-        let globalResp = try XCTUnwrap(await handler(
+        let globalRespRaw = await handler(
             "api/memory/search",
             Data(#"{"query":"复盘","persona_id":"enya","scope":"global"}"#.utf8)
-        ))
+        )
+        let globalResp = try XCTUnwrap(globalRespRaw)
         let globalObj = try XCTUnwrap(JSONSerialization.jsonObject(with: globalResp.1) as? [String: Any])
         let globalLogs = try XCTUnwrap(globalObj["life_logs"] as? [[String: Any]])
         XCTAssertTrue(globalLogs.isEmpty)
