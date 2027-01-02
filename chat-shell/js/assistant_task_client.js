@@ -31,6 +31,12 @@ const normIn = (raw, set, fb) => {
   const s = String(raw || '').trim().toLowerCase();
   return set.has(s) ? s : fb;
 };
+const normStrictDomain = raw => {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return 'office';
+  if (!VALID_DOMAINS.has(s)) throw new Error('任务域参数无效');
+  return s;
+};
 
 function normalizeDueMs(raw) {
   if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
@@ -49,21 +55,14 @@ function normalizeTaskRecord(raw, fallbackNow = Date.now()) {
   const status = normIn(raw.status, VALID_STATUSES, 'pending');
   const osEventId = String(raw.osEventId || '').trim().slice(0, 240);
   return {
-    id,
-    title,
-    notes: String(raw.notes || '').trim().slice(0, 2000),
+    id, title, notes: String(raw.notes || '').trim().slice(0, 2000),
     kind: normIn(raw.kind, VALID_KINDS, dueAtMs !== null ? 'reminder' : 'memo'),
-    dueAtMs,
-    repeatRule: normIn(raw.repeatRule, VALID_REPEATS, 'none'),
-    status,
+    dueAtMs, repeatRule: normIn(raw.repeatRule, VALID_REPEATS, 'none'), status,
     domain: normIn(raw.domain, VALID_DOMAINS, 'office'),
     characterId: String(raw.characterId || '').trim().slice(0, 120),
     characterName: String(raw.characterName || '').trim().slice(0, 80),
-    sessionId: String(raw.sessionId || '').trim().slice(0, 160),
-    osEventId,
-    calendarSynced: Boolean(raw.calendarSynced || osEventId),
-    createdAtMs,
-    updatedAtMs,
+    sessionId: String(raw.sessionId || '').trim().slice(0, 160), osEventId,
+    calendarSynced: Boolean(raw.calendarSynced || osEventId), createdAtMs, updatedAtMs,
     overdue: status === 'pending' && dueAtMs !== null && dueAtMs < fallbackNow
   };
 }
@@ -175,7 +174,7 @@ export async function createAssistantTask(input = {}, opts = {}) {
     kind: normIn(input?.kind, VALID_KINDS, dueAtMs !== null ? 'reminder' : 'memo'),
     dueAtMs,
     repeatRule: normIn(input?.repeatRule, VALID_REPEATS, 'none'),
-    domain: normIn(input?.domain, VALID_DOMAINS, 'office'),
+    domain: normStrictDomain(input?.domain),
     characterId: String(input?.characterId || '').trim().slice(0, 120),
     characterName: String(input?.characterName || '').trim().slice(0, 80),
     sessionId: String(input?.sessionId || '').trim().slice(0, 160),
@@ -208,15 +207,15 @@ export async function updateAssistantTask(patch = {}, opts = {}) {
   const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   const id = String(patch?.id || '').trim();
   if (!id) throw new Error('缺少任务 ID');
+  const expectedDomain = normStrictDomain(patch?.domain);
   if (shouldUseNative(opts)) {
-    return wrapNativeWrite(await postTaskApi('api/assistant-tasks/update', { ...patch, id }, opts), 'update', nowMs);
+    return wrapNativeWrite(await postTaskApi('api/assistant-tasks/update', { ...patch, id, domain: expectedDomain }, opts), 'update', nowMs);
   }
   const list = readLocalTasks(opts.storage, nowMs);
   const idx = list.findIndex(t => t.id === id);
   if (idx < 0) throw new Error('未找到对应任务');
   const cur = list[idx];
-  const expectedDomain = patch.domain ? normIn(patch.domain, VALID_DOMAINS, '') : '';
-  if (expectedDomain && cur.domain !== expectedDomain) throw new Error('任务所属域不匹配');
+  if (cur.domain !== expectedDomain) throw new Error('任务所属域不匹配');
   const nextTitle = patch.title !== undefined ? String(patch.title || '').trim().slice(0, 200) : cur.title;
   if (!nextTitle) throw new Error('任务标题不能为空');
   const clearDue = patch.clearDueAt === true || patch.dueAtMs === null;
@@ -240,15 +239,14 @@ export async function updateAssistantTask(patch = {}, opts = {}) {
 export async function deleteAssistantTask(id, opts = {}) {
   const cleanId = String(id || '').trim();
   if (!cleanId) throw new Error('缺少任务 ID');
-  const expectedDomain = opts?.domain ? normIn(opts.domain, VALID_DOMAINS, '') : '';
+  const expectedDomain = normStrictDomain(opts?.domain);
   if (shouldUseNative(opts)) {
-    const reqBody = expectedDomain ? { id: cleanId, domain: expectedDomain } : { id: cleanId };
-    const data = await postTaskApi('api/assistant-tasks/delete', reqBody, opts);
+    const data = await postTaskApi('api/assistant-tasks/delete', { id: cleanId, domain: expectedDomain }, opts);
     emitChanged({ action: 'delete', id: cleanId });
     return { ok: true, deleted: Boolean(data.deleted), id: cleanId };
   }
   const list = readLocalTasks(opts.storage);
-  const next = list.filter(t => !(t.id === cleanId && (!expectedDomain || t.domain === expectedDomain)));
+  const next = list.filter(t => !(t.id === cleanId && t.domain === expectedDomain));
   const deleted = next.length !== list.length;
   if (deleted) writeLocalTasks(next, opts.storage);
   emitChanged({ action: 'delete', id: cleanId });
@@ -258,20 +256,17 @@ export async function deleteAssistantTask(id, opts = {}) {
 export async function syncAssistantTaskCalendar(id, target = 'reminder', opts = {}) {
   const cleanId = String(id || '').trim();
   if (!cleanId) throw new Error('缺少任务 ID');
+  const domain = normStrictDomain(opts?.domain);
+  if (domain === 'companion') {
+    return { ok: true, synced: false, osEventId: '', reason: '伴侣轻提醒仅保存在应用内，不支持同步至系统办公日历。' };
+  }
   if (shouldUseNative(opts)) {
-    const data = await postTaskApi(
-      'api/assistant-tasks/sync-calendar',
-      { id: cleanId, target: target === 'event' ? 'event' : 'reminder' },
-      opts
-    );
+    const data = await postTaskApi('api/assistant-tasks/sync-calendar', { id: cleanId, target: target === 'event' ? 'event' : 'reminder', domain }, opts);
     const task = data.task ? normalizeTaskRecord(data.task) : null;
     if (data.synced) emitChanged({ action: 'sync', id: cleanId, task });
     return {
-      ok: true,
-      synced: Boolean(data.synced),
-      osEventId: String(data.osEventId || ''),
-      ...(data.reason ? { reason: String(data.reason) } : {}),
-      ...(task ? { task } : {})
+      ok: true, synced: Boolean(data.synced), osEventId: String(data.osEventId || ''),
+      ...(data.reason ? { reason: String(data.reason) } : {}), ...(task ? { task } : {})
     };
   }
   return { ok: true, synced: false, osEventId: '', reason: '当前为网页模式，需在原生 App 中写入系统日历或提醒事项。' };

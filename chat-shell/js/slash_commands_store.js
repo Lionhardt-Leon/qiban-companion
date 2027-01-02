@@ -43,7 +43,7 @@ export const BUILTIN_SLASH_COMMANDS = Object.freeze([
     id: 'builtin_ocr_table',
     command: '/识图转表',
     label: '本地 OCR 识图转表',
-    hint: 'iOS 唤起 Vision 本地 OCR 识图并一键整理为 Excel',
+    hint: '离线 OCR 识图并一键整理为 Excel（不支持端请直接发图）',
     action: 'ocr',
     builtin: true,
     prompt: '请根据我发送的图片内容识别文字与表格数据，校对对齐后调用 `qiban_generate_document` 生成含公式 `.xlsx` 文件：'

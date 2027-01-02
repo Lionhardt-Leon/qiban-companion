@@ -56,9 +56,19 @@ final class CompanionReminderSupport {
         return DOMAIN_COMPANION.equals(clean) ? DOMAIN_COMPANION : DOMAIN_OFFICE;
     }
 
-    static String normalizeExpectedDomain(String raw) {
+    static String requireDomain(String raw) {
         String clean = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
-        return clean.isEmpty() ? "" : (DOMAIN_COMPANION.equals(clean) ? DOMAIN_COMPANION : DOMAIN_OFFICE);
+        if (clean.isEmpty() || DOMAIN_OFFICE.equals(clean)) {
+            return DOMAIN_OFFICE;
+        }
+        if (DOMAIN_COMPANION.equals(clean)) {
+            return DOMAIN_COMPANION;
+        }
+        throw new IllegalArgumentException("任务域参数无效，仅支持 office 或 companion。");
+    }
+
+    static String normalizeExpectedDomain(String raw) {
+        return requireDomain(raw);
     }
 
     static String normalizeRoutePath(String rawPath, String routePrefix) {

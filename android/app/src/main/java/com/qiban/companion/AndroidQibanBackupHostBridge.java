@@ -128,7 +128,7 @@ final class AndroidQibanBackupHostBridge {
         AndroidMainHostBridge.syncAfterStoreWrite(app, store, true);
         AndroidMemoryHostBridge.enqueueRebuild(app, store);
         notifyChatHotRefresh(app);
-        app.notice("备份已恢复；接口密钥需在本设备重新填写。");
+        app.notice("备份已恢复，本机接口密钥已保留。");
         return false;
     }
 

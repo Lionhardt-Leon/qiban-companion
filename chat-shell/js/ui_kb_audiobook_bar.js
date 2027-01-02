@@ -2,7 +2,9 @@
 
 import { escapeHtml } from './markdown.js';
 import {
-  SLEEP_TIMER_MODES, createKbAudiobookController, createTurnOutcomeWaiter,
+  MAX_CONSECUTIVE_RAPID_ENDS, RAPID_AUTO_CONTINUE_MS, SLEEP_TIMER_MODES,
+  awaitChapterAudioOutcome, createKbAudiobookController,
+  createSpeechOutcomeWaiter, createTurnOutcomeWaiter,
   deleteBookAudiobookProgress, getBookAudiobookProgress,
   readFullAudiobookChapter, saveBookAudiobookProgress, setAudiobookPlaybackActive
 } from './kb_audiobook_state.js';
@@ -30,7 +32,24 @@ export function createKbAudiobookUi({
     modal, getActiveConv, getCharacter, readKbFileRange, getKbFolderTree,
     showToast, onOpenChapter, onRender, api, storage: deps.storage
   };
-  let activeWaiter = null;
+  let activeWaiter = null, activeSpeechWaiter = null;
+  const speechHook = deps.onSpeechStateEvent || (typeof globalThis.document?.addEventListener === 'function'
+    ? fn => {
+      const onEv = ev => fn(ev?.detail || null);
+      globalThis.document.addEventListener('qiban-speech-state', onEv);
+      return () => globalThis.document.removeEventListener('qiban-speech-state', onEv);
+    }
+    : null);
+  const clearWaiter = (which = 'both', expected = null) => {
+    if ((which === 'both' || which === 'stream') && (!expected || activeWaiter === expected)) {
+      if (!expected) activeWaiter?.abort();
+      activeWaiter = null;
+    }
+    if ((which === 'both' || which === 'speech') && (!expected || activeSpeechWaiter === expected)) {
+      if (!expected) activeSpeechWaiter?.abort();
+      activeSpeechWaiter = null;
+    }
+  };
 
   const callNative = (cmd, payload) => {
     const a = refs.api;
@@ -42,6 +61,8 @@ export function createKbAudiobookUi({
     const ctrl = createKbAudiobookController({
       storage: refs.storage,
       nowMs: deps.nowMs,
+      rapidEndThresholdMs: RAPID_AUTO_CONTINUE_MS,
+      maxConsecutiveRapidEnds: MAX_CONSECUTIVE_RAPID_ENDS,
       setTimer: deps.setTimer,
       clearTimer: deps.clearTimer,
       setIntervalFn: deps.setIntervalFn,
@@ -59,49 +80,38 @@ export function createKbAudiobookUi({
         setAudiobookPlaybackActive(false);
         callNative('kbAudiobookClearNowPlaying', { reason });
       },
-      onRequestStopTts: async () => {
-        activeWaiter?.abort();
-        activeWaiter = null;
-        await stopAudio(refs.api, deps);
+      onRequestStopTts: async reason => {
+        clearWaiter('both');
+        const keepAudiobookSession = reason === 'audiobook_pause';
+        return stopAudio(refs.api, { ...deps, reason, keepAudiobookSession });
       },
       onRequestPlayChapter: async ({ folderId, chapter, playEpoch }) => {
-        activeWaiter?.abort();
-        activeWaiter = null;
+        clearWaiter('both');
         const loaded = await readFullAudiobookChapter(
           refs.readKbFileRange, folderId, chapter.path, chapter.chapterIndex
         );
         if (!loaded.ok) {
           refs.showToast?.(loaded.error);
-          await ctrl.handleChapterOutcome({ status: 'error', naturalEnd: false }, playEpoch);
+          await ctrl.handleChapterOutcome({ status: 'error', naturalEnd: false, hint: loaded.error }, playEpoch);
           return;
         }
         const waitNative = typeof refs.api?.onStreamingTtsEvent === 'function'
           && deps.awaitNativeTurnEnd !== false;
         const waiter = waitNative ? createTurnOutcomeWaiter(eventHook) : null;
         activeWaiter = waiter;
+        const canWaitSpeech = typeof speechHook === 'function' && deps.awaitFallbackSpeechEnd !== false;
+        const speechWaiter = canWaitSpeech ? createSpeechOutcomeWaiter(speechHook) : null;
+        activeSpeechWaiter = speechWaiter;
         const res = await startAudio({
           text: loaded.content, title: chapter.title,
           conversation: refs.getActiveConv?.() || null,
           character: refs.getCharacter?.() || null,
-          api: refs.api, deps
+          api: refs.api, deps: { ...deps, keepAudiobookSession: true }
         });
-        if (!res?.ok || res?.cancelled) {
-          waiter?.abort();
-          if (activeWaiter === waiter) activeWaiter = null;
-          if (!res?.cancelled) {
-            await ctrl.handleChapterOutcome({ status: res?.empty ? 'empty' : 'error', naturalEnd: false }, playEpoch);
-          }
-          return;
-        }
-        if (res.streaming && res.turnId && waiter) {
-          const outcome = await waiter.awaitTurn(res.turnId);
-          if (activeWaiter === waiter) activeWaiter = null;
-          await ctrl.handleChapterOutcome(outcome, playEpoch);
-          return;
-        }
-        waiter?.abort();
-        if (activeWaiter === waiter) activeWaiter = null;
-        await ctrl.handleChapterOutcome({ status: 'finished', naturalEnd: true }, playEpoch);
+        const settled = await awaitChapterAudioOutcome({ res, waiter, speechWaiter, clearWaiter });
+        if (!settled) return;
+        if (settled.toast) refs.showToast?.(settled.toast);
+        await ctrl.handleChapterOutcome(settled.outcome, playEpoch);
       }
     });
     return {
@@ -109,7 +119,7 @@ export function createKbAudiobookUi({
       refs,
       dispose: () => {
         setAudiobookPlaybackActive(false);
-        activeWaiter?.abort();
+        clearWaiter('both');
         ctrl.dispose();
       }
     };

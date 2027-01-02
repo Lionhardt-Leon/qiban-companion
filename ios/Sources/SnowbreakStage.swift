@@ -564,10 +564,8 @@ struct SnowbreakTouchEvent {
     func editLighting() { send(["type":"lightingEdit"]) }
     func editFrame() { interactionRevision += 1;isEditing=true;send(["type":"frameEdit"]) }
     func detach(_ view:WKWebView) {
-        view.evaluateJavaScript("window.SnowbreakHost?.receive({type:'dispose'})",completionHandler:nil)
-        view.stopLoading();view.navigationDelegate = nil
-        view.configuration.userContentController.removeScriptMessageHandler(forName:"snowbreak")
-        if webView === view {
+        let isCurrent = (webView === view)
+        if isCurrent {
             commitTask?.cancel()
             loadTask?.cancel()
             arFrameInFlight = false
@@ -578,6 +576,11 @@ struct SnowbreakTouchEvent {
             ready = false
             recovery.reset()
         }
+        guard isCurrent || view.navigationDelegate != nil else { return }
+        view.evaluateJavaScript("window.SnowbreakHost?.receive({type:'dispose'})",completionHandler:nil)
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.configuration.userContentController.removeScriptMessageHandler(forName:"snowbreak")
     }
     func setTouchPolicy(_ value:Bool){send(["type":"touchPolicy","aiControlled":value])}
     func setDeferredFeedback(_ value:Bool){send(["type":"deferredFeedback","enabled":value])}

@@ -4,6 +4,7 @@ import SQLite3
 /// Atomic SQLite batch replacement helper for `UnifiedMemoryIndex.upsertLines`.
 /// Keeps the host god file under its line-count ratchet while guaranteeing zero half-empty windows.
 enum UnifiedMemoryBatchOps {
+    @discardableResult
     static func replaceLinesAtomic(
         db: OpaquePointer,
         lines: [String],
@@ -12,9 +13,9 @@ enum UnifiedMemoryBatchOps {
         source: String,
         importance: Double,
         createdAt: Int64
-    ) {
+    ) -> Bool {
         guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-            return
+            return false
         }
         var ok = true
         var d1: OpaquePointer?
@@ -80,6 +81,14 @@ enum UnifiedMemoryBatchOps {
         } else {
             ok = false
         }
-        _ = sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
+        if ok {
+            let committed = sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK
+            if !committed {
+                _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            }
+            return committed
+        }
+        _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        return false
     }
 }

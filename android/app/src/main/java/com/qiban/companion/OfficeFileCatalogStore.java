@@ -3,10 +3,8 @@ package com.qiban.companion;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -68,7 +66,7 @@ final class OfficeFileCatalogStore {
             List<OfficeFileCatalogPolicy.Entry> items = loadAndHealManifestLocked();
             String uniqueName = allocateUniqueFileNameLocked(validated.stem(), validated.ext(), items);
             File target = resolveChildLocked(uniqueName);
-            writeAtomic(target, bytes);
+            OfficeFileCatalogMaintenance.writeAtomic(target, bytes);
             String cleanMime = rawMime == null ? "" : rawMime.trim();
             OfficeFileCatalogPolicy.Entry entry = new OfficeFileCatalogPolicy.Entry(
                     UUID.randomUUID().toString().toLowerCase(Locale.ROOT),
@@ -157,6 +155,15 @@ final class OfficeFileCatalogStore {
         }
     }
 
+    OfficeFileCatalogPolicy.Entry rename(String rawId, String rawFileName) throws IOException {
+        synchronized (lock) {
+            ensureRootDirectoryLocked();
+            List<OfficeFileCatalogPolicy.Entry> items = loadAndHealManifestLocked();
+            return OfficeFileCatalogMaintenance.renameEntry(
+                    rootDirectory, MANIFEST_FILE_NAME, items, rawId, rawFileName, this::writeManifestLocked);
+        }
+    }
+
     DeleteResult deleteFile(String rawId) throws IOException {
         String id = rawId == null ? "" : rawId.trim();
         synchronized (lock) {
@@ -237,48 +244,8 @@ final class OfficeFileCatalogStore {
     }
 
     private List<OfficeFileCatalogPolicy.Entry> loadAndHealManifestLocked() {
-        List<OfficeFileCatalogPolicy.Entry> kept = new ArrayList<>();
-        File manifest = new File(rootDirectory, MANIFEST_FILE_NAME);
-        if (!manifest.isFile()) {
-            return kept;
-        }
-        boolean healed = false;
-        try {
-            byte[] raw = Files.readAllBytes(manifest.toPath());
-            JSONObject root = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-            JSONArray arr = root.optJSONArray("items");
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) {
-                    OfficeFileCatalogPolicy.Entry e = OfficeFileCatalogPolicy.Entry.fromJson(arr.optJSONObject(i));
-                    if (e == null) {
-                        healed = true;
-                        continue;
-                    }
-                    try {
-                        if (!resolveChildLocked(e.fileName()).isFile()) {
-                            healed = true;
-                            continue;
-                        }
-                    } catch (IOException badPath) {
-                        healed = true;
-                        continue;
-                    }
-                    kept.add(e);
-                }
-            }
-        } catch (Exception ignored) {
-            OfficeFileCatalogMaintenance.quarantineCorruptManifest(
-                    rootDirectory, manifest, MANIFEST_FILE_NAME, clockMs.getAsLong());
-            return kept;
-        }
-        kept.sort(Comparator.comparingLong(OfficeFileCatalogPolicy.Entry::createdAt).reversed());
-        if (healed) {
-            try {
-                writeManifestLocked(kept);
-            } catch (IOException ignored) {
-            }
-        }
-        return kept;
+        return OfficeFileCatalogMaintenance.loadAndHealManifest(
+                rootDirectory, MANIFEST_FILE_NAME, clockMs.getAsLong(), this::writeManifestLocked);
     }
 
     private void writeManifestLocked(List<OfficeFileCatalogPolicy.Entry> items) throws IOException {
@@ -293,11 +260,8 @@ final class OfficeFileCatalogStore {
             root.put("items", arr);
         } catch (Exception ignored) {
         }
-        writeAtomic(new File(rootDirectory, MANIFEST_FILE_NAME), root.toString().getBytes(StandardCharsets.UTF_8));
-    }
-
-    private static void writeAtomic(File target, byte[] bytes) throws IOException {
-        OfficeFileCatalogMaintenance.writeAtomic(target, bytes);
+        OfficeFileCatalogMaintenance.writeAtomic(
+                new File(rootDirectory, MANIFEST_FILE_NAME), root.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private static OfficeFileCatalogPolicy.Entry findEntryLocked(

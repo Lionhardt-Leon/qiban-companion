@@ -22,7 +22,6 @@ struct EdgeQuickRailView: View {
     @State private var isCancelling = false
     @State private var breathing = false
 
-    private let slotHeight: CGFloat = 54
     private let inwardOffset: CGFloat = 14
 
     private var visibleSlots: [EdgeQuickRailSlot] {
@@ -57,12 +56,20 @@ struct EdgeQuickRailView: View {
                             .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: activeSide == .left ? .leading : .trailing)))
                     }
 
-                    // Transparent UIKit edge-zone gesture host (returns nil hitTest outside <= 26pt strips!)
+                    // Transparent UIKit edge-zone gesture host aligned strictly with safe-area coordinates.
+                    let dragSlotH = EdgeQuickRailLayoutMetrics.effectiveSlotHeight(
+                        containerHeight: geo.size.height,
+                        safeTop: 0,
+                        safeBottom: 0,
+                        slotCount: visibleSlots.count,
+                        includeCustomizeFooter: false
+                    )
                     EdgeQuickRailTouchHost(
                         triggerEdge: prefs.triggerEdge,
                         visibleSlots: visibleSlots,
-                        safeTop: geo.safeAreaInsets.top,
-                        safeBottom: geo.safeAreaInsets.bottom,
+                        safeTop: 0,
+                        safeBottom: 0,
+                        slotHeight: dragSlotH,
                         onReveal: { side, topY in
                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             isTapMenuOpen = false
@@ -96,9 +103,9 @@ struct EdgeQuickRailView: View {
                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             let clamped = Self.clampAnchorTopY(
                                 rawY: tapY,
-                                containerHeight: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom,
-                                safeTop: geo.safeAreaInsets.top,
-                                safeBottom: geo.safeAreaInsets.bottom,
+                                containerHeight: geo.size.height,
+                                safeTop: 0,
+                                safeBottom: 0,
                                 slotCount: visibleSlots.count,
                                 includeCustomizeFooter: onCustomize != nil
                             )
@@ -114,12 +121,18 @@ struct EdgeQuickRailView: View {
                     )
                     .allowsHitTesting(!isTapMenuOpen)
                     .accessibilityHidden(true)
-                    .ignoresSafeArea()
                 }
             }
             .onAppear {
                 withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
                     breathing = true
+                }
+            }
+            .onChange(of: enabled) { _, isEnabled in
+                if !isEnabled {
+                    isTapMenuOpen = false
+                    isRevealed = false
+                    isCancelling = false
                 }
             }
         }
@@ -134,8 +147,8 @@ struct EdgeQuickRailView: View {
             let clamped = Self.clampAnchorTopY(
                 rawY: geo.size.height * 0.42,
                 containerHeight: geo.size.height,
-                safeTop: geo.safeAreaInsets.top,
-                safeBottom: geo.safeAreaInsets.bottom,
+                safeTop: 0,
+                safeBottom: 0,
                 slotCount: visibleSlots.count,
                 includeCustomizeFooter: onCustomize != nil
             )
@@ -169,6 +182,57 @@ struct EdgeQuickRailView: View {
     @ViewBuilder
     private func railPanel(geo: GeometryProxy) -> some View {
         let isLeft = (activeSide == .left)
+        let showFooter = isTapMenuOpen && onCustomize != nil
+        let effectiveH = EdgeQuickRailLayoutMetrics.effectiveSlotHeight(
+            containerHeight: geo.size.height,
+            safeTop: 0,
+            safeBottom: 0,
+            slotCount: visibleSlots.count,
+            includeCustomizeFooter: showFooter
+        )
+        let baseMaxScrollH = EdgeQuickRailLayoutMetrics.maxScrollHeight(
+            containerHeight: geo.size.height,
+            safeTop: 0,
+            safeBottom: 0,
+            includeCustomizeFooter: showFooter,
+            isCancelling: false
+        )
+        let maxScrollH = EdgeQuickRailLayoutMetrics.maxScrollHeight(
+            containerHeight: geo.size.height,
+            safeTop: 0,
+            safeBottom: 0,
+            includeCustomizeFooter: showFooter,
+            isCancelling: isCancelling
+        )
+        let needsScroll = CGFloat(visibleSlots.count) * effectiveH > baseMaxScrollH
+        let slotRows = VStack(spacing: 0) {
+            ForEach(visibleSlots) { slot in
+                let selected = !isCancelling && activeSlot == slot
+                EdgeQuickRailRowView(
+                    slot: slot,
+                    selected: selected,
+                    isLeft: isLeft,
+                    slotHeight: effectiveH,
+                    palette: palette
+                )
+                    .frame(height: effectiveH)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard isTapMenuOpen else { return }
+                        TapticAudioEngine.shared.play(.confirm)
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                            isTapMenuOpen = false
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
+                            onSelect(slot)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(slot.title)
+                    .accessibilityIdentifier(slot.accessibilityID)
+            }
+        }
         VStack(alignment: isLeft ? .leading : .trailing, spacing: 6) {
             if isCancelling {
                 Text("松手取消")
@@ -181,32 +245,16 @@ struct EdgeQuickRailView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
             VStack(spacing: 0) {
-                ForEach(visibleSlots) { slot in
-                    let selected = !isCancelling && activeSlot == slot
-                    railRow(slot: slot, selected: selected, isLeft: isLeft)
-                        .frame(height: slotHeight)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard isTapMenuOpen else { return }
-                            TapticAudioEngine.shared.play(.confirm)
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                isTapMenuOpen = false
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
-                                onSelect(slot)
-                            }
-                        }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel(slot.title)
-                        .accessibilityIdentifier(slot.accessibilityID)
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        slotRows
+                    }
+                        .frame(maxHeight: maxScrollH)
+                } else {
+                    slotRows
                 }
-                if isTapMenuOpen, let onCustomize {
-                    Divider()
-                        .overlay(palette.borderHairline)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 2)
-                    Button {
+                if showFooter, let onCustomize {
+                    EdgeQuickRailCustomizeFooter(palette: palette) {
                         TapticAudioEngine.shared.play(.tick(slotIndex: 1))
                         withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                             isTapMenuOpen = false
@@ -214,20 +262,7 @@ struct EdgeQuickRailView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
                             onCustomize()
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("自定义")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(palette.secondaryText)
-                        .frame(height: 36)
-                        .padding(.horizontal, 10)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("railSlot_customize")
                 }
             }
             .padding(.vertical, 6)
@@ -237,42 +272,8 @@ struct EdgeQuickRailView: View {
             .shadow(color: Color.black.opacity(palette.isLight ? 0.14 : 0.42), radius: 22, x: 0, y: 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isLeft ? .topLeading : .topTrailing)
-        .padding(.top, max(12, anchorTopY - geo.safeAreaInsets.top - 6))
+        .padding(.top, max(8, anchorTopY - 6))
         .padding(isLeft ? .leading : .trailing, inwardOffset)
-    }
-
-    @ViewBuilder
-    private func railRow(slot: EdgeQuickRailSlot, selected: Bool, isLeft: Bool) -> some View {
-        let labelView = Text(slot.title)
-            .font(.system(size: 14, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? palette.accent : palette.primaryText.opacity(0.68))
-            .offset(x: selected ? (isLeft ? 4 : -4) : 0)
-
-        let iconView = ZStack {
-            Circle()
-                .fill(selected ? palette.accent.opacity(0.22) : palette.surface.opacity(0.45))
-                .frame(width: 38, height: 38)
-                .overlay(
-                    Circle().stroke(selected ? palette.accent.opacity(0.85) : palette.borderHairline, lineWidth: selected ? 1.5 : 1)
-                )
-                .shadow(color: selected ? palette.accent.opacity(0.65) : .clear, radius: selected ? 10 : 0)
-            Image(systemName: slot.icon)
-                .font(.system(size: 16, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? palette.accent : palette.primaryText.opacity(0.75))
-        }
-        .scaleEffect(selected ? 1.18 : 1.0)
-
-        HStack(spacing: 10) {
-            if isLeft {
-                iconView
-                labelView
-            } else {
-                labelView
-                iconView
-            }
-        }
-        .padding(.horizontal, 8)
-        .animation(.spring(response: 0.22, dampingFraction: 0.80), value: selected)
     }
 
     static func clampAnchorTopY(
@@ -283,14 +284,14 @@ struct EdgeQuickRailView: View {
         slotCount: Int = EdgeQuickRailSlot.defaultOrder.count,
         includeCustomizeFooter: Bool = false
     ) -> CGFloat {
-        let count = max(1, slotCount)
-        let footerHeight: CGFloat = includeCustomizeFooter ? 40.0 : 0.0
-        let totalHeight = CGFloat(count) * 54.0 + 16.0 + footerHeight
-        let minTop = safeTop + 20.0
-        let maxTop = max(minTop, containerHeight - safeBottom - totalHeight - 20.0)
-        // Anchor slot 1 center near touch-down Y0
-        let desiredTop = rawY - 27.0
-        return min(maxTop, max(minTop, desiredTop))
+        EdgeQuickRailLayoutMetrics.clampAnchorTopY(
+            rawY: rawY,
+            containerHeight: containerHeight,
+            safeTop: safeTop,
+            safeBottom: safeBottom,
+            slotCount: slotCount,
+            includeCustomizeFooter: includeCustomizeFooter
+        )
     }
 }
 
@@ -301,6 +302,7 @@ private struct EdgeQuickRailTouchHost: UIViewRepresentable {
     let visibleSlots: [EdgeQuickRailSlot]
     let safeTop: CGFloat
     let safeBottom: CGFloat
+    let slotHeight: CGFloat
     let onReveal: (EdgeTriggerSide, CGFloat) -> Void
     let onSlotChanged: (EdgeQuickRailSlot?, Bool) -> Void
     let onFinish: (EdgeQuickRailSlot?) -> Void
@@ -323,6 +325,7 @@ private struct EdgeQuickRailTouchHost: UIViewRepresentable {
         view.visibleSlots = visibleSlots.isEmpty ? [.chat] : visibleSlots
         view.safeTop = safeTop
         view.safeBottom = safeBottom
+        view.slotHeight = slotHeight
         view.onReveal = onReveal
         view.onSlotChanged = onSlotChanged
         view.onFinish = onFinish
@@ -345,7 +348,7 @@ private final class EdgeRailOverlayUIView: UIView {
     private let activateDx: CGFloat = 14
     private let directionalSlope: CGFloat = 1.25
     private let cancelEdgeDistance: CGFloat = 15
-    private let slotHeight: CGFloat = 54
+    var slotHeight: CGFloat = 54
     private let hysteresis: CGFloat = 6
 
     private var trackingTouch: UITouch?
@@ -515,7 +518,9 @@ private final class EdgeRailOverlayUIView: UIView {
         guard let touch = trackingTouch, touches.contains(touch) else { return }
         let wasRevealed = revealed
         resetTracking()
-        if wasRevealed { onFinish?(nil) }
+        if wasRevealed {
+            onFinish?(nil)
+        }
     }
 
     private func resetTracking() {

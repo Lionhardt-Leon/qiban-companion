@@ -167,6 +167,9 @@ final class StreamingTtsArbiter {
     void failSynthesis(StreamingTtsContract.SynthRequest request) {
         synchronized (lock) {
             clearMatchingActiveSynthLocked(request);
+            if (request.generationEpoch() != generationEpoch) {
+                return;
+            }
             StreamingTtsArbiterModels.TurnState turn =
                     StreamingTtsArbiterModels.findTurnById(turns, request.turnId());
             if (turn != null) {

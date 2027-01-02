@@ -130,6 +130,76 @@ final class Wave5DCompanionTests: XCTestCase {
         XCTAssertTrue(deletedComp)
     }
 
+    func testStrictEmptyInvalidDomainGuardCorruptQuarantineAndVaultOverride() async throws {
+        let dir = try makeTempDir("w5d3-strict")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let baseNow: Int64 = 1_767_200_000_000
+        let tasksURL = dir.appendingPathComponent("tasks.json")
+        try Data("{corrupt json!!!".utf8).write(to: tasksURL)
+        let store = AssistantTaskStore(fileURL: tasksURL, nowMs: { baseNow })
+        let afterCorrupt = await store.list()
+        XCTAssertTrue(afterCorrupt.tasks.isEmpty)
+        let quarantined = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("tasks.json.corrupt-") }
+        XCTAssertEqual(quarantined.count, 1)
+
+        final class CountingSyncer: AssistantTaskCalendarSyncing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func sync(task: AssistantTaskRecord, target: String, allowPrompt: Bool) async -> AssistantTaskCalendarSyncResult {
+                lock.lock()
+                count += 1
+                lock.unlock()
+                return AssistantTaskCalendarSyncResult(synced: true, osEventId: "ev_1", reason: nil)
+            }
+            func callCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+        }
+        let syncer = CountingSyncer()
+        let bridge = AssistantTaskBridge(store: store, scheduler: StubScheduler(), calendarSyncer: syncer)
+        let comp = try await store.create(AssistantTaskCreateInput(
+            title: "早点睡", kind: .reminder, dueAtMs: baseNow + 60_000, domain: .companion, characterId: "char_enya"
+        ))
+        // nil/empty domain defaults to office and MUST NOT touch companion task
+        XCTAssertNil(try await store.update(AssistantTaskUpdatePatch(id: comp.id, status: .done, expectedDomain: nil)))
+        XCTAssertFalse(try await store.delete(id: comp.id, expectedDomain: nil))
+        let emptyUpd = try XCTUnwrap(await bridge.handlePost(relative: "api/assistant-tasks/update", reqBody: try encodeJSON(["id": comp.id, "status": "done"])))
+        XCTAssertEqual(emptyUpd.0, "404 Not Found")
+        let emptyDel = try XCTUnwrap(await bridge.handlePost(relative: "api/assistant-tasks/delete", reqBody: try encodeJSON(["id": comp.id, "domain": ""])))
+        let emptyDelJson = try decodeJSON(emptyDel.1)
+        XCTAssertEqual(emptyDelJson["deleted"] as? Bool, false)
+        // Invalid domain rejected 400
+        let badDom = try XCTUnwrap(await bridge.handlePost(relative: "api/assistant-tasks/create", reqBody: try encodeJSON(["title": "x", "domain": "bogus"])))
+        XCTAssertEqual(badDom.0, "400 Bad Request")
+        // Companion calendar sync blocked 403 and skipped in finishWrite
+        let calBlocked = try XCTUnwrap(await bridge.handlePost(relative: "api/assistant-tasks/sync-calendar", reqBody: try encodeJSON(["id": comp.id, "domain": "companion"])))
+        XCTAssertEqual(calBlocked.0, "403 Forbidden")
+        let compCreateWithCal = try XCTUnwrap(await bridge.handlePost(relative: "api/assistant-tasks/create", reqBody: try encodeJSON(["title": "喝水", "domain": "companion", "syncToCalendar": true])))
+        XCTAssertEqual(compCreateWithCal.0, "200 OK")
+        XCTAssertEqual(syncer.callCount(), 0)
+
+        // ChatModuleVault managed header split & target-domain resolution
+        let managedURL = URL(string: "https://qiban.app/v1/chat/completions")!
+        let realURL = URL(string: "https://api.deepseek.com/v1/chat/completions")!
+        let token = "qiban-vault:" + String(repeating: "a", count: 64)
+        let split = try ChatModuleVault.splitManagedHeaders(["X-Qiban-Api-Key": token, "Content-Type": "application/json"], url: managedURL, isManagedHost: true)
+        XCTAssertNil(split.headers["X-Qiban-Api-Key"])
+        XCTAssertEqual(split.rawOverrideKey, token)
+        let extSplit = try ChatModuleVault.splitManagedHeaders(["X-Qiban-Api-Key": token, "Content-Type": "application/json"], url: realURL, isManagedHost: false)
+        XCTAssertNil(extSplit.headers["X-Qiban-Api-Key"])
+        XCTAssertEqual(extSplit.rawOverrideKey, "")
+        var resolvedTarget: URL?
+        _ = try ChatModuleVault.resolveManagedOverrideKey(token, managedURL: managedURL, targetURL: realURL) { _, u in
+            resolvedTarget = u
+            return "sk-resolved"
+        }
+        XCTAssertEqual(resolvedTarget, realURL)
+        XCTAssertEqual(try ChatModuleVault.resolveManagedOverrideKey("qiban-app-managed", managedURL: managedURL, targetURL: realURL), "")
+    }
+
     func testCompanionNotificationCopyAndDeepLinkRoutingIsolation() {
         let nowMs: Int64 = 1_767_200_000_000
         let companionTask = AssistantTaskRecord(

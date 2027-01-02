@@ -11,9 +11,36 @@
   let activeFile = '';
   let unloadedForMemory = false;
   let lastStage2dBudget = { thermal: 'nominal', maxFPS: 30 };
+  let mountTicket = 0;
+  let previewCleanup = null;
 
   function getFrame() {
     return document.querySelector('#model');
+  }
+
+  function yieldGpuTeardown(delayMs) {
+    return new Promise(resolve => {
+      let settled = false;
+      let fallbackTimer = 0;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = 0;
+        }
+        resolve();
+      };
+      const finish = () => {
+        if (typeof requestAnimationFrame === 'function' && !document.hidden) {
+          requestAnimationFrame(() => requestAnimationFrame(done));
+          fallbackTimer = setTimeout(done, 150);
+        } else {
+          done();
+        }
+      };
+      setTimeout(finish, delayMs);
+    });
   }
 
   function disposeStageWindow(win) {
@@ -36,8 +63,98 @@
     }
   }
 
+  function detachPreviewSlot() {
+    if (previewCleanup) {
+      previewCleanup();
+      previewCleanup = null;
+    }
+    const frame = getFrame();
+    if (frame) {
+      frame.classList?.remove('in-preview');
+      if (typeof frame.removeAttribute === 'function') {
+        frame.removeAttribute('style');
+      }
+    }
+    const panelEl = document.querySelector('#panel');
+    const keepPreviewMode = Boolean(panelEl?.open && panelEl?.dataset?.pane === 'appearance');
+    if (!keepPreviewMode) {
+      panelEl?.classList?.remove('preview-mode');
+    }
+  }
+
+  function attachPreviewSlot(slot, panelEl) {
+    detachPreviewSlot();
+    const frame = getFrame();
+    if (!frame || !slot) return false;
+    if (panelEl?.classList) panelEl.classList.add('preview-mode');
+    frame.classList?.add('in-preview');
+
+    let rafId = 0;
+    const syncRect = () => {
+      rafId = 0;
+      const cur = getFrame();
+      if (!cur || !slot.isConnected) return;
+      const sr = slot.getBoundingClientRect();
+      const pr = panelEl?.getBoundingClientRect() || {
+        left: 0,
+        top: 0,
+        right: window.innerWidth,
+        bottom: window.innerHeight
+      };
+      const topBarH = panelEl?.querySelector('.panel-top')?.getBoundingClientRect().height || 0;
+      const clipTop = Math.max(0, pr.top + topBarH - sr.top);
+      const clipBottom = Math.max(0, sr.bottom - pr.bottom);
+      const clipLeft = Math.max(0, pr.left - sr.left);
+      const clipRight = Math.max(0, sr.right - pr.right);
+      const visibleW = sr.width - clipLeft - clipRight;
+      const visibleH = sr.height - clipTop - clipBottom;
+      const hiddenAll = visibleW < 4 || visibleH < 4;
+
+      cur.style.left = `${sr.left}px`;
+      cur.style.top = `${sr.top}px`;
+      cur.style.width = `${sr.width}px`;
+      cur.style.height = `${sr.height}px`;
+      cur.style.right = 'auto';
+      cur.style.bottom = 'auto';
+      cur.style.clipPath = hiddenAll
+        ? 'inset(100%)'
+        : `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px round 16px)`;
+      cur.style.opacity = hiddenAll ? '0' : '1';
+      cur.style.pointerEvents = hiddenAll ? 'none' : 'auto';
+    };
+
+    const scheduleSync = () => {
+      if (!rafId && typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(syncRect);
+      } else if (!rafId) {
+        syncRect();
+      }
+    };
+
+    syncRect();
+    panelEl?.addEventListener?.('scroll', syncRect, { passive: true });
+    window.addEventListener?.('resize', scheduleSync, { passive: true });
+    let observer = null;
+    if (typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(scheduleSync);
+      observer.observe(slot);
+      if (panelEl) observer.observe(panelEl);
+    }
+    previewCleanup = () => {
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      panelEl?.removeEventListener?.('scroll', syncRect);
+      window.removeEventListener?.('resize', scheduleSync);
+      observer?.disconnect();
+    };
+    return true;
+  }
+
   function teardown(options = {}) {
     const markUnloaded = Boolean(options.markUnloaded);
+    if (!options.keepTicket) mountTicket++;
+    detachPreviewSlot();
     const frame = getFrame();
     if (frame) {
       try {
@@ -70,11 +187,22 @@
     return '/stage/' + (file.endsWith('.json') ? 'generic.html' : 'index.html');
   }
 
-  function mount(file) {
+  async function mount(file) {
     if (!file) return null;
+    const ticket = ++mountTicket;
+    const prevKind = activeKind;
+    const hadFrame = Boolean(getFrame());
     const nextKind = file.startsWith('portrait:') ? 'portrait' : '3d';
     const nextUrl = resolveStageUrl(file);
-    teardown({ markUnloaded: false });
+    teardown({ markUnloaded: false, keepTicket: true });
+
+    // On WebView/ANGLE, creating a new WebGL2 context in the same turn that an outgoing
+    // iframe loses its context can race on the GPU thread and crash the renderer (SIGSEGV).
+    if (hadFrame) {
+      const settleMs = prevKind !== 'none' && prevKind !== nextKind ? 180 : 80;
+      await yieldGpuTeardown(settleMs);
+      if (ticket !== mountTicket) return null;
+    }
 
     const frame = document.createElement('iframe');
     frame.id = 'model';
@@ -131,6 +259,7 @@
   }
 
   function restoreToBody() {
+    detachPreviewSlot();
     const frame = getFrame();
     if (frame && document.body && frame.parentElement !== document.body) {
       if (typeof document.body.moveBefore === 'function') {
@@ -172,6 +301,8 @@
     mount,
     teardown,
     disposeStageWindow,
+    attachPreviewSlot,
+    detachPreviewSlot,
     updateBudget,
     applyStoredPortraitBudget,
     restoreToBody,

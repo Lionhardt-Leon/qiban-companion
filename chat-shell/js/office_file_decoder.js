@@ -23,8 +23,22 @@ export function base64ToBytes(rawB64 = '') {
   return new Uint8Array(0);
 }
 
+function isValidXmlCodePoint(cp) {
+  return cp === 0x09 || cp === 0x0A || cp === 0x0D
+    || (cp >= 0x20 && cp <= 0xD7FF)
+    || (cp >= 0xE000 && cp <= 0x10FFFF);
+}
+
 function unescapeXml(str = '') {
   return String(str)
+    .replace(/&#(\d+);/g, (m, dec) => {
+      const cp = Number(dec);
+      return isValidXmlCodePoint(cp) ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, hex) => {
+      const cp = parseInt(hex, 16);
+      return isValidXmlCodePoint(cp) ? String.fromCodePoint(cp) : m;
+    })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')

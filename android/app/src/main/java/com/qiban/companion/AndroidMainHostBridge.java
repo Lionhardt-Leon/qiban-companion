@@ -2,11 +2,15 @@ package com.qiban.companion;
 
 import android.content.Intent;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.WebView;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import org.json.JSONObject;
@@ -207,8 +211,9 @@ final class AndroidMainHostBridge {
         }
         app.stopService(new Intent(app, RoomHostService.class));
         for (WebView w : app.surfaceViews().values()) {
-            w.destroy();
+            WebViewRecoveryHost.detachAndDestroy(w);
         }
+        app.surfaceViews().clear();
         app.io.shutdownNow();
         app.streams.shutdownNow();
         app.ttsPool.shutdownNow();
@@ -220,6 +225,30 @@ final class AndroidMainHostBridge {
         if ("chat".equals(app.activeSurface()) && app.isSurfaceMounted("chat")) {
             app.script("chat", "window.QibanNative?.receive(" + snap.globalPromptSyncJson() + ")");
         }
+    }
+
+    static JSONObject startPhoneHost(MainActivity app, JSONObject body) throws Exception {
+        if (app.isSuspendedState()) {
+            throw new IOException("请保持 App 前台开房。");
+        }
+        String source;
+        try (InputStream in = app.getAssets().open("game/room-runtime.js")) {
+            source = new String(FilesSupportBytes.read(in, 2 * 1024 * 1024), StandardCharsets.UTF_8);
+        }
+        JSONObject result = app.rooms.start(source, body.getJSONObject("input"));
+        app.runOnUiThread(() -> {
+            if (app.isDestroyedState() || app.isSuspendedState()) {
+                return;
+            }
+            try {
+                app.startForegroundService(new Intent(app, RoomHostService.class));
+            } catch (RuntimeException ignored) {
+                return;
+            }
+            app.discovery.advertise(result.optJSONObject("hostInfo"));
+            app.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+        return result;
     }
 
     private static void cacheTtsEnabled(MainActivity app, boolean enabled) {

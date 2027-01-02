@@ -183,8 +183,9 @@ final class CompanionSpeechStreamingHost {
         activePreferences = preferences
         activeInCall = inCall
         activeCompletion = completion
-        opTask?.cancel()
-        opTask = nil
+        let previousOp = opTask
+        previousOp?.cancel()
+        opTask = previousOp
         speech?.prepareStreamingHostStart(status: statusText, inCall: inCall)
     }
 
@@ -254,13 +255,13 @@ final class CompanionSpeechStreamingHost {
             guard turnId == activeTurnId else { return }
             finishActiveTurn(success: true, errorMessage: nil)
         case .interrupted(let turnId, let reason, _, _):
-            guard activeTurnId != nil, turnId == nil || turnId == activeTurnId else { return }
+            guard let active = activeTurnId, turnId == active else { return }
             if reason == .audioRouteBlocked {
                 speech?.updateStreamingStatus("未连接蓝牙／耳机，已拦截外放")
             }
             finishActiveTurn(success: false, errorMessage: nil)
         case .error(let turnId, let message, _):
-            guard activeTurnId != nil, turnId == nil || turnId == activeTurnId else { return }
+            guard let active = activeTurnId, turnId == active else { return }
             finishActiveTurn(success: false, errorMessage: message)
         case .chunkReady:
             break

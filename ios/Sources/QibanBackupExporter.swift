@@ -35,7 +35,8 @@ enum QibanBackupExporter {
             let resolvedEnv = environment ?? QibanBackupEnvironment(
                 memoryIndex: store.usesSharedMemoryIndex ? .shared : nil,
                 assistantMemoryStore: .shared,
-                assistantTaskStore: AssistantTaskBridge.shared.store
+                assistantTaskStore: AssistantTaskBridge.shared.store,
+                cardGameLibrary: CardGameLibrary()
             )
             return (source, resolvedEnv)
         }
@@ -79,13 +80,17 @@ enum QibanBackupExporter {
                 )
             }
 
-            // 1. Stream archive-v1.json (validated LocalArchive, zero API keys).
+            // 1. Stream archive-v1.json (validated LocalArchive, with recursive secret stripping defense-in-depth).
             onStage?("export.archive", QibanBackupPolicy.currentIsMainThread())
-            switch archiveSource {
-            case .file(let url):
-                record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, fromFileURL: url))
-            case .encodedData(let data):
-                record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, data: data))
+            if let sanitizedBytes = try QibanBackupSafetyHelpers.sanitizedArchiveBytesIfStripped(from: archiveSource) {
+                record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, data: sanitizedBytes))
+            } else {
+                switch archiveSource {
+                case .file(let url):
+                    record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, fromFileURL: url))
+                case .encodedData(let data):
+                    record(try writer.writeEntry(name: "archive-v1.json", method: .deflate, data: data))
+                }
             }
 
             // 2. Stream authoritative ChatMessageStore (or automatic legacy JSON fallback).
@@ -104,6 +109,13 @@ enum QibanBackupExporter {
                 writer: writer,
                 chatLibrary: environment.chatLibrary,
                 record: record
+            )
+
+            // 3b. Stream optional CardGame state as game-state.json (parity with Android).
+            try QibanBackupSafetyHelpers.writeOptionalGameState(
+                writer: writer,
+                cardGameLibrary: environment.cardGameLibrary,
+                record: { record($0, stateKey: nil) }
             )
 
             // 4. Stream native CharacterStickerLibrary under media/stickers/ (images in STORE mode).

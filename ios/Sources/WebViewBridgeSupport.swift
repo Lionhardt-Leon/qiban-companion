@@ -139,6 +139,36 @@ enum WebViewSurfaceBridge {
     }
 }
 
+/// Thread-safe one-shot token tracking a UIBackgroundTaskIdentifier across actors.
+private final class BackgroundFlushTaskToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ id: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        taskId = id
+        lock.unlock()
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        let id = taskId
+        taskId = .invalid
+        lock.unlock()
+        return id
+    }
+}
+
+private func runSyncOnMainActor(_ body: @MainActor () -> Void) {
+    if Thread.isMainThread {
+        MainActor.assumeIsolated(body)
+    } else {
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated(body)
+        }
+    }
+}
+
 /// Encapsulates hot-keepalive visibility syncing, suspend/resume hooks, and WebContent crash recovery
 /// for ChatModuleController so the controller remains lean and free of duplicate lifecycle state.
 @MainActor
@@ -153,6 +183,8 @@ final class ChatWebLifecycleCoordinator {
     private var statusHandler: (@MainActor (String) -> Void)?
     private var errorHandler: (@MainActor (String?) -> Void)?
     private var backupRestoreCancellable: AnyCancellable?
+    private var backgroundCancellable: AnyCancellable?
+    private weak var trackedWebView: WKWebView?
     private var pendingReloadAfterRestore = false
     private var deferredHideTask: Task<Void, Never>?
 
@@ -178,13 +210,19 @@ final class ChatWebLifecycleCoordinator {
             .publisher(for: QibanBackupPolicy.didRestoreNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleBackupRestored()
+                Task { @MainActor [weak self] in self?.handleBackupRestored() }
+            }
+        backgroundCancellable = NotificationCenter.default
+            .publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                runSyncOnMainActor {
+                    self?.flushImmediatelyOnEnterBackground()
                 }
             }
     }
 
     func markPageReady(webView: WKWebView?) {
+        trackedWebView = webView
         contentProcessTerminated = false
         recovery.markReady()
         if !surfaceVisible || suspended {
@@ -195,7 +233,10 @@ final class ChatWebLifecycleCoordinator {
     func resetForDispose() {
         deferredHideTask?.cancel()
         deferredHideTask = nil
+        trackedWebView = nil
         recovery.reset()
+        surfaceVisible = true
+        suspended = false
         contentProcessTerminated = false
         pendingReloadAfterRestore = false
     }
@@ -209,6 +250,7 @@ final class ChatWebLifecycleCoordinator {
     }
 
     func prepareBackgroundHide(webView: WKWebView?) {
+        trackedWebView = webView ?? trackedWebView
         guard surfaceVisible else { return }
         surfaceVisible = false
         recovery.markHidden()
@@ -230,6 +272,7 @@ final class ChatWebLifecycleCoordinator {
         webView: WKWebView?,
         onVisibleSync: @escaping @MainActor () async -> Void
     ) {
+        trackedWebView = webView ?? trackedWebView
         deferredHideTask?.cancel()
         deferredHideTask = nil
         surfaceVisible = true
@@ -261,6 +304,7 @@ final class ChatWebLifecycleCoordinator {
         webView: WKWebView?,
         onSuspendWork: @MainActor () -> Void
     ) {
+        trackedWebView = webView ?? trackedWebView
         let changed = suspended != value
         suspended = value
         if value {
@@ -307,6 +351,27 @@ final class ChatWebLifecycleCoordinator {
         recovery.reset()
         Task { @MainActor [weak self] in
             await self?.reloadHandler?()
+        }
+    }
+
+    func flushImmediatelyOnEnterBackground(webView: WKWebView? = nil) {
+        deferredHideTask?.cancel()
+        deferredHideTask = nil
+        guard let view = webView ?? trackedWebView, !contentProcessTerminated else { return }
+        let token = BackgroundFlushTaskToken()
+        let newBgID = UIApplication.shared.beginBackgroundTask(withName: "qiban.chat.flush") {
+            let id = token.take()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+        token.set(newBgID)
+        Task { @MainActor in
+            await WebViewSurfaceBridge.flushChatWithTimeout(view, seconds: 2.5)
+            let id = token.take()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
         }
     }
 

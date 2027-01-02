@@ -451,8 +451,7 @@ struct VoiceCallStreamChunker {
                 senses.configureCallAudio(speakerphone: theme.speakerphone, bluetoothOnly: theme.bluetoothOnly, keepSessionActive: mode == .fullPhone)
                 refreshAudioRoute()
                 if theme.bluetoothOnly && !bluetoothConnected {
-                    speech?.stop()
-                    phase = "未连接蓝牙耳机，已防外放"
+                    abortBluetoothTurn(phase: "未连接蓝牙耳机，已防外放")
                 }
             }
             if oldValue.preferEnhancedRecognition != theme.preferEnhancedRecognition || oldValue.silenceSeconds != theme.silenceSeconds {
@@ -482,8 +481,8 @@ struct VoiceCallStreamChunker {
     private var utteranceSub: AnyCancellable?
     private var sensesStatusSub: AnyCancellable?
     private var liveTranscriptSub: AnyCancellable?
-    private var routeObserver: NSObjectProtocol?
-    private var timer: Timer?
+    private let observerBag = NotificationObserverBag()
+    private let timerBag = MainThreadTimerBag()
     private var startedAt: Date?
     private var turnTask: Task<Void, Never>?
     private var callTicket = UUID()
@@ -491,12 +490,14 @@ struct VoiceCallStreamChunker {
     private var cachedMainKey: String?
     private var cachedTTSKey: String?
     private var cachedASRKey: String?
-    private var callSession: URLSession?
+    private let sessionBag = URLSessionInvalidationBag()
 
     private func activeCallSession() -> URLSession {
-        if let existing = callSession { return existing }
+        if let existing = sessionBag.current() {
+            return existing
+        }
         let created = APIClient.makeSession(timeout: 120)
-        callSession = created
+        sessionBag.replace(created)
         return created
     }
 
@@ -514,9 +515,10 @@ struct VoiceCallStreamChunker {
             guard let self = self else { return }
             self.liveTranscript = text
         }
-        routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        let routeObs = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshAudioRoute() }
         }
+        observerBag.add(routeObs)
         refreshAudioRoute()
     }
 
@@ -545,8 +547,9 @@ struct VoiceCallStreamChunker {
     }
 
     deinit {
-        if let obs = routeObserver { NotificationCenter.default.removeObserver(obs) }
-        callSession?.invalidateAndCancel()
+        timerBag.invalidate()
+        observerBag.removeAll()
+        sessionBag.invalidateAndCancel()
     }
 
     var currentCardKey: String { cardID?.uuidString ?? "default" }
@@ -574,6 +577,24 @@ struct VoiceCallStreamChunker {
         keepAlivePlayer = nil
     }
 
+    private func abortBluetoothTurn(phase reason: String, onlyIfBusy: Bool = false) {
+        callTicket = UUID()
+        turnTask?.cancel()
+        turnTask = nil
+        stopSilentKeepAlive()
+        activePlayback = nil
+        speech?.stop()
+        if busy {
+            busy = false
+            phase = reason
+            if !muted {
+                senses.resumeAfterPlayback()
+            }
+        } else if !onlyIfBusy {
+            phase = reason
+        }
+    }
+
     func refreshAudioRoute() {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let bt = outputs.first { [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones, .usbAudio, .carAudio].contains($0.portType) }
@@ -585,12 +606,7 @@ struct VoiceCallStreamChunker {
             routeLabel = "未连蓝牙（已防外放）"
             // Enforce anti-speakerphone guard IMMEDIATELY if headphones disconnect mid-playback!
             if active && (wasConnected || speech?.busy == true) {
-                speech?.stop()
-                if busy {
-                    busy = false
-                    phase = "耳机已断开，已立即防外放"
-                    if !muted { senses.resumeAfterPlayback() }
-                }
+                abortBluetoothTurn(phase: "耳机已断开，已立即防外放", onlyIfBusy: true)
             }
         } else {
             routeLabel = theme.speakerphone ? "免提扬声器" : "听筒"
@@ -633,7 +649,7 @@ struct VoiceCallStreamChunker {
         self.activePlayback = nil
         self.callTurnSnippets = []
         self.callTicket = UUID()
-        self.callSession = APIClient.makeSession(timeout: 120)
+        self.sessionBag.replace(APIClient.makeSession(timeout: 120))
         // Cache unlocked credentials in RAM strictly for active .fullPhone call lifetime so lock-screen
         // turns do not fail with errSecInteractionNotAllowed after 10s of screen lock; wiped in hangUp().
         if mode == .fullPhone {
@@ -662,14 +678,22 @@ struct VoiceCallStreamChunker {
         speech.stop()
         speech.setVoiceCallActive(true, keepAliveInBackground: mode == .fullPhone)
         speech.prewarm(preferences: store.archive.settings.speech ?? SpeechPreferences(), inCall: true)
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self, self.active, let start = self.startedAt else { return }
+        timerBag.invalidate()
+        let nextTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+            guard let self else {
+                t.invalidate()
+                return
+            }
+            MainActor.assumeIsolated {
+                guard self.active, let start = self.startedAt else {
+                    t.invalidate()
+                    return
+                }
                 self.elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
                 self.refreshAudioRoute()
             }
         }
+        timerBag.replace(nextTimer)
         senses.startVoice(
             remote: store.archive.settings.services?.asr,
             speakerphone: theme.speakerphone,
@@ -693,14 +717,12 @@ struct VoiceCallStreamChunker {
         }
         callTurnSnippets = []
         callTicket = UUID()
-        callSession?.invalidateAndCancel()
-        callSession = nil
+        sessionBag.invalidateAndCancel()
         stopSilentKeepAlive()
         cachedMainKey = nil; cachedTTSKey = nil; cachedASRKey = nil
         turnTask?.cancel()
         turnTask = nil
-        timer?.invalidate()
-        timer = nil
+        timerBag.invalidate()
         active = false
         busy = false
         muted = false
@@ -903,18 +925,11 @@ struct VoiceCallStreamChunker {
                             self.phase = "未连接蓝牙耳机，已拦截外放（可点文字查看）"
                             return
                         }
+                        if !streamState.startedStreamingTTS && streamState.streamingAttempted { return }
+                        streamState.streamingAttempted = true
                         self.senses.preparePlayback()
                         self.stopSilentKeepAlive()
                         self.phase = "对方正在说话…"
-                        self.activePlayback = ActivePlayback(
-                            messageID: assistantMessageID,
-                            cardID: self.cardID,
-                            originalText: sentence,
-                            startedAt: Date(),
-                            estimatedTotal: max(0.8, Double(sentence.count) / 4.8)
-                        )
-                        if !streamState.startedStreamingTTS && streamState.streamingAttempted { return }
-                        streamState.streamingAttempted = true
                         let began = speech.beginStreamingSpeak(
                             messageID: assistantMessageID,
                             preferences: callPrefs,
@@ -926,7 +941,14 @@ struct VoiceCallStreamChunker {
                             emotion: streamState.chunker.detectedEmotion,
                             completion: onPlaybackDone
                         )
-                        if !began { return }
+                        guard began else { return }
+                        self.activePlayback = ActivePlayback(
+                            messageID: assistantMessageID,
+                            cardID: self.cardID,
+                            originalText: sentence,
+                            startedAt: Date(),
+                            estimatedTotal: max(0.8, Double(sentence.count) / 4.8)
+                        )
                         streamState.startedStreamingTTS = true
                     }
                     streamState.streamedSpokenParts.append(sentence)

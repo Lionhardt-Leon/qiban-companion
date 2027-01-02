@@ -1,7 +1,12 @@
 /* Native 2D Gal stage UI (event-driven, reuses stage2d/player.mjs + theme.css variables). */
 
 import { PortraitPlayer } from '../stage2d/player.mjs';
-import { attachGalPlayer, detachGalPlayer, setGalExplicitPaused, setGalViewActive, syncGalPlayerState } from './gal_lifecycle.js';
+import {
+  applyGalOrientationChange, attachGalPlayer, clearGalOrientTimer, detachGalPlayer,
+  endGalOpen, getGalPortraitFit, invalidateGalOpen, isCompanionGalSession,
+  isGalOpenSeqCurrent, setGalExplicitPaused, setGalViewActive,
+  syncGalPlayerState, tryBeginGalOpen
+} from './gal_lifecycle.js';
 import { escapeHtml } from './markdown.js';
 import { getConversationMessages } from './storage.js';
 import { applySpeechRegex } from './regex_engine.js';
@@ -95,7 +100,7 @@ async function mountModel() {
     $q('.gal-model-sub').textContent = `2D 动态立绘 · ${model.name}`;
     setGalViewActive(true);
     try {
-      await player.load({ ...model, fit: landscape ? { zoom: 1.05, y: 0.08 } : { zoom: 1.14, y: 0.04 } }, sameOrigin(model.base));
+      await player.load({ ...model, fit: getGalPortraitFit(landscape) }, sameOrigin(model.base));
       if (ticket !== loadTicket || !player || !root) return;
       syncGalPlayerState();
     } catch (e) {
@@ -202,81 +207,75 @@ function openNotesSheet() {
 
 export async function openGalStage(mountEl, context) {
   if (root || !mountEl) return;
-  host = context;
-  const s = host.getState();
-  if (!s.conversation || s.conversation.type !== 'private' || !s.character) { host.showToast?.('请先选择一个私聊角色'); return; }
-  if (s.conversation.mode !== 'companion') { host.showToast?.(s.conversation.mode === 'rpg' ? '当前为 RPG 剧本模式，已隔离伴侣面对面舞台' : '当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
-  await window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
-  current = s;
-  if (window.QibanNative?.available) {
-    try { catalog = (await window.QibanNative.call('presentationCatalog')) || { models: [], scenes: [] }; } catch { catalog = { models: [], scenes: [] }; }
-  }
-  seen = new Set(getConversationMessages(s.store, s.conversation.id).filter(m => m.status !== 'typing').map(m => m.id));
-  lastSig = ''; landscape = false;
-  const showCall = canStartNativeCall();
-
-  mountEl.innerHTML = `<section class="gal-stage" aria-label="面对面 2D 舞台">
+  const seq = tryBeginGalOpen();
+  if (!seq) return;
+  try {
+    host = context;
+    const s = host.getState();
+    if (!s.conversation || s.conversation.type !== 'private' || !s.character) { host.showToast?.('请先选择一个私聊角色'); return; }
+    if (s.conversation.mode !== 'companion') { host.showToast?.(s.conversation.mode === 'rpg' ? '当前为 RPG 剧本模式，已隔离伴侣面对面舞台' : '当前为纯净办公模式，请切换回伴侣模式再进入面对面'); return; }
+    const convId = s.conversation.id;
+    const stillValid = () => isGalOpenSeqCurrent(seq) && !root && mountEl.isConnected !== false && isCompanionGalSession(host.getState(), convId);
+    await window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    if (!stillValid()) return;
+    if (window.QibanNative?.available) {
+      try { catalog = (await window.QibanNative.call('presentationCatalog')) || { models: [], scenes: [] }; } catch { catalog = { models: [], scenes: [] }; }
+    }
+    if (!stillValid()) return;
+    current = host.getState();
+    seen = new Set(getConversationMessages(current.store, convId).filter(m => m.status !== 'typing').map(m => m.id));
+    lastSig = ''; landscape = false;
+    const callHtml = canStartNativeCall() ? '<button type="button" class="btn" data-gal-call="lite">轻通话</button><button type="button" class="btn" data-gal-call="full">电话</button>' : '';
+    const orientHtml = window.QibanNative?.available ? '<button type="button" class="btn" data-gal-orient>横屏</button>' : '';
+    mountEl.innerHTML = `<section class="gal-stage" aria-label="面对面 2D 舞台">
     <div class="gal-bg"></div><div class="gal-scrim"></div>
     <div class="gal-actor"><canvas aria-label="2D 动态立绘"></canvas><img class="gal-static" alt="静态立绘" hidden><p class="gal-load" role="status"></p></div>
-    <header class="gal-top">
-      <button type="button" class="gal-identity" data-gal-models><strong>${escapeHtml(s.character.name)}</strong><small class="gal-model-sub"></small></button>
-      <nav class="row-inline">
-        <button type="button" class="btn" data-gal-scene>场景</button>
-        <button type="button" class="btn" data-gal-notes>记事</button>
-        ${showCall ? '<button type="button" class="btn" data-gal-call="lite">轻通话</button><button type="button" class="btn" data-gal-call="full">电话</button>' : ''}
-        ${window.QibanNative?.available ? '<button type="button" class="btn" data-gal-orient>横屏</button>' : ''}
-        <button type="button" class="btn btn-primary" data-gal-close>返回聊天</button>
-      </nav>
-    </header>
+    <header class="gal-top"><button type="button" class="gal-identity" data-gal-models><strong>${escapeHtml(current.character.name)}</strong><small class="gal-model-sub"></small></button><nav class="row-inline"><button type="button" class="btn" data-gal-scene>场景</button><button type="button" class="btn" data-gal-notes>记事</button>${callHtml}${orientHtml}<button type="button" class="btn btn-primary" data-gal-close>返回聊天</button></nav></header>
     <button type="button" class="tool-pill gal-scene-btn" data-gal-scene></button>
-    <main class="gal-dialogue">
-      <div class="gal-dlg-head"><strong class="gal-speaker">${escapeHtml(s.character.name)}</strong><span class="gal-voice-status"></span><div class="row-inline"><button type="button" class="msg-action-btn" data-gal-replay>重播</button><button type="button" class="msg-action-btn" data-gal-skip>跳过</button><button type="button" class="msg-action-btn" data-gal-tts>${window.QibanNative?.ttsEnabled?.() ? '配音开' : '配音关'}</button></div></div>
-      <div class="gal-lines"><p class="gal-narration"></p><p class="gal-speech"></p></div>
-      <form class="gal-compose"><button type="button" class="btn" data-gal-actions>动作</button><textarea class="gal-input" rows="1" placeholder="说些什么，或写下互动动作…"></textarea><button type="submit" class="btn btn-primary gal-send">发送</button></form>
-    </main>
+    <main class="gal-dialogue"><div class="gal-dlg-head"><strong class="gal-speaker">${escapeHtml(current.character.name)}</strong><span class="gal-voice-status"></span><div class="row-inline"><button type="button" class="msg-action-btn" data-gal-replay>重播</button><button type="button" class="msg-action-btn" data-gal-skip>跳过</button><button type="button" class="msg-action-btn" data-gal-tts>${window.QibanNative?.ttsEnabled?.() ? '配音开' : '配音关'}</button></div></div><div class="gal-lines"><p class="gal-narration"></p><p class="gal-speech"></p></div><form class="gal-compose"><button type="button" class="btn" data-gal-actions>动作</button><textarea class="gal-input" rows="1" placeholder="说些什么，或写下动作…"></textarea><button type="submit" class="btn btn-primary gal-send">发送</button></form></main>
   </section>`;
-
-  mountEl.hidden = false;
-  root = mountEl.querySelector('.gal-stage');
-  player = new PortraitPlayer($q('canvas'), { onStatus: t => { if (root) $q('.gal-load').textContent = t; } });
-  attachGalPlayer(player);
-  const world = loadGalWorld();
-  const zone = world.scenes?.[s.conversation.id] || localLocation(s.character, world).zone;
-  setSceneBg(zone);
-
-  root.onclick = async e => {
-    if (e.target.closest?.('[data-gal-close]')) { await closeGalStage(); return; }
-    if (e.target.closest?.('[data-gal-models]')) { openModelPicker(); return; }
-    if (e.target.closest?.('[data-gal-scene]')) { openScenePicker(); return; }
-    if (e.target.closest?.('[data-gal-actions]')) { openActionsPicker(); return; }
-    if (e.target.closest?.('[data-gal-notes]')) { openNotesSheet(); return; }
-    if (e.target.closest?.('[data-gal-replay]')) { void speakMsg(selectedMsg, false); return; }
-    if (e.target.closest?.('[data-gal-skip]')) { revealText(); void window.QibanNative?.stopAllSpeech?.().catch?.(() => {}); return; }
-    if (e.target.closest?.('[data-gal-tts]')) { void window.QibanNative?.setTTSEnabled?.(!window.QibanNative.ttsEnabled()).catch?.(() => {}); return; }
-    if (e.target.closest?.('[data-gal-orient]')) {
-      landscape = !landscape; root.classList.toggle('is-landscape', landscape);
-      const b = $q('[data-gal-orient]'); if (b) b.textContent = landscape ? '竖屏' : '横屏';
-      void window.QibanNative?.call('setOrientation', { landscape }).catch(() => {});
-      setTimeout(() => { if (player?.model) { player.model.fit = landscape ? { zoom: 1.05, y: 0.08 } : { zoom: 1.14, y: 0.04 }; player.size(); } }, 180);
-      return;
-    }
-    const callBtn = e.target.closest?.('[data-gal-call]');
-    if (callBtn) {
-      try { await window.QibanNative?.startCall?.({ mode: callBtn.dataset.galCall, inGal: true, animations: activeModel()?.animations || [] }); }
-      catch (err) { host?.showToast?.(err?.message || '无法发起通话'); }
-    }
-  };
-  $q('.gal-compose').onsubmit = e => {
-    e.preventDefault();
-    const ta = $q('.gal-input'), txt = ta.value.trim();
-    if (!txt || host.isBusy()) return;
-    ta.value = ''; void host.sendText(txt);
-  };
-  await mountModel();
-  refreshGalStage();
+    mountEl.hidden = false;
+    root = mountEl.querySelector('.gal-stage');
+    player = new PortraitPlayer($q('canvas'), { onStatus: t => { if (root) $q('.gal-load').textContent = t; } });
+    attachGalPlayer(player);
+    const world = loadGalWorld();
+    setSceneBg(world.scenes?.[convId] || localLocation(current.character, world).zone);
+    root.onclick = async e => {
+      if (e.target.closest?.('[data-gal-close]')) { await closeGalStage(); return; }
+      if (e.target.closest?.('[data-gal-models]')) { openModelPicker(); return; }
+      if (e.target.closest?.('[data-gal-scene]')) { openScenePicker(); return; }
+      if (e.target.closest?.('[data-gal-actions]')) { openActionsPicker(); return; }
+      if (e.target.closest?.('[data-gal-notes]')) { openNotesSheet(); return; }
+      if (e.target.closest?.('[data-gal-replay]')) { void speakMsg(selectedMsg, false); return; }
+      if (e.target.closest?.('[data-gal-skip]')) { revealText(); void window.QibanNative?.stopAllSpeech?.().catch?.(() => {}); return; }
+      if (e.target.closest?.('[data-gal-tts]')) { void window.QibanNative?.setTTSEnabled?.(!window.QibanNative.ttsEnabled()).catch?.(() => {}); return; }
+      if (e.target.closest?.('[data-gal-orient]')) {
+        landscape = !landscape;
+        applyGalOrientationChange(root, landscape, () => player, () => root);
+        return;
+      }
+      const callBtn = e.target.closest?.('[data-gal-call]');
+      if (callBtn) {
+        try { await window.QibanNative?.startCall?.({ mode: callBtn.dataset.galCall, inGal: true, animations: activeModel()?.animations || [] }); }
+        catch (err) { host?.showToast?.(err?.message || '无法发起通话'); }
+      }
+    };
+    $q('.gal-compose').onsubmit = e => {
+      e.preventDefault();
+      const ta = $q('.gal-input'), txt = ta.value.trim();
+      if (!txt || host.isBusy()) return;
+      ta.value = ''; void host.sendText(txt);
+    };
+    await mountModel();
+    refreshGalStage();
+  } finally {
+    endGalOpen();
+  }
 }
 
 export async function closeGalStage() {
+  invalidateGalOpen();
+  clearGalOrientTimer();
   if (!root) return;
   const wasLandscape = landscape; landscape = false;
   closeSubDialog(); clearTimeout(typingTimer); ++loadTicket;

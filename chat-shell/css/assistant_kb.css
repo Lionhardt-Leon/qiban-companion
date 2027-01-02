@@ -3,6 +3,8 @@
 .kb-sheet {
   max-width: 640px;
   width: 100%;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
   background: var(--bg-surface);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
@@ -51,9 +53,12 @@
 .kb-import-bar,
 .kb-meta-row,
 .kb-card-actions,
-.kb-preview-meta {
-  flex-wrap: wrap;
-}
+.kb-preview-meta { flex-wrap: wrap; }
+.kb-meta-row { gap: 6px; }
+.kb-meta-sep { opacity: 0.6; }
+.kb-card-actions { gap: 6px; }
+.kb-card-actions .kb-mini-btn { white-space: nowrap; }
+.kb-del-btn { margin-left: auto; }
 
 .kb-import-bar,
 .kb-card-title-row,
@@ -267,7 +272,7 @@
   line-height: 1.72;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 56vh;
+  max-height: calc(var(--vvh, 100dvh) * 0.56);
   overflow-y: auto;
 }
 

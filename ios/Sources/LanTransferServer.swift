@@ -18,12 +18,16 @@ final class LanTransferServer: @unchecked Sendable {
     private let ipProvider: @Sendable () -> [String]
     private let allowLoopbackFallback: Bool
     private var listener: NWListener?
+    private var pendingCandidate: NWListener?
+    private var pendingTimeoutItem: DispatchWorkItem?
+    private var pendingStartContinuation: CheckedContinuation<LanTransferStatusSnapshot, Error>?
     private var idleTimer: DispatchSourceTimer?
     var gate: LanTransferPinGate?
     private var activePort: UInt16 = 0
     private var activeIPs: [String] = []
     private var isStarting = false
     private var generation: UInt64 = 0
+    private var bindGeneration: UInt64 = 0
     private var clients: [UUID: LanTransferHttpSession] = [:]
     private var backgroundObserver: NSObjectProtocol?
 
@@ -55,16 +59,7 @@ final class LanTransferServer: @unchecked Sendable {
             NotificationCenter.default.removeObserver(obs)
             backgroundObserver = nil
         }
-        idleTimer?.cancel()
-        idleTimer = nil
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
-        listener = nil
-        for session in clients.values {
-            session.cancelAndCleanup()
-        }
-        clients.removeAll()
+        stopLocked()
     }
 
     func start(preferredPorts: [UInt16] = LanTransferPolicy.preferredPorts) async throws -> LanTransferStatusSnapshot {
@@ -96,7 +91,9 @@ final class LanTransferServer: @unchecked Sendable {
                     return
                 }
                 self.isStarting = true
-                self.tryBindLocked(candidates: candidates, index: 0, targetIPs: targetIPs, continuation: cont)
+                self.bindGeneration &+= 1
+                self.pendingStartContinuation = cont
+                self.tryBindLocked(candidates: candidates, index: 0, targetIPs: targetIPs, bindGen: self.bindGeneration)
             }
         }
     }
@@ -144,15 +141,13 @@ final class LanTransferServer: @unchecked Sendable {
         candidates: [NWEndpoint.Port],
         index: Int,
         targetIPs: [String],
-        continuation: CheckedContinuation<LanTransferStatusSnapshot, Error>
+        bindGen: UInt64
     ) {
+        guard bindGeneration == bindGen else { return }
         guard index < candidates.count else {
-            isStarting = false
-            continuation.resume(throwing: LanTransferError(
-                httpStatus: "500 Internal Server Error",
-                code: .importFailed,
-                message: "无法启动局域网临时端口监听。"
-            ))
+            finishPendingStartLocked(bindGen: bindGen, result: .failure(LanTransferError(
+                httpStatus: "500 Internal Server Error", code: .importFailed, message: "无法启动局域网临时端口监听。"
+            )))
             return
         }
         let port = candidates[index]
@@ -162,17 +157,19 @@ final class LanTransferServer: @unchecked Sendable {
         do {
             candidate = try NWListener(using: params, on: port)
         } catch {
-            tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, continuation: continuation)
+            tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, bindGen: bindGen)
             return
         }
+        pendingCandidate = candidate
         var settled = false
         let timeout = DispatchWorkItem { [weak self] in
-            guard !settled else { return }
+            guard let self, !settled, self.bindGeneration == bindGen else { return }
             settled = true
-            candidate.stateUpdateHandler = nil
-            candidate.cancel()
-            self?.tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, continuation: continuation)
+            self.clearPendingCandidateLocked(candidate)
+            self.tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, bindGen: bindGen)
         }
+        pendingTimeoutItem?.cancel()
+        pendingTimeoutItem = timeout
         candidate.newConnectionHandler = { [weak self, weak candidate] conn in
             guard let self, let candidate, self.listener === candidate else {
                 conn.cancel()
@@ -181,24 +178,25 @@ final class LanTransferServer: @unchecked Sendable {
             self.acceptLocked(conn)
         }
         candidate.stateUpdateHandler = { [weak self] state in
-            guard let self, !settled else { return }
+            guard let self, !settled, self.bindGeneration == bindGen else { return }
             switch state {
             case .ready:
                 settled = true
                 timeout.cancel()
+                self.pendingTimeoutItem = nil
+                self.pendingCandidate = nil
                 self.activateListenerLocked(candidate, fallbackPort: port.rawValue, targetIPs: targetIPs)
-                continuation.resume(returning: self.statusLocked())
+                self.finishPendingStartLocked(bindGen: bindGen, result: .success(self.statusLocked()))
             case .failed:
                 settled = true
                 timeout.cancel()
-                candidate.stateUpdateHandler = nil
-                candidate.cancel()
-                self.tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, continuation: continuation)
+                self.clearPendingCandidateLocked(candidate)
+                self.tryBindLocked(candidates: candidates, index: index + 1, targetIPs: targetIPs, bindGen: bindGen)
             case .cancelled:
                 settled = true
                 timeout.cancel()
-                self.isStarting = false
-                continuation.resume(throwing: CancellationError())
+                self.clearPendingCandidateLocked(candidate)
+                self.finishPendingStartLocked(bindGen: bindGen, result: .failure(CancellationError()))
             default:
                 break
             }
@@ -207,17 +205,34 @@ final class LanTransferServer: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 3.0, execute: timeout)
     }
 
-    private func activateListenerLocked(_ candidate: NWListener, fallbackPort: UInt16, targetIPs: [String]) {
-        stopLocked()
+    private func clearPendingCandidateLocked(_ candidate: NWListener) {
+        if pendingCandidate === candidate { pendingCandidate = nil }
+        candidate.stateUpdateHandler = nil
+        candidate.newConnectionHandler = nil
+        candidate.cancel()
+    }
+
+    private func finishPendingStartLocked(bindGen: UInt64, result: Result<LanTransferStatusSnapshot, Error>) {
+        guard bindGeneration == bindGen else { return }
         isStarting = false
-        generation &+= 1
+        pendingTimeoutItem?.cancel()
+        pendingTimeoutItem = nil
+        let cont = pendingStartContinuation
+        pendingStartContinuation = nil
+        cont?.resume(with: result)
+    }
+
+    private func activateListenerLocked(_ candidate: NWListener, fallbackPort: UInt16, targetIPs: [String]) {
+        stopActiveListenerOnlyLocked()
+        let activeGen = generation
         listener = candidate
         activePort = candidate.port?.rawValue ?? fallbackPort
         activeIPs = targetIPs
         gate = LanTransferPinGate(pin: LanTransferPolicy.generatePin(), now: clock())
         candidate.stateUpdateHandler = { [weak self] nextState in
             if case .failed = nextState {
-                self?.stopLocked()
+                guard let self, self.currentGeneration == activeGen else { return }
+                self.stopLocked()
             }
         }
         startIdleTimerLocked()
@@ -237,6 +252,22 @@ final class LanTransferServer: @unchecked Sendable {
 
     func stopLocked() {
         isStarting = false
+        bindGeneration &+= 1
+        pendingTimeoutItem?.cancel()
+        pendingTimeoutItem = nil
+        if let pending = pendingCandidate {
+            pendingCandidate = nil
+            pending.stateUpdateHandler = nil
+            pending.newConnectionHandler = nil
+            pending.cancel()
+        }
+        let pendingCont = pendingStartContinuation
+        pendingStartContinuation = nil
+        pendingCont?.resume(throwing: CancellationError())
+        stopActiveListenerOnlyLocked()
+    }
+
+    private func stopActiveListenerOnlyLocked() {
         generation &+= 1
         idleTimer?.cancel()
         idleTimer = nil
@@ -292,28 +323,15 @@ final class LanTransferServer: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
-    func isAllowedRequest(origin: String?, host: String?) -> Bool {
-        Self.isAllowedRequest(origin: origin, host: host, activePort: activePort, activeIPs: activeIPs)
+    func validateRequestOrigin(headers: [String: String]) -> (status: String, message: String)? {
+        LanTransferHttpGuards.validateRequestOrigin(headers: headers, activePort: activePort, activeIPs: activeIPs)
     }
 
-    static func isAllowedRequest(
-        origin: String?,
-        host: String?,
-        activePort: UInt16,
-        activeIPs: [String]
-    ) -> Bool {
-        guard let hostClean = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !hostClean.isEmpty else {
-            return origin == nil
-        }
-        let allowedHosts = Set((activeIPs + ["127.0.0.1", "localhost"]).map { "\($0):\(activePort)".lowercased() })
-        guard allowedHosts.contains(hostClean) else {
-            return false
-        }
-        if let origin {
-            return LanTransferHttpSession.isSameOrigin(origin: origin, host: hostClean)
-        }
-        return true
+    static func isAllowedRequest(origin: String?, host: String?, activePort: UInt16, activeIPs: [String]) -> Bool {
+        var hdrs: [String: String] = [:]
+        if let host { hdrs["host"] = host }
+        if let origin { hdrs["origin"] = origin }
+        return LanTransferHttpGuards.validateRequestOrigin(headers: hdrs, activePort: activePort, activeIPs: activeIPs) == nil
     }
 
     var currentGeneration: UInt64 { generation }

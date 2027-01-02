@@ -175,6 +175,7 @@ actor StreamingTtsArbiter {
             activeSynthItem = nil
             activeSynthFlag = nil
         }
+        guard request.generationEpoch == generationEpoch else { return }
         if let idx = turns.firstIndex(where: { $0.turnId == request.turnId }) {
             turns[idx].inFlightSynthCount = max(0, turns[idx].inFlightSynthCount - 1)
         }

@@ -36,8 +36,9 @@ final class WebMessageBridgeDispatcher {
             "lanTransferStart", "lanTransferStatus", "lanTransferStop", "lanTransferRotatePin",
             "lanTransferImportItem", "lanTransferDeleteItem",
             "officeFilesSave", "officeFilesList", "officeFilesRead", "officeFilesShare",
-            "officeFilesDelete", "officeFilesClear", "officeExtractPdf", "officeOcrImage",
-            "extractPdfText"
+            "officeFilesRename", "officeFilesDelete", "officeFilesClear",
+            "officeExtractPdf", "officeOcrImage", "extractPdfText",
+            "officeVoiceNoteStart", "officeVoiceNoteStop"
     );
 
     interface ReplySink {

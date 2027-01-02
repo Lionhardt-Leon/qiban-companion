@@ -268,6 +268,7 @@ struct QibanBackupEnvironment: Sendable {
     let memoryIndex: UnifiedMemoryIndex?
     let assistantMemoryStore: AssistantMemoryStore?
     let assistantTaskStore: AssistantTaskStore?
+    let cardGameLibrary: CardGameLibrary?
     let appVersion: String
 
     init(
@@ -277,6 +278,7 @@ struct QibanBackupEnvironment: Sendable {
         memoryIndex: UnifiedMemoryIndex? = .shared,
         assistantMemoryStore: AssistantMemoryStore? = nil,
         assistantTaskStore: AssistantTaskStore? = nil,
+        cardGameLibrary: CardGameLibrary? = nil,
         appVersion: String = QibanBackupPolicy.currentAppVersion()
     ) {
         self.chatLibrary = chatLibrary
@@ -285,6 +287,7 @@ struct QibanBackupEnvironment: Sendable {
         self.memoryIndex = memoryIndex
         self.assistantMemoryStore = assistantMemoryStore
         self.assistantTaskStore = assistantTaskStore
+        self.cardGameLibrary = cardGameLibrary
         self.appVersion = appVersion
     }
 }

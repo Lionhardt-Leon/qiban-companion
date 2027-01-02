@@ -11,6 +11,7 @@ import { resolveEffectiveParams } from './mode_params.js';
 import { loadMcpConfig, shouldEnableMcpForConversation } from './mcp_client.js';
 import { resolveRpgContext, upsertRpgCampaign, upsertRpgSlot } from './rpg_store.js';
 import { bindReplyLengthControl, guardProSwitchOrRun, hideProColdSwitchBar, renderReplyLengthControl } from './ui_pro_guard.js';
+import { iconSvg } from './ui_icons.js';
 
 export { hideProColdSwitchBar };
 
@@ -97,6 +98,15 @@ export function renderComposerControls({ conv = null, store = null, busy = false
   if (cb) {
     cb.disabled = !canContinue;
     cb.classList.toggle('is-muted', !canContinue);
+  }
+
+  const sb = $('btn-send');
+  if (sb) {
+    const label = busy ? '停止生成' : '发送';
+    sb.innerHTML = iconSvg(busy ? 'stop' : 'send', 18);
+    sb.classList.toggle('is-stop', Boolean(busy));
+    sb.setAttribute('aria-label', label);
+    sb.setAttribute('title', label);
   }
 
   const rpgChoiceBtn = $('pill-rpg-choices');

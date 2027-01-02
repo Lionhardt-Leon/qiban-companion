@@ -27,6 +27,7 @@ final class FakeUnifiedMemoryStoreOps implements UnifiedMemoryStoreOps {
     final AtomicInteger totalStoreOps = new AtomicInteger();
     final AtomicLong simulatedWalBytes = new AtomicLong();
     final AtomicBoolean simulateBusy = new AtomicBoolean(false);
+    final AtomicBoolean simulateWriteFailure = new AtomicBoolean(false);
 
     FakeUnifiedMemoryStoreOps(UnifiedMemoryCore.SearchEngine engine) {
         this.engine = engine;
@@ -43,6 +44,7 @@ final class FakeUnifiedMemoryStoreOps implements UnifiedMemoryStoreOps {
     @Override
     public int upsertBatch(List<UnifiedMemoryCore.PreparedItem> batch) {
         ensureOpen();
+        if (simulateWriteFailure.get()) return -1;
         for (UnifiedMemoryCore.PreparedItem p : batch) {
             items.put(p.id(), p);
         }
@@ -65,17 +67,20 @@ final class FakeUnifiedMemoryStoreOps implements UnifiedMemoryStoreOps {
     }
 
     @Override
-    public void replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> batch) {
+    public boolean replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> batch) {
         ensureOpen();
+        if (simulateWriteFailure.get()) return false;
         items.values().removeIf(p -> "chat".equals(p.source()) && !p.id().startsWith("chat:rol_"));
         for (UnifiedMemoryCore.PreparedItem p : batch) {
             items.put(p.id(), p);
         }
+        return true;
     }
 
     @Override
     public int deleteBatch(List<String> ids) {
         ensureOpen();
+        if (simulateWriteFailure.get()) return -1;
         int n = 0;
         for (String id : ids) {
             items.remove(id);
@@ -87,6 +92,7 @@ final class FakeUnifiedMemoryStoreOps implements UnifiedMemoryStoreOps {
     @Override
     public int deleteScope(String rpgScope) {
         ensureOpen();
+        if (simulateWriteFailure.get()) return -1;
         int before = items.size();
         items.values().removeIf(p -> p.scope().equals(rpgScope));
         return before - items.size();

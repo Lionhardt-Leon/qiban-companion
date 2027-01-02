@@ -49,10 +49,19 @@ extension LanTransferServer {
         }
         let method = String(parts[0]).uppercased()
         let rawPath = String(parts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
-        let headers = LanTransferHttpSession.parseHeaders(lines)
+        let headers: [String: String]
+        do {
+            headers = try LanTransferHttpSession.parseHeadersStrict(lines)
+        } catch let err as LanTransferError {
+            sendJSONLocked(session, status: err.httpStatus, payload: err.toPayload())
+            return
+        } catch {
+            sendJSONLocked(session, status: "400 Bad Request", payload: ["ok": false, "error": "请求头无效。"])
+            return
+        }
 
-        if !isAllowedRequest(origin: headers["origin"], host: headers["host"]) {
-            sendJSONLocked(session, status: "403 Forbidden", payload: ["ok": false, "error": "禁止跨站访问。"])
+        if let originErr = validateRequestOrigin(headers: headers) {
+            sendJSONLocked(session, status: originErr.status, payload: ["ok": false, "error": originErr.message])
             return
         }
         if method == "GET" && (rawPath == "/" || rawPath == "/index.html") {
@@ -84,7 +93,11 @@ extension LanTransferServer {
             return
         }
         do {
-            session.upload = try LanTransferHttpSession.prepareUploadState(headers: headers, inboxStore: inboxStore)
+            session.upload = try LanTransferHttpSession.prepareUploadState(
+                headers: headers,
+                inboxStore: inboxStore,
+                now: clock()
+            )
             try appendUploadLocked(session, data: bodyPrefix)
         } catch let err as LanTransferError {
             sendJSONLocked(session, status: err.httpStatus, payload: err.toPayload())
@@ -125,6 +138,10 @@ extension LanTransferServer {
 
     private func appendUploadLocked(_ session: LanTransferHttpSession, data: Data) throws {
         guard var up = session.upload else { return }
+        let now = clock()
+        if now > up.uploadDeadline {
+            throw LanTransferError(httpStatus: "408 Request Timeout", code: .badRequest, message: "上传超时（超过 10 分钟限制）。")
+        }
         if !data.isEmpty {
             let remain = up.expectedLength >= up.written ? (up.expectedLength - up.written) : 0
             if UInt64(data.count) > remain || up.written + UInt64(data.count) > up.maxBytes {
@@ -132,9 +149,14 @@ extension LanTransferServer {
             }
             try LanTransferHttpSession.writeChunks(data, to: up.handle, maxCount: data.count)
             up.written += UInt64(data.count)
+            up.bytesSinceLastTouch += UInt64(data.count)
+            if up.bytesSinceLastTouch >= UInt64(LanTransferPolicy.streamChunkBytes) {
+                up.bytesSinceLastTouch = 0
+                gate?.touch(now: now)
+            }
             session.upload = up
-            gate?.touch(now: clock())
-            resetTimeoutLocked(session, seconds: 30.0)
+            let stallBudget = min(30.0, max(1.0, up.uploadDeadline - now))
+            resetTimeoutLocked(session, seconds: stallBudget)
         }
         if up.written >= up.expectedLength {
             finishUploadLocked(session)
@@ -216,6 +238,7 @@ extension LanTransferServer {
 
     private func sendRawAndCloseLocked(_ session: LanTransferHttpSession, response: Data) {
         session.cleanupUploadTempFile()
+        resetTimeoutLocked(session, seconds: LanTransferPolicy.writeTimeoutSeconds)
         session.connection.send(content: response, completion: .contentProcessed { [weak self, weak session] _ in
             guard let self, let session else { return }
             self.closeSessionLocked(session)

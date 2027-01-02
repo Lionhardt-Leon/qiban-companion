@@ -248,7 +248,7 @@ final class AssistantTaskBridge: @unchecked Sendable {
             kind: kind,
             dueAtMs: dueAtMs,
             repeatRule: AssistantTaskRepeatRule.normalize(body["repeatRule"] as? String),
-            domain: AssistantTaskDomain.normalize(body["domain"] as? String),
+            domain: try CompanionReminderSupport.requireDomain(body["domain"] as? String),
             characterId: body["characterId"] as? String,
             characterName: body["characterName"] as? String,
             sessionId: body["sessionId"] as? String
@@ -264,9 +264,7 @@ final class AssistantTaskBridge: @unchecked Sendable {
         let kind: AssistantTaskKind? = (body["kind"] as? String).map { AssistantTaskKind.normalize($0, hasDueAt: dueAtMs != nil) }
         let repeatRule: AssistantTaskRepeatRule? = (body["repeatRule"] as? String).map { AssistantTaskRepeatRule.normalize($0) }
         let status: AssistantTaskStatus? = (body["status"] as? String).map { AssistantTaskStatus.normalize($0) }
-        let expectedDomain: AssistantTaskDomain? = (body["domain"] as? String).flatMap { raw in
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : AssistantTaskDomain.normalize(raw)
-        }
+        let expectedDomain = try CompanionReminderSupport.requireDomain(body["domain"] as? String)
         guard let task = try await store.update(AssistantTaskUpdatePatch(
             id: id, title: body["title"] as? String, notes: body["notes"] as? String,
             kind: kind, dueAtMs: dueAtMs, clearDueAt: clearDueAt, repeatRule: repeatRule, status: status,
@@ -293,7 +291,9 @@ final class AssistantTaskBridge: @unchecked Sendable {
         var notesOut: [String] = []
         if let note = notif.permissionNote, !note.isEmpty { notesOut.append(note) }
         var synced = task.calendarSynced
-        if syncToCalendar {
+        if syncToCalendar && task.domain == .companion {
+            notesOut.append(CompanionReminderSupport.companionCalendarSyncBlockedMessage)
+        } else if syncToCalendar {
             let target = task.kind == .plan ? "event" : "reminder"
             let calRes = await calendarSyncer.sync(task: task, target: target, allowPrompt: true)
             synced = calRes.synced || synced
@@ -315,23 +315,18 @@ final class AssistantTaskBridge: @unchecked Sendable {
 
     private func handleDelete(_ body: [String: Any]) async throws -> (String, Data) {
         let id = try requireId(body)
-        let expectedDomain: AssistantTaskDomain? = (body["domain"] as? String).flatMap { raw in
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : AssistantTaskDomain.normalize(raw)
-        }
+        let expectedDomain = try CompanionReminderSupport.requireDomain(body["domain"] as? String)
         let deleted = try await store.delete(id: id, expectedDomain: expectedDomain)
-        if deleted {
-            await scheduler.cancel(taskId: id)
-        }
+        if deleted { await scheduler.cancel(taskId: id) }
         return ("200 OK", AssistantTaskCodec.encodeJSON(["ok": true, "deleted": deleted, "id": id]))
     }
 
     private func handleSyncCalendar(_ body: [String: Any]) async throws -> (String, Data) {
         let id = try requireId(body)
-        let rawDom = (body["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedDomain = try CompanionReminderSupport.requireDomain(body["domain"] as? String)
         guard var task = await store.get(id: id) else { return errorJSON("404 Not Found", "task not found") }
-        if !rawDom.isEmpty && task.domain != AssistantTaskDomain.normalize(rawDom) {
-            return errorJSON("403 Forbidden", "task domain mismatch")
-        }
+        if task.domain != expectedDomain { return errorJSON("403 Forbidden", "task domain mismatch") }
+        if task.domain == .companion { return errorJSON("403 Forbidden", CompanionReminderSupport.companionCalendarSyncBlockedMessage) }
         let fallback = task.kind == .plan ? "event" : "reminder"
         let rawTarget = (body["target"] as? String ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
         let calRes = await calendarSyncer.sync(task: task, target: rawTarget.isEmpty ? fallback : rawTarget, allowPrompt: true)

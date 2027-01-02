@@ -247,7 +247,7 @@
     },
     async returnToHome(){
       if(!available)return {ok:false};
-      if(!window.QibanAudiobookActive)await window.QibanNative.stopAllSpeech?.().catch?.(()=>{});
+      if(!window.QibanAudiobookActive)await window.QibanNative.stopAllSpeech?.({passiveBackground:true}).catch?.(()=>{});
       await window.QibanNative.flush?.().catch?.(()=>{});
       try{return await call('returnToHome');}
       catch{return call('returnToCompanion');}
@@ -300,7 +300,11 @@
       document.dispatchEvent(new CustomEvent('qiban-resume',{detail:{source:'native'}}));
       return {suspended:false,visible:true};
     },
-    async stopAllSpeech(){stopWebSpeech();await call('stopSpeech');},
+    async stopAllSpeech(opts) {
+      stopWebSpeech();
+      const payload = opts?.passiveBackground === true ? { passiveBackground: true } : undefined;
+      await call('stopSpeech', payload);
+    },
     async spokenText(text){return (await call('speechText',{text})).text;},
     appSpeechEnabled(){return this.ttsEnabled() && localStorage.getItem('fritia_qiban_use_app_tts')!=='false';},
     async initialize(){

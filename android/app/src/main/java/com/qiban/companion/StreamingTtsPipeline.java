@@ -171,7 +171,7 @@ final class StreamingTtsPipeline implements AutoCloseable {
             return 0.0;
         }
         double cancelMs = 0.0;
-        if (effect.wasPlayingTurn() || player.isPlaying()) {
+        if (effect.wasPlayingTurn()) {
             cancelMs = player.fadeOutAndStop(StreamingTtsContract.DEFAULT_FADE_OUT_MS, effectiveReason);
             recordBargeInTelemetry(cancelMs);
         }

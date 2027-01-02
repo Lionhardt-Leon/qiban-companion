@@ -18,6 +18,14 @@ enum AssistantTaskDomain: String, Codable, CaseIterable, Equatable, Sendable {
         }
         return cleaned == Self.companion.rawValue ? Self.companion.rawValue : Self.office.rawValue
     }
+
+    static func parseStrict(_ raw: String?) -> AssistantTaskDomain? {
+        let cleaned = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.isEmpty || cleaned == Self.office.rawValue {
+            return .office
+        }
+        return cleaned == Self.companion.rawValue ? .companion : nil
+    }
 }
 
 struct CompanionNotificationTarget: Equatable, Sendable {
@@ -44,6 +52,14 @@ enum CompanionReminderSupport {
     static let maxCharacterIdLength = 120
     static let maxCharacterNameLength = 80
     static let openCompanionChatScript = "window.QibanNative?.openCompanionChat?.(payload);"
+    static let companionCalendarSyncBlockedMessage = "伴侣轻提醒仅保存在应用内，不支持同步至系统办公日历。"
+
+    static func requireDomain(_ raw: String?) throws -> AssistantTaskDomain {
+        guard let domain = AssistantTaskDomain.parseStrict(raw) else {
+            throw AssistantTaskStoreError.invalidDomain
+        }
+        return domain
+    }
 
     static func cleanOptionalField(_ raw: String?, maxLen: Int) -> String? {
         guard let raw else { return nil }

@@ -9,6 +9,7 @@ final class OfficeFilesBridge {
         "officeFilesSave",
         "officeFilesList",
         "officeFilesRead",
+        "officeFilesRename",
         "officeFilesShare",
         "officeFilesDelete",
         "officeFilesClear"
@@ -90,6 +91,9 @@ final class OfficeFilesBridge {
             }
             return out
 
+        case "officeFilesRename":
+            return try await handleRename(body)
+
         case "officeFilesShare":
             let id = body["id"] as? String ?? ""
             let resolved = try await Task.detached(priority: .userInitiated) {
@@ -142,5 +146,22 @@ final class OfficeFilesBridge {
         default:
             throw CompanionError.message("不支持的办公文件目录指令。")
         }
+    }
+
+    private func handleRename(_ body: [String: Any]) async throws -> [String: Any] {
+        let catalog = self.store
+        let id = body["id"] as? String ?? ""
+        let fileName = (body["fileName"] as? String)
+            ?? (body["newFileName"] as? String)
+            ?? (body["filename"] as? String)
+            ?? ""
+        let entry = try await Task.detached(priority: .userInitiated) {
+            try catalog.rename(id: id, newFileName: fileName)
+        }.value
+        return [
+            "ok": true,
+            "entry": entry.toDictionary(),
+            "item": entry.toDictionary()
+        ]
     }
 }

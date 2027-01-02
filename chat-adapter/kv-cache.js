@@ -651,8 +651,8 @@ export async function upsertUnifiedMemoryItems(items = []) {
 }
 
 export async function replaceChatUnifiedMemoryItems(items = []) {
-  const mapped = mapUnifiedMemoryItems(Array.isArray(items) ? items : [], 200);
-  const res = await postLocalMemory('api/memory/replace_chat', { items: mapped }, 500);
+  const mapped = mapUnifiedMemoryItems(Array.isArray(items) ? items : [], 2000);
+  const res = await postLocalMemory('api/memory/replace_chat', { items: mapped }, 3000);
   return Boolean(res?.ok);
 }
 

@@ -99,6 +99,7 @@ final class ChatMessageSqliteDb {
         if (db == null || !db.isOpen()) {
             return null;
         }
+        execPragmaQuery(db, ChatMessageSqlSchema.pragmaBusyTimeout(0));
         try (Cursor c = db.rawQuery(mode.pragmaSql, null)) {
             if (c != null && c.moveToFirst()) {
                 return UnifiedMemoryWalPolicy.CheckpointResult.fromPragmaRow(
@@ -109,6 +110,11 @@ final class ChatMessageSqliteDb {
             return UnifiedMemoryWalPolicy.isBusyException(err)
                     ? UnifiedMemoryWalPolicy.CheckpointResult.busyResult(mode, onMainThread)
                     : UnifiedMemoryWalPolicy.CheckpointResult.failedResult(mode, onMainThread);
+        } finally {
+            execPragmaQuery(
+                    db,
+                    ChatMessageSqlSchema.pragmaBusyTimeout(UnifiedMemoryWalPolicy.DEFAULT_BUSY_TIMEOUT_MS)
+            );
         }
     }
 

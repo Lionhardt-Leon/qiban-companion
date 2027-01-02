@@ -194,8 +194,8 @@ final class LanTransferServer implements AutoCloseable {
         }
     }
 
-    private synchronized boolean isAllowedHost(String host, String origin) {
-        return LanTransferHttpCodec.isAllowedHostAndOrigin(host, origin, activePort, activeIps);
+    private synchronized LanTransferPolicy.TransferException validateRequestOrigin(Map<String, String> headers) {
+        return LanTransferHttpCodec.validateRequestOrigin(headers, activePort, activeIps);
     }
 
     private void handleConnection(Socket socket) throws Exception {
@@ -212,10 +212,9 @@ final class LanTransferServer implements AutoCloseable {
             return;
         }
         Map<String, String> headers = req.headers();
-        String origin = headers.get("origin");
-        String host = headers.get("host");
-        if (!isAllowedHost(host, origin)) {
-            LanTransferHttpCodec.sendJson(out, 403, "Forbidden", LanTransferHttpCodec.jsonError("禁止跨站访问。"), null);
+        LanTransferPolicy.TransferException originErr = validateRequestOrigin(headers);
+        if (originErr != null) {
+            LanTransferHttpCodec.sendJson(out, originErr.httpStatus, originErr.statusText, originErr.toPayload(), null);
             return;
         }
         if ("GET".equals(req.method()) && ("/".equals(req.path()) || "/index.html".equals(req.path()))) {

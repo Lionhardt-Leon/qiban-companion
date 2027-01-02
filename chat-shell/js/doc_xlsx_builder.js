@@ -93,7 +93,8 @@ function normalizeSingleSheet(raw, idx, usedLower) {
   const rows = rawRows
     .filter(r => Array.isArray(r) || (r && typeof r === 'object'))
     .map(r => (Array.isArray(r) ? r : (headers.length ? headers.map(h => r[h]) : Object.values(r))).map(normalizeCell));
-  const colCount = Math.max(headers.length, ...rows.map(r => r.length), 1);
+  let colCount = Math.max(headers.length, 1);
+  for (let i = 0; i < rows.length; i++) if (rows[i].length > colCount) colCount = rows[i].length;
   const colWidths = Array.from({ length: colCount }, (_, cIdx) => {
     let maxW = headers[cIdx] ? estimateDisplayWidth(headers[cIdx]) : 6;
     for (const row of rows) {

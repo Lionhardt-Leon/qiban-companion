@@ -26,6 +26,12 @@ function cleanText(val, maxLen = 8000) {
   return String(val ?? '').replace(/\r\n?/g, '\n').trim().slice(0, maxLen);
 }
 
+function maxColCount(headersLen, rows) {
+  let max = Math.max(headersLen, 1);
+  for (let i = 0; i < rows.length; i++) if (rows[i].length > max) max = rows[i].length;
+  return max;
+}
+
 function normalizeTableBlock(raw) {
   const headers = Array.isArray(raw?.headers) ? raw.headers.map(h => cleanText(h, 200)) : [];
   const rawRows = Array.isArray(raw?.rows) ? raw.rows : [];
@@ -33,7 +39,7 @@ function normalizeTableBlock(raw) {
     .filter(r => Array.isArray(r) || (r && typeof r === 'object'))
     .map(r => (Array.isArray(r) ? r : (headers.length ? headers.map(h => r[h]) : Object.values(r))).map(c => cleanText(c, 1000)));
   if (!headers.length && !rows.length) return null;
-  const colCount = Math.max(headers.length, ...rows.map(r => r.length), 1);
+  const colCount = maxColCount(headers.length, rows);
   const pad = arr => Array.from({ length: colCount }, (_, i) => arr[i] ?? '');
   return { type: 'table', headers: headers.length ? pad(headers) : [], rows: rows.map(pad) };
 }
@@ -153,14 +159,13 @@ export function normalizeDocxSpec(raw) {
 
 function buildRunXml(text, opts = {}) {
   const rPr = [];
+  if (opts.code) rPr.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="Microsoft YaHei"/>');
   if (opts.bold) rPr.push('<w:b/><w:bCs/>');
   if (opts.italic) rPr.push('<w:i/><w:iCs/>');
+  if (opts.code) rPr.push('<w:color w:val="1E293B"/>');
+  else if (opts.color) rPr.push(`<w:color w:val="${opts.color}"/>`);
   if (opts.highlight) rPr.push('<w:highlight w:val="yellow"/>');
-  if (opts.code) {
-    rPr.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="Microsoft YaHei"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/><w:color w:val="1E293B"/>');
-  } else if (opts.color) {
-    rPr.push(`<w:color w:val="${opts.color}"/>`);
-  }
+  if (opts.code) rPr.push('<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>');
   const rPrXml = rPr.length ? `<w:rPr>${rPr.join('')}</w:rPr>` : '';
   const runs = String(text ?? '').split('\n').map((line, i) => `${i > 0 ? '<w:br/>' : ''}<w:t xml:space="preserve">${escapeXml(line)}</w:t>`);
   return `<w:r>${rPrXml}${runs.join('')}</w:r>`;
@@ -177,7 +182,7 @@ function buildInlineRunsXml(text, baseOpts = {}) {
 }
 
 function buildTableXml(block) {
-  const colCount = Math.max(block.headers.length, ...block.rows.map(r => r.length), 1);
+  const colCount = maxColCount(block.headers.length, block.rows);
   const colWidth = Math.max(900, Math.floor(9360 / colCount));
   const gridCols = Array.from({ length: colCount }, () => `<w:gridCol w:w="${colWidth}"/>`).join('');
   const renderCell = (text, isHeader, fillHex) => {
@@ -210,11 +215,11 @@ function buildBodyXml(spec) {
     } else if (b.type === 'list') {
       b.items.forEach((item, idx) => {
         const marker = b.ordered ? `${idx + 1}. ` : '• ';
-        parts.push(`<w:p><w:pPr><w:ind w:left="420" w:hanging="240"/><w:spacing w:after="80" w:line="300" w:lineRule="auto"/></w:pPr>${buildRunXml(marker, { bold: true, color: '3B5B8C' })}${buildInlineRunsXml(item)}</w:p>`);
+        parts.push(`<w:p><w:pPr><w:spacing w:after="80" w:line="300" w:lineRule="auto"/><w:ind w:left="420" w:hanging="240"/></w:pPr>${buildRunXml(marker, { bold: true, color: '3B5B8C' })}${buildInlineRunsXml(item)}</w:p>`);
       });
     } else if (b.type === 'callout') {
       const titleRun = b.title ? buildRunXml(`${b.title}\n`, { bold: true, color: '1E3A5F' }) : '';
-      parts.push(`<w:p><w:pPr><w:pBdr><w:left w:val="single" w:sz="24" w:space="12" w:color="3B5B8C"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/><w:ind w:left="200" w:right="160"/><w:spacing w:before="120" w:after="160" w:line="300" w:lineRule="auto"/></w:pPr>${titleRun}${buildInlineRunsXml(b.text)}</w:p>`);
+      parts.push(`<w:p><w:pPr><w:pBdr><w:left w:val="single" w:sz="24" w:space="12" w:color="3B5B8C"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/><w:spacing w:before="120" w:after="160" w:line="300" w:lineRule="auto"/><w:ind w:left="200" w:right="160"/></w:pPr>${titleRun}${buildInlineRunsXml(b.text)}</w:p>`);
     } else if (b.type === 'divider') {
       parts.push('<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/></w:pBdr><w:spacing w:before="100" w:after="140"/></w:pPr></w:p>');
     } else if (b.type === 'table') {
@@ -229,7 +234,7 @@ function buildBodyXml(spec) {
 const STYLE_DEFS = [
   ['Title', 'Title', '<w:spacing w:after="100"/>', '<w:b/><w:color w:val="0F172A"/><w:sz w:val="40"/><w:szCs w:val="40"/>'],
   ['Subtitle', 'Subtitle', '<w:spacing w:after="220"/>', '<w:color w:val="64748B"/><w:sz w:val="22"/><w:szCs w:val="22"/>'],
-  ['Heading1', 'heading 1', '<w:spacing w:before="260" w:after="120"/><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/></w:pBdr>', '<w:b/><w:color w:val="1E3A5F"/><w:sz w:val="30"/><w:szCs w:val="30"/>'],
+  ['Heading1', 'heading 1', '<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="CBD5E1"/></w:pBdr><w:spacing w:before="260" w:after="120"/>', '<w:b/><w:color w:val="1E3A5F"/><w:sz w:val="30"/><w:szCs w:val="30"/>'],
   ['Heading2', 'heading 2', '<w:spacing w:before="220" w:after="100"/>', '<w:b/><w:color w:val="2B4C7E"/><w:sz w:val="26"/><w:szCs w:val="26"/>'],
   ['Heading3', 'heading 3', '<w:spacing w:before="180" w:after="80"/>', '<w:b/><w:color w:val="334155"/><w:sz w:val="23"/><w:szCs w:val="23"/>']
 ];

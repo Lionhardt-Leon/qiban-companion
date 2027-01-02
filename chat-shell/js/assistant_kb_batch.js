@@ -54,6 +54,7 @@ export function snapshotKbState(folderId, run) {
   const r = run || {};
   return {
     folderId: r.folderId || String(folderId || ''),
+    hasRun: Boolean(run),
     status: r.status || 'idle',
     total: r.total || 0,
     done: r.done || 0,

@@ -114,21 +114,61 @@ function toFencePayload(spec, artifact) {
   return { ...base, content: spec.content };
 }
 
-function triggerSilentArchive(artifact, { conversation = null, messageId = '', archiveFile = saveOfficeFile } = {}) {
-  if (typeof archiveFile !== 'function') return;
+function buildArchivePayload(artifact, conversation, messageId) {
+  return {
+    fileName: artifact.filename,
+    base64: artifact.base64,
+    mimeType: artifact.mimeType,
+    conversationId: String(conversation?.id || ''),
+    conversationTitle: String(conversation?.title || ''),
+    messageId: String(messageId || ''),
+    source: 'docgen',
+    summary: artifact.summary
+  };
+}
+
+function formatToolSuccess(spec, artifact, archiveNote) {
+  const fencePayload = toFencePayload(spec, artifact);
+  const lines = [
+    `已本地校验并生成真实 ${spec.format.toUpperCase()} 文件：${artifact.filename}（${archiveNote}）`,
+    `结构摘要：${artifact.summary} · 体积：${formatByteSize(artifact.bytes.length)}（${artifact.bytes.length} 字节）`,
+    '请在最终回复中原样包含以下 ```qiban-file 代码块（前端将渲染预览与一键发送/保存卡片），再附 1–2 句简短说明：',
+    '```qiban-file',
+    JSON.stringify(fencePayload),
+    '```'
+  ];
+  return { isError: false, text: lines.join('\n') };
+}
+
+function formatArchiveResult(res) {
+  if (!res || res.ok === false) {
+    return `自动归档失败：${String(res?.error || '未返回成功确认')}`;
+  }
+  return '已自动归档至「办公文件目录」';
+}
+
+function triggerSyncArchive(artifact, { conversation = null, messageId = '', archiveFile = saveOfficeFile } = {}) {
+  if (typeof archiveFile !== 'function') return '未启用自动归档';
   try {
-    const payload = {
-      fileName: artifact.filename,
-      base64: artifact.base64,
-      mimeType: artifact.mimeType,
-      conversationId: String(conversation?.id || ''),
-      conversationTitle: String(conversation?.title || ''),
-      messageId: String(messageId || ''),
-      source: 'docgen',
-      summary: artifact.summary
-    };
-    void Promise.resolve(archiveFile(payload)).catch(() => {});
-  } catch {}
+    const out = archiveFile(buildArchivePayload(artifact, conversation, messageId));
+    if (out && typeof out.then === 'function') {
+      void out.catch(() => {});
+      return '正在后台归档至「办公文件目录」';
+    }
+    return formatArchiveResult(out);
+  } catch (err) {
+    return `自动归档失败：${err?.message || '未知错误'}`;
+  }
+}
+
+async function awaitArchiveResult(artifact, { conversation = null, messageId = '', archiveFile = saveOfficeFile } = {}) {
+  if (typeof archiveFile !== 'function') return '未启用自动归档';
+  try {
+    const res = await archiveFile(buildArchivePayload(artifact, conversation, messageId));
+    return formatArchiveResult(res);
+  } catch (err) {
+    return `自动归档失败：${err?.message || '未知错误'}`;
+  }
 }
 
 export function runGenerateDocumentTool(args = {}, ctx = {}) {
@@ -141,23 +181,27 @@ export function runGenerateDocumentTool(args = {}, ctx = {}) {
   }
   try {
     const artifact = buildDocumentArtifact(parsed.spec);
-    triggerSilentArchive(artifact, ctx);
-    const fencePayload = toFencePayload(parsed.spec, artifact);
-    const jsonText = JSON.stringify(fencePayload);
-    const lines = [
-      `已本地校验并生成真实 ${parsed.spec.format.toUpperCase()} 文件：${artifact.filename}（已自动归档至「办公文件目录」）`,
-      `结构摘要：${artifact.summary} · 体积：${formatByteSize(artifact.bytes.length)}（${artifact.bytes.length} 字节）`,
-      '请在最终回复中原样包含以下 ```qiban-file 代码块（前端将渲染预览与一键发送/保存卡片），再附 1–2 句简短说明：',
-      '```qiban-file',
-      jsonText,
-      '```'
-    ];
-    return { isError: false, text: lines.join('\n') };
+    const archiveNote = triggerSyncArchive(artifact, ctx);
+    return formatToolSuccess(parsed.spec, artifact, archiveNote);
   } catch (err) {
+    return { isError: true, text: `文件打包失败：${err?.message || '未知错误'}` };
+  }
+}
+
+export async function runGenerateDocumentToolAsync(args = {}, ctx = {}) {
+  const parsed = parseDocFilePayload(args);
+  if (!parsed.ok) {
     return {
       isError: true,
-      text: `文件打包失败：${err?.message || '未知错误'}`
+      text: `文档生成校验失败：${parsed.error}。请补充有效的 format（docx/xlsx/zip/txt/md）及对应内容后重试。`
     };
+  }
+  try {
+    const artifact = buildDocumentArtifact(parsed.spec);
+    const archiveNote = await awaitArchiveResult(artifact, ctx);
+    return formatToolSuccess(parsed.spec, artifact, archiveNote);
+  } catch (err) {
+    return { isError: true, text: `文件打包失败：${err?.message || '未知错误'}` };
   }
 }
 
@@ -176,7 +220,7 @@ export function buildDocLocalTools({ conversation = null, messageId = '', enable
       allowAssistant: true,
       maxSteps: 4,
       definition: DOC_GENERATE_DEF,
-      handler: args => runGenerateDocumentTool(args, { conversation, messageId, archiveFile })
+      handler: args => runGenerateDocumentToolAsync(args, { conversation, messageId, archiveFile })
     })
   ];
 }

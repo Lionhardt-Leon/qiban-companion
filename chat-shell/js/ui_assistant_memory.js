@@ -89,6 +89,9 @@ export function openAssistantMemoryModal(container, { showToast, onUpdated } = {
     render();
     try {
       await fn();
+    } catch (err) {
+      statusBanner = String(err?.message || '操作失败，请重试');
+      showToast?.(statusBanner);
     } finally {
       busy = false;
       render();
@@ -218,6 +221,11 @@ export function openAssistantMemoryModal(container, { showToast, onUpdated } = {
       const id = delBtn.dataset.amDel || '';
       await runAction(async () => {
         const res = await deleteAssistantCoreMemory(id);
+        if (!res?.ok) {
+          statusBanner = res?.error || '删除失败，请重试';
+          showToast?.(statusBanner);
+          return;
+        }
         if (editingId === id) editingId = '';
         statusBanner = res?.deleted ? '已删除该条记忆。' : '';
         await reload(res);
@@ -232,6 +240,11 @@ export function openAssistantMemoryModal(container, { showToast, onUpdated } = {
       }
       await runAction(async () => {
         const res = await clearAssistantCoreMemory();
+        if (!res?.ok) {
+          statusBanner = res?.error || '清空失败，请重试';
+          showToast?.(statusBanner);
+          return;
+        }
         editingId = '';
         statusBanner = `已清空 ${res?.cleared || 0} 条助理记忆。`;
         await reload(res);

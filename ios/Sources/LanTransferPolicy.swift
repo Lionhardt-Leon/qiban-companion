@@ -139,6 +139,8 @@ struct LanTransferPinGate: Sendable {
 enum LanTransferPolicy {
     static let preferredPorts: [UInt16] = Array(49188...49198)
     static let idleTimeoutSeconds: TimeInterval = 15 * 60
+    static let maxUploadDurationSeconds: TimeInterval = 10 * 60
+    static let writeTimeoutSeconds: TimeInterval = 15.0
     static let maxFailedPinAttempts = 5
     static let pinLockoutSeconds: TimeInterval = 60
     static let streamChunkBytes = 65_536
@@ -208,11 +210,14 @@ enum LanTransferPolicy {
         let forbidden: Set<UnicodeScalar> = ["\"", "<", ">", "|", "*", "?"]
         var cleaned = ""
         for scalar in decoded.unicodeScalars {
-            if scalar.value < 0x20 || scalar.value == 0x7F || forbidden.contains(scalar) { continue }
+            if scalar.value < 0x20 || scalar.value == 0x7F || forbidden.contains(scalar)
+                || LanTransferHttpGuards.isBidiControlScalar(scalar) {
+                continue
+            }
             cleaned.unicodeScalars.append(scalar)
         }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", cleaned.utf8.count <= 180 else {
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.contains(".."), cleaned.utf8.count <= 180 else {
             throw LanTransferError(httpStatus: "400 Bad Request", code: .pathTraversal, message: "文件名无效或过长。")
         }
         let ext = (cleaned as NSString).pathExtension.lowercased()
@@ -229,7 +234,10 @@ enum LanTransferPolicy {
         let forbidden: Set<UnicodeScalar> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]
         var out = ""
         for scalar in decoded.unicodeScalars where out.count < 60 {
-            if scalar.value < 0x20 || scalar.value == 0x7F || forbidden.contains(scalar) { continue }
+            if scalar.value < 0x20 || scalar.value == 0x7F || forbidden.contains(scalar)
+                || LanTransferHttpGuards.isBidiControlScalar(scalar) {
+                continue
+            }
             out.unicodeScalars.append(scalar)
         }
         let clean = out.trimmingCharacters(in: .whitespacesAndNewlines)

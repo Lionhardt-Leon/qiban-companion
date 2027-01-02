@@ -3,13 +3,12 @@ package com.qiban.companion;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Canvas;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -18,7 +17,7 @@ import java.util.List;
 
 /**
  * Native Android customization dialog for {@link EdgeQuickRailView}, plus SharedPreferences
- * persistence and Canvas vector helpers for the "办公" briefcase icon and bottom "自定义" footer.
+ * persistence for rail slot visibility and ordering.
  */
 final class EdgeQuickRailEditorDialog {
     private EdgeQuickRailEditorDialog() {}
@@ -45,45 +44,6 @@ final class EdgeQuickRailEditorDialog {
         if (app != null && snapshot != null) {
             app.getPreferences(0).edit().putString(EdgeQuickRailConfig.PREF_KEY, EdgeQuickRailConfig.toJson(snapshot)).apply();
         }
-    }
-
-    static void drawOfficeBriefcase(Canvas canvas, float cx, float cy, float sizePx, int color, Paint paint) {
-        Paint.Style prevStyle = paint.getStyle();
-        float prevStroke = paint.getStrokeWidth();
-        int prevColor = paint.getColor();
-        float halfW = sizePx * 0.56f;
-        float halfH = sizePx * 0.40f;
-        float bodyTop = cy - halfH + sizePx * 0.08f;
-        float bodyBottom = cy + halfH + sizePx * 0.08f;
-        float stroke = Math.max(1.6f, sizePx * 0.115f);
-
-        paint.setColor(color);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(stroke);
-        canvas.drawRoundRect(new RectF(cx - halfW, bodyTop, cx + halfW, bodyBottom), sizePx * 0.16f, sizePx * 0.16f, paint);
-        float handleW = halfW * 0.46f;
-        canvas.drawArc(new RectF(cx - handleW, bodyTop - sizePx * 0.22f, cx + handleW, bodyTop + stroke * 0.4f), 180f, 180f, false, paint);
-        float midY = bodyTop + (bodyBottom - bodyTop) * 0.46f;
-        canvas.drawLine(cx - halfW + stroke * 0.4f, midY, cx + halfW - stroke * 0.4f, midY, paint);
-
-        paint.setStyle(prevStyle);
-        paint.setStrokeWidth(prevStroke);
-        paint.setColor(prevColor);
-    }
-
-    static void drawCustomizeFooter(
-            Canvas canvas, RectF panelRect, float divY, float footerH, float density,
-            boolean light, int primaryText, Paint paint, Paint textPaint
-    ) {
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(1f * density);
-        paint.setColor(light ? 0x1F262018 : 0x24FFFFFF);
-        canvas.drawLine(panelRect.left + 14f * density, divY, panelRect.right - 14f * density, divY, paint);
-        textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(12f * density);
-        textPaint.setFakeBoldText(false);
-        textPaint.setColor(Color.argb(165, Color.red(primaryText), Color.green(primaryText), Color.blue(primaryText)));
-        canvas.drawText("自定义", panelRect.centerX(), divY + footerH * 0.58f, textPaint);
     }
 
     static void show(MainActivity app, EdgeQuickRailView railView, TapticAudioEngine taptic) {
@@ -124,7 +84,9 @@ final class EdgeQuickRailEditorDialog {
         listBox.setPadding(0, app.dp(10), 0, 0);
         ScrollView scroll = new ScrollView(app);
         scroll.addView(listBox);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, app.dp(360)));
+        int screenH = app.getResources().getDisplayMetrics().heightPixels;
+        int maxListH = Math.max(app.dp(100), Math.min(app.dp(360), (int) (screenH * 0.44f)));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, maxListH));
 
         Runnable[] rebuildRef = new Runnable[1];
         rebuildRef[0] = () -> {
@@ -139,7 +101,11 @@ final class EdgeQuickRailEditorDialog {
         };
         rebuildRef[0].run();
 
-        AlertDialog dialog = new AlertDialog.Builder(app)
+        int themeRes = light
+                ? android.R.style.Theme_Material_Light_Dialog_Alert
+                : android.R.style.Theme_Material_Dialog_Alert;
+        int dialogBg = ThemeTokens.canvasColor(mode);
+        AlertDialog dialog = new AlertDialog.Builder(app, themeRes)
                 .setTitle("自定义侧滑快切栏")
                 .setView(root)
                 .setNeutralButton("恢复默认", null)
@@ -147,11 +113,33 @@ final class EdgeQuickRailEditorDialog {
                     if (taptic != null) taptic.play(TapticAudioEngine.Cue.CONFIRM, 0, 0f);
                 })
                 .create();
-        dialog.setOnShowListener(dlg -> dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            guardBanner.setVisibility(TextView.GONE);
-            state[0] = EdgeQuickRailConfig.defaultSnapshot();
-            applyChange(app, railView, taptic, state[0], TapticAudioEngine.Cue.HOME_ANCHOR, 0, rebuildRef[0]);
-        }));
+        dialog.setOnShowListener(dlg -> {
+            if (dialog.getWindow() != null) {
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(dialogBg);
+                bg.setCornerRadius(app.dp(18));
+                bg.setStroke(app.dp(1), light ? 0x22262018 : 0x24FFFFFF);
+                dialog.getWindow().setBackgroundDrawable(bg);
+            }
+            int titleId = app.getResources().getIdentifier("alertTitle", "id", "android");
+            TextView titleView = titleId != 0 ? dialog.findViewById(titleId) : null;
+            if (titleView != null) titleView.setTextColor(textPrimary);
+            Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (posBtn != null) {
+                posBtn.setTextColor(accent);
+                posBtn.setBackgroundColor(Color.TRANSPARENT);
+            }
+            Button neutralBtn = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            if (neutralBtn != null) {
+                neutralBtn.setTextColor(textSecondary);
+                neutralBtn.setBackgroundColor(Color.TRANSPARENT);
+                neutralBtn.setOnClickListener(v -> {
+                    guardBanner.setVisibility(TextView.GONE);
+                    state[0] = EdgeQuickRailConfig.defaultSnapshot();
+                    applyChange(app, railView, taptic, state[0], TapticAudioEngine.Cue.HOME_ANCHOR, 0, rebuildRef[0]);
+                });
+            }
+        });
         dialog.show();
     }
 
@@ -174,6 +162,7 @@ final class EdgeQuickRailEditorDialog {
 
         CheckBox cb = new CheckBox(app);
         cb.setChecked(visible);
+        cb.setButtonTintList(ColorStateList.valueOf(visible ? accent : textSecondary));
         cb.setAlpha(locked ? 0.55f : 1f);
         cb.setOnClickListener(v -> {
             boolean want = cb.isChecked();

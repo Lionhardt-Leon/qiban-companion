@@ -2579,11 +2579,20 @@ check(() => assert.ok(!JSON.stringify(secSnap).includes('sk-group-extra-secret-s
 
 // 21G. iOS URLSession connection pooling contracts (VoiceCallManager, APIClient, ChatModuleController, CompanionSenses)
 const voiceCallSwift = await readFile(join(ROOT, 'ios/Sources/VoiceCallManager.swift'), 'utf-8');
+const cleanupBagsSwift = await readFile(join(ROOT, 'ios/Sources/LifecycleCleanupBags.swift'), 'utf-8');
 const apiClientSwift = await readFile(join(ROOT, 'ios/Sources/APIClient.swift'), 'utf-8');
 const chatCtrlSwift = await readFile(join(ROOT, 'ios/Sources/ChatModuleController.swift'), 'utf-8');
 const sensesSwift = await readFile(join(ROOT, 'ios/Sources/CompanionSenses.swift'), 'utf-8');
 check(() => assert.ok(apiClientSwift.includes('static func makeSession') && apiClientSwift.includes('NoRedirects()'), 'APIClient provides reusable ephemeral session with NoRedirects'));
-check(() => assert.ok(voiceCallSwift.includes('callSession') && voiceCallSwift.includes('session: self.activeCallSession()') && voiceCallSwift.includes('callSession?.invalidateAndCancel()'), 'VoiceCallManager reuses pooled callSession and invalidates on hangUp/deinit'));
+check(() => assert.ok(
+  voiceCallSwift.includes('sessionBag = URLSessionInvalidationBag()') &&
+  voiceCallSwift.includes('session: self.activeCallSession()') &&
+  (voiceCallSwift.match(/sessionBag\.invalidateAndCancel\(\)/g) || []).length >= 2 &&
+  cleanupBagsSwift.includes('final class URLSessionInvalidationBag: @unchecked Sendable') &&
+  cleanupBagsSwift.includes('old.invalidateAndCancel()') &&
+  cleanupBagsSwift.includes('invalidateAndCancel()'),
+  'VoiceCallManager reuses pooled URLSessionInvalidationBag and invalidates on hangUp/deinit'
+));
 check(() => assert.ok(!chatCtrlSwift.includes('let session=ServiceClient.session()'), 'ChatModuleController Japanese translation reuses long-lived httpSession'));
 check(() => assert.ok(sensesSwift.includes('asrSession') && sensesSwift.includes('activeASRSession()') && sensesSwift.includes('asrSession?.invalidateAndCancel()'), 'CompanionSenses remote ASR reuses pooled asrSession'));
 
@@ -4839,7 +4848,7 @@ clearDiagLogs();
 
   // 29D. Dual-platform chat outer white nav bar removed while keeping safe-area-inset-top
   check(() => assert.ok(!iosViewSwift.includes('ellipsis.circle') && !iosViewSwift.includes('chatSpeechToggle') && /\.ignoresSafeArea\(\s*\.container\s*,\s*edges:\s*\.top\s*\)/.test(iosViewSwift), 'iOS ChatModuleView removes outer native white navbar & preserves top safe area via CSS env()'));
-  check(() => assert.ok(androidMainJava.includes('toolbar.setVisibility(View.GONE);') && androidMainJava.includes('root.setPadding(0,top,0,bottom);'), 'Android MainActivity hides native chat toolbar & preserves status bar safe-area padding'));
+  check(() => assert.ok(androidMainJava.includes('toolbar.setVisibility(View.GONE);') && androidMainJava.includes('root.setPadding(left, top, right, bottom);'), 'Android MainActivity hides native chat toolbar & preserves status bar safe-area padding'));
 
   // 29E. Dual-platform native Settings deduplication & 4-group IA
   for (const [label, src] of [['iOS CompanionHome.swift', iosHomeSwift], ['Android home.js', androidHomeSrc]]) {
@@ -5180,6 +5189,7 @@ clearDiagLogs();
   const iosChatView6d = await readFile(join(ROOT, 'ios/Sources/ChatModuleView.swift'), 'utf-8');
   const androidRail6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/EdgeQuickRailView.java'), 'utf-8');
   const androidMain6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/MainActivity.java'), 'utf-8');
+  const androidMainWin6d = await readFile(join(ROOT, 'android/app/src/main/java/com/qiban/companion/AndroidMainWindowSupport.java'), 'utf-8');
   const themeCss6d = await readFile(join(SHELL, 'styles', 'theme.css'), 'utf-8');
 
   check(() => assert.ok(iosRail6d.includes('DispatchQueue.main.asyncAfter(deadline: .now() + 0.016)') && androidRail6d.includes('post(() -> onSelect.accept('), 'Phase 6D Bug 2: EdgeQuickRail decouples release navigation to next render frame on both platforms'));
@@ -5198,7 +5208,7 @@ clearDiagLogs();
   const dmVis = computeHeaderActionVisibility({ conv: { type: 'private' }, nativeCallSupported: true });
   const grpVis = computeHeaderActionVisibility({ conv: { type: 'group' }, nativeCallSupported: true });
   check(() => assert.ok(dmVis.showCall === true && dmVis.showGroupVoice === false && dmVis.showTtsMute === true && dmVis.showMore === true && grpVis.showCall === false && grpVis.showGroupVoice === true, 'Phase 6D Polish 1: DM header keeps only 1 call + TTS mute + More; group chat shows group voice'));
-  check(() => assert.ok(iosTheme6d.includes('static func stageDarkPalette(') && iosHome6d.includes('.preferredColorScheme(chatVisible ? palette.colorScheme : .dark)') && androidMain6d.includes('!game&&!home&&ThemeTokens.isLight(chatTheme)'), 'Phase 6D Polish 2: 3D dark stage forces light status bar & dark frosted HUD even in Paper theme'));
+  check(() => assert.ok(iosTheme6d.includes('static func stageDarkPalette(') && iosHome6d.includes('.preferredColorScheme(chatVisible ? palette.colorScheme : .dark)') && androidMain6d.includes('AndroidMainWindowSupport.applySystemBars(this, page)') && androidMainWin6d.includes('!game && !home && ThemeTokens.isLight(chatTheme)'), 'Phase 6D Polish 2: 3D dark stage forces light status bar & dark frosted HUD even in Paper theme'));
 }
 
 // 33. Phase 8D: Managed model passthrough, actualModel req->actual telemetry, light-model summary & globalPrompt hot-sync

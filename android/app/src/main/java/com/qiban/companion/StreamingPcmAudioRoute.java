@@ -6,7 +6,10 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
+import android.os.Handler;
+import android.os.HandlerThread;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 
 /**
  * Android {@link AudioManager} headset/Bluetooth privacy detector and {@link AudioTrack} factory
@@ -72,7 +75,21 @@ final class StreamingPcmAudioRoute {
                 .build();
     }
 
-    static AudioDeviceCallback registerRemovalGuard(
+    interface FloatConsumer {
+        void accept(float value);
+    }
+
+    static final class RemovalGuard {
+        final AudioDeviceCallback callback;
+        final HandlerThread thread;
+
+        RemovalGuard(AudioDeviceCallback callback, HandlerThread thread) {
+            this.callback = callback;
+            this.thread = thread;
+        }
+    }
+
+    static RemovalGuard registerRemovalGuard(
             AudioManager audioManager,
             BooleanSupplier shouldBlockNow,
             Runnable onBlocked
@@ -88,21 +105,68 @@ final class StreamingPcmAudioRoute {
                 }
             }
         };
+        HandlerThread thread = new HandlerThread("qiban-audio-route");
         try {
-            audioManager.registerAudioDeviceCallback(cb, null);
-            return cb;
+            thread.start();
+            audioManager.registerAudioDeviceCallback(cb, new Handler(thread.getLooper()));
+            return new RemovalGuard(cb, thread);
         } catch (Throwable ignored) {
+            try {
+                thread.quitSafely();
+            } catch (Throwable ignoredQuit) {
+            }
             return null;
         }
     }
 
-    static void unregisterRemovalGuard(AudioManager audioManager, AudioDeviceCallback callback) {
-        if (audioManager == null || callback == null) {
+    static void unregisterRemovalGuard(AudioManager audioManager, RemovalGuard guard) {
+        if (guard == null) {
             return;
         }
-        try {
-            audioManager.unregisterAudioDeviceCallback(callback);
-        } catch (Throwable ignored) {
+        if (audioManager != null && guard.callback != null) {
+            try {
+                audioManager.unregisterAudioDeviceCallback(guard.callback);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (guard.thread != null) {
+            try {
+                guard.thread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static boolean runFadeOutWithEpoch(
+            Object lock,
+            int clampedFadeMs,
+            boolean wasPlaying,
+            float baseVolume,
+            BooleanSupplier isStillCurrent,
+            FloatConsumer applyVolumeLocked,
+            LongConsumer sleepFn,
+            Runnable pauseFlushResetLocked
+    ) {
+        if (wasPlaying) {
+            int steps = 4;
+            long stepMs = Math.max(1L, clampedFadeMs / steps);
+            for (int step = 1; step <= steps; step++) {
+                float stepVol = baseVolume * (steps - step) / (float) steps;
+                synchronized (lock) {
+                    if (!isStillCurrent.getAsBoolean()) {
+                        return false;
+                    }
+                    applyVolumeLocked.accept(stepVol);
+                }
+                sleepFn.accept(stepMs);
+            }
+        }
+        synchronized (lock) {
+            if (!isStillCurrent.getAsBoolean()) {
+                return false;
+            }
+            pauseFlushResetLocked.run();
+            return true;
         }
     }
 
@@ -173,6 +237,15 @@ final class StreamingPcmAudioRoute {
             Thread.sleep(ms);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    static void notifyLevelQuietly(java.util.function.Consumer<Float> listener, float level) {
+        if (listener != null) {
+            try {
+                listener.accept(level);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 }

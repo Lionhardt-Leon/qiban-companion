@@ -12,7 +12,7 @@ import { createThread, deleteThread, renameThread, switchMessageSwipe } from './
 import { processSelectedFiles } from './pdf_service.js';
 import { openOrCreateCharacterConversation } from './contacts_directory.js';
 import { maybeRunAutoSummary, maybeRunPreSendLazySummary } from './auto_summary.js';
-import { iconSvg, mountChromeIcons } from './ui_icons.js';
+import { mountChromeIcons } from './ui_icons.js';
 import { bindHeaderEvents, renderHeaderBar } from './ui_header.js';
 import { bindComposerControls, hideProColdSwitchBar, renderComposerControls, setControlsPopoverOpen } from './ui_composer_controls.js';
 import { createMoreDrawerOpener } from './ui_more_sheet.js';
@@ -71,7 +71,6 @@ function renderHeaderAndToolbar() {
   const conv = activeConv(), ch = convChar(conv), settings = getSettings(), provider = getDefaultChatProvider(settings);
   renderHeaderBar({ conv, character: ch, groupCount: groupMembers(conv).length, providerModel: provider?.model || '' });
   renderComposerControls({ conv, store: state.store, busy: state.busy });
-  const sb = $('btn-send'); sb.innerHTML = iconSvg(state.busy ? 'stop' : 'send', 18); sb.classList.toggle('is-stop', state.busy);
 }
 
 const renderAttachments = () => {

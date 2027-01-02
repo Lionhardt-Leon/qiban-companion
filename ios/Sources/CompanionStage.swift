@@ -111,6 +111,7 @@ import simd
     private var loadGeneration = UUID()
     private var pendingDecode: Task<LoadedCharacter, Error>?
     private var decodeOwner: UUID?
+    private let cancelBag = TaskCancelBag()
 
     private let library: CharacterLibrary
     private let decodeCharacter: @Sendable (URL) throws -> LoadedCharacter
@@ -119,6 +120,10 @@ import simd
          decode: @escaping @Sendable (URL) throws -> LoadedCharacter = { try CharacterLoader.load(url:$0) }) {
         self.library = library
         self.decodeCharacter = decode
+    }
+
+    deinit {
+        cancelBag.cancelAll()
     }
 
     @discardableResult func resume() -> Task<Void,Never>? {
@@ -137,9 +142,13 @@ import simd
         }
         pendingDecode = decode
         decodeOwner = ticket
+        cancelBag.set("decode") { decode.cancel() }
         return Task {
             defer {
-                if decodeOwner == ticket { pendingDecode = nil; decodeOwner = nil }
+                if decodeOwner == ticket {
+                    pendingDecode = nil
+                    decodeOwner = nil
+                }
                 if ticket == loadGeneration { loading = false }
             }
             do {
@@ -186,42 +195,53 @@ import simd
         StageLighting.update(loaded.scene,settings: EmbodimentPreferences.lighting())
         loaded.skeleton?.resetDynamics()
         elapsed = 0; lastTouchTime = -10
-        playback = Task {
+        let task = Task { [weak self] in
             let start = ProcessInfo.processInfo.systemUptime
             var deadline = start
             var previous = start
             do {
                 while !Task.isCancelled {
-                    let elapsed = ProcessInfo.processInfo.systemUptime - start
-                    self.elapsed = elapsed
-                    let now = ProcessInfo.processInfo.systemUptime
-                    let delta = now - previous; previous = now
-                    let blinkPhase = elapsed.truncatingRemainder(dividingBy: 4.2)
-                    let blink:Float = eyesClosed ? 1:Float(max(0, 1 - abs(blinkPhase - 4) / 0.09));currentBlink = blink
-                    let action = director.sample(now: ProcessInfo.processInfo.systemUptime)
-                    var freeMotion = procedural.sample(now: now)
-                    handWeight += ((hands.isEmpty ? 0:1)-handWeight)*Float(1-exp(-9*min(0.06,delta)))
-                    if handWeight>0.001 {
-                        let mask = hands.isEmpty ? releasingHands:hands
-                        freeMotion = ProceduralSample(token:bodyToken,pose:.init(time:0,leftHand:mask.contains("左手") ? [-0.2,1.45,0.2]:nil,rightHand:mask.contains("右手") ? [0.2,1.45,0.2]:nil),enter:handWeight,exit:0)
-                    }
-                    bodyYaw += (targetBodyYaw-bodyYaw)*(1-exp(-9*min(0.06,delta)));applyBodyPresentation()
-                    if action == nil, freeMotion == nil, activeAction != nil { activeAction = nil }
-                    if elapsed - lastTouchTime > 3, touchStatus != nil { touchStatus = nil }
-                    if let skeleton = loaded.skeleton {
-                        try skeleton.apply(sample: skeleton.motion.sample(at: elapsed), blink: blink, mouth: speechMouth, smile: freeMotion?.pose.smile ?? 0, gazeTarget:now<gazeUntil ? gazeTarget:nil,action: action,
-                            embodiment: EmbodimentFrame(elapsed: elapsed, delta: delta, settings: dynamicsSettings, procedural: freeMotion))
-                    } else if let package = loaded.package {
-                        try package.applyExpression(to: loaded.scene, blink: blink, mouth: speechMouth, smile: freeMotion?.pose.smile ?? 0)
-                    }
-                    let interval = loaded.skeleton?.usesGPUSkinning == true ? 1.0 / 60 : 1.0 / 30
+                    let interval: Double? = try {
+                        guard let self else { return nil }
+                        let elapsed = ProcessInfo.processInfo.systemUptime - start
+                        self.elapsed = elapsed
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let delta = now - previous
+                        previous = now
+                        let blinkPhase = elapsed.truncatingRemainder(dividingBy: 4.2)
+                        let blink: Float = self.eyesClosed ? 1 : Float(max(0, 1 - abs(blinkPhase - 4) / 0.09))
+                        self.currentBlink = blink
+                        let action = self.director.sample(now: ProcessInfo.processInfo.systemUptime)
+                        var freeMotion = self.procedural.sample(now: now)
+                        self.handWeight += ((self.hands.isEmpty ? 0:1)-self.handWeight)*Float(1-exp(-9*min(0.06,delta)))
+                        if self.handWeight>0.001 {
+                            let mask = self.hands.isEmpty ? self.releasingHands:self.hands
+                            freeMotion = ProceduralSample(token:self.bodyToken,pose:.init(time:0,leftHand:mask.contains("左手") ? [-0.2,1.45,0.2]:nil,rightHand:mask.contains("右手") ? [0.2,1.45,0.2]:nil),enter:self.handWeight,exit:0)
+                        }
+                        self.bodyYaw += (self.targetBodyYaw - self.bodyYaw) * (1 - exp(-9 * min(0.06, delta)))
+                        self.applyBodyPresentation()
+                        if action == nil, freeMotion == nil, self.activeAction != nil { self.activeAction = nil }
+                        if elapsed - self.lastTouchTime > 3, self.touchStatus != nil { self.touchStatus = nil }
+                        if let skeleton = loaded.skeleton {
+                            try skeleton.apply(sample: skeleton.motion.sample(at: elapsed), blink: blink, mouth: self.speechMouth, smile: freeMotion?.pose.smile ?? 0, gazeTarget:now<self.gazeUntil ? self.gazeTarget:nil,action: action,
+                                embodiment: EmbodimentFrame(elapsed: elapsed, delta: delta, settings: self.dynamicsSettings, procedural: freeMotion))
+                        } else if let package = loaded.package {
+                            try package.applyExpression(to: loaded.scene, blink: blink, mouth: self.speechMouth, smile: freeMotion?.pose.smile ?? 0)
+                        }
+                        let baseFPS = loaded.skeleton?.usesGPUSkinning == true ? 60.0 : 30.0
+                        let viewFPS = self.snapshotView?.preferredFramesPerSecond ?? 0
+                        return 1.0 / max(1.0, viewFPS > 0 ? min(baseFPS, Double(viewFPS)) : baseFPS)
+                    }()
+                    guard let interval else { break }
                     deadline = max(deadline + interval, ProcessInfo.processInfo.systemUptime)
                     let delay = max(0.001, deadline - ProcessInfo.processInfo.systemUptime)
                     try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
             } catch is CancellationError { }
-            catch { self.error = error.localizedDescription }
+            catch { self?.error = error.localizedDescription }
         }
+        playback = task
+        cancelBag.set("playback") { task.cancel() }
     }
     func playAction(_ id: String, automatic: Bool = false) {
         guard let action = actions.first(where: { $0.id == id }), loaded?.skeleton != nil else { return }
@@ -277,6 +297,7 @@ import simd
     func stop() {
         guard loading || playback != nil || pendingDecode != nil || activeAction != nil || touchStatus != nil || !hands.isEmpty || !releasingHands.isEmpty || eyesClosed || bodyYaw != 0 || targetBodyYaw != 0 else { return }
         loadGeneration = UUID()
+        cancelBag.cancelAll()
         pendingDecode?.cancel()
         loading = false
         interactionRevision += 1; playback?.cancel(); playback = nil; director = ActionDirector()
@@ -317,11 +338,11 @@ struct ImmersiveCharacterView: UIViewRepresentable {
     }
     func makeUIView(context: Context) -> SCNView {
         let view = CompanionSceneView(frame:.zero,options:[SCNView.Option.preferredRenderingAPI.rawValue:SCNRenderingAPI.metal.rawValue])
+        view.preferredFramesPerSecond = AppleHardwareBudget.frameRate
         onView?(view)
         view.backgroundColor = .clear
         view.isOpaque = false
         view.antialiasingMode = .multisampling4X
-        view.preferredFramesPerSecond = AppleHardwareBudget.frameRate
         view.autoenablesDefaultLighting = true
         view.scene = scene
         view.pointOfView = scene.rootNode.childNodes.first { $0.camera != nil }

@@ -58,7 +58,8 @@ struct CompanionHome: View {
                 snowbreakReady: snowbreak.ready,
                 snowbreakHasError: snowbreak.error != nil,
                 nativeLoading: stage.loading
-            )
+            ),
+            railEditorPresented: showingRailEditor
         )
     }
     private var activePalette: QibanThemePalette {
@@ -67,7 +68,16 @@ struct CompanionHome: View {
     private var stageHudPalette: QibanThemePalette {
         QibanThemeTokens.stageDarkPalette(accentId: uiAccentId, customHex: uiCustomAccentHex)
     }
-    private var isHomeActive: Bool { scenePhase == .active && sheet == nil && !chatVisible }
+    private var isHomeActive: Bool {
+        HomeStageHudVisibility.isHomeActive(
+            scenePhaseActive: scenePhase == .active,
+            hasFullScreenSheet: sheet != nil,
+            chatVisible: chatVisible,
+            partnerSheetPresented: partnerSheetPresented,
+            stageSheetPresented: stageSheetPresented,
+            railEditorPresented: showingRailEditor
+        )
+    }
     @State private var lastNormalCharacterID: String?
     @State private var lastPinchScale: CGFloat = 1
     @State private var lastRotateAngle: Angle = .zero
@@ -135,7 +145,7 @@ struct CompanionHome: View {
         if camera.enabled || camera.starting { camera.stop() }
         if ar.active { ar.pauseSession() }
         if senses.isActive { senses.suspend() }
-        if !callManager.active && speech.busy { speech.stop() }
+        if !callManager.active && !(hotChatController?.isAudiobookPlaying ?? false) && speech.busy { speech.stop() }
         if isPortrait { portrait.pause() }
         else if isSnowbreak { snowbreak.pause() }
         else { stage.stop() }
@@ -148,6 +158,7 @@ struct CompanionHome: View {
         sheet = nil
         showingStageSheet = false
         showingPartnerSheet = false
+        showingRailEditor = false
         stageSheetPresented = false
         partnerSheetPresented = false
         if let existing = hotChatController {
@@ -380,7 +391,9 @@ struct CompanionHome: View {
                 return (isPortrait ? portrait.bodyState : isSnowbreak ? snowbreak.bodyState:stage.bodyState).summary
             }
         }
-        .sheet(isPresented: $showingRailEditor) {
+        .sheet(isPresented: $showingRailEditor, onDismiss: {
+            resumeStage()
+        }) {
             EdgeQuickRailEditorSheet(palette: activePalette)
         }
         .sheet(isPresented:$photoPicker) {ChatPhotoPicker {result in photoPicker = false;do{if let image = try result.get(){attachedImage = image}}catch{store.error = error.localizedDescription}}}
@@ -395,7 +408,10 @@ struct CompanionHome: View {
                 }catch{store.error = error.localizedDescription}
             }
         }
-        .sheet(isPresented: $showingPartnerSheet, onDismiss: { partnerSheetPresented = false }) {
+        .sheet(isPresented: $showingPartnerSheet, onDismiss: {
+            partnerSheetPresented = false
+            resumeStage()
+        }) {
             PartnerHubSheetView(
                 palette: activePalette,
                 currentName: store.currentCard?.name ?? modelLabel,
@@ -429,7 +445,10 @@ struct CompanionHome: View {
                 cachedHasNativeCharacter = await Task.detached(priority: .utility) { CharacterLibrary().hasCurrent }.value
             }
         }
-        .sheet(isPresented: $showingStageSheet, onDismiss: { stageSheetPresented = false }) {
+        .sheet(isPresented: $showingStageSheet, onDismiss: {
+            stageSheetPresented = false
+            resumeStage()
+        }) {
             HomeStageSheetView(
                 palette: activePalette,
                 isPortrait: isPortrait,
@@ -657,7 +676,6 @@ struct CompanionHome: View {
             if !active { arVisionAttach = false }
         }
         .onChange(of: scenePhase) { _, phase in
-            if sheet == nil && !chatVisible { callManager.handleScenePhase(phase) }
             switch phase {
             case .active:
                 let returningFromBg = wasBackgrounded

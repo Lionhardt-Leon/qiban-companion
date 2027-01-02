@@ -292,4 +292,30 @@ final class UnifiedMemoryIndexTests: XCTestCase {
         let obj = try XCTUnwrap((try JSONSerialization.jsonObject(with: data)) as? [String: Any])
         XCTAssertNotNil(obj["items"])
     }
+
+    func testReplaceChatAcceptsOver200ItemsAndUpsertLinesSchedulesPassiveCheckpoint() async throws {
+        let (dir, dbURL) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let index = UnifiedMemoryIndex(url: dbURL, walPassiveThresholdBytes: 0)
+        let now: Int64 = 1_800_000_000
+        let batch = (0..<260).map { i in
+            MemoryRecord(
+                id: "chat:bulk_\(i)", personaID: "enya", scope: "private",
+                source: "chat", content: "大容量记忆条目编号\(i)：星辰桂花茶", importance: 1.0, createdAt: now
+            )
+        }
+        XCTAssertTrue(index.replaceChatStructured(items: batch))
+        XCTAssertEqual(index.count(), 260)
+        XCTAssertTrue(index.upsertLines("第一行桂花糕\n第二行乌龙茶", personaID: "enya", scope: "private", source: "memory"))
+        XCTAssertFalse(index.search(query: "桂花糕", personaID: "enya", scope: "private", now: now).isEmpty)
+
+        // Closed DB handle MUST surface write failure as HTTP 500 { ok: false } instead of fake 200 OK
+        index.close()
+        XCTAssertFalse(index.replaceChatStructured(items: []))
+        let handler = UnifiedMemoryLoopback.makeAsyncHandler(memoryIndex: index)
+        let failResp = try XCTUnwrap(await handler("api/memory/replace_chat", Data("{\"items\":[]}".utf8)))
+        XCTAssertEqual(failResp.0, "500 Internal Server Error")
+        let failObj = try XCTUnwrap(JSONSerialization.jsonObject(with: failResp.1) as? [String: Any])
+        XCTAssertEqual(failObj["ok"] as? Bool, false)
+    }
 }

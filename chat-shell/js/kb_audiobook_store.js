@@ -1,4 +1,16 @@
-/* Zero-DOM persistence store, sleep timer helpers & chapter turn waiter for KB audiobook. */
+/* Zero-DOM persistence store & sleep timer helpers for KB audiobook. */
+
+export {
+  DEFAULT_MAX_CONSECUTIVE_RAPID_ENDS,
+  MAX_CONSECUTIVE_RAPID_ENDS,
+  NO_TTS_AVAILABLE_HINT,
+  RAPID_AUTO_CONTINUE_MS,
+  awaitChapterAudioOutcome,
+  createSpeechOutcomeWaiter,
+  createTurnOutcomeWaiter,
+  resolveChapterOutcomeDecision,
+  stopSpeechPreservingSession
+} from './kb_audiobook_waiter.js';
 
 export const KB_AUDIOBOOK_PROGRESS_KEY = 'qiban_kb_audiobook_progress_v1';
 export const SLEEP_TIMER_MODES = Object.freeze(['off', '15', '30', '60', 'end_of_chapter']);
@@ -156,52 +168,4 @@ export async function readFullAudiobookChapter(readKbFileRange, folderId, path, 
     offset = res.nextOffset;
   }
   return { ok: true, content: acc };
-}
-
-export function createTurnOutcomeWaiter(onEventHook) {
-  const seen = new Map();
-  let waitingTurnId = '';
-  let resolver = null;
-  const resolveIf = payload => {
-    const fn = resolver;
-    resolver = null;
-    waitingTurnId = '';
-    fn?.(payload);
-  };
-  const unsub = onEventHook(ev => {
-    if (!ev || ev.type !== 'streamingTts') return;
-    const kind = String(ev.event || '');
-    if (!['turnFinished', 'interrupted', 'error'].includes(kind)) return;
-    const tid = String(ev.turnId || '');
-    const out = kind === 'turnFinished'
-      ? { status: 'finished', naturalEnd: true }
-      : { status: kind === 'error' ? 'error' : 'interrupted', naturalEnd: false, reason: ev.reason || ev.message || kind };
-    if (waitingTurnId && (tid === waitingTurnId || (!tid && kind === 'interrupted'))) {
-      resolveIf(out);
-    } else if (tid) {
-      if (seen.size >= 64) {
-        const oldest = seen.keys().next().value;
-        if (oldest !== undefined) seen.delete(oldest);
-      }
-      seen.set(tid, out);
-    }
-  });
-  return {
-    awaitTurn(turnId) {
-      if (seen.has(turnId)) {
-        const hit = seen.get(turnId);
-        seen.delete(turnId);
-        unsub();
-        return Promise.resolve(hit);
-      }
-      waitingTurnId = turnId;
-      return new Promise(resolve => {
-        resolver = resolve;
-      }).finally(unsub);
-    },
-    abort() {
-      unsub();
-      resolveIf({ status: 'stopped', naturalEnd: false });
-    }
-  };
 }

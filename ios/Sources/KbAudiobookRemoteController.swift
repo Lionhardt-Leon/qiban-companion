@@ -11,17 +11,34 @@ protocol KbAudiobookMediaDriver: AnyObject {
 }
 
 private final class RemoteCommandTokenBag: @unchecked Sendable {
+    let ownerID = UUID()
+    private let ownership: KbAudiobookNowPlayingOwnership
     private let lock = NSLock()
     private var tokens: [(MPRemoteCommand, Any)] = []
+
+    init(ownership: KbAudiobookNowPlayingOwnership = .shared) {
+        self.ownership = ownership
+    }
+
+    func claimOwnership() {
+        ownership.claim(ownerID)
+    }
+
+    func releaseOwnershipIfCurrent() -> Bool {
+        ownership.releaseIfCurrent(ownerID)
+    }
 
     func replace(_ next: [(MPRemoteCommand, Any)]) {
         lock.lock()
         let old = tokens
         tokens = next
         lock.unlock()
+        let stillOwner = ownership.isCurrent(ownerID)
         for (cmd, token) in old {
             cmd.removeTarget(token)
-            cmd.isEnabled = false
+            if stillOwner {
+                cmd.isEnabled = false
+            }
         }
     }
 
@@ -30,13 +47,20 @@ private final class RemoteCommandTokenBag: @unchecked Sendable {
         let old = tokens
         tokens.removeAll()
         lock.unlock()
-        guard !old.isEmpty else { return }
+        let ownerRegistry = ownership
+        let wasOwner = ownerRegistry.releaseIfCurrent(ownerID)
+        guard !old.isEmpty || wasOwner else { return }
         DispatchQueue.main.async {
+            let stillNoOwner = wasOwner && ownerRegistry.hasNoOwner()
             for (cmd, token) in old {
                 cmd.removeTarget(token)
-                cmd.isEnabled = false
+                if stillNoOwner {
+                    cmd.isEnabled = false
+                }
             }
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if stillNoOwner {
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
         }
     }
 }
@@ -47,6 +71,7 @@ final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
     private let tokenBag = RemoteCommandTokenBag()
 
     func applyNowPlaying(album: String, title: String, playbackRate: Double, chapterIndex: Int, chapterCount: Int) {
+        tokenBag.claimOwnership()
         var info: [String: Any] = [
             MPMediaItemPropertyAlbumTitle: album,
             MPMediaItemPropertyTitle: title,
@@ -62,7 +87,9 @@ final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
     }
 
     func clearNowPlaying() {
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if tokenBag.releaseOwnershipIfCurrent() {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
     func setRemoteCommandsEnabled(_ enabled: Bool, onCommand: @escaping @MainActor @Sendable (String) -> Void) {
@@ -70,12 +97,14 @@ final class SystemKbAudiobookMediaDriver: KbAudiobookMediaDriver {
         let commands: [(MPRemoteCommand, String)] = [
             (center.playCommand, "play"),
             (center.pauseCommand, "pause"),
+            (center.stopCommand, "stop"),
             (center.togglePlayPauseCommand, "togglePlayPause"),
             (center.nextTrackCommand, "next"),
             (center.previousTrackCommand, "previous")
         ]
         tokenBag.replace([])
         guard enabled else { return }
+        tokenBag.claimOwnership()
         var created: [(MPRemoteCommand, Any)] = []
         for (cmd, action) in commands {
             cmd.isEnabled = true
@@ -104,6 +133,12 @@ final class KbAudiobookRemoteController {
     private var pauseClearTask: Task<Void, Never>?
     private var onPlayingStateChanged: (@MainActor @Sendable (Bool) -> Void)?
     private var onRemoteCommand: (@MainActor @Sendable (String) -> Void)?
+    private var audioCoordinator: KbAudiobookAudioSessionCoordinator?
+    private weak var boundSpeech: CompanionSpeech?
+
+    var shouldKeepSessionInBackground: Bool {
+        isAudiobookPlaying || (isRemoteActive && (audioCoordinator?.pausedByAudioInterruption ?? false))
+    }
 
     private(set) var isAudiobookPlaying = false
     private(set) var isRemoteActive = false
@@ -147,6 +182,7 @@ final class KbAudiobookRemoteController {
             },
             onRemoteCommand: onRemoteCommand
         )
+        attachSpeechCoordinatorIfNeeded(speech)
         if command == "kbAudiobookUpdateNowPlaying" {
             let book = Self.trim(body["bookTitle"] as? String, maxLen: 120)
             let chapter = Self.trim(body["chapterTitle"] as? String, maxLen: 160)
@@ -180,6 +216,7 @@ final class KbAudiobookRemoteController {
         currentChapterIndex = max(0, chapterIndex)
         currentChapterCount = max(0, chapterCount)
         isAudiobookPlaying = isPlaying
+        audioCoordinator?.noteManualStateUpdate(isPlaying: isPlaying)
 
         if !isRemoteActive {
             isRemoteActive = true
@@ -193,21 +230,51 @@ final class KbAudiobookRemoteController {
             chapterIndex: currentChapterIndex, chapterCount: currentChapterCount
         )
         onPlayingStateChanged?(isPlaying)
-        if !isPlaying {
-            let delayNs = UInt64(pauseClearDelaySeconds * 1_000_000_000)
-            pauseClearTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard let self, !Task.isCancelled, !self.isAudiobookPlaying, self.isRemoteActive else {
-                    return
-                }
-                self.clearNowPlaying(reason: "pause_timeout")
-            }
+        if !isPlaying && !(audioCoordinator?.pausedByAudioInterruption ?? false) {
+            schedulePauseClearIfNeeded()
         }
+    }
+
+    func pauseForSystemEvent(reason: String, scheduleAutoClear: Bool) {
+        pauseClearTask?.cancel()
+        pauseClearTask = nil
+        isAudiobookPlaying = false
+        if isRemoteActive {
+            driver.applyNowPlaying(
+                album: currentBookTitle, title: currentChapterTitle,
+                playbackRate: 0.0,
+                chapterIndex: currentChapterIndex, chapterCount: currentChapterCount
+            )
+        }
+        onPlayingStateChanged?(false)
+        if scheduleAutoClear {
+            schedulePauseClearIfNeeded()
+        }
+        _ = reason
+    }
+
+    func schedulePauseClearIfNeeded() {
+        pauseClearTask?.cancel()
+        let delayNs = UInt64(pauseClearDelaySeconds * 1_000_000_000)
+        pauseClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled, !self.isAudiobookPlaying, self.isRemoteActive else { return }
+            self.clearNowPlaying(reason: "pause_timeout")
+        }
+    }
+
+    func stopAndClearForSystemReset(reason: String) {
+        let shouldDispatch = isRemoteActive || isAudiobookPlaying || !currentBookTitle.isEmpty
+        if shouldDispatch {
+            onRemoteCommand?("stop")
+        }
+        clearNowPlaying(reason: reason)
     }
 
     func clearNowPlaying(reason: String = "stopped") {
         pauseClearTask?.cancel()
         pauseClearTask = nil
+        audioCoordinator?.noteExplicitClear()
         let hadState = isAudiobookPlaying || isRemoteActive || !currentBookTitle.isEmpty
         isAudiobookPlaying = false
         isRemoteActive = false
@@ -221,6 +288,46 @@ final class KbAudiobookRemoteController {
             onPlayingStateChanged?(false)
         }
         _ = reason
+    }
+
+    func invalidate() {
+        clearNowPlaying(reason: "dispose")
+        audioCoordinator?.invalidate()
+        audioCoordinator = nil
+        boundSpeech?.onSystemAudioInterruptionBegan = nil
+        boundSpeech?.onSystemAudioInterruptionEnded = nil
+        boundSpeech?.onSystemMediaServicesReset = nil
+        boundSpeech = nil
+    }
+
+    func attachAudioCoordinator(_ coordinator: KbAudiobookAudioSessionCoordinator) {
+        guard audioCoordinator !== coordinator else { return }
+        audioCoordinator?.invalidate()
+        audioCoordinator = coordinator
+    }
+
+    private func attachSpeechCoordinatorIfNeeded(_ speech: CompanionSpeech) {
+        guard boundSpeech !== speech || audioCoordinator == nil else { return }
+        boundSpeech?.onSystemAudioInterruptionBegan = nil
+        boundSpeech?.onSystemAudioInterruptionEnded = nil
+        boundSpeech?.onSystemMediaServicesReset = nil
+        boundSpeech = speech
+        let coord = KbAudiobookAudioSessionCoordinator(
+            remote: self,
+            observeInterruptionAndReset: false,
+            onStopAudio: { [weak speech] in speech?.stop() },
+            onMediaServicesReset: { [weak speech] in speech?.handleAudiobookMediaServicesReset() }
+        )
+        attachAudioCoordinator(coord)
+        speech.onSystemAudioInterruptionBegan = { [weak coord] in
+            coord?.handleInterruptionBegan() ?? false
+        }
+        speech.onSystemAudioInterruptionEnded = { [weak coord] options in
+            coord?.handleInterruptionEnded(options: options)
+        }
+        speech.onSystemMediaServicesReset = { [weak coord] in
+            coord?.handleMediaServicesReset()
+        }
     }
 
     func dispatchRemoteCommand(_ action: String) {

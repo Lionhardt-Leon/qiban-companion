@@ -116,6 +116,81 @@ public final class Wave5DCompanionTest {
         );
         assertTrue(okDel.body.getBoolean("deleted"));
         assertEquals(List.of(fenny.id), scheduler.cancelled);
+
+        // Missing/empty domain defaults to "office" and MUST NOT mutate/delete/sync companion task
+        ApiResponse emptyUpd = store.handleApi(
+                "api/assistant-tasks/update",
+                new JSONObject().put("id", enya.id).put("status", "done").toString(),
+                scheduler, null
+        );
+        assertEquals(404, emptyUpd.status);
+        ApiResponse emptyDel = store.handleApi(
+                "api/assistant-tasks/delete",
+                new JSONObject().put("id", enya.id).put("domain", "").toString(),
+                scheduler, null
+        );
+        assertFalse(emptyDel.body.getBoolean("deleted"));
+        assertNotNull(store.get(enya.id));
+
+        // Invalid non-empty domain returns HTTP 400
+        assertEquals(400, store.handleApi(
+                "api/assistant-tasks/create",
+                new JSONObject().put("title", "bad").put("domain", "invalid").toString(),
+                scheduler, null
+        ).status);
+        assertEquals(400, store.handleApi(
+                "api/assistant-tasks/update",
+                new JSONObject().put("id", enya.id).put("domain", "invalid").toString(),
+                scheduler, null
+        ).status);
+
+        // Companion reminder cannot sync to office system calendar (neither direct nor via finishWrite)
+        int[] calCalls = {0};
+        AssistantTaskModels.CalendarSyncHook countingCal = (task, target, allowPrompt) -> {
+            calCalls[0]++;
+            return new AssistantTaskModels.CalendarSyncOutcome(true, "ev_should_not_exist", "");
+        };
+        assertEquals(403, store.handleApi(
+                "api/assistant-tasks/sync-calendar",
+                new JSONObject().put("id", enya.id).put("domain", "companion").toString(),
+                scheduler, countingCal
+        ).status);
+        ApiResponse compCreateCal = store.handleApi(
+                "api/assistant-tasks/create",
+                new JSONObject().put("title", "喝茶").put("domain", "companion").put("syncToCalendar", true).toString(),
+                scheduler, countingCal
+        );
+        assertEquals(200, compCreateCal.status);
+        String createdCompId = compCreateCal.body.getJSONObject("task").getString("id");
+        assertEquals(200, store.handleApi(
+                "api/assistant-tasks/update",
+                new JSONObject().put("id", createdCompId).put("domain", "companion").put("syncToCalendar", true).toString(),
+                scheduler, countingCal
+        ).status);
+        assertEquals(0, calCalls[0]);
+        assertEquals(400, store.handleApi(
+                "api/assistant-tasks/sync-calendar",
+                new JSONObject().put("id", "nonexistent").put("domain", "invalid").toString(),
+                scheduler, countingCal
+        ).status);
+        assertEquals(400, store.handleApi(
+                "api/assistant-tasks/update",
+                new JSONObject().put("id", "nonexistent").put("domain", "invalid").toString(),
+                scheduler, countingCal
+        ).status);
+
+        // ArchiveStore.sync rejects built-in office assistant and assistant mode
+        ArchiveStore archive = new ArchiveStore(folder.newFolder("w5d3-archive-guard"));
+        JSONObject blockedBuiltin = archive.sync(
+                new JSONObject().put("id", "qiban_builtin_office_assistant").put("name", "办公助手").put("messages", new JSONArray()),
+                false
+        );
+        assertFalse(blockedBuiltin.getBoolean("linked"));
+        JSONObject blockedMode = archive.sync(
+                new JSONObject().put("id", "custom_office").put("mode", "assistant").put("name", "财务助理").put("messages", new JSONArray()),
+                false
+        );
+        assertFalse(blockedMode.getBoolean("linked"));
     }
 
     @Test

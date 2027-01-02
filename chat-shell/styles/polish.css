@@ -11,8 +11,8 @@
 .header-meta h1 { font-size: 15px; line-height: 1.2; }
 .header-subtitle { display: none; }
 
-/* Sidebar two-segment tab switcher (Chats | Contacts) */
-.sidebar-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 0 12px 8px; padding: 3px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
+/* Sidebar three-segment tab switcher (Chats | Contacts | RPG) */
+.sidebar-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 0 12px 8px; padding: 3px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
 .seg-tab { border: none; border-radius: 8px; padding: 6px 8px; font-size: 12.5px; font-weight: 600; background: transparent; color: var(--text-secondary); transition: background 0.15s ease, color 0.15s ease; }
 .seg-tab.is-active { background: var(--bg-surface); color: var(--text-primary); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
 .contact-mode-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-hairline); }
@@ -109,7 +109,7 @@ body.has-bg .message-row.is-assistant .msg-bubble { background: rgba(var(--bg-su
 body.has-bg .scenario-banner, body.has-bg .summary-banner, body.has-bg .load-more-btn { background: rgba(var(--bg-surface-rgb), 0.92); }
 
 /* Phase 4.6B Diagnostics Lab modal */
-.diag-panel { max-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - 8px); }
+.diag-panel { max-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - 8px); padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
 .diag-toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 6px; border-bottom: 1px solid var(--border-hairline); }
 .diag-toolbar .btn { padding: 6px 10px; font-size: 12.5px; }
 .diag-feedback { padding: 6px 14px; font-size: 12px; color: var(--accent); background: var(--accent-soft); }

@@ -35,6 +35,9 @@ enum SpeechWAV {
     private var lifecycle: SpeechMemoryLifecycle?
     private var interruptionObserver:NSObjectProtocol?
     private var mediaResetObserver:NSObjectProtocol?
+    var onSystemAudioInterruptionBegan: (@MainActor () -> Bool)?
+    var onSystemAudioInterruptionEnded: (@MainActor (AVAudioSession.InterruptionOptions) -> Void)?
+    var onSystemMediaServicesReset: (@MainActor () -> Void)?
     private var meter:Timer?
     @Published private(set) var status=""
     @Published private(set) var diagnostics="尚无本机合成记录"
@@ -143,23 +146,29 @@ enum SpeechWAV {
         )
         interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
-            if rawType == AVAudioSession.InterruptionType.began.rawValue {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            let rawOpts = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                    if self.onSystemAudioInterruptionBegan?() == true { return }
                     self.lifecycle?.setAudiobookPlaying(false)
                     guard self.busy else { return }
                     self.stop()
                     self.status = "语音播放被系统中断"
+                } else if rawType == AVAudioSession.InterruptionType.ended.rawValue {
+                    self.onSystemAudioInterruptionEnded?(AVAudioSession.InterruptionOptions(rawValue: rawOpts))
                 }
             }
         }
         mediaResetObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.lifecycle?.setAudiobookPlaying(false)
-                self.stop()
-                self.system = nil
-                self.status = "系统音频服务已重置"
+                if let handler = self.onSystemMediaServicesReset {
+                    handler()
+                } else {
+                    self.lifecycle?.setAudiobookPlaying(false)
+                    self.handleAudiobookMediaServicesReset()
+                }
             }
         }
     }
@@ -177,6 +186,19 @@ enum SpeechWAV {
     func setAudiobookPlaying(_ playing: Bool) {
         lifecycle?.setAudiobookPlaying(playing)
     }
+    func handleAudiobookMediaServicesReset() {
+        stop()
+        system = nil
+        status = "系统音频服务已重置"
+    }
+    func tryBeginImporting() -> Bool {
+        guard !importing else { return false }
+        importing = true
+        importProgress = 0
+        error = nil
+        return true
+    }
+    func endImporting() { importing = false }
     func reload(){
         let packs=library.allInstalledPacks()
         voices=library.allVoices()

@@ -73,6 +73,31 @@ export function dispatchMemoryOfficeFiles(command, payload = {}) {
       ...(rec.text ? { text: rec.text } : {})
     };
   }
+  if (command === 'officeFilesRename') {
+    const rec = memCatalog.get(id);
+    if (!rec) throw new Error('未找到该办公文件');
+    const raw = String(payload.fileName || payload.filename || '').trim();
+    if (!raw || raw.length > 140 || /[/\\]|\.\.|[\u0000-\u001f\u007f]/.test(raw)) {
+      throw new Error('文件名无效或包含路径穿越字符');
+    }
+    const candidate = raw.includes('.') ? raw : `${raw}.${rec.item.ext}`;
+    if (candidate.length > 140) {
+      throw new Error('文件名无效或超过 140 字符长度限制。');
+    }
+    const dot = candidate.lastIndexOf('.');
+    const stem = dot > 0 ? candidate.slice(0, dot).trim() : '';
+    const ext = dot > 0 ? candidate.slice(dot + 1).toLowerCase() : '';
+    if (!stem) throw new Error('文件名无效，请输入有效的名称。');
+    if (ext !== rec.item.ext) throw new Error(`重命名时不能修改文件扩展名（当前为 .${rec.item.ext}）。`);
+    const nextName = `${stem}.${rec.item.ext}`;
+    if (nextName === rec.item.fileName) return { ok: true, entry: rec.item, item: rec.item, ...totals() };
+    const lowerNext = nextName.toLowerCase();
+    if (lowerNext === 'manifest.json' || [...memCatalog.values()].some(r => r.item.id !== id && r.item.fileName.toLowerCase() === lowerNext)) {
+      throw new Error('同名文件已存在，请换一个名称。');
+    }
+    rec.item = { ...rec.item, fileName: nextName };
+    return { ok: true, entry: rec.item, item: rec.item, ...totals() };
+  }
   if (command === 'officeFilesDelete') return { ok: true, deleted: memCatalog.delete(id), id, ...totals() };
   const cleared = memCatalog.size;
   memCatalog.clear();

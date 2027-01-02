@@ -116,7 +116,6 @@ import WebKit
         }
         .onChange(of: scenePhase) { _, phase in
             guard isVisible else { return }
-            callManager.handleScenePhase(phase)
             if phase == .background && callManager.active && callManager.mode == .fullPhone {
                 controller.cancelRequests()
             } else if phase == .background {

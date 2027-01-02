@@ -39,7 +39,7 @@ function applyChatVisible(visible) {
   setChatHostVisible(next);
   if (!next && !isAudiobookPlaybackActive()) {
     void interruptStreamingTts('backgrounded');
-    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    void window.QibanNative?.stopAllSpeech?.({ passiveBackground: true }).catch?.(() => {});
   }
   return getGalLifecycleSnapshot();
 }
@@ -181,7 +181,7 @@ document.addEventListener('visibilitychange', () => {
   setGalDocumentHidden(hidden);
   if (hidden) {
     if (!isAudiobookPlaybackActive()) {
-      void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+      void window.QibanNative?.stopAllSpeech?.({ passiveBackground: true }).catch?.(() => {});
     }
     void flushChatStoreSync().catch(() => {});
     void window.QibanNative?.flushStorage?.()?.catch?.(() => {});
@@ -192,7 +192,7 @@ window.addEventListener('pagehide', () => {
   setGalPageHidden(true);
   void flushChatStoreSync().catch(() => {});
   if (!isAudiobookPlaybackActive()) {
-    void window.QibanNative?.stopAllSpeech?.().catch?.(() => {});
+    void window.QibanNative?.stopAllSpeech?.({ passiveBackground: true }).catch?.(() => {});
   }
 });
 window.addEventListener('pageshow', () => {

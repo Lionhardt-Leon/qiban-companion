@@ -35,7 +35,7 @@ function renderEditorHtml(item) {
   return `<form class="soul-edit-box" data-cmem-edit-form="${escapeHtml(item.id)}">
     <input class="chub-input" name="title" type="text" maxlength="80" required placeholder="记忆标题" value="${escapeHtml(item.title || '')}">
     <select class="chub-select" name="facet">${facetOpts}</select>
-    <textarea class="chub-input" name="content" rows="3" maxlength="6000" required placeholder="修正后的准确事实或偏好…"></textarea>
+    <textarea class="chub-input" name="content" rows="3" maxlength="4000" required placeholder="修正后的准确事实或偏好…"></textarea>
     <input class="chub-input" name="why" type="text" maxlength="160" placeholder="来由说明（选填）" value="${escapeHtml(item.why || '')}">
     <div class="row-inline">
       <label class="soul-pin-label"><input type="checkbox" name="pinned"${item.pinned ? ' checked' : ''}><span>置顶保护</span></label>
@@ -219,11 +219,29 @@ export function openCompanionMemoryModal(modal, {
     if (e.target.closest?.('[data-cmem-legacy-slim]')) {
       const res = slimLegacyMemory({ appStore: getStore?.(), storage }, { syncUnified: syncHooks.syncUnified });
       legacyAudit = auditLegacyMemory({ appStore: getStore?.(), storage });
-      slimReport = res.applied
-        ? `瘦身完成：${res.beforeCount} → ${res.afterCount} 条，体积 ${(res.beforeBytes / 1024).toFixed(1)} KB → ${(res.afterBytes / 1024).toFixed(1)} KB（释放 ${(res.freedBytes / 1024).toFixed(1)} KB），已同步原生索引。`
-        : '暂无可回收项，旧长期记忆未做改动。';
-      flushNativeSettings();
+      if (!res.applied) {
+        slimReport = '暂无可回收项，旧长期记忆未做改动。';
+        flushNativeSettings();
+        render();
+        return;
+      }
+      const isNativeMem = Boolean(
+        syncHooks.syncUnified
+        || globalThis.window?.QibanNative?.available
+        || globalThis.window?.QibanAndroid
+      );
+      slimReport = `瘦身完成：${res.beforeCount} → ${res.afterCount} 条，体积 ${(res.beforeBytes / 1024).toFixed(1)} KB → ${(res.afterBytes / 1024).toFixed(1)} KB（释放 ${(res.freedBytes / 1024).toFixed(1)} KB），${isNativeMem ? '正在同步原生索引…' : '已保存本地。'}`;
       render();
+      void Promise.resolve(res.syncPromise).then(ok => {
+        const synced = Boolean(ok);
+        const tail = !isNativeMem
+          ? '已保存本地（网页离线模式无原生索引）。'
+          : (synced ? '已同步原生索引。' : '原生索引同步失败，请稍后重试。');
+        slimReport = `瘦身完成：${res.beforeCount} → ${res.afterCount} 条，体积 ${(res.beforeBytes / 1024).toFixed(1)} KB → ${(res.afterBytes / 1024).toFixed(1)} KB（释放 ${(res.freedBytes / 1024).toFixed(1)} KB），${tail}`;
+        if (isNativeMem && !synced) showToast?.('瘦身已本地保存，但原生索引同步失败，请稍后重试');
+        flushNativeSettings();
+        if (!modal.hidden) render();
+      });
       return;
     }
     if (e.target.closest?.('[data-cmem-refresh-epoch]')) {

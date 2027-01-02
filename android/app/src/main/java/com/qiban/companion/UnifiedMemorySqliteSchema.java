@@ -126,6 +126,7 @@ final class UnifiedMemorySqliteSchema {
         if (db == null || !db.isOpen()) {
             return null;
         }
+        execPragmaQuery(db, "PRAGMA busy_timeout=0;");
         try (Cursor c = db.rawQuery(mode.pragmaSql, null)) {
             if (c != null && c.moveToFirst()) {
                 return UnifiedMemoryWalPolicy.CheckpointResult.fromPragmaRow(
@@ -136,6 +137,8 @@ final class UnifiedMemorySqliteSchema {
             return UnifiedMemoryWalPolicy.isBusyException(err)
                     ? UnifiedMemoryWalPolicy.CheckpointResult.busyResult(mode, onMainThread)
                     : UnifiedMemoryWalPolicy.CheckpointResult.failedResult(mode, onMainThread);
+        } finally {
+            execPragmaQuery(db, "PRAGMA busy_timeout=" + UnifiedMemoryWalPolicy.DEFAULT_BUSY_TIMEOUT_MS + ";");
         }
     }
 

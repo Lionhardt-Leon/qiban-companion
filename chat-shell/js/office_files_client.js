@@ -41,6 +41,13 @@ export function deleteOfficeFile(id, opts = {}) {
   return callOffice('officeFilesDelete', { id: String(id || '').trim() }, opts);
 }
 
+export function renameOfficeFile(id, fileName, opts = {}) {
+  return callOffice('officeFilesRename', {
+    id: String(id || '').trim(),
+    fileName: String(fileName || '').trim()
+  }, opts);
+}
+
 export function clearOfficeFiles(opts = {}) {
   return callOffice('officeFilesClear', {}, opts);
 }

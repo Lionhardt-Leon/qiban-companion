@@ -104,6 +104,20 @@ export function parseExtraKeyLines(text = '', baseProvider = {}) {
   return out;
 }
 
+function isUnconfiguredManagedProvider(provider) {
+  if (!provider) return false;
+  const id = String(provider.id || '').trim();
+  const base = String(provider.baseUrl || '').trim().toLowerCase();
+  const isManaged = id === 'qiban-app' || provider.protocol === 'qiban-app' || base.includes('://qiban.app');
+  if (!isManaged) return false;
+  if (id === 'qiban-app-vision') return true;
+  const profile = globalThis.window?.QibanProfile;
+  if (profile && typeof profile.configured === 'boolean') return !profile.configured;
+  const apiKey = String(provider.apiKey || '').trim();
+  const model = String(provider.model || '').trim();
+  return (!apiKey || apiKey === 'qiban-app-managed') && (!model || model === 'qiban-chat');
+}
+
 export function buildGroupChannelPool(settings = {}, config = loadGroupPoolConfig()) {
   const providers = Array.isArray(settings?.chatProviders) ? settings.chatProviders : [];
   const primary = providers.find(p => p.id === settings?.defaultChatProviderId)
@@ -137,24 +151,32 @@ export function buildGroupChannelPool(settings = {}, config = loadGroupPoolConfi
     });
   };
 
-  pushChannel({
-    id: primary.id || 'primary',
-    label: `主通道 · ${primary.model || primary.id || '默认'}`,
-    apiKey: primary.apiKey,
-    baseUrl: primary.baseUrl,
-    model: primary.model,
-    providerId: primary.id || 'primary',
-    isPoolOverride: false
-  });
+  const usableExtras = providers.filter(p => (
+    p && p.id !== primary.id && p.id !== 'qiban-app-vision'
+    && p.id !== settings?.defaultImageCaptionProviderId
+    && !isUnconfiguredManagedProvider(p)
+    && (p.apiKey || /localhost|127\.0\.0\.1|\[::1\]/i.test(String(p.baseUrl || '')))
+  ));
+  const primaryUsable = !isUnconfiguredManagedProvider(primary);
+  if (primaryUsable) {
+    pushChannel({
+      id: primary.id || 'primary',
+      label: `主通道 · ${primary.model || primary.id || '默认'}`,
+      apiKey: primary.apiKey,
+      baseUrl: primary.baseUrl,
+      model: primary.model,
+      providerId: primary.id || 'primary',
+      isPoolOverride: false
+    });
+  }
 
-  for (const extra of parseExtraKeyLines(config.extraKeysText, primary)) {
+  const extraBaseProvider = primaryUsable ? primary : (usableExtras[0] || {});
+  for (const extra of parseExtraKeyLines(config.extraKeysText, extraBaseProvider)) {
     pushChannel(extra);
   }
 
   if (config.includeAllProviders) {
-    for (const p of providers) {
-      if (!p || p.id === primary.id || p.id === 'qiban-app-vision' || p.id === settings?.defaultImageCaptionProviderId) continue;
-      if (!p.apiKey && !/localhost|127\.0\.0\.1|\[::1\]/i.test(String(p.baseUrl || ''))) continue;
+    for (const p of usableExtras) {
       pushChannel({
         id: p.id,
         label: `通道 · ${p.id} (${p.model || maskApiKey(p.apiKey)})`,

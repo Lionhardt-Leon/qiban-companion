@@ -121,7 +121,7 @@ final class FileTransferBridge implements AutoCloseable {
         File file = File.createTempFile("qiban-backup-", ".qbackup", app.cacheDirectory());
         try {
             AndroidQibanBackupHostBridge.exportFullBackup(app, file);
-            return exportFile(file, "Qiban-" + BuildConfig.VERSION_NAME + ".qbackup", "application/zip");
+            return exportFile(file, "Qiban-" + BuildConfig.VERSION_NAME + ".qbackup", "application/octet-stream");
         } finally {
             file.delete();
         }

@@ -1,6 +1,7 @@
 package com.qiban.companion;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.location.Location;
@@ -284,6 +285,7 @@ final class AndroidToolProxyBridge {
         );
     }
 
+    @SuppressLint("MissingPermission")
     private ToolWeatherService.Coordinates readCachedDeviceLocation() {
         try {
             boolean hasFine = app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)

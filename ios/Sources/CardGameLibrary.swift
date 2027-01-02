@@ -13,19 +13,35 @@ struct CardArtManifest:Codable {
 struct CardArtImportResult:Sendable {
     let title:String;let characters:Int;let images:Int
 }
-struct CardGameLibrary {
-    private let base=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-        .appendingPathComponent(AppIdentity.storageNamespace).appendingPathComponent("CardGame",isDirectory:true)
-    var artRoot:URL {base.appendingPathComponent("art",isDirectory:true)}
-    private var stateFile:URL {base.appendingPathComponent("state.json")}
+struct CardGameLibrary: Sendable {
+    private let base: URL
+    var artRoot: URL { base.appendingPathComponent("art", isDirectory: true) }
+    var stateFileURL: URL { stateFile }
+    private var stateFile: URL { base.appendingPathComponent("state.json") }
+
+    init(baseDirectory: URL? = nil) {
+        self.base = baseDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(AppIdentity.storageNamespace)
+            .appendingPathComponent("CardGame", isDirectory: true)
+    }
+    static func isValidStateJSON(_ value: String) -> Bool {
+        guard value.utf8.count <= 40 * 1024 * 1024,
+              let data = value.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["preferences"] is [String: Any] else {
+            return false
+        }
+        return true
+    }
     func state() throws -> String? {
         guard FileManager.default.fileExists(atPath:stateFile.path) else{return nil}
         let size=try stateFile.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max
         guard size<=40*1024*1024 else{throw CompanionError.message("牌桌存档超过40MB。")}
-        return try String(contentsOf:stateFile,encoding:.utf8)
+        guard let text=try? String(contentsOf:stateFile,encoding:.utf8),Self.isValidStateJSON(text) else{return nil}
+        return text
     }
     func persist(_ value:String) throws {
-        guard value.utf8.count<=40*1024*1024,let data=value.data(using:.utf8),let object=try JSONSerialization.jsonObject(with:data) as? [String:Any],object["preferences"] is [String:Any] else{throw CompanionError.message("牌桌存档无效或超过40MB。")}
+        guard Self.isValidStateJSON(value),let data=value.data(using:.utf8) else{throw CompanionError.message("牌桌存档无效或超过40MB。")}
         try FileManager.default.createDirectory(at:base,withIntermediateDirectories:true)
         try data.write(to:stateFile,options:[.atomic,.completeFileProtection])
     }

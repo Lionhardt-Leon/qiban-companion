@@ -96,10 +96,37 @@ final class StreamingTtsTextChars {
         return i == 0 ? s : s.substring(i);
     }
 
+    static String stripUnicodeWhitespace(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        int len = s.length();
+        int start = 0;
+        while (start < len) {
+            int cp = s.codePointAt(start);
+            if (!Character.isWhitespace(cp)) {
+                break;
+            }
+            start += Character.charCount(cp);
+        }
+        if (start >= len) {
+            return "";
+        }
+        int end = len;
+        while (end > start) {
+            int cp = s.codePointBefore(end);
+            if (!Character.isWhitespace(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
+        }
+        return (start == 0 && end == len) ? s : s.substring(start, end);
+    }
+
     static String finalizeCandidate(String raw) {
-        String cleaned = raw.strip();
+        String cleaned = stripUnicodeWhitespace(raw);
         while (cleaned.startsWith("- ") || cleaned.startsWith("• ")) {
-            cleaned = cleaned.substring(2).strip();
+            cleaned = stripUnicodeWhitespace(cleaned.substring(2));
         }
         return effectiveCharCount(cleaned) > 0 ? cleaned : null;
     }

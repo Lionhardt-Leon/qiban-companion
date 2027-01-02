@@ -52,4 +52,46 @@ enum AssistantKbImportGuard {
             try? FileManager.default.removeItem(at: resolved)
         }
     }
+
+    /// Resolves `relativePath` strictly inside `folderRoot`, rejecting live or dangling symlinks
+    /// along every path segment and verifying the canonical target/ancestor remains inside `folderRoot`.
+    static func resolveInsideSafe(folderRoot: URL, relativePath: String) throws -> URL {
+        let root = folderRoot.resolvingSymlinksInPath().standardizedFileURL
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let fm = FileManager.default
+        var target = root
+        for seg in relativePath.split(separator: "/") {
+            target.appendPathComponent(String(seg), isDirectory: false)
+            if isSymbolicLink(at: target, fm: fm) {
+                throw AssistantKbError.blocked(.symlinkRejected, "symlink blocked: \(relativePath)")
+            }
+            if fm.fileExists(atPath: target.path) {
+                let realTarget = target.resolvingSymlinksInPath().standardizedFileURL
+                guard realTarget.path.hasPrefix(prefix) else {
+                    throw AssistantKbError.blocked(.symlinkRejected, "symlink escaped folder root: \(relativePath)")
+                }
+            }
+        }
+        var ancestor = target.deletingLastPathComponent()
+        while !fm.fileExists(atPath: ancestor.path) && ancestor.path.count > root.path.count {
+            ancestor.deleteLastPathComponent()
+        }
+        let realAncestor = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        guard realAncestor.path == root.path || realAncestor.path.hasPrefix(prefix) else {
+            throw AssistantKbError.blocked(.symlinkRejected, "ancestor symlink escaped folder root: \(relativePath)")
+        }
+        let resolved = target.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.path.hasPrefix(prefix) else {
+            throw AssistantKbError.blocked(.pathTraversal, "escaped folder root: \(relativePath)")
+        }
+        return resolved
+    }
+
+    private static func isSymbolicLink(at url: URL, fm: FileManager) -> Bool {
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return true
+        }
+        return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
 }

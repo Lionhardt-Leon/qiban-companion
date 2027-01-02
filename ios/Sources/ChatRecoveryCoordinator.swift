@@ -181,6 +181,8 @@ final class ChatRecoveryCoordinator {
     let diagnostics = ChatRecoveryDiagnostics()
     private let taskHolder = WatchdogTaskHolder()
     private let nowProvider: @Sendable () -> TimeInterval
+    private var rebuildTicket: UInt64 = 0
+    private var rebuildInFlight = false
 
     var onForceRebuildAndReload: (@MainActor (_ reason: String) async -> Void)?
     var onOverlayUpdate: (@MainActor (_ status: String, _ stalled: Bool, _ error: String?) -> Void)?
@@ -216,13 +218,18 @@ final class ChatRecoveryCoordinator {
     }
 
     func handleNavigationFailed(reason: String) {
-        guard state.isRecovering || state.isStalled else { return }
+        if !state.isRecovering && !state.isStalled {
+            guard reason == "provisional_nav_failed" else { return }
+            beginRecovery(reason: reason)
+        }
         let directive = state.handleNavigationFailed(reason: reason, now: nowProvider())
         applyDirective(directive)
     }
 
     func triggerManualReconnect() {
         taskHolder.replace(nil)
+        rebuildTicket &+= 1
+        rebuildInFlight = false
         diagnostics.recordEvent("manual", reason: "manual_reconnect")
         let directive = state.beginManualReconnect(now: nowProvider())
         onOverlayUpdate?("正在重新建立本地通讯…", false, nil)
@@ -237,6 +244,8 @@ final class ChatRecoveryCoordinator {
     func markReady() {
         let hadRecovery = state.isRecovering || state.isStalled
         taskHolder.replace(nil)
+        rebuildTicket &+= 1
+        rebuildInFlight = false
         state.markReady()
         if hadRecovery {
             diagnostics.recordRecovered(timestamp: CoreDiagnostics.isoTimestamp())
@@ -246,6 +255,8 @@ final class ChatRecoveryCoordinator {
 
     func reset() {
         taskHolder.replace(nil)
+        rebuildTicket &+= 1
+        rebuildInFlight = false
         state.reset()
         onOverlayUpdate?("", false, nil)
     }
@@ -268,11 +279,18 @@ final class ChatRecoveryCoordinator {
     func forceRebuildAndReload(
         server: ChatModuleServer?, webView: WKWebView?, reason: String, onDispatched: @MainActor () -> Void
     ) async {
-        guard let server, let view = webView else { return }
+        guard let server, webView != nil, !rebuildInFlight else { return }
+        weak var targetView = webView
+        rebuildInFlight = true
+        rebuildTicket &+= 1
+        let ticket = rebuildTicket
+        defer { if rebuildTicket == ticket { rebuildInFlight = false } }
         beginRecovery(reason: reason)
         if !(await Self.probeLoopbackHealth(port: server.activePort, token: server.token)) {
+            guard rebuildTicket == ticket, targetView != nil else { return }
             _ = await server.forceRestart()
         }
+        guard rebuildTicket == ticket, let view = targetView else { return }
         onDispatched()
         view.load(URLRequest(url: server.pageURL, cachePolicy: .reloadIgnoringLocalCacheData))
     }

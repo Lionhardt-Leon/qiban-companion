@@ -1,6 +1,8 @@
 /* Wave 5B-2 Secure LAN Web Transfer Modal styles (obsidian/paper theme tokens; zero blur or layout transitions). */
 .lan-sheet {
   max-width: 620px;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
 }
 .lan-head-title {
   display: flex;

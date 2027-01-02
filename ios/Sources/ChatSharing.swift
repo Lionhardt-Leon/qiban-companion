@@ -25,6 +25,7 @@ struct ChatContactChange:Decodable {
     let sessionID:String?
     let conversationID:String?
     let sessionTitle:String?
+    let mode:String?
 }
 
 enum ChatIdentifiers {
@@ -141,6 +142,13 @@ extension LocalStore {
         return ["messages":result,"more":end<list.count,"next":end]
     }
     func syncChatContact(_ change:ChatContactChange,active:Bool=false) throws -> [String:Any] {
+        let builtinAssistantID = "qiban_builtin_office_assistant"
+        let trimmedID = change.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQibanID = (change.qibanId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMode = (change.mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmedID == builtinAssistantID || trimmedQibanID == builtinAssistantID || trimmedMode == "assistant" {
+            return ["linked": false, "reason": "内置办公助手不参与伴侣通讯同步。"]
+        }
         guard !busy,change.messages.count<=300,change.removedIds.count<=300,change.name.count<=120,
               Set(change.messages.map(\.id)).count==change.messages.count,
               change.prompt.count<=PersonaLimits.promptCharacters,change.examples.count<=PersonaLimits.fieldCharacters,

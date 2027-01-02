@@ -2,7 +2,6 @@ package com.qiban.companion;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Set;
 import org.json.JSONException;
@@ -239,22 +238,7 @@ final class AssistantKbModels {
     }
 
     static File resolveInside(File folderRoot, String relativePath) throws KbException {
-        try {
-            Path root = folderRoot.getCanonicalFile().toPath().normalize();
-            Path target = root;
-            for (String seg : relativePath.split("/")) {
-                target = target.resolve(seg);
-            }
-            Path norm = target.normalize();
-            if (!norm.startsWith(root) || norm.equals(root)) {
-                throw KbException.blocked(ErrorCode.PATH_TRAVERSAL, "escaped folder root: " + relativePath);
-            }
-            return norm.toFile();
-        } catch (KbException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new KbException(500, false, ErrorCode.IO_ERROR, "resolve path failed: " + e.getMessage());
-        }
+        return AssistantKbPathGuard.resolveInside(folderRoot, relativePath);
     }
 
     static String fileExtension(String filename) {

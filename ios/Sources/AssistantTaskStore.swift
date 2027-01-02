@@ -3,6 +3,7 @@ import Foundation
 enum AssistantTaskStoreError: Error, LocalizedError, Equatable, Sendable {
     case emptyTitle
     case missingId
+    case invalidDomain
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +11,8 @@ enum AssistantTaskStoreError: Error, LocalizedError, Equatable, Sendable {
             return "任务标题不能为空。"
         case .missingId:
             return "缺少任务 ID。"
+        case .invalidDomain:
+            return "任务域参数无效，仅支持 office 或 companion。"
         }
     }
 }
@@ -117,7 +120,8 @@ final class AssistantTaskStore: @unchecked Sendable {
                 return nil
             }
             var item = self.cache[idx]
-            if let expectedDomain = patch.expectedDomain, item.domain != expectedDomain {
+            let expectedDomain = patch.expectedDomain ?? .office
+            if item.domain != expectedDomain {
                 return nil
             }
             if let nextTitle = patch.title {
@@ -151,20 +155,17 @@ final class AssistantTaskStore: @unchecked Sendable {
         }
     }
 
-    func delete(id: String, expectedDomain: AssistantTaskDomain? = nil) async throws -> Bool {
+    func delete(id: String, expectedDomain: AssistantTaskDomain? = .office) async throws -> Bool {
         try await runThrowingOnIO {
             self.loadIfNeededLocked()
             let targetId = id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !targetId.isEmpty else {
                 throw AssistantTaskStoreError.missingId
             }
+            let resolvedDomain = expectedDomain ?? .office
             let before = self.cache.count
             self.cache.removeAll { item in
-                guard item.id == targetId else { return false }
-                if let expectedDomain {
-                    return item.domain == expectedDomain
-                }
-                return true
+                item.id == targetId && item.domain == resolvedDomain
             }
             guard self.cache.count != before else { return false }
             try self.persistLocked()
@@ -202,6 +203,21 @@ final class AssistantTaskStore: @unchecked Sendable {
                 clean.calendarSynced = false
                 return clean
             }
+            try self.persistLocked()
+        }
+    }
+
+    func snapshotAll() async -> [AssistantTaskRecord] {
+        await runOnIO {
+            self.loadIfNeededLocked()
+            return self.cache
+        }
+    }
+
+    func restoreSnapshot(_ records: [AssistantTaskRecord]) async throws {
+        try await runThrowingOnIO {
+            self.loaded = true
+            self.cache = records
             try self.persistLocked()
         }
     }
@@ -249,7 +265,15 @@ final class AssistantTaskStore: @unchecked Sendable {
             cache = rawTasks.compactMap { AssistantTaskRecord.fromJSONDictionary($0) }
             return
         }
+        quarantineCorruptFileLocked()
         cache = []
+    }
+
+    private func quarantineCorruptFileLocked() {
+        let target = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("\(fileURL.lastPathComponent).corrupt-\(clockMs())")
+        try? FileManager.default.removeItem(at: target)
+        try? FileManager.default.moveItem(at: fileURL, to: target)
     }
 
     private func persistLocked() throws {

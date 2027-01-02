@@ -60,6 +60,7 @@ export function createOfficeInputBar({
     if (!inputEl || !text) return;
     const prev = String(inputEl.value || '').trim();
     inputEl.value = prev ? `${prev}\n${text}` : text;
+    if (typeof Event === 'function') inputEl.dispatchEvent?.(new Event('input', { bubbles: true }));
     inputEl.focus?.();
   };
 

@@ -81,7 +81,16 @@ final class PackLibrary {
         if(!lower.endsWith(".qcards")&&!lower.endsWith(".qvoice"))throw new IOException("请选择 .snowbreak、.qmotion、.qstage、.qcards 或 .qvoice 包。");
         boolean isArt=lower.endsWith(".qcards");long max=isArt?500L*1024*1024:3950L*1024*1024;if(input.length()>max)throw new IOException("素材包超过大小上限。");
         File staging=new File(root,".import-"+UUID.randomUUID());staging.mkdirs();try(ZipFile zip=new ZipFile(input)){
-            String manifestName=isArt?"catalog.json":"manifest.json";JSONObject manifest=readJSON(zip,manifestName,2*1024*1024),files=manifest.getJSONObject("files");String schema=manifest.getString("schema");if(isArt&&!List.of("qiban-card-art/1","qiban-card-art/2").contains(schema)||!isArt&&!List.of("qiban-offline-voice/1","qiban-offline-voice/2").contains(schema))throw new IOException("素材包索引不兼容。");
+            String manifestName=isArt?"catalog.json":"manifest.json";
+            JSONObject manifest=readJSON(zip,manifestName,2*1024*1024),files=manifest.getJSONObject("files");
+            String schema=manifest.getString("schema");
+            if(isArt&&!List.of("qiban-card-art/1","qiban-card-art/2").contains(schema))
+                throw new IOException("牌桌视听包索引不兼容（仅支持 qiban-card-art v1/v2）。");
+            if(!isArt&&!List.of("qiban-offline-voice/1","qiban-offline-voice/2").contains(schema)){
+                if(schema.startsWith("qiban-fast-voice/"))
+                    throw new IOException("Android 端暂不支持极速轻量化语音包（"+schema+"），当前仅支持标准离线语音包（qiban-offline-voice v1/v2）。");
+                throw new IOException("Android 端当前支持标准离线语音包（qiban-offline-voice v1/v2），不支持该格式（"+schema+"）。");
+            }
             Set<String> entries=new HashSet<>();long total=0;Enumeration<? extends ZipEntry> rows=zip.entries();while(rows.hasMoreElements()){ZipEntry e=rows.nextElement();if(e.isDirectory())continue;if(!FilesSupport.safe(e.getName())||!entries.add(e.getName())||e.getSize()<0)throw new IOException("包中有重复或不安全路径。");total+=e.getSize();}if(entries.size()!=files.length()+1||!entries.contains(manifestName)||files.length()>4096||total>max*2||root.getUsableSpace()<total+64L*1024*1024)throw new IOException("包索引、大小或可用空间不足。");
             if(isArt)validateArt(manifest);else validateVoice(manifest);
             Iterator<String> keys=files.keys();int done=0;while(keys.hasNext()){
@@ -141,7 +150,7 @@ final class PackLibrary {
     static void writeGame(File file,String value)throws Exception {
         FilesSupport.requireBytes(value,FilesSupport.GAME_LIMIT);
         JSONObject parsed=new JSONObject(value);
-        if(!parsed.has("preferences"))throw new IOException("牌桌存档无效。");
+        if(parsed.optJSONObject("preferences")==null)throw new IOException("牌桌存档无效。");
         FilesSupport.atomic(file,value);
     }
 

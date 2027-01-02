@@ -99,7 +99,12 @@ extension ChatMessageStore {
         }()
 
         // Flush WAL into the single staged .sqlite3 file and close synchronously BEFORE moving.
-        _ = stagingStore.checkpoint(truncate: true)
+        let cpResult = stagingStore.checkpoint(truncate: true)
+        guard cpResult.succeeded, !cpResult.busy else {
+            throw ChatMessageStoreError.sqliteFailure(
+                "staged checkpoint failed (succeeded=\(cpResult.succeeded), busy=\(cpResult.busy), log=\(cpResult.logFrames), checkpointed=\(cpResult.checkpointedFrames))"
+            )
+        }
         if let handle = stagingStore.detachDatabaseHandle() {
             let rc = sqlite3_close(handle)
             if rc != SQLITE_OK {

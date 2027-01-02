@@ -4,10 +4,8 @@ import { escapeHtml } from './markdown.js';
 import { readKbFileRange, writeKbFile } from './assistant_kb_client.js';
 import { filterTextForStreamingTts } from './tts_stream_filter.js';
 import { interruptStreamingTts, speakMessageStreamingOrFallback } from './tts_stream_service.js';
-import {
-  attachStreamingTtsHooks, ensureStreamingNativeVoices,
-  markNativeTurnActive, resolveOfflineStreamingVoice
-} from './tts_stream_voice.js';
+import { stopSpeechPreservingSession } from './kb_audiobook_waiter.js';
+import { attachStreamingTtsHooks, ensureStreamingNativeVoices, markNativeTurnActive, resolveOfflineStreamingVoice } from './tts_stream_voice.js';
 
 const PAGE_LIMIT = 8000;
 const SENTENCE_RE = /[^。！？!?；;…\n]+[。！？!?；;…]*/g;
@@ -80,6 +78,7 @@ export function splitChapterTextForTts(text, maxChunkChars = 240) {
 
 export async function stopKbChapterAudio(api = globalThis.window?.QibanNative, deps = {}) {
   const interruptTts = deps.interruptStreamingTts || interruptStreamingTts;
+  const keepSession = deps.keepAudiobookSession === true;
   const prev = activeAudio;
   const targetApi = prev?.api || api;
   if (prev) {
@@ -87,8 +86,9 @@ export async function stopKbChapterAudio(api = globalThis.window?.QibanNative, d
     activeAudio = null;
     prev.onState?.({ playing: false, status: 'stopped', chunkIndex: 0, totalChunks: 0 });
   }
-  const bargeIn = await Promise.resolve(interruptTts('user_barge_in', targetApi)).catch(() => ({ ok: false }));
-  targetApi?.stopAllSpeech?.();
+  const reason = keepSession ? 'audiobook_pause' : 'user_barge_in';
+  const bargeIn = await Promise.resolve(interruptTts(reason, targetApi)).catch(() => ({ ok: false }));
+  await stopSpeechPreservingSession(targetApi, keepSession);
   return { ok: true, stopped: true, bargeIn };
 }
 
@@ -145,9 +145,11 @@ export async function startKbChapterAudio({
     msg: { id: session.turnId, text: fullText }, conv: conversation, character, cleanedText: fullText, api
   });
   if (activeAudio === session) activeAudio = null;
-  const ok = Boolean(fallbackRes?.ok || (fallbackRes && !fallbackRes.unavailable && !fallbackRes.skipped && !fallbackRes.empty));
+  const explicitFail = !fallbackRes || fallbackRes.ok === false || fallbackRes.failed === true || Boolean(fallbackRes.error || fallbackRes.unavailable || fallbackRes.skipped || fallbackRes.empty);
+  const ok = !explicitFail && Boolean(fallbackRes.ok === true || fallbackRes.started === true);
   onState?.({ playing: false, status: ok ? 'finished' : 'unavailable', chunkIndex: chunks.length, totalChunks: chunks.length, title });
-  return { ok, fallback: true, result: fallbackRes };
+  if (ok && fallbackRes.streaming && fallbackRes.turnId) return { ok: true, streaming: true, fallback: true, turnId: fallbackRes.turnId, result: fallbackRes };
+  return { ok, fallback: true, turnId: session.turnId, started: Boolean(fallbackRes?.started), empty: Boolean(fallbackRes?.empty), unavailable: Boolean(fallbackRes?.unavailable), skipped: Boolean(fallbackRes?.skipped), error: fallbackRes?.error || '', result: fallbackRes };
 }
 
 export function openKbFilePreview(modal, {
@@ -233,7 +235,7 @@ export function openKbFilePreview(modal, {
         render();
       }
     });
-    if (!res?.ok && !res?.cancelled) showToast?.(res?.empty ? '当前文档无可朗读文本' : '当前设备语音服务不可用');
+    if (!res?.ok && !res?.cancelled) showToast?.(res?.empty ? '当前文档无可朗读文本' : (res?.error || '暂无可用语音：请先导入离线 .qvoice 语音包或配置云端 TTS'));
   };
 
   const saveDraft = async () => {

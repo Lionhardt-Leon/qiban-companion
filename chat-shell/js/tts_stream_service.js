@@ -16,7 +16,7 @@ const handledMsgIds = new Map();
 
 onInternalStreamingTtsEvent(ev => {
   const kind = String(ev?.event || '');
-  if (kind === 'interrupted' && activeTurn && (!ev.turnId || activeTurn.turnId === ev.turnId)) {
+  if (kind === 'interrupted' && activeTurn && ev.turnId && activeTurn.turnId === ev.turnId) {
     activeTurn.cancelled = true;
     activeTurn = null;
   } else if (kind === 'error' && activeTurn && activeTurn.turnId === ev.turnId) {

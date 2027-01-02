@@ -107,4 +107,26 @@ export function slimLoadedMirrorsMap(mirrors = {}, messagesByConv = {}, slimFn =
   return { ...slimFn(loadedOnly, messagesByConv), ...preserved };
 }
 
+export const BUILTIN_ASSISTANT_ID = 'qiban_builtin_office_assistant';
+
+export function isAssistantContact(contact) {
+  if (!contact) return true;
+  return contact.isBuiltinAssistant === true
+    || contact.id === BUILTIN_ASSISTANT_ID
+    || contact.qibanId === BUILTIN_ASSISTANT_ID
+    || contact.mode === 'assistant';
+}
+
+export function writeMirrorEntry(mirrorKey, convId, buildEntry, storage = globalThis.localStorage) {
+  let newest = {};
+  try {
+    const parsed = JSON.parse(storage?.getItem?.(mirrorKey));
+    newest = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    newest = {};
+  }
+  newest[convId] = typeof buildEntry === 'function' ? buildEntry(newest[convId]) : buildEntry;
+  storage?.setItem?.(mirrorKey, JSON.stringify(newest));
+}
+
 export const shouldAllowMirrorSlimming = convId => !hasUnloadedHistory(convId);

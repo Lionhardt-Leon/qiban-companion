@@ -17,7 +17,7 @@ interface UnifiedMemoryStoreOps {
 
     void replaceLines(String personaID, String scope, String source, List<UnifiedMemoryCore.PreparedItem> items);
 
-    void replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items);
+    boolean replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items);
 
     int deleteBatch(List<String> ids);
 

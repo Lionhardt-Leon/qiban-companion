@@ -164,10 +164,11 @@ export async function deleteAssistantCoreMemory(id, opts = {}) {
   const targetId = String(id || '').trim();
   if (useNative(opts)) {
     const { ok, data } = await postMemoryApi('api/assistant-memory/profile/delete', { id: targetId }, opts);
-    if (ok && data.ok !== false) {
-      await hydrateAssistantCoreMemory(opts);
-      return data;
+    if (!ok || data?.ok === false) {
+      return { ok: false, deleted: false, id: targetId, error: String(data?.error || '删除失败') };
     }
+    await hydrateAssistantCoreMemory(opts);
+    return data;
   }
   const items = readLocalItems(storage);
   const next = targetId ? items.filter(it => it.id !== targetId) : items;
@@ -179,10 +180,11 @@ export async function clearAssistantCoreMemory(opts = {}) {
   const storage = opts.storage ?? globalThis.localStorage;
   if (useNative(opts)) {
     const { ok, data } = await postMemoryApi('api/assistant-memory/profile/clear', {}, opts);
-    if (ok && data.ok !== false) {
-      writeLocalItems([], storage);
-      return data;
+    if (!ok || data?.ok === false) {
+      return { ok: false, cleared: 0, error: String(data?.error || '清空失败') };
     }
+    writeLocalItems([], storage);
+    return data;
   }
   const cleared = readLocalItems(storage).length;
   writeLocalItems([], storage);

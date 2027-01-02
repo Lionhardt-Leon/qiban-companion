@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @main struct QibanCompanionApp: App {
     @UIApplicationDelegateAdaptor(CompanionAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = LocalStore()
     @StateObject private var speech = CompanionSpeech()
     @StateObject private var callManager = VoiceCallManager()
@@ -92,6 +93,9 @@ import UniformTypeIdentifiers
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                     CompanionAssistantKit.shared.deliverDueToHome(store: store)
                 }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            callManager.handleScenePhase(phase)
         }
     }
 }

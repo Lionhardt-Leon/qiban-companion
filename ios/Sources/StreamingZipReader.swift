@@ -40,7 +40,10 @@ final class StreamingZipReader {
     }
 
     func entry(named name: String) -> StreamingZipEntry? {
-        entryMap[name]
+        guard let candidate = entryMap[name.lowercased()], candidate.name == name else {
+            return nil
+        }
+        return candidate
     }
 
     func readEntryData(_ entry: StreamingZipEntry, maxBytes: Int) throws -> (data: Data, sha256: String) {

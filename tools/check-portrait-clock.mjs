@@ -91,7 +91,7 @@ assert.equal(events.at(-1).loadToken,undefined);
 console.log('Portrait clock: repeat pause/resume, expression, hidden model/context load and packed host compatibility passed');
 
 // Exercise context negotiation separately from GPU drawing, which is checked on the emulator.
-for (const supported of [['webgl', 'webgl2'], ['webgl2'], []]) {
+for (const supported of [['webgl2', 'webgl'], ['webgl'], []]) {
   const attempts = [];
   const shaderStage = new Error('context acquired');
   const probe = Object.create(PortraitPlayer.prototype);
@@ -103,10 +103,10 @@ for (const supported of [['webgl', 'webgl2'], ['webgl2'], []]) {
   };
   if (supported.length) {
     assert.throws(() => probe.initGPU(), error => error === shaderStage);
-    assert.equal(probe.renderer, supported[0] === 'webgl' ? 'webgl1' : 'webgl2');
+    assert.equal(probe.renderer, supported[0] === 'webgl2' ? 'webgl2' : 'webgl1');
   } else {
     assert.throws(() => probe.initGPU(), /图形上下文/);
   }
-  assert.deepEqual(attempts, supported.includes('webgl') ? ['webgl'] : ['webgl', 'webgl2']);
+  assert.deepEqual(attempts, supported.includes('webgl2') ? ['webgl2'] : ['webgl2', 'webgl']);
 }
 console.log('Portrait GL context selection: preferred, fallback and unavailable paths passed');

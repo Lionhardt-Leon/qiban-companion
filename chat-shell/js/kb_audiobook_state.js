@@ -1,9 +1,10 @@
 /* Zero-DOM portable offline KB audiobook playback, auto-continue & sleep timer state machine. */
 
 import {
+  DEFAULT_MAX_CONSECUTIVE_RAPID_ENDS, RAPID_AUTO_CONTINUE_MS,
   formatSleepCountdown, getAudiobookAutoContinue, getBookAudiobookProgress,
-  normalizeAudiobookChapters, normalizeSleepTimerMode, saveBookAudiobookProgress,
-  setAudiobookAutoContinue, sleepModeDurationMs
+  normalizeAudiobookChapters, normalizeSleepTimerMode, resolveChapterOutcomeDecision,
+  saveBookAudiobookProgress, setAudiobookAutoContinue, sleepModeDurationMs
 } from './kb_audiobook_store.js';
 export * from './kb_audiobook_store.js';
 
@@ -17,11 +18,12 @@ export function createKbAudiobookController({
   setIntervalFn = (fn, ms) => globalThis.setInterval(fn, ms),
   clearIntervalFn = id => globalThis.clearInterval(id),
   onStateChange = null, onCountdownTick = null, onRequestPlayChapter = null,
-  onRequestStopTts = null, onUpdateNowPlaying = null, onClearNowPlaying = null
+  onRequestStopTts = null, onUpdateNowPlaying = null, onClearNowPlaying = null,
+  rapidEndThresholdMs = RAPID_AUTO_CONTINUE_MS,
+  maxConsecutiveRapidEnds = DEFAULT_MAX_CONSECUTIVE_RAPID_ENDS
 } = {}) {
-  let playEpoch = 0;
-  let sleepTimerId = null;
-  let tickIntervalId = null;
+  let playEpoch = 0, sleepTimerId = null, tickIntervalId = null;
+  let chapterStartedAtMs = 0, rapidAutoContinueCount = 0;
   const st = {
     status: 'idle', folderId: '', bookTitle: '', chapters: [],
     currentChapterPath: '', currentChapterIndex: 0, currentChapterTitle: '',
@@ -74,11 +76,9 @@ export function createKbAudiobookController({
   const finishStopped = (reason, hint, status = 'stopped', clearSleep = true) => {
     if (clearSleep) {
       clearTimers();
-      st.sleepMode = 'off';
-      st.sleepEndsAtMs = 0;
+      Object.assign(st, { sleepMode: 'off', sleepEndsAtMs: 0 });
     }
-    st.status = status;
-    st.hint = hint;
+    Object.assign(st, { status, hint });
     persistCurrent();
     onClearNowPlaying?.(reason);
     emit();
@@ -87,9 +87,8 @@ export function createKbAudiobookController({
   const openBook = ({ folderId, bookTitle, chapters }) => {
     const id = String(folderId || '').trim();
     const norm = normalizeAudiobookChapters(chapters);
-    st.folderId = id;
-    st.bookTitle = String(bookTitle || id).trim();
-    st.chapters = norm;
+    rapidAutoContinueCount = 0;
+    Object.assign(st, { folderId: id, bookTitle: String(bookTitle || id).trim(), chapters: norm });
     const saved = getBookAudiobookProgress(id, storage);
     const hit = (saved && norm.find(c => c.path === saved.lastChapterPath || c.chapterIndex === saved.lastChapterIndex)) || norm[0];
     if (hit) Object.assign(st, { currentChapterPath: hit.path, currentChapterIndex: hit.chapterIndex, currentChapterTitle: hit.title });
@@ -98,19 +97,23 @@ export function createKbAudiobookController({
   };
 
   const stop = async (reason = 'user_stop', hint = '已停止听书') => {
-    playEpoch += 1;
-    await Promise.resolve(onRequestStopTts?.('user_barge_in')).catch(() => {});
-    finishStopped(reason, hint, 'stopped', true);
+    const epoch = ++playEpoch;
+    rapidAutoContinueCount = 0;
+    await Promise.resolve(onRequestStopTts?.('audiobook_stop')).catch(() => {});
+    if (epoch === playEpoch) finishStopped(reason, hint, 'stopped', true);
     return getState();
   };
 
   const pause = async () => {
-    playEpoch += 1;
+    const epoch = ++playEpoch;
+    rapidAutoContinueCount = 0;
     Object.assign(st, { status: 'paused', hint: '已暂停听书' });
     persistCurrent();
-    await Promise.resolve(onRequestStopTts?.('user_barge_in')).catch(() => {});
-    syncNowPlaying(false);
-    emit();
+    await Promise.resolve(onRequestStopTts?.('audiobook_pause')).catch(() => {});
+    if (epoch === playEpoch) {
+      syncNowPlaying(false);
+      emit();
+    }
     return getState();
   };
 
@@ -120,6 +123,7 @@ export function createKbAudiobookController({
       : currentChapterObj();
     if (!target || !st.folderId) return { ok: false, empty: true };
     const epoch = ++playEpoch;
+    chapterStartedAtMs = nowMs();
     Object.assign(st, {
       status: 'playing', currentChapterPath: target.path,
       currentChapterIndex: target.chapterIndex, currentChapterTitle: target.title,
@@ -138,27 +142,24 @@ export function createKbAudiobookController({
 
   const handleChapterOutcome = async (outcome, epoch) => {
     if (epoch !== playEpoch) return { action: 'ignored_stale' };
-    if (outcome?.status === 'finished' && outcome?.naturalEnd === true) {
-      if (st.sleepMode === 'end_of_chapter') {
-        finishStopped('sleep_end_of_chapter', '本章已播完，睡前定时已自动停止');
-        return { action: 'stopped_end_of_chapter' };
-      }
-      if (st.autoContinue) {
-        const next = st.chapters[currentPos() + 1] || null;
-        if (next) {
-          await playChapter(next);
-          return { action: 'continued', nextChapter: next };
-        }
-        finishStopped('book_finished', '已播完全书末章');
-        return { action: 'book_finished' };
-      }
-      finishStopped('chapter_finished', '本章朗读完成', 'stopped', false);
-      return { action: 'finished' };
+    const dec = resolveChapterOutcomeDecision({
+      outcome,
+      sleepMode: st.sleepMode,
+      autoContinue: st.autoContinue,
+      nextChapter: st.chapters[currentPos() + 1] || null,
+      chapterStartedAtMs,
+      nowMs: nowMs(),
+      rapidEndThresholdMs,
+      maxConsecutiveRapidEnds,
+      rapidAutoContinueCount
+    });
+    rapidAutoContinueCount = dec.nextRapidCount;
+    if (dec.type === 'continue') {
+      await playChapter(dec.nextChapter);
+      return { action: 'continued', nextChapter: dec.nextChapter };
     }
-    const status = outcome?.status === 'error' ? 'error' : 'stopped';
-    const hint = status === 'error' ? '语音合成异常，已停止连播' : '朗读已中断，已保存当前进度';
-    finishStopped(outcome?.status || 'interrupted', hint, status, false);
-    return { action: 'halted', reason: outcome?.status || 'interrupted' };
+    finishStopped(dec.reason, dec.hint, dec.status, dec.clearSleep);
+    return dec.outReason ? { action: dec.action, reason: dec.outReason } : { action: dec.action };
   };
 
   const setAutoContinue = enabled => {

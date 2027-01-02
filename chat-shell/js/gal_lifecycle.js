@@ -1,4 +1,4 @@
-/* Zero-DOM single-truth visibility and pause lifecycle controller for chat-shell 2D GAL stage. */
+/* Single-truth visibility and pause lifecycle controller for chat-shell 2D GAL stage. */
 
 const finiteNum = (value, fallback = 0) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 const nonNegInt = (value, fallback = 0) => Math.max(0, Math.round(finiteNum(value, fallback)));
@@ -126,7 +126,74 @@ export function getGalStagePerformance() {
   };
 }
 
+let galOpening = false;
+let galOpenSeq = 0;
+let galOrientTimer = 0;
+
+export function getGalPortraitFit(isLandscape = false) {
+  return isLandscape ? { zoom: 0.86, y: -0.02 } : { zoom: 1.0, y: 0.07 };
+}
+
+export function isCompanionGalSession(state, expectedId = '') {
+  const conv = state?.conversation;
+  if (!conv || conv.type !== 'private' || conv.mode !== 'companion' || !state?.character) {
+    return false;
+  }
+  return !expectedId || conv.id === expectedId;
+}
+
+export function tryBeginGalOpen() {
+  if (galOpening) return 0;
+  galOpening = true;
+  galOpenSeq += 1;
+  return galOpenSeq;
+}
+
+export function isGalOpenSeqCurrent(seq) {
+  return seq > 0 && seq === galOpenSeq;
+}
+
+export function endGalOpen() {
+  galOpening = false;
+}
+
+export function invalidateGalOpen() {
+  galOpenSeq += 1;
+}
+
+export function clearGalOrientTimer() {
+  if (galOrientTimer) {
+    clearTimeout(galOrientTimer);
+    galOrientTimer = 0;
+  }
+}
+
+export function scheduleGalOrientTimer(fn, delayMs = 180) {
+  clearGalOrientTimer();
+  galOrientTimer = setTimeout(() => {
+    galOrientTimer = 0;
+    fn();
+  }, delayMs);
+}
+
+export function applyGalOrientationChange(rootEl, isLandscape, getPlayer, getRoot = () => rootEl) {
+  if (!rootEl) return;
+  rootEl.classList.toggle('is-landscape', isLandscape);
+  const btn = rootEl.querySelector?.('[data-gal-orient]');
+  if (btn) btn.textContent = isLandscape ? '竖屏' : '横屏';
+  void globalThis.window?.QibanNative?.call?.('setOrientation', { landscape: isLandscape })?.catch?.(() => {});
+  scheduleGalOrientTimer(() => {
+    const curPlayer = typeof getPlayer === 'function' ? getPlayer() : null;
+    if (!getRoot() || !curPlayer?.model) return;
+    curPlayer.model.fit = getGalPortraitFit(isLandscape);
+    curPlayer.size();
+  }, 180);
+}
+
 export function resetGalLifecycleForTest() {
+  galOpening = false;
+  galOpenSeq = 0;
+  clearGalOrientTimer();
   state.chatVisible = true;
   state.documentHidden = false;
   state.pageHidden = false;

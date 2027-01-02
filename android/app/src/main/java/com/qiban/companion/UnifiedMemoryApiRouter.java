@@ -2,6 +2,7 @@ package com.qiban.companion;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -14,7 +15,7 @@ import org.json.JSONObject;
 final class UnifiedMemoryApiRouter {
     interface Backend {
         int upsertBatch(List<UnifiedMemoryCore.PreparedItem> items);
-        void replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items);
+        boolean replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items);
         int deleteBatch(List<String> ids);
         int deleteScope(String rpgScope);
         List<UnifiedMemoryCore.MemoryRecord> search(String query, String personaID, String scope, int limit, long nowSec);
@@ -68,6 +69,10 @@ final class UnifiedMemoryApiRouter {
 
         List<UnifiedMemoryCore.PreparedItem> prepared = new ArrayList<>();
         for (JSONObject item : list) {
+            String rawScope = optString(item, "scope", "private");
+            if (isAssistantScope(rawScope)) {
+                return errorResponse(400, "assistant scope is isolated and not allowed");
+            }
             String id = optNonNullString(item, "id");
             String content = optNonNullString(item, "content");
             if (id == null || content == null) {
@@ -76,7 +81,7 @@ final class UnifiedMemoryApiRouter {
             UnifiedMemoryCore.PreparedItem rec = UnifiedMemoryCore.prepareItem(
                     id,
                     optString(item, "persona_id", ""),
-                    optString(item, "scope", "private"),
+                    rawScope,
                     optString(item, "source", "chat"),
                     content,
                     item.optDouble("importance", 1.0),
@@ -88,6 +93,7 @@ final class UnifiedMemoryApiRouter {
             }
         }
         int upserted = prepared.isEmpty() ? 0 : backend.upsertBatch(prepared);
+        if (upserted < 0) return errorResponse(500, "sqlite write failed");
         return okResponse(json("ok", true, "upserted", upserted));
     }
 
@@ -99,7 +105,7 @@ final class UnifiedMemoryApiRouter {
         if (itemsArr == null) {
             return errorResponse(400, "invalid json");
         }
-        int cap = Math.min(200, itemsArr.length());
+        int cap = Math.min(2000, itemsArr.length());
         List<UnifiedMemoryCore.PreparedItem> prepared = new ArrayList<>();
         for (int i = 0; i < cap; i++) {
             JSONObject item = itemsArr.optJSONObject(i);
@@ -111,7 +117,11 @@ final class UnifiedMemoryApiRouter {
             if (id == null || content == null) {
                 continue;
             }
-            String normScope = UnifiedMemoryCore.normalizeScope(optString(item, "scope", "private"));
+            String rawScope = optString(item, "scope", "private");
+            if (isAssistantScope(rawScope)) {
+                return errorResponse(400, "assistant scope is isolated and not allowed");
+            }
+            String normScope = UnifiedMemoryCore.normalizeScope(rawScope);
             if (UnifiedMemoryCore.isRpgScope(normScope)) {
                 continue;
             }
@@ -129,7 +139,7 @@ final class UnifiedMemoryApiRouter {
                 prepared.add(rec);
             }
         }
-        backend.replaceChatStructured(prepared);
+        if (!backend.replaceChatStructured(prepared)) return errorResponse(500, "sqlite write failed");
         return okResponse(json("ok", true, "replaced", prepared.size()));
     }
 
@@ -158,6 +168,7 @@ final class UnifiedMemoryApiRouter {
             }
         }
         int deleted = ids.isEmpty() ? 0 : backend.deleteBatch(ids);
+        if (deleted < 0) return errorResponse(500, "sqlite write failed");
         return okResponse(json("ok", true, "deleted", deleted));
     }
 
@@ -170,10 +181,14 @@ final class UnifiedMemoryApiRouter {
             return errorResponse(400, "missing scope");
         }
         String scope = rawScope.trim();
+        if (isAssistantScope(scope)) {
+            return errorResponse(400, "assistant scope is isolated and not allowed");
+        }
         if (!UnifiedMemoryCore.isValidDeletableRpgScope(scope)) {
             return errorResponse(400, "only rpg:* scope may be deleted");
         }
         int deleted = backend.deleteScope(scope);
+        if (deleted < 0) return errorResponse(500, "sqlite write failed");
         return okResponse(json("ok", true, "deleted", deleted));
     }
 
@@ -184,6 +199,9 @@ final class UnifiedMemoryApiRouter {
         String query = optString(obj, "query", "");
         String pid = optString(obj, "persona_id", "");
         String scope = optString(obj, "scope", "private");
+        if (isAssistantScope(scope)) {
+            return errorResponse(400, "assistant scope is isolated and not allowed");
+        }
         int limit = Math.max(1, Math.min(5, obj.optInt("limit", 5)));
 
         List<UnifiedMemoryCore.MemoryRecord> hits = backend.search(query, pid, scope, limit, nowSec);
@@ -234,6 +252,7 @@ final class UnifiedMemoryApiRouter {
         String text = obj != null ? optString(obj, "text", "") : "";
         String pid = obj != null ? optString(obj, "persona_id", "") : "";
         UnifiedMemoryCore.ParsedAssistantText parsed = UnifiedMemoryCore.extractAssistantTags(text);
+        int executedCount = 0;
         for (UnifiedMemoryCore.AssistantAction act : parsed.actions()) {
             if ("log".equals(act.kind())) {
                 backend.enqueueLogLife(
@@ -243,13 +262,20 @@ final class UnifiedMemoryApiRouter {
                         act.dateOrDetail(),
                         nowSec
                 );
+                executedCount++;
             }
         }
         return okResponse(json(
                 "ok", true,
                 "clean_text", parsed.cleanText(),
-                "action_count", parsed.actions().size()
+                "action_count", executedCount,
+                "parsed_action_count", parsed.actions().size(),
+                "skipped_count", parsed.actions().size() - executedCount
         ));
+    }
+
+    private static boolean isAssistantScope(String raw) {
+        return raw != null && "assistant".equals(raw.trim().toLowerCase(Locale.ROOT));
     }
 
     private static String normalizeRoutePath(String rawPath) {
@@ -292,7 +318,7 @@ final class UnifiedMemoryApiRouter {
     }
 
     private static ApiResponse errorResponse(int status, String message) {
-        return new ApiResponse(status, json("error", message));
+        return new ApiResponse(status, json("ok", false, "error", message));
     }
 
     private static JSONObject json(Object... pairs) {

@@ -39,7 +39,20 @@ function toggleMessageMenu(listEl, mid) {
   const msg = getConversationMessages(ctx.store, ctx.conv.id).find(m => m.id === activeMenuMsgId);
   if (!row || !msg || msg.status === 'typing') { activeMenuMsgId = ''; return; }
   row.classList.add('is-menu-open');
-  row.appendChild(buildActionBarEl(msg, row.dataset.isLastAssistant === '1', ctx.conv.type === 'group'));
+  const bar = buildActionBarEl(msg, row.dataset.isLastAssistant === '1', ctx.conv.type === 'group');
+  row.appendChild(bar);
+  const ensureVisible = () => {
+    const lr = listEl.getBoundingClientRect?.(), br = bar.getBoundingClientRect?.();
+    if (lr && br && br.bottom > lr.bottom - 10) {
+      const dy = br.bottom - (lr.bottom - 12);
+      if (typeof listEl.scrollBy === 'function') listEl.scrollBy({ top: dy, behavior: 'smooth' });
+      else listEl.scrollTop += dy;
+    } else if (typeof bar.scrollIntoView === 'function') {
+      bar.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(ensureVisible);
+  else ensureVisible();
 }
 
 export function renderMessageList(box, { store, conv, character, hydrateMedia, onOpenAssistTasks, onJumpSession, onQuickAction, onForceKbVerify, showToast, forceFull = false, preserveScroll = false } = {}) {

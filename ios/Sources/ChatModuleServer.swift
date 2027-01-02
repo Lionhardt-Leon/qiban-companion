@@ -314,6 +314,7 @@ final class ChatModuleServer: @unchecked Sendable {
         if path == "/\(token)/api/assistant-kb/import" { return 32 * 1024 * 1024 }
         if path?.hasPrefix("/\(token)/api/assistant-kb/") == true { return 8 * 1024 * 1024 }
         if path?.hasPrefix("/\(token)/api/chat-store/") == true { return 16 * 1024 * 1024 }
+        if path?.hasPrefix("/\(token)/api/memory/") == true { return 4 * 1024 * 1024 }
         return path?.hasPrefix("/\(token)/api/tools/") == true ? 8 * 1024 * 1024 : 524_288
     }
     private func read(_ client: NWConnection, id: UUID) {

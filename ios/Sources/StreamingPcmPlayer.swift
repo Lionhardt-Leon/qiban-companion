@@ -79,6 +79,7 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
         onStart: @escaping @Sendable (TimeInterval) async -> Void
     ) async -> Bool {
         guard !chunk.samples.isEmpty else { return true }
+        _ = syncState.bumpFadeEpoch()
         return await withCheckedContinuation { continuation in
             audioQueue.async { [weak self] in
                 guard let self else {
@@ -95,14 +96,14 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     func fadeOutAndStop(fadeMs: Int, reason: StreamingTtsInterruptReason) async -> Double {
         let started = ProcessInfo.processInfo.systemUptime
         let clampedFade = max(4, min(StreamingTtsContract.defaultFadeOutMs, fadeMs))
-        let (wasPlaying, drained) = syncState.bumpEpochAndDrainWithState()
-        for callback in drained {
+        let snap = syncState.bumpEpochAndDrainSnapshot()
+        for callback in snap.callbacks {
             callback(false)
         }
         onMouthLevel?(0)
-        guard wasPlaying else {
+        guard snap.wasPlaying else {
             audioQueue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.syncState.matches(epoch: snap.epoch, fadeEpoch: snap.fadeEpoch) else { return }
                 self.playerNode?.stop()
                 self.playerNode?.reset()
                 self.scheduleIdleEnginePauseOnAudioQueue()
@@ -115,7 +116,10 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
                     continuation.resume(returning: 0)
                     return
                 }
-                self.stopWithFadeOnAudioQueue(fadeMs: clampedFade, startedAt: started) { elapsedMs in
+                self.stopWithFadeOnAudioQueue(
+                    fadeMs: clampedFade, startedAt: started,
+                    expectedEpoch: snap.epoch, expectedFadeEpoch: snap.fadeEpoch
+                ) { elapsedMs in
                     continuation.resume(returning: elapsedMs)
                 }
             }
@@ -194,42 +198,52 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     private func stopWithFadeOnAudioQueue(
         fadeMs: Int,
         startedAt: TimeInterval,
+        expectedEpoch: UInt64,
+        expectedFadeEpoch: UInt64,
         done: @escaping (Double) -> Void
     ) {
+        let elapsed: @Sendable () -> Double = {
+            StreamingPcmFadeSchedule.elapsedMs(since: startedAt)
+        }
+        guard syncState.matches(epoch: expectedEpoch, fadeEpoch: expectedFadeEpoch) else {
+            done(elapsed())
+            return
+        }
         guard let node = playerNode, node.isPlaying else {
             playerNode?.stop()
             playerNode?.reset()
-            let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
-            done(elapsedMs)
+            done(elapsed())
             scheduleIdleEnginePauseOnAudioQueue()
             return
         }
-
         let startVolume = node.volume
-        let fadeEpoch = syncState.currentEpoch()
-        let steps = 4
-        let stepInterval = Double(fadeMs) / Double(steps) / 1000.0
+        let steps = StreamingPcmFadeSchedule.defaultSteps
+        let stepInterval = StreamingPcmFadeSchedule.stepIntervalSeconds(fadeMs: fadeMs, steps: steps)
+        let gate = StreamingOneShotGate()
+        let finish: (Double) -> Void = { ms in
+            if gate.claim() { done(ms) }
+        }
         for step in 1...steps {
-            let delay = stepInterval * Double(step)
-            audioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self else { return }
-                guard self.syncState.currentEpoch() == fadeEpoch else {
-                    if step == steps {
-                        let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
-                        done(elapsedMs)
-                    }
+            audioQueue.asyncAfter(deadline: .now() + stepInterval * Double(step)) { [weak self] in
+                guard let self, self.syncState.matches(epoch: expectedEpoch, fadeEpoch: expectedFadeEpoch) else {
+                    finish(elapsed())
                     return
                 }
-                let ratio = Float(steps - step) / Float(steps)
-                self.playerNode?.volume = startVolume * ratio
-                if step == steps {
-                    self.playerNode?.stop()
-                    self.playerNode?.reset()
-                    self.playerNode?.volume = self.syncState.readConfig().volume
-                    let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
-                    done(elapsedMs)
-                    self.scheduleIdleEnginePauseOnAudioQueue()
+                self.playerNode?.volume = StreamingPcmFadeSchedule.volume(
+                    start: startVolume,
+                    step: step,
+                    totalSteps: steps
+                )
+                guard step == steps else { return }
+                guard self.syncState.matches(epoch: expectedEpoch, fadeEpoch: expectedFadeEpoch) else {
+                    finish(elapsed())
+                    return
                 }
+                self.playerNode?.stop()
+                self.playerNode?.reset()
+                self.playerNode?.volume = self.syncState.readConfig().volume
+                finish(elapsed())
+                self.scheduleIdleEnginePauseOnAudioQueue()
             }
         }
     }
@@ -248,34 +262,24 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
     private func ensureEngineReadyOnAudioQueue() -> AVAudioPlayerNode? {
         StreamingPcmAudioSession.activatePlaybackSessionIfNeeded()
         if engine == nil {
-            let createdEngine = AVAudioEngine()
-            let createdNode = AVAudioPlayerNode()
-            createdEngine.attach(createdNode)
-            createdEngine.connect(createdNode, to: createdEngine.mainMixerNode, format: canonicalFormat)
-            createdEngine.prepare()
-            engine = createdEngine
-            playerNode = createdNode
+            let built = StreamingPcmAudioSession.makePlaybackEngine(format: canonicalFormat)
+            engine = built.engine
+            playerNode = built.node
         }
-        guard let activeEngine = engine, let activeNode = playerNode else {
-            return nil
-        }
+        guard let activeEngine = engine, let activeNode = playerNode else { return nil }
         if !activeEngine.isRunning {
-            do {
-                try activeEngine.start()
-            } catch {
-                return nil
-            }
+            guard (try? activeEngine.start()) != nil else { return nil }
         }
         return activeNode
     }
 
     private func enforceRouteBlockOnAudioQueue(fromActivePlay: Bool = false) {
-        let (wasPlaying, drained) = syncState.bumpEpochAndDrainWithState()
-        guard wasPlaying || fromActivePlay else { return }
+        let snap = syncState.bumpEpochAndDrainSnapshot()
+        guard snap.wasPlaying || fromActivePlay else { return }
         playerNode?.volume = 0
         playerNode?.stop()
         playerNode?.reset()
-        for callback in drained {
+        for callback in snap.callbacks {
             callback(false)
         }
         onMouthLevel?(0)
@@ -305,15 +309,15 @@ final class StreamingPcmPlayer: StreamingPcmPlaybackSink, @unchecked Sendable {
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
             if rawType == AVAudioSession.InterruptionType.began.rawValue {
                 guard let self, self.syncState.isPlaying else { return }
-                let (_, drained) = self.syncState.bumpEpochAndDrainWithState()
-                for callback in drained {
+                let snap = self.syncState.bumpEpochAndDrainSnapshot()
+                for callback in snap.callbacks {
                     callback(false)
                 }
                 self.audioQueue.async { [weak self] in
                     guard let self else { return }
                     self.stopWithFadeOnAudioQueue(
-                        fadeMs: 8,
-                        startedAt: ProcessInfo.processInfo.systemUptime
+                        fadeMs: 8, startedAt: ProcessInfo.processInfo.systemUptime,
+                        expectedEpoch: snap.epoch, expectedFadeEpoch: snap.fadeEpoch
                     ) { _ in }
                     self.onSessionInterrupted?()
                 }

@@ -56,8 +56,28 @@ public final class MainActivity extends Activity {
             taptic=new TapticAudioEngine(this,()->(speech!=null&&speech.isBusy())||(sensors!=null&&sensors.isVoiceCallActive()));
             String initTheme=activeChatThemeMode();int initCanvas=ThemeTokens.canvasColor(initTheme);
             getWindow().setStatusBarColor(initCanvas);getWindow().setNavigationBarColor(initCanvas);
-            root=new FrameLayout(this);root.setBackgroundColor(initCanvas);root.setOnApplyWindowInsetsListener((v,insets)->{int top=insets.getSystemWindowInsetTop(),bottom=insets.getStableInsetBottom();if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());top=bars.top;bottom=bars.bottom;}root.setPadding(0,top,0,bottom);return insets;});LinearLayout column=new LinearLayout(this);column.setOrientation(LinearLayout.VERTICAL);toolbar=new PortNavigationBar(this,()->show("home"),this::toggleTTS,this::showMenu,this::pickImport);toolbarTitle=toolbar.title;ttsButton=toolbar.tts;column.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(50)));content=new FrameLayout(this);content.setBackgroundColor(initCanvas);column.addView(content,new LinearLayout.LayoutParams(-1,0,1));root.addView(column);
-            edgeRail=new EdgeQuickRailView(this,taptic,this::handleEdgeRailSlot);
+            root = new FrameLayout(this);
+            root.setBackgroundColor(initCanvas);
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                int[] pad = AndroidMainWindowSupport.resolveSafeInsets(insets);
+                int left = pad[0];
+                int top = pad[1];
+                int right = pad[2];
+                int bottom = pad[3];
+                root.setPadding(left, top, right, bottom);
+                return insets;
+            });
+            LinearLayout column = new LinearLayout(this);
+            column.setOrientation(LinearLayout.VERTICAL);
+            toolbar = new PortNavigationBar(this, () -> show("home"), this::toggleTTS, this::showMenu, this::pickImport);
+            toolbarTitle = toolbar.title;
+            ttsButton = toolbar.tts;
+            column.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(50)));
+            content = new FrameLayout(this);
+            content.setBackgroundColor(initCanvas);
+            column.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+            root.addView(column);
+            edgeRail=new EdgeQuickRailView(this,taptic,slot->AndroidMainWindowSupport.handleEdgeRailSlot(this,slot));
             edgeRail.setTriggerEdge(taptic.getTriggerEdge());
             EdgeQuickRailEditorDialog.bindRail(this, edgeRail, taptic);
             edgeRail.updateTheme(initTheme,activeAccentColor(initTheme));
@@ -115,26 +135,15 @@ public final class MainActivity extends Activity {
             if (w != null) w.setBackgroundColor(transparent ? Color.TRANSPARENT : canvas);
             if (root != null) root.setBackgroundColor(transparent ? Color.BLACK : canvas);
             if (content != null) content.setBackgroundColor(transparent ? Color.TRANSPARENT : canvas);
+            setSurfaceChrome(surface);
         });
-    }
-    private void handleEdgeRailSlot(String slot) {
-        if (slot == null) return;
-        switch (slot) {
-            case "chat" -> show("chat");
-            case "office" -> openAssistantHomeInChat();
-            case "partner" -> homeEvent(json("type", "openPane", "pane", "appearance"));
-            case "stage" -> homeEvent(json("type", "openPane", "pane", "actions"));
-            case "ar" -> homeEvent(json("type", "toggleAR"));
-            case "table" -> show("game");
-            case "settings" -> homeEvent(json("type", "openPane", "pane", "settings"));
-            default -> {}
-        }
-    }
-    private void openAssistantHomeInChat() {
-        dispatchNotificationRoute("window.QibanNative?.openAssistantHome?.();");
     }
     void dispatchNotificationRoute(String js) {
         if (js == null || js.isEmpty()) return;
+        if (conversation != null && conversation.busy() && !"chat".equals(surface)) {
+            notice("请先停止或等待当前回复。");
+            return;
+        }
         pendingNotificationJs = js;
         show("chat");
         if (chatPageReady && isSurfaceMounted("chat")) {
@@ -143,16 +152,18 @@ public final class MainActivity extends Activity {
         }
     }
     private void hideKeyboard(View target) {
-        try {
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            View focus = target != null ? target : getCurrentFocus();
-            if (imm != null && focus != null && focus.getWindowToken() != null) {
-                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
-            }
-            if (focus != null) focus.clearFocus();
-        } catch (Exception ignored) {}
+        AndroidMainWindowSupport.hideKeyboard(this, target);
     }
-    private void applyUserOrientation() {
+    void applyOrientationCommand(boolean landscape) {
+        if (landscape) {
+            runOnUiThread(() -> setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            ));
+        } else {
+            applyUserOrientation();
+        }
+    }
+    void applyUserOrientation() {
         runOnUiThread(() -> {
             if (surface.equals("game")) {
                 setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
@@ -168,11 +179,7 @@ public final class MainActivity extends Activity {
         });
     }
     void applyKeepAwake() {
-        runOnUiThread(() -> {
-            boolean keep = surface.equals("game") || getPreferences(0).getBoolean("deskPetKeepAwake", false);
-            if (keep) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        });
+        AndroidMainWindowSupport.applyKeepAwake(this);
     }
     void clearTouches(){synchronized(pendingTouches){pendingTouches.clear();}}
     private void drainTouches(){try{if(destroyed||suspended||!surface.equals("home")||stageEditing||stageInteracting||conversation.busy()||speech.isBusy())return;ArrayList<String> text=new ArrayList<>();synchronized(pendingTouches){while(!pendingTouches.isEmpty()){JSONObject t=pendingTouches.removeFirst();if(System.currentTimeMillis()-t.optLong("at")<30000)text.add(t.optString("text"));}}if(text.isEmpty())return;conversation.send(json("text",String.join("\n",text),"observation",true),availableActions,bodyState,sensors);}catch(Exception e){notice(e.getMessage());}}
@@ -219,6 +226,10 @@ public final class MainActivity extends Activity {
     void onWebViewDetached(String name, boolean didCrash) {
         if ("chat".equals(name)) {
             chatPageReady = false;
+            applyUserOrientation();
+        }
+        if ("game".equals(name) && discovery != null) {
+            runOnUiThread(discovery::stop);
         }
         if (!"home".equals(name)) {
             return;
@@ -244,13 +255,23 @@ public final class MainActivity extends Activity {
         if(!name.equals("home")&&!name.equals("chat")&&!name.equals("game"))return;
         if(conversation.busy()&&!name.equals(surface)){notice("请先停止或等待当前回复。");return;}
         if(recoveryHost!=null)recoveryHost.clearSafeModeOverlay();
-        boolean keepAudiobook=AndroidAudiobookSessionBridge.isAudiobookPlaying(this);
-        if(!keepAudiobook)speech.stop();
-        network.cancelAll();String previous=surface;WebView prevView=views.get(previous);surface=name;
+        boolean keepAudiobook = AndroidAudiobookSessionBridge.shouldKeepSessionInBackground(this);
+        if (!keepAudiobook) {
+            speech.stop();
+            network.cancelAll();
+        }
+        String previous = surface;
+        WebView prevView = views.get(previous);
+        surface = name;
         hideKeyboard(prevView);
         if(!previous.equals(name)&&recoveryHost!=null)recoveryHost.markHidden(previous);
         if(previous.equals("home")&&!name.equals("home")){clearTouches();script("home","window.QibanHome?.suspend()");}
-        if(previous.equals("game")&&!name.equals("game"))script("game","window.QibanCards?.suspend()");
+        if (previous.equals("game") && !name.equals("game")) {
+            script("game", "window.QibanCards?.suspend()");
+            if (discovery != null) {
+                discovery.stop();
+            }
+        }
         if(previous.equals("chat")&&!name.equals("chat")){
             String stopTail=keepAudiobook?"":"window.QibanNative?.stopAllSpeech?.()";
             script("chat","window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{});window.QibanAndroid?.suspend();"+stopTail);
@@ -259,6 +280,7 @@ public final class MainActivity extends Activity {
         if(next==null){
             if(recoveryHost!=null&&recoveryHost.blockIfExhaustedForShow(name)){
                 for(Map.Entry<String,WebView> e:views.entrySet()){e.getValue().setVisibility(e.getKey().equals("chat")?View.INVISIBLE:View.GONE);}
+                applySurfaceChromeAndSensors(name, false);
                 return;
             }
             next=create(name);views.put(name,next);content.addView(next,new FrameLayout.LayoutParams(-1,-1));createdNow=true;
@@ -287,22 +309,39 @@ public final class MainActivity extends Activity {
         } else {
             next.setAlpha(1f);next.setTranslationX(0f);
         }
-        toolbar.setVisibility(View.GONE);toolbar.surface(name);setSurfaceChrome(name);
-        if(edgeRail!=null)edgeRail.setRailEnabled(name.equals("home"));
-        applyUserOrientation();applyKeepAwake();
-        if(root!=null)root.requestApplyInsets();
-        if(name.equals("home")){script(name,"window.QibanHome?.resume()");sensors.resume();if(ar!=null)ar.resume();}else {sensors.pause();if(ar!=null)ar.pause();}
+        applySurfaceChromeAndSensors(name, true);
+        if(name.equals("home"))script(name,"window.QibanHome?.resume()");
         if(name.equals("chat")&&!createdNow){
             String tm=activeChatThemeMode();
             script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.receive("+json("type","themeSync","mode",tm,"accentId",activeAccentId(tm),"customAccent",activeCustomAccentHex())+");window.QibanNative?.receive("+archiveCoordinator.uiSnapshot().globalPromptSyncJson()+");window.QibanNative?.reconcileLayout?.();");
         }
         if(name.equals("game"))script(name,"window.QibanCards?.resume()");
     }));}
-    private void setSurfaceChrome(String page){WindowInsetsController controller=getWindow().getInsetsController();if(controller==null)return;boolean game=page.equals("game"),home=page.equals("home");applyKeepAwake();String chatTheme=activeChatThemeMode();int barColor=(home||game)?ThemeTokens.OBSIDIAN_CANVAS:ThemeTokens.canvasColor(chatTheme);boolean lightBars=!game&&!home&&ThemeTokens.isLight(chatTheme);getWindow().setStatusBarColor(barColor);getWindow().setNavigationBarColor(barColor);int appearance=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;controller.setSystemBarsAppearance(lightBars?appearance:0,appearance);if(game){controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);controller.hide(WindowInsets.Type.systemBars());}else controller.show(WindowInsets.Type.systemBars());}
+    private void applySurfaceChromeAndSensors(String name, boolean resumeHome) {
+        if (toolbar != null) {
+            toolbar.setVisibility(View.GONE);
+            toolbar.surface(name);
+        }
+        AndroidMainWindowSupport.applySurfaceChromeAndSensors(this, name, edgeRail, root, resumeHome);
+    }
+    private void setSurfaceChrome(String page) {
+        AndroidMainWindowSupport.applySystemBars(this, page);
+    }
     void script(String name,String code){script(name,code,null);}
     void script(String name,String code,Runnable done){runOnUiThread(()->{WebView w=views.get(name);if(w!=null&&!destroyed)w.evaluateJavascript(code,done==null?null:v->done.run());else if(done!=null)done.run();});}
     void homeEvent(JSONObject event){if(event.optString("type").equals("busy")&&!event.optBoolean("value")&&sensors!=null)runOnUiThread(()->sensors.replyFinished());script("home","window.QibanHome?.receive("+event+")");}
-    void notice(String text){String safe=text==null?"操作未完成。":text;runOnUiThread(()->{if(!destroyed)Toast.makeText(this,safe,Toast.LENGTH_LONG).show();});try{homeEvent(new JSONObject().put("type","notice").put("message",safe));}catch(JSONException ignored){}}
+    void notice(String text) {
+        String safe = text == null ? "操作未完成。" : text;
+        runOnUiThread(() -> {
+            if (!destroyed) {
+                NoticeBanner.show(this, root, safe);
+            }
+        });
+        try {
+            homeEvent(new JSONObject().put("type", "notice").put("message", safe));
+        } catch (JSONException ignored) {
+        }
+    }
     private void emitChat(JSONObject event)throws Exception {if(destroyed||suspended||!surface.equals("chat"))throw new InterruptedException();String ack=UUID.randomUUID().toString();CompletableFuture<Void> done=new CompletableFuture<>();acknowledgements.put(ack,done);try{script("chat","window.__qibanEmit("+event+","+JSONObject.quote(ack)+")");done.get(35,TimeUnit.SECONDS);}finally{acknowledgements.remove(ack);}}
     void speechEvent(JSONObject event){if(event.optString("type").equals("speech")&&sensors!=null)sensors.speechChanged();if(event.optString("type").equals("level")){script("home","window.QibanHome?.stage({type:'speechLevel',value:"+event.optDouble("value")+"})");if(surface.equals("chat"))script("chat","window.QibanNative?.receive("+event+")");return;}homeEvent(event);if(surface.equals("chat"))script("chat","window.QibanNative?.receive("+event+")");}
     String protectChatSetting(String key, String value) throws Exception {
@@ -350,7 +389,14 @@ public final class MainActivity extends Activity {
         if(command.equals("prewarmVoices"))return new JSONObject().put("prewarming",0);
         if(command.equals("synthesizeVoice"))return speech.synthesizeWav(b);
         if(command.equals("speechText"))return new JSONObject().put("text",speech.text(b));
-        if(command.equals("stopSpeech")){speech.stop();return new JSONObject().put("stopped",true);}
+        if (command.equals("stopSpeech")) {
+            boolean keepPassiveAudiobook = KbAudiobookSessionPolicy.isPassiveBackgroundStopSpeech(command, b)
+                    && AndroidAudiobookSessionBridge.shouldKeepSessionInBackground(this);
+            if (!keepPassiveAudiobook) {
+                speech.stop();
+            }
+            return new JSONObject().put("stopped", true);
+        }
         if(command.equals("setTTSEnabled")){setTTS(b.optBoolean("enabled"));return json("enabled",b.optBoolean("enabled"),"muted",!b.optBoolean("enabled"));}
         if(command.equals("toggleGlobalTtsMute")){boolean cur=archiveCoordinator.isTtsEnabled();boolean next=b.has("muted")?!b.optBoolean("muted"):(b.has("enabled")?b.optBoolean("enabled"):!cur);setTTS(next);return json("enabled",next,"muted",!next);}
         if(command.equals("getGlobalTtsState")){boolean en=archiveCoordinator.isTtsEnabled();return json("enabled",en,"muted",!en);}
@@ -367,7 +413,9 @@ public final class MainActivity extends Activity {
         if(command.equals("catalog"))return packs.catalog();
         if(command.equals("importArt")||command.equals("import")){runOnUiThread(this::pickImport);return new JSONObject().put("opened",true);}
         if(command.equals("returnToCompanion")||command.equals("returnToHome")){show("home");return new JSONObject().put("ok",true);}
-        if(command.equals("hostRoom")){if(suspended)throw new IOException("请保持 App 前台开房。");String source;try(InputStream in=getAssets().open("game/room-runtime.js")){source=new String(FilesSupportBytes.read(in,2*1024*1024),StandardCharsets.UTF_8);}JSONObject result=rooms.start(source,b.getJSONObject("input"));runOnUiThread(()->{discovery.advertise(result.optJSONObject("hostInfo"));getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);startForegroundService(new Intent(this,RoomHostService.class));});return result;}
+        if (command.equals("hostRoom")) {
+            return AndroidMainHostBridge.startPhoneHost(this, b);
+        }
         if(command.equals("phoneInfo"))return rooms.info();
         if(command.equals("stopPhoneHost")){rooms.stop();runOnUiThread(()->{discovery.stopAdvertisement();stopService(new Intent(this,RoomHostService.class));applyKeepAwake();});return new JSONObject().put("stopped",true);}
         if(command.equals("hostRequest"))return rooms.command(b.getJSONObject("body"));
@@ -427,6 +475,7 @@ public final class MainActivity extends Activity {
             .put("appOrientationMode",prefs.getString("appOrientationMode","auto"))
             .put("proportionMode",prefs.getString("proportionMode","normal"))
             .put("uiThemeMode",prefs.getString("uiThemeMode",ThemeTokens.OBSIDIAN))
+            .put("effectiveUiThemeMode",mode)
             .put("uiAccentId",accentId)
             .put("uiCustomAccentHex",customHex)
             .put("accentColor",ThemeTokens.accentHex(mode,accentId,customHex))
@@ -454,7 +503,14 @@ public final class MainActivity extends Activity {
         }
         switch(command){
             case "manualAction":modelRevision++;return new JSONObject();
-            case "homePage":runOnUiThread(()->{boolean open=b.optBoolean("open");if(open)sensors.pause();else if(!suspended&&surface.equals("home"))sensors.resume();if(edgeRail!=null)edgeRail.setRailEnabled(!open&&surface.equals("home"));});return new JSONObject();
+            case "homePage":
+                AndroidMainWindowSupport.applyHomePageState(
+                        this,
+                        b.optBoolean("open"),
+                        b.optBoolean("railVisible", !b.optBoolean("open")),
+                        edgeRail
+                );
+                return new JSONObject();
             case "tapticTest":{if(taptic!=null)taptic.playByName(b.optString("cue","reveal"));return json("ok",true);}
             case "openQuickRailEditor":
                 runOnUiThread(() -> EdgeQuickRailEditorDialog.show(this, edgeRail, taptic));
@@ -554,11 +610,10 @@ public final class MainActivity extends Activity {
             case "touchPolicy":getPreferences(0).edit().putBoolean("touchAI",b.optBoolean("enabled")).commit();clearTouches();return new JSONObject();
             case "editing":stageEditing=b.optBoolean("value");if(stageEditing){speech.stop();clearTouches();}return new JSONObject();
             case "stopListening":runOnUiThread(()->sensors.stopListening());return new JSONObject();
-            case "setOrientation":{
-                boolean landscape=b.optBoolean("landscape",false);
-                int mode=landscape?android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-                runOnUiThread(()->setRequestedOrientation(mode));
-                return json("landscape",landscape);
+            case "setOrientation": {
+                boolean landscape = b.optBoolean("landscape", false);
+                applyOrientationCommand(landscape);
+                return json("landscape", landscape);
             }
             case "renderQuality":{String prev=getPreferences(0).getString("renderQuality","balanced");String next=b.optString("value","balanced");if(!List.of("performance","balanced","powersave","automatic","economy").contains(next))next="balanced";if(next.equals("automatic"))next="balanced";if(next.equals("economy"))next="powersave";getPreferences(0).edit().putString("renderQuality",next).commit();applyHardwareBudget(!prev.equals(next));return json("value",next);}
             default:throw new IOException("此操作暂不可用。");
@@ -637,14 +692,35 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         AndroidLanTransferBridge.stopOnBackground(this);
-        AndroidMemoryHostBridge.onHostStop(this);
         boolean keepAudiobook = AndroidAudiobookSessionBridge.prepareBackgroundStop(this);
-        suspended=true;resumedInForeground=false;clearHomeArchiveCache();for(CompletableFuture<Void> f:acknowledgements.values())f.cancel(true);acknowledgements.clear();
-        if(network!=null)network.cancelAll();if(sensors!=null)sensors.pause();if(ar!=null)ar.pause();if(conversation!=null)conversation.cancel();
-        for(var e:views.entrySet()){if(keepAudiobook&&e.getKey().equals("chat"))continue;if(recoveryHost!=null)recoveryHost.markHidden(e.getKey());script(e.getKey(),"window.QibanAndroid?.suspend();");script(e.getKey(),e.getKey().equals("game")?"window.QibanCards?.suspend()":e.getKey().equals("home")?"window.QibanHome?.suspend()":"window.QibanNative?.setChatVisible?.(false);window.QibanNative?.flush?.().catch(()=>{})");e.getValue().onPause();}
+        suspended = true;
+        resumedInForeground = false;
+        clearHomeArchiveCache();
+        AndroidMainWindowSupport.pauseSurfacesOnStop(this, views, keepAudiobook);
+        AndroidMemoryHostBridge.onHostStop(this);
     }
     @Override protected void onStart(){super.onStart();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready){resumedInForeground=true;if(recoveryHost==null||!recoveryHost.handleForegroundResume(surface))show(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");if(ready)applyHardwareBudget();}}
-    @Override protected void onResume(){super.onResume();suspended=false;boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready&&recoveryHost!=null){recoveryHost.handleForegroundResume(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
+    @Override
+    protected void onResume() {
+        super.onResume();
+        suspended = false;
+        setSurfaceChrome(surface);
+        boolean ready=archiveCoordinator!=null&&!archiveCoordinator.isLoadFailed();WebView w=views.get(surface);if(w==null&&ready&&recoveryHost!=null){recoveryHost.handleForegroundResume(surface);return;}if(w!=null)w.onResume();if(!resumedInForeground){resumedInForeground=true;if(surface.equals("home")){script("home","window.QibanHome?.resume()");if(sensors!=null)sensors.resume();if(ar!=null)ar.resume();}if(surface.equals("chat"))script("chat","window.QibanNative?.setChatVisible?.(true);window.QibanNative?.reconcileLayout?.();");if(surface.equals("game"))script("game","window.QibanCards?.resume()");}}
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && !destroyed) {
+            setSurfaceChrome(surface);
+        }
+    }
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (AndroidAudiobookSessionBridge.handleMediaKeyEvent(this, event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);

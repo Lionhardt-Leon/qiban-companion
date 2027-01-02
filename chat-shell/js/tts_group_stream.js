@@ -48,8 +48,10 @@ export function createGroupStreamCoordinator({
     const kind = String(ev.event || '');
     if (kind === 'interrupted') {
       const reason = String(ev.reason || '').toLowerCase();
-      if (tid && activeTurns.has(tid)) finishTurn(tid, false);
-      else failAllTurns();
+      if (tid) {
+        if (!activeTurns.has(tid)) return;
+        finishTurn(tid, false);
+      }
       if (reason === 'audio_route_blocked') onRouteBlocked?.(ev);
       return;
     }

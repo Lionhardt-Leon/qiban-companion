@@ -47,8 +47,9 @@ final class AndroidBridgeRegistry {
             "localAssistantKbApi", "lanTransferStart", "lanTransferStatus",
             "lanTransferStop", "lanTransferRotatePin", "lanTransferImportItem",
             "lanTransferDeleteItem", "officeFilesSave", "officeFilesList",
-            "officeFilesRead", "officeFilesShare", "officeFilesDelete",
+            "officeFilesRead", "officeFilesShare", "officeFilesRename", "officeFilesDelete",
             "officeFilesClear", "officeExtractPdf", "officeOcrImage", "extractPdfText",
+            "officeVoiceNoteStart", "officeVoiceNoteStop",
             "kbAudiobookUpdateNowPlaying", "kbAudiobookClearNowPlaying"
     );
 
@@ -281,8 +282,7 @@ final class AndroidBridgeRegistry {
         }
         if ("setOrientation".equals(command)) {
             boolean land = b.optBoolean("landscape", false);
-            int mode = land ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-            app.runOnUiThread(() -> app.setRequestedOrientation(mode));
+            app.applyOrientationCommand(land);
             return MainActivity.json("ok", true, "landscape", land);
         }
         if ("audioRoute".equals(command)) {

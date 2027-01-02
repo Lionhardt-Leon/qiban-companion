@@ -14,6 +14,7 @@ final class AndroidSpeechStreamingHost {
     private final AndroidStreamingTtsBridge bridge;
     private final Object lock = new Object();
 
+    private long sessionEpoch = 0L;
     private String activeTurnId = null;
     private String activeSpeechId = "";
     private Runnable activeActualStart = null;
@@ -73,18 +74,33 @@ final class AndroidSpeechStreamingHost {
         }
         String baseId = (speechId == null || speechId.isEmpty()) ? UUID.randomUUID().toString() : speechId;
         String turnId = "home_" + baseId + "_" + UUID.randomUUID().toString().substring(0, 6);
+        long localEpoch;
         synchronized (lock) {
+            localEpoch = ++sessionEpoch;
             activeTurnId = turnId;
             activeSpeechId = speechId == null ? "" : speechId;
             activeActualStart = actualStart;
             actualStartFired = false;
         }
+        if (!isEpochCurrent(localEpoch)) {
+            return false;
+        }
         emitSpeech(speechId == null ? "" : speechId, true, "正在流式合成语音");
+        if (!isEpochCurrent(localEpoch)) {
+            return false;
+        }
         boolean accepted = bridge.speakHomeTurn(
-                turnId, speakerId, text, language, speed, emotion, actingIntensity, volume
+                turnId, speakerId, text, language, speed, emotion, actingIntensity, volume,
+                () -> isEpochCurrent(localEpoch)
         );
+        if (!isEpochCurrent(localEpoch)) {
+            if (accepted) {
+                bridge.cancelHomeTurn(turnId);
+            }
+            return false;
+        }
         if (!accepted) {
-            clearIfMatching(turnId);
+            clearIfMatching(turnId, localEpoch);
             emitSpeech(speechId == null ? "" : speechId, false, "");
         }
         return accepted;
@@ -92,10 +108,17 @@ final class AndroidSpeechStreamingHost {
 
     void onStop() {
         synchronized (lock) {
+            sessionEpoch++;
             activeTurnId = null;
             activeSpeechId = "";
             activeActualStart = null;
             actualStartFired = false;
+        }
+    }
+
+    private boolean isEpochCurrent(long epoch) {
+        synchronized (lock) {
+            return sessionEpoch == epoch;
         }
     }
 
@@ -165,9 +188,9 @@ final class AndroidSpeechStreamingHost {
         }
     }
 
-    private void clearIfMatching(String turnId) {
+    private void clearIfMatching(String turnId, long localEpoch) {
         synchronized (lock) {
-            if (turnId.equals(activeTurnId)) {
+            if (sessionEpoch == localEpoch && turnId.equals(activeTurnId)) {
                 activeTurnId = null;
                 activeSpeechId = "";
                 activeActualStart = null;

@@ -12,13 +12,25 @@ export const formatCharCount = n => (
   (Number(n) || 0) >= 10000 ? `${((Number(n) || 0) / 10000).toFixed(1)} 万字` : `${Number(n) || 0} 字`
 );
 
+const posInt = v => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+};
+
 export function resolveKbProgress(folder, live) {
-  const total = Math.max(0, Number(live?.total ?? folder.summaryTotal ?? folder.chapterCount) || 0);
-  const done = Math.min(total, Math.max(0, Number(live?.done ?? folder.summaryDone) || 0));
+  const f = folder || {};
+  const liveActive = Boolean(live && (
+    live.running || live.hasRun === true
+    || (live.status && live.status !== 'idle')
+    || posInt(live.total) > 0
+  ));
+  const total = posInt(live?.total) || posInt(f.summaryTotal) || posInt(f.chapterCount) || 0;
+  const rawDone = liveActive ? (live?.done ?? f.summaryDone) : (f.summaryDone ?? live?.done);
+  const done = Math.min(total, Math.max(0, Number(rawDone) || 0));
   const failed = Array.isArray(live?.failed)
     ? live.failed.length
-    : Math.max(0, Number(live?.failedCount ?? live?.failed ?? 0) || 0);
-  const status = String(live?.status || folder.summaryStatus || 'idle');
+    : Math.max(0, Number(liveActive ? (live?.failedCount ?? live?.failed ?? 0) : (f.summaryFailed ?? live?.failedCount ?? live?.failed ?? 0)) || 0);
+  const status = String((liveActive ? live?.status : f.summaryStatus) || live?.status || f.summaryStatus || 'idle');
   const running = Boolean(live?.running || status === 'running');
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   const label = running
@@ -71,7 +83,7 @@ export function renderKbCardHtml(folder, { live, mountedId, canMount, expandedId
   return `<article class="kb-card ${isMounted ? 'is-mounted' : ''}" data-kb-card="${id}">
     <div class="kb-card-head">
       <div class="kb-card-title-row"><strong class="kb-card-name">${escapeHtml(folder.name || folder.folderId)}</strong><span class="kb-format-pill">${escapeHtml(String(folder.format || 'txt').toUpperCase())}</span></div>
-      <div class="kb-meta-row"><span>${escapeHtml(formatCharCount(folder.totalChars))}</span><span>共 ${Number(folder.chapterCount) || 0} 章</span><span data-kb-prog-label="${id}">${escapeHtml(p.label)}</span></div>
+      <div class="kb-meta-row"><span>${escapeHtml(formatCharCount(folder.totalChars))}</span><span class="kb-meta-sep" aria-hidden="true">·</span><span>共 ${Number(folder.chapterCount) || 0} 章</span><span class="kb-meta-sep" aria-hidden="true">·</span><span data-kb-prog-label="${id}">${escapeHtml(p.label)}</span></div>
     </div>
     <div class="kb-prog-wrap" data-kb-progress-id="${id}">
       <div class="kb-prog-head"><span class="kb-meta-text">建档进度</span><strong class="kb-prog-count" data-kb-prog-count="${id}">已完成 ${p.done} / ${p.total} 章${p.etaShort ? ` · ${escapeHtml(p.etaShort)}` : ''}</strong></div>

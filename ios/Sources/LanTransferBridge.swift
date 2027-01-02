@@ -179,9 +179,10 @@ final class LanTransferBridge {
     }
 
     private func importVoicePack(fileURL: URL, speech: CompanionSpeech) async throws -> String {
-        guard !speech.importing else {
+        guard speech.tryBeginImporting() else {
             throw CompanionError.message("当前正在导入其他语音包，请稍候重试。")
         }
+        defer { speech.endImporting() }
         speech.stop()
         await speech.worker.unload()
         let library = speech.library

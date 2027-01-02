@@ -181,9 +181,28 @@ final class OfficeFileCatalogStore: @unchecked Sendable {
                 }
             }
             if FileManager.default.fileExists(atPath: rootDirectory.path) {
+                OfficeFileCatalogMaintenance.deleteOrphanFiles(
+                    rootDirectory: rootDirectory,
+                    manifestFileName: Self.manifestFileName
+                )
                 try writeManifestLocked([])
             }
             return items.count
+        }
+    }
+
+    func rename(id rawId: String, newFileName rawName: String) throws -> Entry {
+        try withLock {
+            var items = loadAndHealManifestLocked().items
+            return try OfficeFileCatalogMaintenance.renameEntry(
+                rootDirectory: rootDirectory,
+                manifestFileName: Self.manifestFileName,
+                items: &items,
+                rawId: rawId,
+                rawName: rawName,
+                resolveChild: { try resolvedChildURL($0) },
+                writeManifest: { try writeManifestLocked($0) }
+            )
         }
     }
 
@@ -235,26 +254,13 @@ final class OfficeFileCatalogStore: @unchecked Sendable {
     }
 
     private func loadAndHealManifestLocked() -> (items: [Entry], healed: Bool) {
-        let mURL = manifestURL()
-        guard let data = try? Data(contentsOf: mURL),
-              let decoded = try? JSONDecoder().decode(ManifestFile.self, from: data) else {
-            return ([], false)
-        }
-        let fm = FileManager.default
-        var kept: [Entry] = []
-        var healed = false
-        for item in decoded.items {
-            guard let url = try? resolvedChildURL(item.fileName), fm.fileExists(atPath: url.path) else {
-                healed = true
-                continue
-            }
-            kept.append(item)
-        }
-        kept.sort { $0.createdAt > $1.createdAt }
-        if healed {
-            try? writeManifestLocked(kept)
-        }
-        return (kept, healed)
+        OfficeFileCatalogMaintenance.loadAndHeal(
+            rootDirectory: rootDirectory,
+            manifestFileName: Self.manifestFileName,
+            nowMs: nowMs(),
+            resolveChild: { try resolvedChildURL($0) },
+            writeManifest: { try writeManifestLocked($0) }
+        )
     }
 
     private func writeManifestLocked(_ items: [Entry]) throws {
@@ -268,9 +274,6 @@ final class OfficeFileCatalogStore: @unchecked Sendable {
     }
 
     private func markExcludedFromBackup(_ url: URL) {
-        var mutable = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? mutable.setResourceValues(values)
+        OfficeFileCatalogMaintenance.markExcludedFromBackup(url)
     }
 }

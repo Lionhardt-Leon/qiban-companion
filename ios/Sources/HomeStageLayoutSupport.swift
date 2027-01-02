@@ -14,9 +14,10 @@ struct HomeStageHudVisibility: Equatable, Sendable {
     let partnerSheetPresented: Bool
     let stageSheetPresented: Bool
     let isStageSwitchingOrLoading: Bool
+    var railEditorPresented: Bool = false
 
     var isBottomSheetCoveringHome: Bool {
-        partnerSheetPresented || stageSheetPresented
+        partnerSheetPresented || stageSheetPresented || railEditorPresented
     }
 
     var showsComposer: Bool {
@@ -44,6 +45,22 @@ struct HomeStageHudVisibility: Equatable, Sendable {
             && !arPlacing
     }
 
+    static func isHomeActive(
+        scenePhaseActive: Bool,
+        hasFullScreenSheet: Bool,
+        chatVisible: Bool,
+        partnerSheetPresented: Bool,
+        stageSheetPresented: Bool,
+        railEditorPresented: Bool
+    ) -> Bool {
+        scenePhaseActive
+            && !hasFullScreenSheet
+            && !chatVisible
+            && !partnerSheetPresented
+            && !stageSheetPresented
+            && !railEditorPresented
+    }
+
     static func isStageLoading(
         engine: String,
         portraitReady: Bool,
@@ -60,6 +77,67 @@ struct HomeStageHudVisibility: Equatable, Sendable {
             return !snowbreakReady && !snowbreakHasError
         }
         return nativeLoading
+    }
+}
+
+/// Pure safe-area layout metrics for EdgeQuickRailView to avoid landscape overflow
+/// and double safe-area inset subtraction.
+enum EdgeQuickRailLayoutMetrics {
+    static let preferredSlotHeight: CGFloat = 54
+    static let minSlotHeight: CGFloat = 38
+    static let footerHeight: CGFloat = 38
+
+    static func effectiveSlotHeight(
+        containerHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        slotCount: Int,
+        includeCustomizeFooter: Bool
+    ) -> CGFloat {
+        let count = max(1, slotCount)
+        let footer: CGFloat = includeCustomizeFooter ? footerHeight : 0
+        let chrome: CGFloat = footer + 16 + 28
+        let available = max(CGFloat(count) * 28, containerHeight - safeTop - safeBottom - chrome)
+        return min(preferredSlotHeight, max(minSlotHeight, available / CGFloat(count)))
+    }
+
+    static func clampAnchorTopY(
+        rawY: CGFloat,
+        containerHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        slotCount: Int,
+        includeCustomizeFooter: Bool,
+        slotHeight: CGFloat? = nil
+    ) -> CGFloat {
+        let count = max(1, slotCount)
+        let itemH = slotHeight ?? effectiveSlotHeight(
+            containerHeight: containerHeight,
+            safeTop: safeTop,
+            safeBottom: safeBottom,
+            slotCount: count,
+            includeCustomizeFooter: includeCustomizeFooter
+        )
+        let footer: CGFloat = includeCustomizeFooter ? footerHeight : 0
+        let totalHeight = CGFloat(count) * itemH + 16 + footer
+        let margin: CGFloat = (containerHeight - safeTop - safeBottom) >= 520 ? 20 : 14
+        let bottomMargin: CGFloat = (containerHeight - safeTop - safeBottom) >= 520 ? 20 : 8
+        let minTop = safeTop + margin
+        let maxTop = max(minTop, containerHeight - safeBottom - totalHeight - bottomMargin)
+        let desiredTop = rawY - itemH * 0.5
+        return min(maxTop, max(minTop, desiredTop))
+    }
+
+    static func maxScrollHeight(
+        containerHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        includeCustomizeFooter: Bool,
+        isCancelling: Bool
+    ) -> CGFloat {
+        let footer: CGFloat = includeCustomizeFooter ? footerHeight + 6 : 0
+        let cancelPill: CGFloat = isCancelling ? 34 : 0
+        return max(80, containerHeight - safeTop - safeBottom - footer - cancelPill - 32)
     }
 }
 

@@ -1,7 +1,6 @@
 package com.qiban.companion;
 
 import android.content.Context;
-import android.media.AudioDeviceCallback;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,12 +32,13 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicLong playbackEpoch = new AtomicLong(0L);
 
+    private long fadeEpoch = 0L;
     private volatile float targetVolume = 1.0f;
     private AudioTrack track = null;
     private int trackUsage = -1;
     private long cumulativeWrittenFrames = 0L;
     private boolean coldStart = true;
-    private AudioDeviceCallback deviceCallback = null;
+    private StreamingPcmAudioRoute.RemovalGuard removalGuard = null;
 
     StreamingPcmPlayer(
             Context context,
@@ -70,7 +70,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         this.inCallChecker = inCallChecker != null ? inCallChecker : () -> false;
         this.onMouthLevel = onMouthLevel;
         this.onRouteBlocked = onRouteBlocked;
-        this.deviceCallback = StreamingPcmAudioRoute.registerRemovalGuard(
+        this.removalGuard = StreamingPcmAudioRoute.registerRemovalGuard(
                 audioManager,
                 () -> !closed.get() && playing.get() && isPrivacyBlocked(),
                 () -> enforceRouteBlockImmediate(false)
@@ -94,7 +94,11 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
     public void updateVolume(float volume) {
         float clamped = Float.isFinite(volume) ? Math.max(0.0f, Math.min(1.0f, volume)) : 1.0f;
         targetVolume = clamped;
-        setTrackVolumeSafe(clamped);
+        synchronized (trackOpLock) {
+            if (!closed.get()) {
+                StreamingPcmAudioRoute.setVolumeQuietly(track, clamped);
+            }
+        }
     }
 
     @Override
@@ -130,6 +134,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
             if (closed.get() || localEpoch != playbackEpoch.get()) {
                 return false;
             }
+            fadeEpoch++;
             AudioTrack active = ensureTrackLocked();
             if (active == null) {
                 return false;
@@ -183,24 +188,29 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
     public double fadeOutAndStop(int fadeMs, StreamingTtsContract.InterruptReason reason) {
         long startNs = System.nanoTime();
         int clampedFade = Math.max(4, Math.min(StreamingTtsContract.DEFAULT_FADE_OUT_MS, fadeMs));
-        boolean wasPlaying = playing.getAndSet(false);
-        playbackEpoch.incrementAndGet();
-        notifyMouthLevel(0.0f);
-
-        if (wasPlaying) {
-            int steps = 4;
-            long stepMs = Math.max(1L, clampedFade / steps);
-            float baseVol = targetVolume;
-            for (int step = 1; step <= steps; step++) {
-                setTrackVolumeSafe(baseVol * (steps - step) / (float) steps);
-                StreamingPcmAudioRoute.sleepQuietly(stepMs);
-            }
-        }
+        long myFadeEpoch;
+        boolean wasPlaying;
+        float baseVol;
         synchronized (trackOpLock) {
-            StreamingPcmAudioRoute.pauseFlushRestore(track, false, targetVolume);
-            cumulativeWrittenFrames = 0L;
-            coldStart = true;
+            myFadeEpoch = ++fadeEpoch;
+            playbackEpoch.incrementAndGet();
+            wasPlaying = playing.getAndSet(false);
+            baseVol = targetVolume;
         }
+        if (wasPlaying) {
+            notifyMouthLevel(0.0f);
+        }
+        StreamingPcmAudioRoute.runFadeOutWithEpoch(
+                trackOpLock, clampedFade, wasPlaying, baseVol,
+                () -> !closed.get() && fadeEpoch == myFadeEpoch,
+                vol -> StreamingPcmAudioRoute.setVolumeQuietly(track, vol),
+                StreamingPcmAudioRoute::sleepQuietly,
+                () -> {
+                    StreamingPcmAudioRoute.pauseFlushRestore(track, false, targetVolume);
+                    cumulativeWrittenFrames = 0L;
+                    coldStart = true;
+                }
+        );
         return Math.max(0.0, (System.nanoTime() - startNs) / 1_000_000.0);
     }
 
@@ -210,16 +220,19 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
             return;
         }
         playing.set(false);
-        playbackEpoch.incrementAndGet();
-        StreamingPcmAudioRoute.unregisterRemovalGuard(audioManager, deviceCallback);
-        deviceCallback = null;
+        StreamingPcmAudioRoute.RemovalGuard guard;
         synchronized (trackOpLock) {
+            fadeEpoch++;
+            playbackEpoch.incrementAndGet();
+            guard = removalGuard;
+            removalGuard = null;
             StreamingPcmAudioRoute.releaseQuietly(track);
             track = null;
             trackUsage = -1;
             cumulativeWrittenFrames = 0L;
             coldStart = true;
         }
+        StreamingPcmAudioRoute.unregisterRemovalGuard(audioManager, guard);
         notifyMouthLevel(0.0f);
     }
 
@@ -311,8 +324,9 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         if (!wasPlaying && !fromPlayAttempt) {
             return;
         }
-        playbackEpoch.incrementAndGet();
         synchronized (trackOpLock) {
+            fadeEpoch++;
+            playbackEpoch.incrementAndGet();
             StreamingPcmAudioRoute.pauseFlushRestore(track, true, targetVolume);
             cumulativeWrittenFrames = 0L;
             coldStart = true;
@@ -330,20 +344,7 @@ final class StreamingPcmPlayer implements StreamingTtsContract.PcmPlayer, AutoCl
         return bluetoothOnly.get() && !headsetChecker.getAsBoolean();
     }
 
-    private void setTrackVolumeSafe(float vol) {
-        synchronized (trackOpLock) {
-            if (!closed.get()) {
-                StreamingPcmAudioRoute.setVolumeQuietly(track, vol);
-            }
-        }
-    }
-
     private void notifyMouthLevel(float level) {
-        if (onMouthLevel != null) {
-            try {
-                onMouthLevel.accept(level);
-            } catch (RuntimeException ignored) {
-            }
-        }
+        StreamingPcmAudioRoute.notifyLevelQuietly(onMouthLevel, level);
     }
 }

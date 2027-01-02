@@ -192,10 +192,10 @@ export class PortraitPlayer {
 
   initGPU() {
     const attributes={alpha:true,premultipliedAlpha:true,antialias:false,preserveDrawingBuffer:false,powerPreference:'low-power'};
-    const legacy=this.canvas.getContext('webgl',attributes);
-    const gl=legacy || this.canvas.getContext('webgl2',attributes);
+    const webgl2=this.canvas.getContext('webgl2',attributes);
+    const gl=webgl2 || this.canvas.getContext('webgl',attributes);
     if(!gl)throw Error('设备暂时无法创建 2D 图形上下文。');
-    this.renderer=legacy ? 'webgl1' : 'webgl2';
+    this.renderer=webgl2 ? 'webgl2' : 'webgl1';
     this.gpu=gl;const shader=(type,source)=>{const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){const err=gl.getShaderInfoLog(s);gl.deleteShader(s);throw Error(err);}return s;};
     let vs=null,fs=null,program=null;
     try {

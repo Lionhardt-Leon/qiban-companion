@@ -55,7 +55,9 @@ final class LanTransferHttpSession: @unchecked Sendable {
         let maxBytes: UInt64
         let partURL: URL
         let handle: FileHandle
+        let uploadDeadline: TimeInterval
         var written: UInt64 = 0
+        var bytesSinceLastTouch: UInt64 = 0
 
         func makeFinalizeSpec() -> FinalizeSpec {
             FinalizeSpec(
@@ -96,24 +98,18 @@ final class LanTransferHttpSession: @unchecked Sendable {
     }
 
     static func parseHeaders(_ lines: [String]) -> [String: String] {
-        var out: [String: String] = [:]
-        for line in lines.dropFirst() {
-            let pair = line.split(separator: ":", maxSplits: 1)
-            guard pair.count == 2 else { continue }
-            let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
-            let val = pair[1].trimmingCharacters(in: .whitespaces)
-            if key == "content-length", out[key] != nil {
-                out[key] = "-1"
-            } else {
-                out[key] = val
-            }
-        }
-        return out
+        (try? LanTransferHttpGuards.parseHeadersStrict(lines)) ?? [:]
+    }
+
+    static func parseHeadersStrict(_ lines: [String]) throws -> [String: String] {
+        try LanTransferHttpGuards.parseHeadersStrict(lines)
     }
 
     static func isSameOrigin(origin: String, host: String) -> Bool {
         guard let url = URL(string: origin),
               url.scheme?.lowercased() == "http",
+              url.user == nil,
+              url.password == nil,
               let originHost = url.host?.lowercased() else {
             return false
         }
@@ -123,7 +119,8 @@ final class LanTransferHttpSession: @unchecked Sendable {
 
     static func prepareUploadState(
         headers: [String: String],
-        inboxStore: LanTransferInboxStore
+        inboxStore: LanTransferInboxStore,
+        now: TimeInterval = Date().timeIntervalSince1970
     ) throws -> UploadState {
         guard headers["transfer-encoding"] == nil,
               let lenStr = headers["content-length"],
@@ -157,7 +154,8 @@ final class LanTransferHttpSession: @unchecked Sendable {
             expectedLength: contentLen,
             maxBytes: spec.maxBytes,
             partURL: partURL,
-            handle: handle
+            handle: handle,
+            uploadDeadline: now + LanTransferPolicy.maxUploadDurationSeconds
         )
     }
 
@@ -227,7 +225,8 @@ final class LanTransferHttpSession: @unchecked Sendable {
             + "Content-Length: \(htmlData.count)\r\n"
             + "Cache-Control: no-store\r\n"
             + "X-Content-Type-Options: nosniff\r\n"
-            + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n"
+            + "X-Frame-Options: DENY\r\n"
+            + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n"
             + "Connection: close\r\n\r\n"
         var out = Data(head.utf8)
         out.append(htmlData)
@@ -258,11 +257,13 @@ final class LanTransferHttpSession: @unchecked Sendable {
     }
 
     static func writeChunks(_ data: Data, to handle: FileHandle, maxCount: Int) throws {
+        let limit = min(max(0, maxCount), data.count)
+        let base = data.startIndex
         var offset = 0
-        while offset < maxCount {
-            let end = min(maxCount, offset + LanTransferPolicy.streamChunkBytes)
+        while offset < limit {
+            let end = min(limit, offset + LanTransferPolicy.streamChunkBytes)
             try autoreleasepool {
-                try handle.write(contentsOf: data[offset..<end])
+                try handle.write(contentsOf: data[(base + offset)..<(base + end)])
             }
             offset = end
         }

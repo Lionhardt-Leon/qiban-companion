@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 import org.json.JSONArray;
@@ -25,6 +26,10 @@ import org.json.JSONObject;
  * status JSON assembler, and response writer for {@link LanTransferServer}.
  */
 final class LanTransferHttpCodec {
+    private static final Set<String> SINGLETON_HEADERS = Set.of(
+            "host", "origin", "referer", "x-qiban-pin", "x-upload-target", "x-file-name"
+    );
+
     private LanTransferHttpCodec() {}
 
     record ParsedHead(String method, String path, Map<String, String> headers) {}
@@ -58,7 +63,7 @@ final class LanTransferHttpCodec {
         return new ParsedHead(method, path, parseHeaders(lines));
     }
 
-    static Map<String, String> parseHeaders(String[] lines) {
+    static Map<String, String> parseHeaders(String[] lines) throws LanTransferPolicy.TransferException {
         Map<String, String> map = new HashMap<>();
         for (int i = 1; i < lines.length; i++) {
             int colon = lines[i].indexOf(':');
@@ -69,6 +74,9 @@ final class LanTransferHttpCodec {
             String val = lines[i].substring(colon + 1).trim();
             if ("content-length".equals(key) && map.containsKey(key)) {
                 map.put(key, "-1");
+            } else if (SINGLETON_HEADERS.contains(key) && map.containsKey(key)) {
+                throw new LanTransferPolicy.TransferException(
+                        400, "Bad Request", "BAD_REQUEST", "检测到重复的关键请求头。", null, null);
             } else {
                 map.put(key, val);
             }
@@ -97,9 +105,31 @@ final class LanTransferHttpCodec {
         }
     }
 
-    static boolean isAllowedHostAndOrigin(String host, String origin, int activePort, List<String> activeIps) {
+    static LanTransferPolicy.TransferException validateRequestOrigin(
+            Map<String, String> headers, int activePort, List<String> activeIps
+    ) {
+        String host = headers.get("host");
         if (host == null || host.trim().isEmpty()) {
-            return origin == null;
+            return new LanTransferPolicy.TransferException(
+                    400, "Bad Request", "BAD_REQUEST", "缺少 Host 请求头。", null, null);
+        }
+        if (!isAllowedHostOriginAndReferer(
+                host, headers.get("origin"), headers.get("referer"), activePort, activeIps)) {
+            return new LanTransferPolicy.TransferException(
+                    403, "Forbidden", "FORBIDDEN", "禁止跨站访问。", null, null);
+        }
+        return null;
+    }
+
+    static boolean isAllowedHostAndOrigin(String host, String origin, int activePort, List<String> activeIps) {
+        return isAllowedHostOriginAndReferer(host, origin, null, activePort, activeIps);
+    }
+
+    static boolean isAllowedHostOriginAndReferer(
+            String host, String origin, String referer, int activePort, List<String> activeIps
+    ) {
+        if (host == null || host.trim().isEmpty()) {
+            return false;
         }
         String h = host.trim().toLowerCase(Locale.ROOT);
         boolean hostAllowed = h.equals("127.0.0.1:" + activePort) || h.equals("localhost:" + activePort);
@@ -114,15 +144,25 @@ final class LanTransferHttpCodec {
         if (!hostAllowed) {
             return false;
         }
-        return origin == null || isSameOrigin(origin, h);
+        if (origin != null && !isSameOrigin(origin, h)) {
+            return false;
+        }
+        return referer == null || isSameOrigin(referer, h);
     }
 
     static boolean isSameOrigin(String origin, String host) {
+        if (origin == null || host == null) {
+            return false;
+        }
+        String trimmed = origin.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
         try {
-            URI uri = URI.create(origin);
+            URI uri = URI.create(trimmed);
             String scheme = uri.getScheme();
             String h = uri.getHost();
-            if (h == null || scheme == null || !"http".equalsIgnoreCase(scheme)) {
+            if (h == null || scheme == null || !"http".equalsIgnoreCase(scheme) || uri.getUserInfo() != null) {
                 return false;
             }
             String expected = uri.getPort() > 0 ? (h + ":" + uri.getPort()) : h;
@@ -266,7 +306,8 @@ final class LanTransferHttpCodec {
                 + "Content-Length: " + html.length + "\r\n"
                 + "Cache-Control: no-store\r\n"
                 + "X-Content-Type-Options: nosniff\r\n"
-                + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n"
+                + "X-Frame-Options: DENY\r\n"
+                + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(head.getBytes(StandardCharsets.US_ASCII));
         out.write(html);

@@ -44,7 +44,7 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
     private int writeItemsInTransaction(List<UnifiedMemoryCore.PreparedItem> items, boolean markInitialDone) {
         SQLiteDatabase db = schema.ensureOpen();
         if (db == null) {
-            return 0;
+            return -1;
         }
         db.beginTransactionNonExclusive();
         try {
@@ -56,7 +56,7 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
             db.setTransactionSuccessful();
             return written;
         } catch (Throwable ignored) {
-            return 0;
+            return -1;
         } finally {
             db.endTransaction();
         }
@@ -94,10 +94,10 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
     }
 
     @Override
-    public void replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items) {
+    public boolean replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items) {
         SQLiteDatabase db = schema.ensureOpen();
         if (db == null) {
-            return;
+            return false;
         }
         String delIdxSql = UnifiedMemorySqlBuilder.deleteChatStructuredIndexSql(schema.activeEngine());
         db.beginTransactionNonExclusive();
@@ -110,7 +110,9 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
                 writePreparedItemsInTx(db, items);
             }
             db.setTransactionSuccessful();
+            return true;
         } catch (Throwable ignored) {
+            return false;
         } finally {
             db.endTransaction();
         }
@@ -119,9 +121,8 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
     @Override
     public int deleteBatch(List<String> ids) {
         SQLiteDatabase db = schema.ensureOpen();
-        if (db == null || ids == null || ids.isEmpty()) {
-            return 0;
-        }
+        if (ids == null || ids.isEmpty()) return 0;
+        if (db == null) return -1;
         String delIdxSql = UnifiedMemorySqlBuilder.deleteIndexByIdSql(schema.activeEngine());
         int processed = 0;
         db.beginTransactionNonExclusive();
@@ -145,7 +146,7 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
             db.setTransactionSuccessful();
             return processed;
         } catch (Throwable ignored) {
-            return 0;
+            return -1;
         } finally {
             db.endTransaction();
         }
@@ -154,9 +155,8 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
     @Override
     public int deleteScope(String rpgScope) {
         SQLiteDatabase db = schema.ensureOpen();
-        if (db == null || !UnifiedMemoryCore.isValidDeletableRpgScope(rpgScope)) {
-            return 0;
-        }
+        if (!UnifiedMemoryCore.isValidDeletableRpgScope(rpgScope)) return 0;
+        if (db == null) return -1;
         String clean = rpgScope.trim();
         String delIdxSql = UnifiedMemorySqlBuilder.deleteIndexByScopeSql(schema.activeEngine());
         db.beginTransactionNonExclusive();
@@ -169,7 +169,7 @@ final class UnifiedMemorySqliteStore implements UnifiedMemoryStoreOps {
             db.setTransactionSuccessful();
             return deleted;
         } catch (Throwable ignored) {
-            return 0;
+            return -1;
         } finally {
             db.endTransaction();
         }

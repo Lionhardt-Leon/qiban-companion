@@ -118,6 +118,31 @@ enum StreamingPcmAudioSession {
             try? session.setActive(true)
         }
     }
+
+    nonisolated static func makePlaybackEngine(format: AVAudioFormat) -> (engine: AVAudioEngine, node: AVAudioPlayerNode) {
+        let createdEngine = AVAudioEngine()
+        let createdNode = AVAudioPlayerNode()
+        createdEngine.attach(createdNode)
+        createdEngine.connect(createdNode, to: createdEngine.mainMixerNode, format: format)
+        createdEngine.prepare()
+        return (createdEngine, createdNode)
+    }
+}
+
+enum StreamingPcmFadeSchedule {
+    static let defaultSteps = 4
+
+    static func elapsedMs(since startedAt: TimeInterval) -> Double {
+        max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
+    }
+
+    static func stepIntervalSeconds(fadeMs: Int, steps: Int = defaultSteps) -> TimeInterval {
+        Double(fadeMs) / Double(max(1, steps)) / 1000.0
+    }
+
+    static func volume(start: Float, step: Int, totalSteps: Int = defaultSteps) -> Float {
+        start * Float(max(0, totalSteps - step)) / Float(max(1, totalSteps))
+    }
 }
 
 /// Thread-safe synchronous leaf-lock state box for `StreamingPcmPlayer`.
@@ -128,6 +153,7 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
     private var bluetoothOnly = false
     private var volume: Float = 1.0
     private var playbackEpoch: UInt64 = 0
+    private var fadeEpoch: UInt64 = 0
     private var nextToken: UInt64 = 0
     private var pendingCompletions: [UInt64: (Bool) -> Void] = [:]
 
@@ -166,6 +192,21 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         return value
     }
 
+    func bumpFadeEpoch() -> UInt64 {
+        lock.lock()
+        fadeEpoch &+= 1
+        let value = fadeEpoch
+        lock.unlock()
+        return value
+    }
+
+    func matches(epoch: UInt64, fadeEpoch expectedFade: UInt64) -> Bool {
+        lock.lock()
+        let ok = playbackEpoch == epoch && fadeEpoch == expectedFade
+        lock.unlock()
+        return ok
+    }
+
     func registerCompletionIfEpochMatches(
         _ expectedEpoch: UInt64,
         _ finish: @escaping (Bool) -> Void
@@ -175,6 +216,7 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         guard playbackEpoch == expectedEpoch else {
             return nil
         }
+        fadeEpoch &+= 1
         nextToken &+= 1
         let token = nextToken
         pendingCompletions[token] = finish
@@ -193,15 +235,23 @@ final class StreamingPcmSyncBox: @unchecked Sendable {
         return (callback, playing)
     }
 
-    func bumpEpochAndDrainWithState() -> (wasPlaying: Bool, callbacks: [(Bool) -> Void]) {
+    func bumpEpochAndDrainSnapshot() -> (wasPlaying: Bool, epoch: UInt64, fadeEpoch: UInt64, callbacks: [(Bool) -> Void]) {
         lock.lock()
         let wasPlaying = playing
         playbackEpoch &+= 1
+        fadeEpoch &+= 1
+        let epoch = playbackEpoch
+        let fade = fadeEpoch
         playing = false
         let callbacks = Array(pendingCompletions.values)
         pendingCompletions.removeAll()
         lock.unlock()
-        return (wasPlaying, callbacks)
+        return (wasPlaying, epoch, fade, callbacks)
+    }
+
+    func bumpEpochAndDrainWithState() -> (wasPlaying: Bool, callbacks: [(Bool) -> Void]) {
+        let snap = bumpEpochAndDrainSnapshot()
+        return (snap.wasPlaying, snap.callbacks)
     }
 
     func bumpEpochAndDrain() -> [(Bool) -> Void] {
@@ -234,5 +284,18 @@ final class StreamingPipelineWeakBox: @unchecked Sendable {
         let value = ref
         lock.unlock()
         return value
+    }
+}
+
+final class StreamingOneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !fired else { return false }
+        fired = true
+        return true
     }
 }

@@ -108,48 +108,58 @@ extension ChatMessageStore {
         }
     }
 
-    func swapDatabaseFileForRestoreAsync(from stagedDatabaseURL: URL) async throws {
+    @discardableResult
+    func swapDatabaseFileForRestoreAsync(from stagedDatabaseURL: URL) async throws -> URL? {
         try await performOffMainThrowing(operation: "backup.swapDB") { store in
             try store.withClosedHandleForRestoreLocked { liveURL in
                 let fm = FileManager.default
                 try fm.createDirectory(at: liveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let walURL = URL(fileURLWithPath: liveURL.path + "-wal")
-                let shmURL = URL(fileURLWithPath: liveURL.path + "-shm")
                 let priorURL = liveURL.deletingLastPathComponent()
                     .appendingPathComponent(".chat-store-prior-\(UUID().uuidString).sqlite3")
                 let hadLive = fm.fileExists(atPath: liveURL.path)
                 if hadLive {
-                    try fm.moveItem(at: liveURL, to: priorURL)
+                    for suffix in ["", "-wal", "-shm"] {
+                        let src = URL(fileURLWithPath: liveURL.path + suffix)
+                        let dst = URL(fileURLWithPath: priorURL.path + suffix)
+                        if fm.fileExists(atPath: src.path) {
+                            try fm.moveItem(at: src, to: dst)
+                        }
+                    }
+                } else {
+                    QibanBackupSafetyHelpers.removeDatabaseBundle(baseURL: liveURL)
                 }
-                try? fm.removeItem(at: walURL)
-                try? fm.removeItem(at: shmURL)
                 do {
                     try fm.moveItem(at: stagedDatabaseURL, to: liveURL)
                 } catch {
-                    if hadLive && fm.fileExists(atPath: priorURL.path) && !fm.fileExists(atPath: liveURL.path) {
-                        try? fm.moveItem(at: priorURL, to: liveURL)
+                    if hadLive {
+                        QibanBackupSafetyHelpers.restoreDatabaseBundle(priorURL: priorURL, liveURL: liveURL)
                     }
                     throw error
                 }
-                if fm.fileExists(atPath: priorURL.path) {
-                    try? fm.removeItem(at: priorURL)
-                }
+                return hadLive ? priorURL : nil
             }
         }
     }
 
-    func resetDatabaseForRestoreAsync() async throws {
+    @discardableResult
+    func resetDatabaseForRestoreAsync() async throws -> URL? {
         try await performOffMainThrowing(operation: "backup.resetDB") { store in
             try store.withClosedHandleForRestoreLocked { liveURL in
                 let fm = FileManager.default
-                let targets = [
-                    liveURL,
-                    URL(fileURLWithPath: liveURL.path + "-wal"),
-                    URL(fileURLWithPath: liveURL.path + "-shm")
-                ]
-                for target in targets where fm.fileExists(atPath: target.path) {
-                    try fm.removeItem(at: target)
+                guard fm.fileExists(atPath: liveURL.path) else {
+                    QibanBackupSafetyHelpers.removeDatabaseBundle(baseURL: liveURL)
+                    return nil
                 }
+                let priorURL = liveURL.deletingLastPathComponent()
+                    .appendingPathComponent(".chat-store-prior-\(UUID().uuidString).sqlite3")
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = URL(fileURLWithPath: liveURL.path + suffix)
+                    let dst = URL(fileURLWithPath: priorURL.path + suffix)
+                    if fm.fileExists(atPath: src.path) {
+                        try fm.moveItem(at: src, to: dst)
+                    }
+                }
+                return priorURL
             }
         }
     }

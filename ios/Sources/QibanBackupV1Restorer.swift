@@ -29,10 +29,15 @@ enum QibanBackupFileSwap {
         return locked ? try ChatModuleLibrary.withStateLock(perform) : try perform()
     }
 
-    static func rollbackDirectory(priorURL: URL?, liveDir: URL, locked: Bool) {
-        guard let priorURL else { return }
+    static func rollbackDirectory(priorURL: URL?, liveDir: URL, locked: Bool, removeIfNoPrior: Bool = false) {
         let perform = {
             let fm = FileManager.default
+            guard let priorURL else {
+                if removeIfNoPrior {
+                    try? fm.removeItem(at: liveDir)
+                }
+                return
+            }
             if fm.fileExists(atPath: priorURL.path) {
                 try? fm.removeItem(at: liveDir)
                 try? fm.moveItem(at: priorURL, to: liveDir)
@@ -81,6 +86,8 @@ enum QibanBackupV1Restorer {
         }.value
 
         var priorStateURL: URL? = nil
+        var didSwapStateDir = false
+        var pendingKeychain: PendingBackupKeychainTransition?
         do {
             if let stagedStateDir = parsed.stagedStateDir {
                 try AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
@@ -93,8 +100,9 @@ enum QibanBackupV1Restorer {
                     liveDir: environment.chatLibrary.stateDirectory,
                     locked: true
                 )
+                didSwapStateDir = true
             }
-            try await store.applyRestoredArchiveFromBackup(
+            pendingKeychain = try await store.applyRestoredArchiveFromBackup(
                 parsed.archiveBox,
                 preRestoreSnapshotData: preSnapshot,
                 previousEndpoint: previousEndpoint
@@ -103,7 +111,8 @@ enum QibanBackupV1Restorer {
             QibanBackupFileSwap.rollbackDirectory(
                 priorURL: priorStateURL,
                 liveDir: environment.chatLibrary.stateDirectory,
-                locked: true
+                locked: true,
+                removeIfNoPrior: didSwapStateDir
             )
             throw error
         }
@@ -113,8 +122,12 @@ enum QibanBackupV1Restorer {
         let chatStoreRestored: Bool
         let restoredConvs: Int
         let restoredMsgs: Int
+        var priorDbURL: URL? = nil
+        var touchedDb = false
         do {
             if parsed.hasLegacyChatStore {
+                priorDbURL = try await environment.chatStore.snapshotDatabaseBundleForRestoreAsync()
+                touchedDb = true
                 let migration = try await ChatMessageStoreMigrator.migrateAsync(
                     store: environment.chatStore,
                     chatLibrary: environment.chatLibrary,
@@ -125,20 +138,30 @@ enum QibanBackupV1Restorer {
                 restoredConvs = migration.conversationCount
                 restoredMsgs = migration.messageCount
             } else {
-                try await environment.chatStore.resetDatabaseForRestoreAsync()
+                priorDbURL = try await environment.chatStore.resetDatabaseForRestoreAsync()
+                touchedDb = true
                 chatStoreRestored = false
                 restoredConvs = 0
                 restoredMsgs = 0
             }
+            await store.finalizeRestoredBackupKeychain(pendingKeychain)
+            await environment.chatStore.cleanupPriorDatabaseAsync(priorURL: priorDbURL)
             if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
         } catch {
+            if touchedDb {
+                await environment.chatStore.rollbackSwappedDatabaseAsync(priorURL: priorDbURL)
+            }
             if let priorArchive = try? JSONDecoder().decode(LocalArchive.self, from: preSnapshot) {
-                try? await store.commitRestoredRollbackArchive(QibanBackupArchiveBox(archive: priorArchive))
+                try? await store.rollbackRestoredArchiveFromBackup(
+                    QibanBackupArchiveBox(archive: priorArchive),
+                    keychainTransition: pendingKeychain
+                )
             }
             QibanBackupFileSwap.rollbackDirectory(
                 priorURL: priorStateURL,
                 liveDir: environment.chatLibrary.stateDirectory,
-                locked: true
+                locked: true,
+                removeIfNoPrior: didSwapStateDir
             )
             throw error
         }
@@ -253,7 +276,7 @@ extension LocalStore {
         _ box: QibanBackupArchiveBox,
         preRestoreSnapshotData: Data,
         previousEndpoint: String
-    ) throws {
+    ) throws -> PendingBackupKeychainTransition {
         let restored = box.archive
         guard !busy else { throw QibanBackupError.busy }
         guard storageReady else { throw QibanBackupError.storageNotReady }
@@ -263,22 +286,28 @@ extension LocalStore {
         pruneRestoreSnapshots(keep: 2)
 
         let endpointChanged = APIKeyStore.identity(restored.settings.endpoint) != APIKeyStore.identity(previousEndpoint)
-        var oldKey = ""
-        if endpointChanged {
-            oldKey = try APIKeyStore.read(forSavedEndpoint: previousEndpoint)
-            try APIKeyStore.write("", for: previousEndpoint)
-        }
-        do {
-            try commit(restored)
-        } catch {
-            if endpointChanged {
-                try? APIKeyStore.write(oldKey, for: previousEndpoint)
-            }
-            throw error
-        }
+        let oldKey = endpointChanged ? try APIKeyStore.read(forSavedEndpoint: previousEndpoint) : ""
+        // Do NOT wipe old Keychain key yet; finalize only after DB, assistant, and game-state commit.
+        try commit(restored)
+        return PendingBackupKeychainTransition(
+            endpointChanged: endpointChanged,
+            previousEndpoint: previousEndpoint,
+            previousKey: oldKey
+        )
     }
 
-    func commitRestoredRollbackArchive(_ box: QibanBackupArchiveBox) throws {
+    func finalizeRestoredBackupKeychain(_ transition: PendingBackupKeychainTransition?) {
+        guard let transition, transition.endpointChanged else { return }
+        try? APIKeyStore.write("", for: transition.previousEndpoint)
+    }
+
+    func rollbackRestoredArchiveFromBackup(
+        _ box: QibanBackupArchiveBox,
+        keychainTransition: PendingBackupKeychainTransition?
+    ) throws {
+        if let transition = keychainTransition, transition.endpointChanged {
+            try? APIKeyStore.write(transition.previousKey, for: transition.previousEndpoint)
+        }
         try commit(box.archive)
     }
 }

@@ -219,7 +219,8 @@ enum StreamingZipDirectoryParser {
                 }
                 totalDeclaredUncompressed += uncompSize
 
-                guard map[name] == nil else {
+                let canonicalKey = name.lowercased()
+                guard map[canonicalKey] == nil else {
                     throw StreamingZipError.duplicateEntry(name)
                 }
                 let entry = StreamingZipEntry(
@@ -233,7 +234,7 @@ enum StreamingZipDirectoryParser {
                     generalPurposeFlags: flags
                 )
                 list.append(entry)
-                map[name] = entry
+                map[canonicalKey] = entry
                 pos = next
             }
             guard pos == raw.count else {

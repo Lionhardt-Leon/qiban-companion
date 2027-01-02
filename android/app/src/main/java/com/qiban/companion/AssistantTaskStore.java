@@ -82,7 +82,7 @@ final class AssistantTaskStore {
             TaskRecord record = new TaskRecord(
                     "task_" + now + "_" + suffix, cleanTitle, AssistantTaskModels.cleanText(notes, 2000),
                     TaskKind.normalize(kindRaw, due != null), due, RepeatRule.normalize(repeatRaw),
-                    TaskStatus.PENDING, CompanionReminderSupport.normalizeDomain(domainRaw),
+                    TaskStatus.PENDING, CompanionReminderSupport.requireDomain(domainRaw),
                     characterId, characterName, AssistantTaskModels.cleanText(sessionId, 160), "", false, now, now);
             cache.add(record);
             persistLocked();
@@ -92,13 +92,13 @@ final class AssistantTaskStore {
 
     TaskRecord update(String id, JSONObject patch) throws IOException {
         String cleanId = requireId(id);
+        String expected = CompanionReminderSupport.requireDomain(patch != null ? patch.optString("domain", "") : "");
         synchronized (lock) {
             loadIfNeededLocked();
             int idx = findIndexLocked(cleanId);
             if (idx < 0) return null;
             TaskRecord existing = cache.get(idx);
-            String expected = patch != null ? CompanionReminderSupport.normalizeExpectedDomain(patch.optString("domain", "")) : "";
-            if (!expected.isEmpty() && !expected.equals(existing.domain)) return null;
+            if (!expected.equals(existing.domain)) return null;
             TaskRecord updated = existing.applyPatch(patch, clockMs.getAsLong());
             cache.set(idx, updated);
             persistLocked();
@@ -107,17 +107,16 @@ final class AssistantTaskStore {
     }
 
     boolean delete(String id) throws IOException {
-        return delete(id, "");
+        return delete(id, CompanionReminderSupport.DOMAIN_OFFICE);
     }
 
     boolean delete(String id, String expectedDomainRaw) throws IOException {
         String cleanId = requireId(id);
-        String expected = CompanionReminderSupport.normalizeExpectedDomain(expectedDomainRaw);
+        String expected = CompanionReminderSupport.requireDomain(expectedDomainRaw);
         synchronized (lock) {
             loadIfNeededLocked();
             int idx = findIndexLocked(cleanId);
-            if (idx < 0) return false;
-            if (!expected.isEmpty() && !expected.equals(cache.get(idx).domain)) return false;
+            if (idx < 0 || !expected.equals(cache.get(idx).domain)) return false;
             cache.remove(idx);
             persistLocked();
             return true;
@@ -227,7 +226,9 @@ final class AssistantTaskStore {
             notes.add(sched.permissionNote);
         }
         boolean synced = task.calendarSynced;
-        if (syncToCal && calSync != null) {
+        if (syncToCal && CompanionReminderSupport.DOMAIN_COMPANION.equals(task.domain)) {
+            notes.add("伴侣轻提醒仅保存在应用内，不支持同步至系统办公日历。");
+        } else if (syncToCal && calSync != null) {
             CalendarSyncOutcome cal = calSync.sync(task, task.kind == TaskKind.PLAN ? "event" : "reminder", true);
             synced = cal.synced || synced;
             if (cal.synced) {
@@ -256,13 +257,16 @@ final class AssistantTaskStore {
 
     private ApiResponse handleSyncCalendarApi(JSONObject body, CalendarSyncHook calSync)
             throws JSONException, IOException {
+        String reqDomain = CompanionReminderSupport.requireDomain(body.optString("domain", ""));
         TaskRecord task = get(requireId(body.optString("id", "")));
         if (task == null) {
             return errorResponse(404, "task not found");
         }
-        String reqDomain = body.optString("domain", "").trim();
-        if (!reqDomain.isEmpty() && !CompanionReminderSupport.normalizeDomain(reqDomain).equals(task.domain)) {
+        if (!reqDomain.equals(task.domain)) {
             return errorResponse(403, "task domain mismatch");
+        }
+        if (CompanionReminderSupport.DOMAIN_COMPANION.equals(task.domain)) {
+            return errorResponse(403, "伴侣轻提醒仅保存在应用内，不支持同步至系统办公日历。");
         }
         String fallback = task.kind == TaskKind.PLAN ? "event" : "reminder";
         String target = body.optString("target", fallback).trim();

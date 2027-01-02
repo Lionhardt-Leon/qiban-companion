@@ -78,7 +78,7 @@ final class UnifiedMemoryIndex implements UnifiedMemoryApiRouter.Backend, AutoCl
             if (hasExistingChat) {
                 List<UnifiedMemoryCore.PreparedItem> backfill = safeItems.stream()
                         .filter(p -> p != null && (!"chat".equals(p.source()) || p.id().startsWith("chat:rol_")))
-                        .toList();
+                        .collect(java.util.stream.Collectors.toList());
                 store.backfillInitialAndMarkDone(backfill);
             } else {
                 store.rebuildAll(safeItems);
@@ -155,21 +155,21 @@ final class UnifiedMemoryIndex implements UnifiedMemoryApiRouter.Backend, AutoCl
         }
         return executor.await("upsertBatch", () -> {
             int n = store.upsertBatch(items);
-            afterWrite();
+            if (n >= 0) afterWrite();
             return n;
-        }, 0, DEFAULT_API_TIMEOUT_MS);
+        }, -1, DEFAULT_API_TIMEOUT_MS);
     }
 
     @Override
-    public void replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items) {
+    public boolean replaceChatStructured(List<UnifiedMemoryCore.PreparedItem> items) {
         if (executor.isClosed()) {
-            return;
+            return false;
         }
         List<UnifiedMemoryCore.PreparedItem> safe = items != null ? items : List.of();
-        executor.await("replaceChatStructured", () -> {
-            store.replaceChatStructured(safe);
-            afterWrite();
-            return Boolean.TRUE;
+        return executor.await("replaceChatStructured", () -> {
+            boolean ok = store.replaceChatStructured(safe);
+            if (ok) afterWrite();
+            return ok;
         }, Boolean.FALSE, DEFAULT_API_TIMEOUT_MS);
     }
 
@@ -180,9 +180,9 @@ final class UnifiedMemoryIndex implements UnifiedMemoryApiRouter.Backend, AutoCl
         }
         return executor.await("deleteBatch", () -> {
             int n = store.deleteBatch(ids);
-            afterWrite();
+            if (n >= 0) afterWrite();
             return n;
-        }, 0, DEFAULT_API_TIMEOUT_MS);
+        }, -1, DEFAULT_API_TIMEOUT_MS);
     }
 
     @Override
@@ -193,9 +193,9 @@ final class UnifiedMemoryIndex implements UnifiedMemoryApiRouter.Backend, AutoCl
         String clean = rpgScope.trim();
         return executor.await("deleteScope", () -> {
             int n = store.deleteScope(clean);
-            afterWrite();
+            if (n >= 0) afterWrite();
             return n;
-        }, 0, DEFAULT_API_TIMEOUT_MS);
+        }, -1, DEFAULT_API_TIMEOUT_MS);
     }
 
     @Override

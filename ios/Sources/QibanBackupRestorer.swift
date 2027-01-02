@@ -17,6 +17,7 @@ enum QibanBackupRestorer {
         let stagedStateDir: URL
         let stagedStickersDir: URL
         let stagedDbURL: URL
+        let stagedGameStateURL: URL?
         let assistantBundle: AssistantBackupBundle?
         let counts: ChatStoreBackupImportCounts
         let restoredStateKeys: Int
@@ -37,7 +38,8 @@ enum QibanBackupRestorer {
             let env = environment ?? QibanBackupEnvironment(
                 memoryIndex: store.usesSharedMemoryIndex ? .shared : nil,
                 assistantMemoryStore: .shared,
-                assistantTaskStore: AssistantTaskBridge.shared.store
+                assistantTaskStore: AssistantTaskBridge.shared.store,
+                cardGameLibrary: CardGameLibrary()
             )
             return (store.directory, snap, store.archive.settings.endpoint, env)
         }
@@ -185,12 +187,14 @@ enum QibanBackupRestorer {
         let stagedStateDir = stagingRoot.appendingPathComponent("chat-state", isDirectory: true)
         try fm.createDirectory(at: stagedStateDir, withIntermediateDirectories: true)
         var restoredStateKeys = 0
+        var totalChatStateBytes = 0
         var seenStateKeys = Set<String>()
         for entry in reader.entries where entry.name.hasPrefix("chat-state/") {
             let parts = entry.name.split(separator: "/")
             guard parts.count == 2, parts[1].hasSuffix(".json") else {
                 throw QibanBackupError.invalidArchive("非法的状态条目路径：\(entry.name)")
             }
+            try QibanBackupSafetyHelpers.validateChatStateFileLimit(entryName: entry.name, sizeBytes: entry.uncompressedSize)
             let rawTarget = try StreamingZipPathValidator.safeDestinationURL(root: stagingRoot, entryPath: entry.name)
             try QibanBackupV2Verifier.extractVerified(entryName: entry.name, reader: reader, manifest: manifest, to: rawTarget)
             try autoreleasepool {
@@ -204,10 +208,14 @@ enum QibanBackupRestorer {
                       key.count <= 200,
                       !QibanBackupPolicy.isExcludedFromV2ChatState(key),
                       seenStateKeys.insert(key).inserted else {
-                    // Reject forged Vault keys or redundant chat store files in backup.
                     try? fm.removeItem(at: rawTarget)
                     return
                 }
+                try QibanBackupSafetyHelpers.validateChatStateRecordLimit(
+                    entryName: entry.name,
+                    recordUtf8Bytes: data.count,
+                    runningTotalBytes: &totalChatStateBytes
+                )
                 let canonicalURL = stagedStateDir.appendingPathComponent(ChatModuleLibrary.stateRecordFilename(forKey: key))
                 if canonicalURL.standardizedFileURL != rawTarget.standardizedFileURL {
                     if fm.fileExists(atPath: canonicalURL.path) { try? fm.removeItem(at: canonicalURL) }
@@ -216,6 +224,13 @@ enum QibanBackupRestorer {
                 restoredStateKeys += 1
             }
         }
+
+        // 3b. Extract and validate optional game-state.json (CardGame state parity with Android).
+        let stagedGameStateURL = try QibanBackupSafetyHelpers.stageOptionalGameState(
+            reader: reader,
+            manifest: manifest,
+            stagingRoot: stagingRoot
+        )
 
         // 4. Extract media/stickers/<cardDir>/<fileName> safely.
         let stagedStickersDir = stagingRoot.appendingPathComponent("stickers", isDirectory: true)
@@ -259,6 +274,7 @@ enum QibanBackupRestorer {
             stagedStateDir: stagedStateDir,
             stagedStickersDir: stagedStickersDir,
             stagedDbURL: stagedDbURL,
+            stagedGameStateURL: stagedGameStateURL,
             assistantBundle: assistantBundle,
             counts: dbCounts,
             restoredStateKeys: restoredStateKeys,
@@ -274,56 +290,20 @@ enum QibanBackupRestorer {
         environment: QibanBackupEnvironment,
         onStage: (@Sendable (String, Bool) -> Void)?
     ) async throws {
-        onStage?("restore.v2.commit", QibanBackupPolicy.currentIsMainThread())
-        let shouldReplaceStickers = staged.restoredMediaFiles > 0 || staged.manifest.mediaCoverage.nativeStickers
-
-        // Preserve existing target-device Vault keys and non-destructively merge whitelisted officePrefs
-        // into stagedStateDir BEFORE atomic swap so rollback protects the prior state intact.
-        try AssistantBackupRestoreOps.preserveTargetVaultAndMergeOfficePrefs(
-            liveStateDir: environment.chatLibrary.stateDirectory,
+        try await commitStagedV2PayloadWithRollback(
+            archiveBox: staged.archiveBox,
+            manifest: staged.manifest,
             stagedStateDir: staged.stagedStateDir,
-            officePrefs: staged.assistantBundle?.officePrefs
+            stagedStickersDir: staged.stagedStickersDir,
+            stagedDbURL: staged.stagedDbURL,
+            stagedGameStateURL: staged.stagedGameStateURL,
+            assistantBundle: staged.assistantBundle,
+            restoredMediaFiles: staged.restoredMediaFiles,
+            store: store,
+            preSnapshot: preSnapshot,
+            previousEndpoint: previousEndpoint,
+            environment: environment,
+            onStage: onStage
         )
-
-        let priorStateURL = try QibanBackupFileSwap.replaceDirectoryAtomically(
-            stagedDir: staged.stagedStateDir,
-            liveDir: environment.chatLibrary.stateDirectory,
-            locked: true
-        )
-        var priorStickersURL: URL? = nil
-        do {
-            if shouldReplaceStickers {
-                priorStickersURL = try QibanBackupFileSwap.replaceDirectoryAtomically(
-                    stagedDir: staged.stagedStickersDir,
-                    liveDir: environment.stickerLibrary.directory,
-                    locked: false
-                )
-            }
-            try await store.applyRestoredArchiveFromBackup(
-                staged.archiveBox,
-                preRestoreSnapshotData: preSnapshot,
-                previousEndpoint: previousEndpoint
-            )
-            do {
-                try await environment.chatStore.swapDatabaseFileForRestoreAsync(from: staged.stagedDbURL)
-                try await AssistantBackupRestoreOps.commitRestoredAssistantData(
-                    staged.assistantBundle,
-                    environment: environment
-                )
-            } catch {
-                if let priorArchive = try? JSONDecoder().decode(LocalArchive.self, from: preSnapshot) {
-                    try? await store.commitRestoredRollbackArchive(QibanBackupArchiveBox(archive: priorArchive))
-                }
-                throw error
-            }
-            if let priorStateURL { try? FileManager.default.removeItem(at: priorStateURL) }
-            if let priorStickersURL { try? FileManager.default.removeItem(at: priorStickersURL) }
-        } catch {
-            QibanBackupFileSwap.rollbackDirectory(priorURL: priorStateURL, liveDir: environment.chatLibrary.stateDirectory, locked: true)
-            if shouldReplaceStickers {
-                QibanBackupFileSwap.rollbackDirectory(priorURL: priorStickersURL, liveDir: environment.stickerLibrary.directory, locked: false)
-            }
-            throw error
-        }
     }
 }

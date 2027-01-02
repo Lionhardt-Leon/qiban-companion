@@ -5,7 +5,9 @@ const native=window.webkit?.messageHandlers?.qibanGame;
 const bridge=(command,data={})=>native.postMessage({command,...data});
 const escape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>typeof crypto.randomUUID==='function'?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-let data={preferences:{name:'你',capacity:4,difficulty:'normal',server:native?'':location.origin,key:'',password:'',sound:true,effects:.85,voices:.72,music:.18},selections:['builtin-0','builtin-1','builtin-2','builtin-3'],custom:[],offline:null,session:null},art=[],personas=[],mode='lobby',game=null,room=null,selected=new Set(),busy=false,botTimer=null,pollTimer=null,pollEpoch=0,saveTimer=null,pending=null,lastHint=0,toastTimer,seenRevision=-1,menuTab='solo',turnRevision=-1,turnDue=0,roomReceived=0,phoneHosting=!!native,phoneInfo={hosting:false},nearbyRooms=[];
+const isPlainObject=v=>Boolean(v&&typeof v==='object'&&!Array.isArray(v));
+const defaultData=()=>({preferences:{name:'你',capacity:4,difficulty:'normal',server:native?'':location.origin,key:'',password:'',sound:true,effects:.85,voices:.72,music:.18},selections:['builtin-0','builtin-1','builtin-2','builtin-3'],custom:[],offline:null,session:null});
+let data=defaultData(),art=[],personas=[],mode='lobby',game=null,room=null,selected=new Set(),busy=false,botTimer=null,pollTimer=null,pollEpoch=0,saveTimer=null,pending=null,lastHint=0,toastTimer=null,tickTimer=null,isSuspended=false,seenRevision=-1,menuTab='solo',turnRevision=-1,turnDue=0,roomReceived=0,phoneHosting=!!native,phoneInfo={hosting:false},nearbyRooms=[];
 const audio=new OriginalAudio(()=>data.preferences),presentation=new OriginalPresentation(audio,()=>{if(mode!=='lobby')render();});
 let persistQueue=Promise.resolve();
 const builtins=['赤狐','夜鸮','白鲸','黑猫'].map((name,i)=>({id:'builtin-'+i,name,group:'栖伴',glyph:['狐','鸮','鲸','猫'][i]}));
@@ -132,11 +134,134 @@ function bind(){root.querySelectorAll('[data-do]').forEach(b=>b.onclick=()=>hand
 }
 function applyCatalog(result){art=result.characters||[];setOriginalTheme(result.themes||[]);const defaults=['p5-joker','p5-wonder','p5-joker','p5-riko'];data.selections=data.selections.map((id,i)=>id.startsWith('builtin-')?(art.find(c=>c.id.endsWith('/'+defaults[i]))?.id||id):id);}
 async function reloadArt(){if(native){const result=await bridge('catalog');applyCatalog(result);render();}}
-window.QibanCards={reloadArt,nearbyChanged:(rooms,message)=>{nearbyRooms=rooms;if($('#nearby-list'))renderNearby(message);},flush:async()=>{clearTimeout(saveTimer);await persist();},suspend:()=>{pollEpoch++;audio.suspend();clearTimeout(botTimer);clearTimeout(pollTimer);clearTimeout(saveTimer);persist().catch(()=>{});},resume:()=>{audio.resume();if(mode==='offline'){turnRevision=-1;render();}scheduleBots();schedulePoll();}};
+function onTurnTick(){
+  if(isSuspended||document.hidden||mode==='lobby')return;
+  const v=currentView();
+  if(!v)return;
+  const remaining=Math.max(0,Math.ceil(v.turnRemaining??15));
+  root.querySelectorAll('.countdown').forEach(el=>el.textContent=remaining);
+  if(mode==='offline'&&!modal.open&&!presentation.busy&&v.phase==='playing'&&v.current===0&&!data.offlineAuto&&remaining===0){
+    data.offlineAuto=true;
+    toast('行动超时，已开启自动托管；点击右上可接管。');
+    save();
+    render();
+    scheduleBots();
+  }
+}
+function startTickLoop(){
+  if(tickTimer!==null||isSuspended)return;
+  tickTimer=setInterval(onTurnTick,250);
+}
+function stopTickLoop(){
+  if(tickTimer!==null){
+    clearInterval(tickTimer);
+    tickTimer=null;
+  }
+}
+function parseAndValidateState(state){
+  const value=typeof state==='string'?JSON.parse(state):state;
+  if(!isPlainObject(value))throw Error('存档根节点无效');
+  if(value.preferences!==undefined&&!isPlainObject(value.preferences))throw Error('偏好设置存档无效');
+  if(value.custom!==undefined&&(!Array.isArray(value.custom)||value.custom.length>150||value.custom.some(c=>!isPlainObject(c))))throw Error('自定义角色存档无效');
+  if(value.selections!==undefined&&(!Array.isArray(value.selections)||value.selections.length<3||value.selections.length>4||value.selections.some(id=>typeof id!=='string')))throw Error('座位选角存档无效');
+  const base=defaultData();
+  return {
+    ...base,
+    ...value,
+    preferences:{...base.preferences,...(value.preferences||{})},
+    custom:Array.isArray(value.custom)?value.custom:[],
+    selections:Array.isArray(value.selections)?[...value.selections]:base.selections,
+    session:isPlainObject(value.session)?value.session:null,
+    stats:isPlainObject(value.stats)?value.stats:undefined
+  };
+}
+window.QibanCards={
+  reloadArt,
+  nearbyChanged:(rooms,message)=>{nearbyRooms=rooms;if($('#nearby-list'))renderNearby(message);},
+  flush:async()=>{clearTimeout(saveTimer);await persist();},
+  suspend:()=>{
+    isSuspended=true;
+    pollEpoch++;
+    audio.suspend();
+    stopTickLoop();
+    clearTimeout(botTimer);
+    clearTimeout(pollTimer);
+    clearTimeout(saveTimer);
+    clearTimeout(toastTimer);
+    toastTimer=null;
+    persist().catch(()=>{});
+  },
+  resume:()=>{
+    isSuspended=false;
+    audio.resume();
+    startTickLoop();
+    if(mode==='offline'){turnRevision=-1;render();}
+    scheduleBots();
+    schedulePoll();
+  }
+};
 document.addEventListener('visibilitychange',()=>{if(document.hidden)window.QibanCards.suspend();else window.QibanCards.resume();});
 modal.addEventListener('close',()=>{scheduleBots();if(native)bridge('stopDiscovery').catch(()=>{});});
-async function boot(){try{let state;if(native){const result=await bridge('bootstrap');state=result.state;art=result.characters||[];setOriginalTheme(result.themes||[]);personas=result.personas||[];phoneHosting=result.phoneHosting??!!native;phoneInfo=result.hostInfo||{hosting:false};}else state=await browserDB('get');if(state){const value=typeof state==='string'?JSON.parse(state):state;data={...data,...value,preferences:{...data.preferences,...value.preferences}};}applyCatalog({characters:art,themes:originalTheme()?[originalTheme()]:[]});if(!Array.isArray(data.custom)||data.custom.length>150)throw Error('自定义角色存档无效。');if(data.offline){try{restoreGame(data.offline);}catch{data.offline=null;}}render();if(native)await bridge('ready');}catch(e){root.innerHTML=`<div class="loading">牌桌暂时无法载入：${escape(e.message)}</div>`;}}
+async function boot(){
+  try{
+    let state;
+    if(native){
+      const result=await bridge('bootstrap');
+      state=result?.state;
+      art=result?.characters||[];
+      setOriginalTheme(result?.themes||[]);
+      personas=result?.personas||[];
+      phoneHosting=result?.phoneHosting??!!native;
+      phoneInfo=result?.hostInfo||{hosting:false};
+    }else{
+      state=await browserDB('get');
+    }
+    let corruptReason='';
+    if(state!==undefined&&state!==null&&state!==''){
+      try{
+        data=parseAndValidateState(state);
+      }catch(err){
+        corruptReason=err?.message||'存档格式错误';
+        data=defaultData();
+        console.warn('[qiban-cards] corrupt save recovered:',corruptReason);
+      }
+    }
+    applyCatalog({characters:art,themes:originalTheme()?[originalTheme()]:[]});
+    if(data.offline){
+      try{
+        restoreGame(data.offline);
+      }catch{
+        data.offline=null;
+        corruptReason=corruptReason||'对局存档损坏';
+      }
+    }
+    if(corruptReason){
+      void persist().catch(()=>{});
+    }
+    render();
+    if(corruptReason){
+      toast('检测到牌桌存档异常，已恢复默认存档');
+    }
+    startTickLoop();
+    if(native)await bridge('ready');
+  }catch(e){
+    fitOriginalStage();
+    root.innerHTML=`<main class="boot-error" role="alert"><div class="boot-error-card"><h1>牌桌载入失败</h1><p>${escape(e?.message||'发生未知错误')}</p><button type="button" class="primary" data-do="resetAndRetry">重置存档并重试</button></div></main>`;
+    const btn=root.querySelector('[data-do="resetAndRetry"]');
+    if(btn){
+      btn.onclick=async()=>{
+        data=defaultData();
+        mode='lobby';
+        game=null;
+        room=null;
+        await persist().catch(()=>{});
+        void boot();
+      };
+    }
+    if(native)await bridge('ready').catch(()=>{});
+  }
+}
 window.addEventListener('resize',fitOriginalStage);window.visualViewport?.addEventListener('resize',fitOriginalStage);
 document.addEventListener('keydown',e=>{if(modal.open||mode==='lobby'||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;const id=e.key.toLowerCase()==='h'?'hint':e.key.toLowerCase()==='p'?'pass':e.key==='Enter'?'play':e.key==='Escape'?'clear':'';if(id){e.preventDefault();const b=root.querySelector(`[data-do="${id}"]`);if(b&&!b.disabled)handle(id);}});
-setInterval(()=>{if(document.hidden||mode==='lobby')return;const v=currentView();if(!v)return;const remaining=Math.max(0,Math.ceil(v.turnRemaining??15));root.querySelectorAll('.countdown').forEach(el=>el.textContent=remaining);if(mode==='offline'&&!modal.open&&!presentation.busy&&v.phase==='playing'&&v.current===0&&!data.offlineAuto&&remaining===0){data.offlineAuto=true;toast('行动超时，已开启自动托管；点击右上可接管。');save();render();scheduleBots();}},250);
+startTickLoop();
 boot();

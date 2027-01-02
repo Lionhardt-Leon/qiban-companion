@@ -175,7 +175,7 @@ actor StreamingTtsPipeline {
         let effect = await arbiter.cancelTurn(turnId: turnId)
         guard effect.matched else { return 0 }
         var cancelMs: Double = 0
-        if effect.wasPlayingTurn || player.isPlaying {
+        if effect.wasPlayingTurn {
             cancelMs = await player.fadeOutAndStop(
                 fadeMs: StreamingTtsContract.defaultFadeOutMs,
                 reason: reason

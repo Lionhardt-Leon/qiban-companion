@@ -3,6 +3,7 @@ package com.qiban.companion;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteStatement;
+import android.util.Log;
 import java.io.File;
 import java.util.*;
 import org.json.JSONObject;
@@ -164,7 +165,15 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
         SQLiteDatabase chat = null;
         try {
             if (chatFile != null && chatFile.isFile()) {
-                chat = SQLiteDatabase.openDatabase(chatFile.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+                try {
+                    chat = SQLiteDatabase.openDatabase(chatFile.getPath(), null, SQLiteDatabase.OPEN_READONLY);
+                } catch (Throwable roErr) {
+                    Log.w("QibanAssistantMemory", "OPEN_READONLY failed, retrying query_only: " + roErr.getMessage());
+                    chat = SQLiteDatabase.openDatabase(chatFile.getPath(), null, SQLiteDatabase.OPEN_READWRITE);
+                    try (Cursor qo = chat.rawQuery("PRAGMA query_only = ON;", null)) {
+                        qo.moveToFirst();
+                    }
+                }
                 try (Cursor bc = chat.rawQuery("PRAGMA busy_timeout = 3000;", null)) {
                     bc.moveToFirst();
                 }
@@ -179,6 +188,7 @@ final class AndroidAssistantMemoryBridge implements AssistantMemoryStore.CoreBac
                 syncConversation(d, chat, e.getKey(), e.getValue());
             }
         } catch (Throwable err) {
+            Log.w("QibanAssistantMemory", "syncFromChatStore failed: " + err.getMessage(), err);
             if (chatFile == null || !chatFile.isFile()) {
                 pruneDisallowed(d, Set.of());
             }

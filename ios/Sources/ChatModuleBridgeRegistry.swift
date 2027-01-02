@@ -21,6 +21,7 @@ final class ChatModuleBridgeRegistry {
     let lanTransferBridge = LanTransferBridge()
     let officeFilesBridge = OfficeFilesBridge()
     let officeInputBridge = OfficeInputBridge()
+    let officeVoiceNoteBridge = OfficeVoiceNoteBridge()
     let audiobookRemote = KbAudiobookRemoteController()
     private var writes: [String: WriteSession] = [:]
     var pendingAssistantSessionId: String?
@@ -165,8 +166,10 @@ final class ChatModuleBridgeRegistry {
     }
 
     func dispose() {
+        officeVoiceNoteBridge.stopIfActive()
         lanTransferBridge.stop()
-        audiobookRemote.clearNowPlaying(reason: "dispose")
+        audiobookRemote.invalidate()
+        streamingTtsBridge?.stopIfInitialized(reason: .explicitStop)
         streamingTtsBridge = nil
         pendingAssistantSessionId = nil
         pendingCompanionTarget = nil

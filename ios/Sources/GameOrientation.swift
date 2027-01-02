@@ -124,10 +124,23 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
 
 @MainActor enum GameOrientation {
     private static var inGame = false
+    private static var inChatLandscape = false
+
+    static var isGameActive: Bool { inGame }
+    static var isChatLandscapeActive: Bool { inChatLandscape }
+    static var isForcedLandscape: Bool { inGame || inChatLandscape }
+
+    static func effectiveMask(
+        inGame: Bool,
+        inChatLandscape: Bool,
+        savedMode: AppOrientationMode
+    ) -> UIInterfaceOrientationMask {
+        (inGame || inChatLandscape) ? .landscape : savedMode.mask
+    }
 
     static func applySaved() {
         let mode = AppOrientationMode.saved
-        if !inGame {
+        if !isForcedLandscape {
             applyMask(mode.mask, requestUpdate: mode != .auto)
         }
         let keepAwake = UserDefaults.standard.bool(forKey: "deskPetKeepAwake")
@@ -136,7 +149,7 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
 
     static func setUserMode(_ mode: AppOrientationMode) {
         UserDefaults.standard.set(mode.rawValue, forKey: "appOrientationMode")
-        guard !inGame else { return }
+        guard !isForcedLandscape else { return }
         applyMask(mode.mask, requestUpdate: true)
     }
 
@@ -147,7 +160,20 @@ enum AppOrientationMode: String, CaseIterable, Identifiable {
 
     static func setGame(_ enabled: Bool) {
         inGame = enabled
-        let mask: UIInterfaceOrientationMask = enabled ? .landscape : AppOrientationMode.saved.mask
+        applyEffectiveMask()
+    }
+
+    static func setChatLandscape(_ enabled: Bool) {
+        inChatLandscape = enabled
+        applyEffectiveMask()
+    }
+
+    private static func applyEffectiveMask() {
+        let mask = effectiveMask(
+            inGame: inGame,
+            inChatLandscape: inChatLandscape,
+            savedMode: AppOrientationMode.saved
+        )
         applyMask(mask, requestUpdate: true)
     }
 

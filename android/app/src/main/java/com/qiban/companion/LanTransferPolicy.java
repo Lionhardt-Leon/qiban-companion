@@ -214,6 +214,14 @@ final class LanTransferPolicy {
         return new UploadSpec(target, cleanName, ext, maxAllowedBytes(target, ext));
     }
 
+    static boolean isBidiControl(char c) {
+        return (c >= '\u202A' && c <= '\u202E')
+                || (c >= '\u2066' && c <= '\u2069')
+                || c == '\u200E'
+                || c == '\u200F'
+                || c == '\u061C';
+    }
+
     static String sanitizeFilename(String rawHeader) throws TransferException {
         String trimmed = rawHeader == null ? "" : rawHeader.trim();
         if (trimmed.isEmpty()) {
@@ -228,13 +236,15 @@ final class LanTransferPolicy {
         StringBuilder sb = new StringBuilder(decoded.length());
         for (int i = 0; i < decoded.length(); i++) {
             char c = decoded.charAt(i);
-            if (c < 0x20 || c == 0x7F || "\"<>|*?".indexOf(c) >= 0) {
+            if (c < 0x20 || c == 0x7F || isBidiControl(c) || "\"<>|*?".indexOf(c) >= 0) {
                 continue;
             }
             sb.append(c);
         }
         String clean = sb.toString().trim();
         if (clean.isEmpty() || ".".equals(clean) || "..".equals(clean)
+                || clean.contains("..") || clean.indexOf('/') >= 0
+                || clean.indexOf('\\') >= 0 || clean.indexOf(':') >= 0
                 || clean.getBytes(StandardCharsets.UTF_8).length > 180) {
             throw new TransferException(400, "Bad Request", "PATH_TRAVERSAL", "文件名无效或过长。", null, null);
         }
@@ -249,7 +259,7 @@ final class LanTransferPolicy {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < decoded.length() && sb.length() < 60; i++) {
             char c = decoded.charAt(i);
-            if (c < 0x20 || c == 0x7F || "/\\:*?\"<>|".indexOf(c) >= 0) {
+            if (c < 0x20 || c == 0x7F || isBidiControl(c) || "/\\:*?\"<>|".indexOf(c) >= 0) {
                 continue;
             }
             sb.append(c);

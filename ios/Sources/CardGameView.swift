@@ -20,6 +20,8 @@ import WebKit
     private var suspended=false
     private var closing=false
     private var closed=false
+    private var isViewVisible=false
+    private var pendingTeardownAfterImport=false
     private var contentProcessTerminated=false
     private var closeTask: Task<Void, Never>?
     private let redirects=CardGameNoRedirect()
@@ -39,6 +41,7 @@ import WebKit
         let ticket = lifecycle
         closed = false
         closing = false
+        suspended = false
         contentProcessTerminated = false
         returnRequested = false
         do {
@@ -50,36 +53,8 @@ import WebKit
             }
             let server = ChatModuleServer(root: root, port: Self.port, artRoot: library.artRoot)
             self.server = server
-            do {
-                try await server.start()
-            } catch {
-                try Task.checkCancellation()
-                guard lifecycle == ticket else {
-                    server.stop()
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 180_000_000)
-                try Task.checkCancellation()
-                guard lifecycle == ticket else {
-                    server.stop()
-                    return
-                }
-                try await server.start()
-            }
-            try Task.checkCancellation()
-            guard lifecycle == ticket else {
-                server.stop()
-                return
-            }
-            let (html, response) = try await URLSession.shared.data(from: server.pageURL)
-            try Task.checkCancellation()
-            guard lifecycle == ticket else {
-                server.stop()
-                return
-            }
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  String(decoding: html, as: UTF8.self).contains("app.mjs") else {
-                throw CompanionError.message("本机牌桌页面载入失败，可点“重新打开”。")
+            try await CardGameRemoteClient.startAndVerify(server: server) { [weak self] in
+                self?.lifecycle == ticket
             }
             let content = WKUserContentController()
             content.addScriptMessageHandler(WeakScriptMessageReplyProxy(self), contentWorld: .page, name: "qibanGame")
@@ -168,7 +143,34 @@ import WebKit
         }
     }
 
+    func markViewVisible() {
+        isViewVisible = true
+        pendingTeardownAfterImport = false
+    }
+    func handleViewDisappear() {
+        isViewVisible = false
+        if importing {
+            pendingTeardownAfterImport = true
+        } else {
+            teardownOnLeave()
+        }
+    }
+    func handleImportSheetDismissed() {
+        importing = false
+        if pendingTeardownAfterImport && !isViewVisible {
+            pendingTeardownAfterImport = false
+            teardownOnLeave()
+        }
+    }
+    func teardownOnLeave() {
+        dispose()
+        Task { await PhoneCardRoomServer.shared.stop() }
+        Self.restoreIdleTimer()
+        GameOrientation.setGame(false)
+    }
+
     func suspend(_ flag: Bool) {
+        guard suspended != flag else { return }
         suspended = flag
         if flag {
             networkTasks.values.forEach { $0.cancel() }
@@ -200,16 +202,19 @@ import WebKit
         switch command {
         case "ready":ready=true;return ["ok":true]
         case "bootstrap":
-            let personas=store.archive.settings.personas
-            let names=Array(Set(([personas?.userName ?? ""]+(personas?.cards.map(\.userName) ?? [])).filter{!$0.isEmpty})).sorted()
-            return ["state":try library.state() as Any? ?? NSNull(),"characters":try library.catalog(),"themes":try library.themeCatalog(),"personas":names.map{["name":$0]},"phoneHosting":true,"hostInfo":await PhoneCardRoomServer.shared.info()]
+            return try await CardGameRemoteClient.bootstrapPayload(store: store, library: library)
         case "catalog":return ["characters":try library.catalog(),"themes":try library.themeCatalog()]
         case "persist":guard let text=body["value"] as? String else{throw CompanionError.message("缺少牌桌存档。")};try library.persist(text);return ["ok":true]
         case "importArt":importing=true;return ["ok":true]
         case "returnToCompanion":returnRequested=true;return ["ok":true]
         case "hostRoom":
+            let ticket=lifecycle
             guard !suspended,let input=body["input"] as? [String:Any],let source=Bundle.main.url(forResource:"tycoon",withExtension:nil)?.appendingPathComponent("native-runtime.js") else{throw CompanionError.message("本机牌桌暂时不可用。")}
             let result=try await PhoneCardRoomServer.shared.start(source:source,input:input)
+            guard lifecycle == ticket else {
+                await PhoneCardRoomServer.shared.stop()
+                throw CompanionError.message("牌桌已关闭。")
+            }
             if Self.idleBeforeHosting==nil{Self.idleBeforeHosting=UIApplication.shared.isIdleTimerDisabled};UIApplication.shared.isIdleTimerDisabled=true
             return result
         case "phoneInfo":return await PhoneCardRoomServer.shared.info()
@@ -219,14 +224,15 @@ import WebKit
             guard !suspended,let input=body["body"] as? [String:Any] else{throw CompanionError.message("本机房间请求无效。")}
             return try await PhoneCardRoomServer.shared.request(input)
         case "discoverRooms":
+            let ticket=lifecycle
             discovery.start{[weak self] rows,message in Task{@MainActor in
-                guard let self=self,let view=self.webView else{return}
+                guard let self=self,self.lifecycle==ticket,let view=self.webView else{return}
                 _ = try? await view.callAsyncJavaScript("window.QibanCards?.nearbyChanged(rooms,message);",arguments:["rooms":rows,"message":message as Any? ?? NSNull()],in:nil,contentWorld:.page)
             }};return ["searching":true]
         case "stopDiscovery":discovery.stop();return ["stopped":true]
         case "nearbyRequest":
             guard !suspended,networkTasks.count<=4,let id=body["id"] as? String,id.count<=80,let input=body["body"] as? [String:Any] else{throw CompanionError.message("附近房间请求无效。")}
-            let bytes=try JSONSerialization.data(withJSONObject:input);guard bytes.count<=1_700_000 else{throw CompanionError.message("联机图片过大。")}
+            let bytes = try CardGameRemoteClient.encodePayload(input, limitMessage: "联机图片过大。")
             let op=input["op"] as? String, token=input["token"] as? String
             let endpoint:NWEndpoint
             if op != "join", let route=joinedRoute, route.id==id, route.token==token {
@@ -243,20 +249,10 @@ import WebKit
             return result
         case "copyText":guard let text=body["text"] as? String,text.count<=4096 else{throw CompanionError.message("复制内容过长。")};UIPasteboard.general.string=text;return ["copied":true]
         case "request":
-            guard !suspended,networkTasks.count<=4,let address=body["url"] as? String,address.utf8.count<=2048,let url=URL(string:address),
-                  ["http","https"].contains(url.scheme?.lowercased() ?? ""),let host=url.host,!host.isEmpty,!LoopbackHostGuard.isBlocked(host),url.user==nil,url.password==nil,url.query==nil,url.fragment==nil,url.path.hasSuffix("/api"),
-                  let key=body["key"] as? String,key.count<=4096,!key.contains("\r"),!key.contains("\n"),let object=body["body"] as? [String:Any] else{throw CompanionError.message("房间服务地址或请求无效。")}
-            let bytes=try JSONSerialization.data(withJSONObject:object);guard bytes.count<=1_700_000 else{throw CompanionError.message("联机图片或请求过大。")}
-            var request=URLRequest(url:url);request.httpMethod="POST";request.httpBody=bytes;request.timeoutInterval=12
-            request.setValue("application/json",forHTTPHeaderField:"Content-Type");request.setValue(key,forHTTPHeaderField:"X-Qiban-Server-Key")
-            let config=URLSessionConfiguration.ephemeral;config.urlCache=nil;config.httpCookieStorage=nil;config.timeoutIntervalForRequest=12;config.timeoutIntervalForResource=15
-            let session=URLSession(configuration:config,delegate:redirects,delegateQueue:nil);defer{session.invalidateAndCancel()}
-            let (data, http) = try await ServiceClient.boundedResponse(
-                request, session: session, limit: 8 * 1024 * 1024, label: "房间服务"
-            )
-            guard let result=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else{throw CompanionError.message("地址没有返回牌桌服务的数据，请检查端口与路径。")}
-            if !(200..<300).contains(http.statusCode){return ["error":result["error"] as? String ?? "服务返回 \(http.statusCode)"]}
-            return result
+            guard !suspended, networkTasks.count <= 4 else {
+                throw CompanionError.message("房间服务地址或请求无效。")
+            }
+            return try await CardGameRemoteClient.post(body: body, redirects: redirects)
         default:throw CompanionError.message("不支持的牌桌操作。")
         }
     }
@@ -271,48 +267,73 @@ import WebKit
         contentProcessTerminated = true
         networkTasks.values.forEach { $0.cancel() }
         networkTasks.removeAll()
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "qibanGame", contentWorld: .page)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        self.webView = nil
         self.error = "牌桌页面被系统回收，可点“重新打开”。"
     }
 }
-private final class CardGameNoRedirect:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
-    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
-}
-@MainActor struct CardGameView:View {
-    @StateObject private var controller:CardGameController
+@MainActor struct CardGameView: View {
+    @StateObject private var controller: CardGameController
     @Environment(\.scenePhase) private var scenePhase
     let onClose: @MainActor () -> Void
     init(store: LocalStore, onClose: @MainActor @escaping () -> Void) {
         _controller = StateObject(wrappedValue: CardGameController(store: store))
         self.onClose = onClose
     }
-    var body:some View {
-        ZStack(alignment:.bottom){
-            if let view=controller.webView{CardGameSurface(view:view).ignoresSafeArea()}else{VStack(spacing:16){ProgressView("正在摆好原版牌桌…");if controller.error != nil{Button("重新打开"){controller.retry()}};Button("返回陪伴"){finish()}}.frame(maxWidth:.infinity,maxHeight:.infinity)}
-            VStack(spacing:6){
-                if controller.importingBusy{VStack{ProgressView(value:controller.importProgress);Text("正在校验并导入视听资源… \(Int(controller.importProgress*100))%").font(.caption)}.padding(12).background(.ultraThinMaterial)}
-                if let notice=controller.notice{HStack{Text(notice).font(.caption);Button("知道了"){controller.notice=nil}}.padding(10).background(.ultraThinMaterial).foregroundStyle(.green).accessibilityIdentifier("cardArtImportSuccess")}
-                if let error=controller.error{HStack{Text(error).font(.caption);Button("关闭提示"){controller.error=nil};Button("返回陪伴"){finish()}}.padding(10).background(.ultraThinMaterial).foregroundStyle(.red)}
-            }.padding(.horizontal,24).padding(.bottom,12)
-        }.background(.black).preferredColorScheme(.dark).tint(.white).statusBarHidden(true)
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if let view = controller.webView {
+                CardGameSurface(view: view).ignoresSafeArea()
+            } else {
+                CardGamePlaceholderView(
+                    hasError: controller.error != nil,
+                    onRetry: { controller.retry() },
+                    onClose: { finish() }
+                )
+            }
+            CardGameOverlayBar(controller: controller, onClose: { finish() })
+        }
+        .background(.black)
+        .preferredColorScheme(.dark)
+        .tint(.white)
+        .statusBarHidden(true)
         .interactiveDismissDisabled()
+        .onAppear { controller.markViewVisible() }
         .task {
             GameOrientation.setGame(true)
             await controller.start()
         }
-        .onDisappear {
-            if !controller.importing && !controller.importingBusy {
-                controller.dispose()
-                Task { await PhoneCardRoomServer.shared.stop() }
-                CardGameController.restoreIdleTimer()
-                GameOrientation.setGame(false)
+        .onDisappear { controller.handleViewDisappear() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { controller.suspend(true) }
+            else if phase == .active { controller.suspend(false) }
+        }
+        .onChange(of: controller.returnRequested) {
+            if $0 { finish() }
+        }
+        .sheet(
+            isPresented: $controller.importing,
+            onDismiss: { controller.handleImportSheetDismissed() }
+        ) {
+            CharacterDocumentPicker { result in
+                controller.importing = false
+                do {
+                    if let url = try result.get() {
+                        controller.install(url)
+                    }
+                } catch {
+                    controller.error = error.localizedDescription
+                }
             }
         }
-        .onChange(of: scenePhase) {
-            controller.suspend($0 == .background)
-        }
-        .onChange(of:controller.returnRequested){if $0{finish()}}
-        .sheet(isPresented:$controller.importing){CharacterDocumentPicker{result in controller.importing=false;do{if let url=try result.get(){controller.install(url)}}catch{controller.error=error.localizedDescription}}}
     }
-    private func finish(){controller.close{GameOrientation.setGame(false);onClose()}}
+    private func finish() {
+        controller.close {
+            GameOrientation.setGame(false)
+            onClose()
+        }
+    }
 }
-private struct CardGameSurface:UIViewRepresentable {let view:WKWebView;func makeUIView(context:Context)->WKWebView{view};func updateUIView(_ uiView:WKWebView,context:Context){}}

@@ -1,5 +1,6 @@
 package com.qiban.companion;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -77,7 +78,12 @@ final class ToolOpenMediaProviders {
     }
 
     static String urlEncode(String raw) {
-        return URLEncoder.encode(raw == null ? "" : raw, StandardCharsets.UTF_8).replace("+", "%20");
+        String input = raw == null ? "" : raw;
+        try {
+            return URLEncoder.encode(input, "UTF-8").replace("+", "%20");
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 encoding unavailable", e);
+        }
     }
 
     static byte[] sendRequest(

@@ -45,7 +45,10 @@
     { id: 'slate', name: '雾蓝灰', color: '#5B6B8C', mode: 'both' }
   ];
   function applyHomeTheme(modeRaw, accentId, accentColor) {
-    const mode = (modeRaw === 'paper' || modeRaw === 'light') ? 'paper' : 'obsidian';
+    const resolved = modeRaw === 'system'
+      ? (window.matchMedia?.('(prefers-color-scheme: light)')?.matches ? 'paper' : 'obsidian')
+      : modeRaw;
+    const mode = (resolved === 'paper' || resolved === 'light') ? 'paper' : 'obsidian';
     const root = document.documentElement;
     if (root?.dataset) root.dataset.theme = mode;
     const preset = ACCENT_PRESETS.find(p => p.id === accentId);
@@ -160,93 +163,8 @@
       qibanStageCommand: value
     }, location.origin);
   }
-  function head(vectors) {
-    return {
-      duration: 3,
-      poses: vectors.map((head, i) => ({
-        time: i * 3 / (vectors.length - 1),
-        head
-      }))
-    };
-  }
   function gesture(id) {
-    const vectors = {
-      gesture_nod: [[0, 0, 0], [0, 12, 0], [0, -4, 0], [0, 8, 0], [0, 0, 0]],
-      gesture_shake: [[0, 0, 0], [-18, 0, 0], [18, 0, 0], [-10, 0, 0], [0, 0, 0]],
-      gesture_tilt_left: [[0, 0, 0], [0, 0, -12], [0, 0, -12], [0, 0, 0]],
-      gesture_tilt_right: [[0, 0, 0], [0, 0, 12], [0, 0, 12], [0, 0, 0]],
-      gesture_look_left: [[0, 0, 0], [-25, 0, 0], [-25, 0, 0], [0, 0, 0]],
-      gesture_look_right: [[0, 0, 0], [25, 0, 0], [25, 0, 0], [0, 0, 0]]
-    };
-    if (vectors[id]) return head(vectors[id]);
-    if (id === 'gesture_shy') return {
-      duration: 4,
-      poses: [{
-        time: 0,
-        head: [0, 0, 0],
-        smile: 0
-      }, {
-        time: 1.2,
-        head: [15, 8, -6],
-        smile: .3
-      }, {
-        time: 2.8,
-        head: [15, 8, -6],
-        smile: .3
-      }, {
-        time: 4,
-        head: [0, 0, 0],
-        smile: 0
-      }]
-    };
-    if (id === 'gesture_bow') return {
-      duration: 3,
-      poses: [{
-        time: 0,
-        head: [0, 0, 0],
-        torso: [0, 0, 0]
-      }, {
-        time: 1.2,
-        head: [0, 8, 0],
-        torso: [0, 10, 0]
-      }, {
-        time: 3,
-        head: [0, 0, 0],
-        torso: [0, 0, 0]
-      }]
-    };
-    if (id === 'gesture_open_arms') return {
-      duration: 4,
-      poses: [{
-        time: 0,
-        leftHand: [0, 0, 0],
-        rightHand: [0, 0, 0]
-      }, {
-        time: 1.5,
-        leftHand: [-.55, .4, .12],
-        rightHand: [.55, .4, .12]
-      }, {
-        time: 2.5,
-        leftHand: [-.55, .4, .12],
-        rightHand: [.55, .4, .12]
-      }, {
-        time: 4,
-        leftHand: [0, 0, 0],
-        rightHand: [0, 0, 0]
-      }]
-    };
-    if (id === 'gesture_wave_left' || id === 'gesture_wave_right') {
-      const left = id.endsWith('left'),
-        sign = left ? -1 : 1;
-      return {
-        duration: 4,
-        poses: [[0, 0, 0], [sign * .3, .9, .15], [sign * .5, .85, .15], [sign * .2, .9, .15], [sign * .5, .85, .15], [0, 0, 0]].map((v, i) => ({
-          time: i * .8,
-          [left ? 'leftHand' : 'rightHand']: v
-        }))
-      };
-    }
-    return null;
+    return window.QibanHomeGestures?.plan?.(id) || null;
   }
   function action(id, motion, automatic = false) {
     if(id==='stop')return stage({type:'stop'});
@@ -290,7 +208,7 @@
     state = await call('bootstrap');
     archive = state.archive;
     if (state.arState && typeof state.arState.active === 'boolean') arState = state.arState;
-    applyHomeTheme(state.preferences?.uiThemeMode, state.preferences?.uiAccentId, state.preferences?.accentColor);
+    applyHomeTheme(state.preferences?.effectiveUiThemeMode || state.preferences?.uiThemeMode, state.preferences?.uiAccentId, state.preferences?.accentColor);
     applyTouchPolicy();
     render();
     syncARUI();
@@ -359,7 +277,7 @@
     });
     $('#empty').hidden = true;
     if (window.QibanStageLifecycle) {
-      window.QibanStageLifecycle.mount(file);
+      await window.QibanStageLifecycle.mount(file);
     } else if ($('#model')) {
       const frame = $('#model');
       const previous = frame.contentWindow;
@@ -409,13 +327,56 @@
   function options(id, label, values, value) {
     return `<label>${escape(label)}<select id="${id}">${values.map(([v, t]) => `<option value="${escape(v)}" ${String(value) === String(v) ? 'selected' : ''}>${escape(t)}</option>`).join('')}</select></label>`;
   }
-  function panel(title,html,pane){
-    const menu=['actions','images','greetings','persona-transfer','display-menu'].includes(pane);if(!menu)stage({type:'pause'});call('editing',{value:!menu}).catch(()=>{});call('homePage',{open:!menu}).catch(()=>{});restoreModel();currentPane=pane;
-    $('#panel').dataset.pane=pane;$('#panel-title').textContent=title;$('#panel-content').innerHTML=html;
-    $('#panel-back').hidden=!paneParents[pane];window.QibanUI.hydrate($('#panel-content'));
-    if(!$('#panel').open)$('#panel').showModal();$('#panel').scrollTop=0;
+  function panel(title, html, pane) {
+    const menuPanes = ['actions', 'images', 'greetings', 'persona-transfer', 'display-menu'];
+    const menu = menuPanes.includes(pane);
+    const wasMenu = menuPanes.includes(currentPane);
+    const dlg = $('#panel');
+    const isPreview = pane === 'appearance';
+    if (!menu) {
+      stage({ type: 'pause' });
+    } else if (currentPane && !wasMenu && !stageSuspended) {
+      stage({ type: 'resume' });
+    }
+    call('editing', { value: !menu }).catch(() => {});
+    call('homePage', { open: !menu, railVisible: menu && pane !== 'actions' }).catch(() => {});
+    restoreModel();
+    currentPane = pane;
+    dlg.dataset.pane = pane;
+    dlg.classList?.toggle('preview-mode', isPreview);
+    $('#panel-title').textContent = title;
+    $('#panel-content').innerHTML = html;
+    $('#panel-back').hidden = !paneParents[pane];
+    window.QibanUI.hydrate($('#panel-content'));
+    if (dlg.open && Boolean(dlg.matches?.(':modal')) === isPreview) {
+      dlg.close();
+    }
+    if (!dlg.open) {
+      if (isPreview) {
+        dlg.show();
+      } else {
+        dlg.showModal();
+      }
+    }
+    dlg.scrollTop = 0;
   }
-  function close(resumeStage=true){visionTicket++;sleepCheckTicket++;restoreModel();call('homePage',{open:false}).catch(()=>{});if($('#confirmation').open)$('#confirmation').close();$('#panel').close();currentPane='';personaDraft=null;if(resumeStage) stage({type:'resume'});call('editing',{value:false}).catch(()=>{});}
+  function close(resumeStage = true) {
+    visionTicket++;
+    sleepCheckTicket++;
+    restoreModel();
+    $('#panel').classList?.remove('preview-mode');
+    call('homePage', { open: false }).catch(() => {});
+    if ($('#confirmation').open) {
+      $('#confirmation').close();
+    }
+    $('#panel').close();
+    currentPane = '';
+    personaDraft = null;
+    if (resumeStage) {
+      stage({ type: 'resume' });
+    }
+    call('editing', { value: false }).catch(() => {});
+  }
   function restoreModel() {
     if (window.QibanStageLifecycle) {
       window.QibanStageLifecycle.restoreToBody();
@@ -430,7 +391,12 @@
   function slider(id,label,value,min,max,step=.01){return `<label>${escape(label)}<span class="slider-value" data-value="${id}">${Number(value).toFixed(step===.1?1:2)}</span><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${Number(value)}"></label>`;}
   function confirm(title,description,label,work,danger=false){$('#confirmation-content').innerHTML=`<h3>${escape(title)}</h3><p>${escape(description)}</p><button id="confirm-go" class="${danger?'danger':''}">${escape(label)}</button><button id="confirm-cancel">取消</button>`;$('#confirmation').showModal();$('#confirm-cancel').onclick=()=>$('#confirmation').close();$('#confirm-go').onclick=()=>{$('#confirmation').close();run(work);};}
   async function preference(key,value){await call('preference',{key,value});state.preferences={...state.preferences,[key]:value};}
-  function modelName(){return readyData?.displayName||(CHARACTER_NAMES[state?.selectedModel]||'本地伙伴');}
+  function modelName(){
+    const id=state?.selectedModel||selected||'';
+    const listItem=state?.models?.find(m=>m.id===id);
+    const pItem=id.startsWith('portrait:')?state?.portraits?.models?.find(m=>'portrait:'+m.id===id):null;
+    return readyData?.displayName||listItem?.name||pItem?.name||CHARACTER_NAMES[id]||'本地伙伴';
+  }
   function settings(){
     const selected=state.selectedModel,prefs=state.preferences||{},snow=isSnowbreak(selected),perf=['performance','balanced','powersave'].includes(state.renderer)?state.renderer:'balanced';
     const ori=prefs.appOrientationMode||'auto',prop=prefs.proportionMode||'normal',uiTheme=prefs.uiThemeMode||'obsidian';
@@ -606,43 +572,59 @@
       await loadModel(file);
     });
   }
-  function appearance(){panel('角色预览',`<div class="character-preview">${icon('person.crop.rectangle.stack')}</div><p class="muted" style="text-align:center">${ready?escape(modelName()):'角色资源迁移预览'}</p><p style="text-align:center">导入角色 .snowbreak、官方 Q 版小人、.qmotion 通用动作包或网格 JSON。支持拖动旋转、双指缩放。</p>${state.models.length?`<div class="section group">${state.models.map(m=>`<button data-model="${escape(m.id)}" class="nav-row"><span class="row-copy">${escape(m.name||(CHARACTER_NAMES[m.id]||m.id))}</span>${m.id===state.selectedModel?icon('checkmark.circle.fill'):icon('chevron.right')}</button>`).join('')}</div>`:''}${readyData?.frameCount?`<div class="inline">${button('idle-toggle','暂停待机')}${button('idle-rewind','回到开头')}<span class="muted" id="preview-frame">1/${readyData.frameCount}</span></div>`:''}${readyData?.morphs?`<div class="section">${check('expression-blink','自动眨眼',true)}${slider('expression-eyes','闭眼',0,0,1)}${slider('expression-mouth','张嘴',0,0,1)}${slider('expression-smile','微笑',0,0,1)}${button('expression-reset','重置表情')}</div>`:''}<div class="grid">${button('import','选择角色 / 动作包','primary')}${button('assets','App 文件夹','bordered')}</div><p class="muted" style="text-align:center">版本 ${escape(state.version)} · 已导入的素材保存在本机</p>`,'appearance');const modelEl=stageFrame();if(ready&&modelEl){const slot=$('.character-preview');if(typeof slot.moveBefore==='function'){slot.replaceChildren();slot.moveBefore(modelEl,null);}else{slot.replaceChildren(modelEl);}modelEl.style.cssText='position:relative;inset:0;width:100%;height:100%;';stage({type:'resume'});if($('#expression-blink'))$('#expression-blink').onchange=e=>stage({type:'expression',value:{autoBlink:e.target.checked}});}}
+  function attachAppearancePreview() {
+    if (currentPane !== 'appearance' || !ready) {
+      return;
+    }
+    window.QibanHomeAppearance?.attachPreview?.({
+      slot: $('.character-preview'),
+      panelEl: $('#panel'),
+      modelEl: stageFrame(),
+      ready,
+      stageSuspended,
+      stage
+    });
+  }
+  function appearance() {
+    const html = window.QibanHomeAppearance?.buildMarkup({
+      escape,
+      icon,
+      selected,
+      state,
+      modelName,
+      readyData,
+      button,
+      check,
+      slider,
+      characterNames: CHARACTER_NAMES
+    }) || '';
+    panel('角色预览', html, 'appearance');
+    attachAppearancePreview();
+  }
   function snowbreakImport(){panel('导入尘白角色与 AR 动作包',`${heading('尘白角色与 Q 版小人 · 本地流式加载')}<div class="section"><p>支持导入恩雅、芬妮、凯茜娅、琴诺、胧嫣、奈莉德、米娅、克拉丽娜 4K 整合包，以及官方《海姆达尔向前冲》Q 版小人整合包（HeimdallRush-Chibi-4K-v1.snowbreak，单包最高 1 GB 零爆内存流式加载）。</p><p>同时支持导入 .qmotion 通用 3D / AR 动作包（如 Nerida-AR-Universal-Motions-v1.qmotion），导入后所有 3D 角色均可复用。</p>${button('import','选择 .snowbreak / .qmotion 素材包','primary')}${button('assets','App 文件夹')}${state.models.some(m=>m.id!=='generic')?'<p class="package-notice">已保存角色素材，下次启动直接从本机加载。</p>':''}${state.hasUniversalMotions?'<p class="package-notice">已安装通用 3D / AR 动作包，可在动作菜单中随时播放。</p>':''}</div>${heading('触碰与 AR 互动')}<div class="section"><p>导入后可在动作菜单切换角色、陪伴模式、服饰与通用 AR 动作。开启 AR 模式可将角色实时投射到桌面或地面，支持 1:1 等身、桌面手办、Q 版小人一键切换及语音/文字通话。</p></div>`,'snowbreak');}
   function displayMenu(){
     const ori=state.preferences?.appOrientationMode||'auto',awake=Boolean(state.preferences?.deskPetKeepAwake),chibi=state.selectedModel==='HeimdallQ'||state.preferences?.proportionMode==='chibi';
     panel('旋转与桌宠模式',`<div class="section"><button data-do="orient-auto">${ori==='auto'?'✓ ':''}自动跟随屏幕旋转</button><button data-do="orient-portrait">${ori==='portrait'?'✓ ':''}锁定竖屏</button><button data-do="orient-landscape">${ori==='landscape'?'✓ ':''}锁定横屏（旧机桌宠显示器）</button></div><div class="section"><button data-do="toggle-chibi">${chibi?'切换回 1:1 原比例角色':'切换到海姆达尔 Q 版小人'}</button><button data-do="toggle-awake">${awake?'✓ ':''}常亮不息屏（桌宠模式）</button><button data-do="clean-desk">${cleanDesk?'退出纯净展示':'纯净桌宠展示（隐藏全部界面）'}</button></div>`,'display-menu');
   }
-  async function toggleChibi() {
-    const hasHeimdall = (state.models || []).some(m => m.id === 'HeimdallQ');
-    if (state.selectedModel === 'HeimdallQ') {
-      const target = (lastNormalModel && lastNormalModel !== 'HeimdallQ' && state.models.some(m => m.id === lastNormalModel))
-        ? lastNormalModel
-        : (state.models.find(m => m.id !== 'HeimdallQ' && isSnowbreak(m.id))?.id || '');
-      await preference('proportionMode', 'normal');
-      if (target) {
-        await selectModel(target);
-        notice('已切回 1:1 原比例：' + (CHARACTER_NAMES[target] || target));
-      } else {
-        stage({ type: 'proportionMode', mode: 'normal' });
-        notice('已切回 1:1 原比例。');
-      }
-      syncARUI();
-      return;
-    }
-    if (hasHeimdall) {
-      if (isSnowbreak(state.selectedModel)) lastNormalModel = state.selectedModel;
-      pendingChibiVariant = CHIBI_VARIANT_BY_CHAR[state.selectedModel] || '';
-      await preference('proportionMode', 'normal');
-      await selectModel('HeimdallQ');
-      notice('已切换至海姆达尔向前冲官方 Q 版小人！');
-      syncARUI();
-      return;
-    }
-    const next = state.preferences?.proportionMode === 'chibi' ? 'normal' : 'chibi';
-    await preference('proportionMode', next);
-    stage({ type: 'proportionMode', mode: next });
-    syncARUI();
-    notice(next === 'chibi' ? '已切换为程序化 Q 版比例（导入 HeimdallRush-Chibi-4K-v1.snowbreak 可解锁官方 Q 版小人）。' : '已恢复 1:1 原比例。');
+  function toggleChibi() {
+    return window.QibanHomeAppearance?.toggleChibi?.({
+      state,
+      isSnowbreak,
+      characterNames: CHARACTER_NAMES,
+      chibiVariantByChar: CHIBI_VARIANT_BY_CHAR,
+      getLastNormalModel: () => lastNormalModel,
+      setLastNormalModel: v => {
+        lastNormalModel = v;
+      },
+      setPendingChibiVariant: v => {
+        pendingChibiVariant = v;
+      },
+      preference,
+      selectModel,
+      stage,
+      notice,
+      syncARUI
+    });
   }
   function embodiment(){const p=state.preferences||{};panel('身体与光照',`${heading('身体反馈')}<div class="section">${check('body-breathing','自然呼吸',p.bodyBreathing!==false)}${check('body-physics','胸部与臀部惯性',p.bodyPhysics!==false)}${slider('body-strength','物理强度',p.bodyStrength??.65,0,1.5)}${check('touch-ai','触碰时让 AI 回应',state.touchAI!==false)}${check('touch-haptics','手机轻振反馈',p.touchHaptics!==false)}<p class="muted">触碰额头、脸颊、手臂等位置可触发反馈。AI 回应使用你配置的 API。</p></div>${heading('打光与着色')}<div class="section"><div class="inline">${button('light-soft','柔和')}${button('light-sunset','夕阳')}${button('light-cool','清冷')}</div>${[['lightAzimuth','主光左右',34,-90,90],['lightElevation','主光高度',38,5,85],['lightKey','主光强度',1,0,1.8],['lightFill','环境补光',.7,.1,1.2],['lightWarmth','冷暖',.12,-1,1],['lightSoftness','阴影柔和度',.18,.02,.5],['lightRim','边缘光',.12,0,.5]].map(([k,t,d,min,max])=>slider(k,t,p[k]??d,min,max)).join('')}<p class="muted">返回主屏后应用。使用角色原贴图、MatCap 和脸部阴影，叠加可调卡通打光。</p>${button('save-embodiment','保存身体与光照','primary')}</div>`,'embodiment');}
   function images(){panel('相机与识图',`<div class="section group">${button('camera',camera?'关闭后置主摄视频':'开启后置主摄视频')}${button('choose-photo','从相册发送图片')}${button('choose-photo','从文件发送图片')}${button('local-vision','本机识图（已选照片／后摄）')}${button('self-portrait','附上自身模型画面')}</div><div class="section">${options('self-image-policy','自身形象输入',[['off','仅身体状态文字'],['questions','问及外观时附模型画面'],['always','每轮附模型画面（需识图 API）']],state.preferences?.selfAppearanceImagePolicy||'questions')}</div>`,'images');$('#self-image-policy').onchange=e=>run(()=>preference('selfAppearanceImagePolicy',e.target.value));}
@@ -1027,7 +1009,8 @@
       run(async()=>{
         await preference('uiAccentId',b.dataset.accent);
         const p=ACCENT_PRESETS.find(x=>x.id===b.dataset.accent);
-        applyHomeTheme(state.preferences?.uiThemeMode,b.dataset.accent,p?.color);
+        const themeMode = state.preferences?.effectiveUiThemeMode || state.preferences?.uiThemeMode;
+        applyHomeTheme(themeMode, b.dataset.accent, p?.color);
         call('tapticTest',{cue:'tick'}).catch(()=>{});
         settings();
       });
@@ -1149,6 +1132,7 @@
         readyData = {...m, displayName: model?.name || '官方2D'};
         $('#model-label').textContent = readyData.displayName + ' · 官方2D动态立绘';
         call('portraitReady', {nonce, animations: m.animations}).catch(e => notice(e.message));
+        attachAppearancePreview();
       }
       if (m.type === 'blankTap') { if (!$('#panel')?.open) toggleHud(); return; }
       if (m.type === 'error') notice(m.message);
@@ -1191,6 +1175,7 @@
       const charTitle = CHARACTER_NAMES[value.characterId] || value.displayName || value.characterId;
       $('#model-label').textContent = charTitle + (selVariant?.label ? ' · ' + selVariant.label : (value.selection ? ' · ' + (value.selection.mode === 'standing' ? '看板娘' : '皮肤互动') + ' · ' + ({ normal: value.characterId === 'Fenny' ? '原婚纱' : '正常服饰', nude: '果体版', underwear: '婚纱内衣版' }[value.selection.outfit] || value.selection.outfit) : ''));
       syncARUI();
+      attachAppearancePreview();
     }
     if (value.type === 'universalReady') {
       const list = Array.isArray(value.learned) ? value.learned : [];
@@ -1226,7 +1211,8 @@
       if (event.type === 'refresh') await refresh();
       if (event.type === 'themeSync') {
         if (state?.preferences) {
-          state.preferences.uiThemeMode = event.mode || state.preferences.uiThemeMode;
+          state.preferences.effectiveUiThemeMode = event.mode || state.preferences.effectiveUiThemeMode;
+          if (state.preferences.uiThemeMode !== 'system') state.preferences.uiThemeMode = event.mode || state.preferences.uiThemeMode;
           state.preferences.uiAccentId = event.accentId || state.preferences.uiAccentId;
           state.preferences.accentColor = event.accentColor || state.preferences.accentColor;
         }
@@ -1237,6 +1223,7 @@
         await refresh();
         close(false);
         ({ appearance, actions, settings }[event.pane] || settings)();
+        if (event.pane === 'actions' && !stageSuspended) stage({ type: 'resume' });
       }
       if (event.type === 'toggleAR') {
         run(() => handle('ar-toggle'));
@@ -1344,8 +1331,12 @@
       if (state) {
         if (window.QibanStageLifecycle?.state().unloadedForMemory && selected) {
           await queueModelChange(() => loadModel(selected));
-        } else if (!$('#panel').open) {
-          stage({ type: 'resume' });
+        } else {
+          const dlg = $('#panel');
+          const livePanes = ['actions', 'appearance', 'images', 'greetings', 'persona-transfer', 'display-menu'];
+          if (!dlg.open || livePanes.includes(dlg.dataset.pane)) {
+            stage({ type: 'resume' });
+          }
         }
         await refresh();
       }

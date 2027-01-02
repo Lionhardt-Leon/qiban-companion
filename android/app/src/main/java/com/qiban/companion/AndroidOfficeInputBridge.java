@@ -6,19 +6,24 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Pure-JVM (zero {@code android.*}) bridge handling Wave 5D-1 office input commands
- * ({@code officeExtractPdf}, {@code extractPdfText}, {@code officeOcrImage}) on Android's
- * off-main bridge I/O pool without introducing any third-party native OCR/PDF weights.
+ * Pure-JVM (zero {@code android.*}) bridge handling Wave 5D-1 / Slice 3 office input commands
+ * ({@code officeExtractPdf}, {@code extractPdfText}, {@code officeOcrImage},
+ * {@code officeVoiceNoteStart}, {@code officeVoiceNoteStop}) on Android's off-main bridge I/O pool
+ * without introducing any third-party native OCR/PDF weights.
  */
 final class AndroidOfficeInputBridge {
     static final Set<String> COMMANDS = Set.of(
             "officeExtractPdf",
             "extractPdfText",
-            "officeOcrImage"
+            "officeOcrImage",
+            "officeVoiceNoteStart",
+            "officeVoiceNoteStop"
     );
 
     static final String OCR_UNSUPPORTED_REASON =
             "Android 端未内置离线 OCR 权重，请直接发送图片识图或粘贴文本";
+    static final String VOICE_NOTE_UNSUPPORTED_REASON =
+            "Android 端请使用内置语音速记入口。";
 
     private AndroidOfficeInputBridge() {}
 
@@ -34,6 +39,7 @@ final class AndroidOfficeInputBridge {
             case "officeExtractPdf" -> handleExtractPdf(body, false);
             case "extractPdfText" -> handleExtractPdf(body, true);
             case "officeOcrImage" -> buildUnsupportedOcrReply();
+            case "officeVoiceNoteStart", "officeVoiceNoteStop" -> buildUnsupportedVoiceNoteReply();
             default -> throw new IOException("不支持的办公输入指令：" + command);
         };
     }
@@ -76,6 +82,18 @@ final class AndroidOfficeInputBridge {
             out.put("ok", false);
             out.put("unsupported", true);
             out.put("reason", OCR_UNSUPPORTED_REASON);
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    static JSONObject buildUnsupportedVoiceNoteReply() {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", false);
+            out.put("unsupported", true);
+            out.put("code", "service-not-allowed");
+            out.put("error", VOICE_NOTE_UNSUPPORTED_REASON);
         } catch (JSONException ignored) {
         }
         return out;

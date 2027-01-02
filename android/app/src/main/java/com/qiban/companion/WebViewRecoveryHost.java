@@ -295,6 +295,14 @@ final class WebViewRecoveryHost {
                 callbacks.enterSafeModelChoice();
             });
             box.addView(safeChoice, btnParams);
+        } else if ("game".equals(name) || "chat".equals(name)) {
+            Button backHome = new Button(ctx);
+            backHome.setText("返回陪伴");
+            backHome.setOnClickListener(v -> {
+                clearSafeModeOverlay();
+                callbacks.rebuildSurface("home");
+            });
+            box.addView(backHome, btnParams);
         }
 
         safeModeOverlay = box;

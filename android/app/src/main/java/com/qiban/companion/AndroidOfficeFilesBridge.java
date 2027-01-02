@@ -24,6 +24,7 @@ final class AndroidOfficeFilesBridge {
             "officeFilesList",
             "officeFilesRead",
             "officeFilesShare",
+            "officeFilesRename",
             "officeFilesDelete",
             "officeFilesClear"
     );
@@ -63,6 +64,7 @@ final class AndroidOfficeFilesBridge {
             case "officeFilesList" -> handleList(store, body);
             case "officeFilesRead" -> handleRead(store, body);
             case "officeFilesShare" -> handleShare(app, store, body);
+            case "officeFilesRename" -> handleRename(store, body);
             case "officeFilesDelete" -> handleDelete(store, body);
             case "officeFilesClear" -> handleClear(store);
             default -> throw new IOException("不支持的办公文件目录指令。");
@@ -146,6 +148,25 @@ final class AndroidOfficeFilesBridge {
                 .put("ok", true)
                 .put("shared", true)
                 .put("item", resolved.entry().toJson());
+    }
+
+    private static JSONObject handleRename(OfficeFileCatalogStore store, JSONObject body) throws Exception {
+        String id = body != null ? body.optString("id", "") : "";
+        String fileName = "";
+        if (body != null) {
+            fileName = body.optString("fileName", "");
+            if (fileName.isEmpty()) {
+                fileName = body.optString("newFileName", "");
+            }
+            if (fileName.isEmpty()) {
+                fileName = body.optString("filename", "");
+            }
+        }
+        OfficeFileCatalogPolicy.Entry entry = store.rename(id, fileName);
+        return new JSONObject()
+                .put("ok", true)
+                .put("entry", entry.toJson())
+                .put("item", entry.toJson());
     }
 
     private static JSONObject handleDelete(OfficeFileCatalogStore store, JSONObject body) throws Exception {

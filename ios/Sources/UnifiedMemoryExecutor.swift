@@ -134,7 +134,14 @@ extension UnifiedMemoryIndex {
         }
     }
 
-    func replaceChatStructuredAsync(items: [MemoryRecord]) async {
+    func deleteScopeCheckedAsync(_ rawScope: String) async -> Int? {
+        await performOffMain(operation: "deleteScope") { index in
+            index.deleteScopeChecked(rawScope)
+        }
+    }
+
+    @discardableResult
+    func replaceChatStructuredAsync(items: [MemoryRecord]) async -> Bool {
         await performOffMain(operation: "replaceChatStructured") { index in
             index.replaceChatStructured(items: items)
         }

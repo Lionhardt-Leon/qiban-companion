@@ -56,13 +56,6 @@ final class OfflinePdfTextParser {
         return b == '\n' || b == '\r' || b == ' ' || b == '\t' || b == '>' || b == ']';
     }
 
-    static void appendAscii(StringBuilder sb, byte[] data, int start, int end) {
-        if (end > start && sb.length() < 1_048_576) {
-            int take = Math.min(end - start, 1_048_576 - sb.length());
-            sb.append(new String(data, start, take, StandardCharsets.ISO_8859_1));
-        }
-    }
-
     static byte[] copyRange(byte[] src, int off, int len) {
         byte[] out = new byte[len];
         System.arraycopy(src, off, out, 0, len);

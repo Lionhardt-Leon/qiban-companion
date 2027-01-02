@@ -247,4 +247,28 @@ enum ChatModuleVault {
         }
         return result
     }
+    static func splitManagedHeaders(_ input: [String: String], url: URL, isManagedHost: Bool) throws -> (headers: [String: String], rawOverrideKey: String) {
+        var filtered = input
+        var rawOverrideKey = ""
+        for (name, value) in input where name.lowercased() == "x-qiban-api-key" {
+            if isManagedHost {
+                rawOverrideKey = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            filtered.removeValue(forKey: name)
+        }
+        return (try headers(filtered, url: url), rawOverrideKey)
+    }
+    static func resolveManagedOverrideKey(
+        _ rawKey: String,
+        managedURL: URL,
+        targetURL: URL,
+        resolver: ((String, URL) throws -> String)? = nil
+    ) throws -> String {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, key != "qiban-app-managed" else { return "" }
+        guard key.hasPrefix(prefix) else { return key }
+        let targetManaged = targetURL.scheme?.lowercased() == "https" && targetURL.host?.lowercased() == "qiban.app"
+        let resolveFn = resolver ?? { token, url in try Self.resolve(token, url: url) }
+        return try resolveFn(key, targetManaged ? managedURL : targetURL)
+    }
 }

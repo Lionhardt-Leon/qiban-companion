@@ -31,6 +31,21 @@ enum UnifiedMemoryLoopback {
         (try? JSONSerialization.data(withJSONObject: object)) ?? Data(fallback.utf8)
     }
 
+    private static func isAssistantScope(_ raw: Any?) -> Bool {
+        guard let str = raw as? String else { return false }
+        return str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "assistant"
+    }
+
+    private static func assistantScopeRejectedResponse() -> (String, Data) {
+        (
+            "400 Bad Request",
+            jsonData(
+                ["ok": false, "error": "assistant scope is isolated; use /api/assistant/memory/*"],
+                fallback: #"{"ok":false,"error":"assistant scope is isolated"}"#
+            )
+        )
+    }
+
     private static func handle(
         relative: String,
         reqBody: Data,
@@ -46,6 +61,9 @@ enum UnifiedMemoryLoopback {
             let nowTS = Int64(Date().timeIntervalSince1970)
             var entries: [UpsertEntry] = []
             for item in list.prefix(64) {
+                if isAssistantScope(item["scope"]) {
+                    return assistantScopeRejectedResponse()
+                }
                 guard let id = item["id"] as? String,
                       let content = item["content"] as? String else { continue }
                 entries.append(UpsertEntry(
@@ -59,9 +77,9 @@ enum UnifiedMemoryLoopback {
                 ))
             }
             let batch = entries
-            let upserted = await memoryIndex.performOffMain(operation: "loopback.upsert") { index in
+            let upserted: Int? = await memoryIndex.performOffMain(operation: "loopback.upsert") { index in
                 for entry in batch {
-                    index.upsert(
+                    let ok = index.upsert(
                         id: entry.id,
                         personaID: entry.personaID,
                         scope: entry.scope,
@@ -70,8 +88,12 @@ enum UnifiedMemoryLoopback {
                         importance: entry.importance,
                         createdAt: entry.createdAt
                     )
+                    if !ok { return nil }
                 }
                 return batch.count
+            }
+            guard let upserted else {
+                return ("500 Internal Server Error", jsonData(["ok": false, "error": "sqlite write failed"], fallback: #"{"ok":false}"#))
             }
             return ("200 OK", jsonData(["ok": true, "upserted": upserted], fallback: "{}"))
 
@@ -81,7 +103,10 @@ enum UnifiedMemoryLoopback {
             }
             let nowTS = Int64(Date().timeIntervalSince1970)
             var records: [MemoryRecord] = []
-            for item in list.prefix(200) {
+            for item in list.prefix(2000) {
+                if isAssistantScope(item["scope"]) {
+                    return assistantScopeRejectedResponse()
+                }
                 guard let id = item["id"] as? String,
                       let content = item["content"] as? String else { continue }
                 records.append(MemoryRecord(
@@ -94,7 +119,10 @@ enum UnifiedMemoryLoopback {
                     createdAt: (item["created_at"] as? NSNumber)?.int64Value ?? nowTS
                 ))
             }
-            await memoryIndex.replaceChatStructuredAsync(items: records)
+            let ok = await memoryIndex.replaceChatStructuredAsync(items: records)
+            guard ok else {
+                return ("500 Internal Server Error", jsonData(["ok": false, "error": "sqlite write failed"], fallback: #"{"ok":false}"#))
+            }
             return ("200 OK", jsonData(["ok": true, "replaced": records.count], fallback: #"{"ok":true}"#))
 
         case "api/memory/delete":
@@ -112,11 +140,14 @@ enum UnifiedMemoryLoopback {
             let cleanIDs = ids.prefix(200)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            let deleted = await memoryIndex.performOffMain(operation: "loopback.delete") { index in
+            let deleted: Int? = await memoryIndex.performOffMain(operation: "loopback.delete") { index in
                 for id in cleanIDs {
-                    index.delete(id: id)
+                    if !index.delete(id: id) { return nil }
                 }
                 return cleanIDs.count
+            }
+            guard let deleted else {
+                return ("500 Internal Server Error", jsonData(["ok": false, "error": "sqlite write failed"], fallback: #"{"ok":false}"#))
             }
             return ("200 OK", jsonData(["ok": true, "deleted": deleted], fallback: #"{"ok":true}"#))
 
@@ -128,7 +159,9 @@ enum UnifiedMemoryLoopback {
             guard scope.hasPrefix("rpg:"), scope.count > 4, scope.count <= 120 else {
                 return ("400 Bad Request", Data(#"{"error":"only rpg:* scope may be deleted"}"#.utf8))
             }
-            let deleted = await memoryIndex.deleteScopeAsync(scope)
+            guard let deleted = await memoryIndex.deleteScopeCheckedAsync(scope) else {
+                return ("500 Internal Server Error", jsonData(["ok": false, "error": "sqlite write failed"], fallback: #"{"ok":false}"#))
+            }
             return ("200 OK", jsonData(["ok": true, "deleted": deleted], fallback: #"{"ok":true}"#))
 
         case "api/memory/search":
@@ -137,11 +170,15 @@ enum UnifiedMemoryLoopback {
             }
             let query = obj["query"] as? String ?? ""
             let pid = obj["persona_id"] as? String ?? ""
+            if isAssistantScope(obj["scope"]) {
+                return assistantScopeRejectedResponse()
+            }
             let scope = obj["scope"] as? String ?? "private"
+            let normScope = UnifiedMemoryIndex.normalizeScope(scope)
             let limit = max(1, min(5, (obj["limit"] as? NSNumber)?.intValue ?? 5))
             let result = await memoryIndex.performOffMain(operation: "loopback.search") { index in
                 let hits = index.search(query: query, personaID: pid, scope: scope, limit: limit)
-                let logs = (scope == "private")
+                let logs = (normScope == "private")
                     ? index.recentLifeLogs(personaID: pid, days: 7, limit: 3)
                     : []
                 return SearchOutput(hits: hits, logs: logs)

@@ -81,9 +81,15 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return body(db)
     }
 
-    private func commitAndMaintainLocked() {
-        _ = execLocked("COMMIT;")
-        walCheckpointer?.schedulePassiveIfNeeded(walBytes: storageBytes().walBytes)
+    @discardableResult
+    private func commitAndMaintainLocked() -> Bool {
+        let ok = execLocked("COMMIT;")
+        if ok {
+            walCheckpointer?.schedulePassiveIfNeeded(walBytes: storageBytes().walBytes)
+        } else {
+            _ = execLocked("ROLLBACK;")
+        }
+        return ok
     }
 
     private func openIfNeededLocked() {
@@ -255,12 +261,13 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         return (sizeOf(databaseURL), sizeOf(walURL), sizeOf(shmURL))
     }
 
-    func upsert(id: String, personaID: String, scope: String, source: String, content: String, importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
+    @discardableResult
+    func upsert(id: String, personaID: String, scope: String, source: String, content: String, importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
         let cleanID = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         let cleanContent = String(content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
-        guard !cleanID.isEmpty, !cleanContent.isEmpty else { return }
+        guard !cleanID.isEmpty, !cleanContent.isEmpty else { return true }
         let tokens = Self.tokenize(cleanContent)
-        guard !tokens.isEmpty else { return }
+        guard !tokens.isEmpty else { return true }
         let normScope = Self.normalizeScope(scope)
         let isRpg = normScope.hasPrefix("rpg:")
         let finalID = isRpg
@@ -272,8 +279,8 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         let ts = createdAt > 0 ? createdAt : Int64(Date().timeIntervalSince1970)
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
-        guard let db else { return }
-        _ = execLocked("BEGIN IMMEDIATE;")
+        guard let db else { return false }
+        guard execLocked("BEGIN IMMEDIATE;") else { return false }
         var s1: OpaquePointer?, s2: OpaquePointer?, s3: OpaquePointer?
         defer { sqlite3_finalize(s1); sqlite3_finalize(s2); sqlite3_finalize(s3) }
         let q1 = "INSERT OR REPLACE INTO memory_items(id,persona_id,scope,source,content,importance,created_at) VALUES(?,?,?,?,?,?,?);"
@@ -282,7 +289,8 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         guard sqlite3_prepare_v2(db, q1, -1, &s1, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, q2, -1, &s2, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, q3, -1, &s3, nil) == SQLITE_OK else {
-            _ = execLocked("ROLLBACK;"); return
+            _ = execLocked("ROLLBACK;")
+            return false
         }
         Self.bindText(s1, 1, finalID); Self.bindText(s1, 2, normPersona); Self.bindText(s1, 3, normScope)
         Self.bindText(s1, 4, normSource.isEmpty ? "memory" : normSource); Self.bindText(s1, 5, cleanContent)
@@ -290,70 +298,79 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         Self.bindText(s2, 1, finalID)
         Self.bindText(s3, 1, finalID); Self.bindText(s3, 2, tokens.joined(separator: " "))
         if sqlite3_step(s1) == SQLITE_DONE, sqlite3_step(s2) == SQLITE_DONE, sqlite3_step(s3) == SQLITE_DONE {
-            commitAndMaintainLocked()
+            return commitAndMaintainLocked()
         } else {
             _ = execLocked("ROLLBACK;")
+            return false
         }
     }
 
-    func delete(id: String) {
+    @discardableResult
+    func delete(id: String) -> Bool {
         let cleanID = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        guard !cleanID.isEmpty else { return }
+        guard !cleanID.isEmpty else { return true }
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
-        guard let db else { return }
-        _ = execLocked("BEGIN IMMEDIATE;")
+        guard let db else { return false }
+        guard execLocked("BEGIN IMMEDIATE;") else { return false }
         var d1: OpaquePointer?, d2: OpaquePointer?
         defer { sqlite3_finalize(d1); sqlite3_finalize(d2) }
         guard sqlite3_prepare_v2(db, "DELETE FROM memory_fts WHERE id = ?;", -1, &d1, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, "DELETE FROM memory_items WHERE id = ?;", -1, &d2, nil) == SQLITE_OK else {
-            _ = execLocked("ROLLBACK;"); return
+            _ = execLocked("ROLLBACK;")
+            return false
         }
         Self.bindText(d1, 1, cleanID)
         Self.bindText(d2, 1, cleanID)
         if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
-            commitAndMaintainLocked()
+            return commitAndMaintainLocked()
         } else {
             _ = execLocked("ROLLBACK;")
+            return false
         }
     }
 
     @discardableResult
     func deleteScope(_ rawScope: String) -> Int {
+        deleteScopeChecked(rawScope) ?? 0
+    }
+
+    func deleteScopeChecked(_ rawScope: String) -> Int? {
         let s = rawScope.trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.hasPrefix("rpg:"), s.count > 4, s.count <= 120 else { return 0 }
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
-        guard let db else { return 0 }
-        _ = execLocked("BEGIN IMMEDIATE;")
+        guard let db else { return nil }
+        guard execLocked("BEGIN IMMEDIATE;") else { return nil }
         var d1: OpaquePointer?, d2: OpaquePointer?
         defer { sqlite3_finalize(d1); sqlite3_finalize(d2) }
         guard sqlite3_prepare_v2(db, "DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_items WHERE scope = ?);", -1, &d1, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, "DELETE FROM memory_items WHERE scope = ?;", -1, &d2, nil) == SQLITE_OK else {
-            _ = execLocked("ROLLBACK;"); return 0
+            _ = execLocked("ROLLBACK;")
+            return nil
         }
         Self.bindText(d1, 1, s)
         Self.bindText(d2, 1, s)
         if sqlite3_step(d1) == SQLITE_DONE, sqlite3_step(d2) == SQLITE_DONE {
             let deleted = Int(sqlite3_changes(db))
-            commitAndMaintainLocked()
-            return deleted
+            return commitAndMaintainLocked() ? deleted : nil
         } else {
             _ = execLocked("ROLLBACK;")
-            return 0
+            return nil
         }
     }
 
     /// Replace structured chat memories (`source = 'chat'` except `chat:rol_*` rollouts) atomically.
     /// Strictly preserves `chat:rol_*`, `call:*`, `diary:*`, `memory`, and `sess:*` rows.
-    func replaceChatStructured(items: [MemoryRecord]) {
+    @discardableResult
+    func replaceChatStructured(items: [MemoryRecord]) -> Bool {
         struct Prepared {
             let id: String, personaID: String, scope: String, source: String
             let content: String, importance: Double, createdAt: Int64, tokens: String
         }
         var prepared: [Prepared] = []
         let fallbackTS = Int64(Date().timeIntervalSince1970)
-        for rec in items.prefix(200) {
+        for rec in items.prefix(2000) {
             let cleanID = String(rec.id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
             let cleanContent = String(rec.content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
             guard !cleanID.isEmpty, !cleanContent.isEmpty else { continue }
@@ -371,16 +388,16 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         }
         lock.lock(); defer { lock.unlock() }
         openIfNeededLocked()
-        guard let db else { return }
-        _ = execLocked("BEGIN IMMEDIATE;")
+        guard let db else { return false }
+        guard execLocked("BEGIN IMMEDIATE;") else { return false }
         let delFts = "DELETE FROM memory_fts WHERE id IN (SELECT id FROM memory_items WHERE source = 'chat' AND id NOT LIKE 'chat:rol\\_%' ESCAPE '\\');"
         let delItems = "DELETE FROM memory_items WHERE source = 'chat' AND id NOT LIKE 'chat:rol\\_%' ESCAPE '\\';"
         guard execLocked(delFts), execLocked(delItems) else {
-            _ = execLocked("ROLLBACK;"); return
+            _ = execLocked("ROLLBACK;")
+            return false
         }
         if prepared.isEmpty {
-            commitAndMaintainLocked()
-            return
+            return commitAndMaintainLocked()
         }
         var s1: OpaquePointer?, s2: OpaquePointer?, s3: OpaquePointer?
         defer { sqlite3_finalize(s1); sqlite3_finalize(s2); sqlite3_finalize(s3) }
@@ -390,7 +407,8 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
         guard sqlite3_prepare_v2(db, q1, -1, &s1, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, q2, -1, &s2, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, q3, -1, &s3, nil) == SQLITE_OK else {
-            _ = execLocked("ROLLBACK;"); return
+            _ = execLocked("ROLLBACK;")
+            return false
         }
         for p in prepared {
             _ = sqlite3_reset(s1); _ = sqlite3_clear_bindings(s1)
@@ -402,29 +420,23 @@ final class UnifiedMemoryIndex: @unchecked Sendable {
             Self.bindText(s2, 1, p.id)
             Self.bindText(s3, 1, p.id); Self.bindText(s3, 2, p.tokens)
             guard sqlite3_step(s1) == SQLITE_DONE, sqlite3_step(s2) == SQLITE_DONE, sqlite3_step(s3) == SQLITE_DONE else {
-                _ = execLocked("ROLLBACK;"); return
+                _ = execLocked("ROLLBACK;")
+                return false
             }
         }
-        commitAndMaintainLocked()
+        return commitAndMaintainLocked()
     }
 
-    func upsertLines(_ text: String, personaID: String, scope: String = "private", source: String = "memory", importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {
+    @discardableResult
+    func upsertLines(_ text: String, personaID: String, scope: String = "private", source: String = "memory", importance: Double = 1.0, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
         let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let key = Self.normalizePersonaID(personaID), normScope = Self.normalizeScope(scope)
         lock.lock()
         openIfNeededLocked()
-        if let db {
-            UnifiedMemoryBatchOps.replaceLinesAtomic(
-                db: db,
-                lines: lines,
-                personaKey: key,
-                scope: normScope,
-                source: source,
-                importance: importance,
-                createdAt: createdAt
-            )
-        }
+        let ok = db.map { UnifiedMemoryBatchOps.replaceLinesAtomic(db: $0, lines: lines, personaKey: key, scope: normScope, source: source, importance: importance, createdAt: createdAt) } ?? false
         lock.unlock()
+        if ok { walCheckpointer?.schedulePassiveIfNeeded(walBytes: storageBytes().walBytes) }
+        return ok
     }
 
     func logLife(id: String = UUID().uuidString, personaID: String, category: String, detail: String, createdAt: Int64 = Int64(Date().timeIntervalSince1970)) {

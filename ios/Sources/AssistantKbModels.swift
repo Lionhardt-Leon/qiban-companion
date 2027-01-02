@@ -216,15 +216,7 @@ enum AssistantKbPathGuard {
     }
 
     static func resolveInside(folderRoot: URL, relativePath: String) throws -> URL {
-        let root = folderRoot.resolvingSymlinksInPath().standardizedFileURL
-        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        var target = root
-        for seg in relativePath.split(separator: "/") { target.appendPathComponent(String(seg), isDirectory: false) }
-        let resolved = target.standardizedFileURL
-        guard resolved.path.hasPrefix(prefix) else {
-            throw AssistantKbError.blocked(.pathTraversal, "escaped folder root: \(relativePath)")
-        }
-        return resolved
+        try AssistantKbImportGuard.resolveInsideSafe(folderRoot: folderRoot, relativePath: relativePath)
     }
 
     static func fileExtension(_ filename: String) -> String {

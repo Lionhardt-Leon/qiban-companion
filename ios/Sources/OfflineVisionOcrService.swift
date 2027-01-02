@@ -1,6 +1,5 @@
+import CoreGraphics
 import Foundation
-import ImageIO
-import UIKit
 import Vision
 
 /// Normalized text observation box in Apple Vision space (`[0, 1]`, bottom-left origin).
@@ -161,7 +160,7 @@ enum OfflineVisionOcrService {
 
     private static func recognizeSync(_ data: Data) throws -> OfflineOcrResult {
         let started = ProcessInfo.processInfo.systemUptime
-        guard let cgImage = decodeBoundedCGImage(data) else {
+        guard let cgImage = OfflineVisionImageClamp.decodeBoundedCGImage(data, maxSide: maxDecodedPixelSide) else {
             throw OfflineOcrError.decodeFailed
         }
         let request = VNRecognizeTextRequest()
@@ -195,18 +194,12 @@ enum OfflineVisionOcrService {
         )
     }
 
-    private static func decodeBoundedCGImage(_ data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return UIImage(data: data)?.cgImage
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceThumbnailMaxPixelSize: maxDecodedPixelSide
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+    static func scaledPixelSize(width: Int, height: Int, maxSide: Int = maxDecodedPixelSide) -> (width: Int, height: Int) {
+        OfflineVisionImageClamp.scaledPixelSize(width: width, height: height, maxSide: maxSide)
+    }
+
+    static func clampCGImage(_ image: CGImage, maxSide: Int = maxDecodedPixelSide) -> CGImage? {
+        OfflineVisionImageClamp.clampCGImage(image, maxSide: maxSide)
     }
 
     private static func needsAsciiSpace(_ lhs: String, _ rhs: String) -> Bool {

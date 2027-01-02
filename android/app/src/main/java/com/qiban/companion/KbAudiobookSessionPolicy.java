@@ -57,6 +57,22 @@ final class KbAudiobookSessionPolicy {
         return command != null && COMMANDS.contains(command);
     }
 
+    static boolean shouldInterruptOnCommand(String command, JSONObject body) {
+        if ("speak".equals(command) || "stopSpeech".equals(command)) {
+            return body == null || !body.optBoolean("keepAudiobookSession", false);
+        }
+        return "voiceCall".equals(command) && body != null && body.optBoolean("enabled");
+    }
+
+    static boolean isPassiveBackgroundStopSpeech(String command, JSONObject body) {
+        return "stopSpeech".equals(command) && body != null && body.optBoolean("passiveBackground", false);
+    }
+
+    static boolean shouldInterruptOnCommand(String command, JSONObject body, boolean keepSessionInBackground) {
+        return shouldInterruptOnCommand(command, body)
+                && !(isPassiveBackgroundStopSpeech(command, body) && keepSessionInBackground);
+    }
+
     static String normalizeAction(String raw) {
         if (raw == null) {
             return "";
@@ -102,6 +118,14 @@ final class KbAudiobookSessionPolicy {
         this.playing = nextPlaying;
         this.pausedAtMs = nextPlaying ? 0L : Math.max(1L, nowMs);
         return snapshotLocked();
+    }
+
+    synchronized void markPaused(long nowMs) {
+        if (!active) {
+            return;
+        }
+        this.playing = false;
+        this.pausedAtMs = Math.max(1L, nowMs);
     }
 
     synchronized Snapshot clear(String reason) {

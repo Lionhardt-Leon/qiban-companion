@@ -46,9 +46,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     private var settingsObservation:AnyCancellable?
     private var globalPromptObservation:AnyCancellable?
     private var mouthObservation:AnyCancellable?
-    private var routeObserver:NSObjectProtocol?
-    private var foregroundObserver:NSObjectProtocol?
-    private var activeObserver:NSObjectProtocol?
+    private let observerBag = NotificationObserverBag()
     private var sessionID=UUID()
     private var refreshID:UUID?
     private let webLifecycle = ChatWebLifecycleCoordinator()
@@ -80,6 +78,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }()
     private var httpSessionCreated = false
     private let temp=FileManager.default.temporaryDirectory.appendingPathComponent("qiban-chat-"+UUID().uuidString,isDirectory:true)
+
+    deinit {
+        observerBag.removeAll()
+    }
 
     init(store: LocalStore, speech: CompanionSpeech, appearance: String = "") {
         self.store = store
@@ -142,18 +144,18 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                     }
                 }
             }
-            routeObserver=NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification,object:nil,queue:.main){[weak self] _ in
+            observerBag.add(NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification,object:nil,queue:.main){[weak self] _ in
                 Task{@MainActor [weak self] in
                     guard let self=self else{return}
                     let connected=CompanionSpeech.isBluetoothOrHeadphonesConnected()
                     let name=AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? ""
                     try? await self.emit(["type":"audioRoute","connected":connected,"routeName":name])
                 }
-            }
-            foregroundObserver=NotificationCenter.default.addObserver(forName:UIApplication.willEnterForegroundNotification,object:nil,queue:.main){[weak self] _ in
+            })
+            observerBag.add(NotificationCenter.default.addObserver(forName:UIApplication.willEnterForegroundNotification,object:nil,queue:.main){[weak self] _ in
                 Task{@MainActor [weak self] in _ = await self?.ensureLoopbackServerAlive() }
-            }
-            activeObserver=NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
+            })
+            observerBag.add(NotificationCenter.default.addObserver(forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
                 Task{@MainActor [weak self] in
                     guard let self else { return }
                     await self.recoveryCoordinator.verifyLoopbackOnForeground(server: self.server, webView: self.webView, isForegroundVisible: self.webLifecycle.isForegroundVisible) {
@@ -161,7 +163,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                         self.error = nil
                     }
                 }
-            }
+            })
             settingsObservation=store.$archive.map{($0.settings.speech ?? SpeechPreferences()).isEnabled}.removeDuplicates().sink{[weak self] enabled in
                 Task{@MainActor [weak self] in guard let self=self else{return};self.speechEnabled=enabled;if !enabled{self.stopSpeech()};try? await self.emit(["type":"ttsState","enabled":enabled])}
             }
@@ -213,14 +215,21 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     func suspend(_ value: Bool) {
         webLifecycle.setSuspended(value, webView: webView) {
             cancelRequests()
-            if !bridgeRegistry.audiobookRemote.isAudiobookPlaying {
+            bridgeRegistry.officeVoiceNoteBridge.stopIfActive()
+            if !bridgeRegistry.audiobookRemote.shouldKeepSessionInBackground {
                 stopSpeech()
             }
         }
     }
     func cancelRequests(){for task in requests.values{task.cancel()};requests.removeAll()}
-    func stopSpeech(){
-        bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "speech_stopped")
+    func stopSpeech(keepAudiobookSession: Bool = false, passiveBackground: Bool = false){
+        let keepInBg = passiveBackground && bridgeRegistry.audiobookRemote.shouldKeepSessionInBackground
+        if !keepAudiobookSession && !keepInBg {
+            bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "speech_stopped")
+        }
+        if keepInBg {
+            return
+        }
         speechRevision=UUID()
         speechQueue=[]
         currentSpeechID=""
@@ -246,6 +255,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
     }
     func prepareBackgroundHide() {
+        bridgeRegistry.officeVoiceNoteBridge.stopIfActive()
+        GameOrientation.setChatLandscape(false)
         webLifecycle.prepareBackgroundHide(webView: webView)
     }
     func prepareForegroundShow(appearance updatedAppearance: String? = nil) {
@@ -277,7 +288,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         Task { try? await emit(payload) }
     }
     func dispose() {
-        GameOrientation.setGame(false)
+        GameOrientation.setChatLandscape(false)
         recoveryCoordinator.reset()
         webLifecycle.resetForDispose()
         sessionID = UUID()
@@ -288,9 +299,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         settingsObservation = nil
         globalPromptObservation = nil
         mouthObservation = nil
-        if let obs=routeObserver{NotificationCenter.default.removeObserver(obs);routeObserver=nil}
-        if let obs=foregroundObserver{NotificationCenter.default.removeObserver(obs);foregroundObserver=nil}
-        if let obs=activeObserver{NotificationCenter.default.removeObserver(obs);activeObserver=nil}
+        observerBag.removeAll()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName:"qibanChat",contentWorld:.page)
         webView?.stopLoading();webView?.navigationDelegate=nil;webView?.uiDelegate=nil;webView=nil;ready=false;server?.stop();server=nil
         finishExport(saved:false)
@@ -464,7 +473,9 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             };return ["started":true]
         case "abort":if let id=body["id"] as? String{requests[id]?.cancel()};return ["cancelled":true]
         case "speak":
-            bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "companion_speech")
+            if (body["keepAudiobookSession"] as? Bool) != true {
+                bridgeRegistry.audiobookRemote.clearNowPlaying(reason: "companion_speech")
+            }
             return try await speak(body)
         case "listVoices":return ChatModuleBridgeRegistry.listVoices(store: store, speech: speech)
         case "prewarmVoices":
@@ -509,7 +520,12 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             webView?.scrollView.backgroundColor = bg
             return ["mode": mode]
         case "speechText":return ["text":try dialogueText(body)]
-        case "stopSpeech":stopSpeech();return ["stopped":true]
+        case "stopSpeech":
+            stopSpeech(
+                keepAudiobookSession: (body["keepAudiobookSession"] as? Bool) == true,
+                passiveBackground: (body["passiveBackground"] as? Bool) == true
+            )
+            return ["stopped": true]
         case _ where StreamingTtsBridgeHandler.handlesCommand(command):
             return try await activeStreamingTtsBridge().handle(command, body: body)
         case _ where LanTransferBridge.handlesCommand(command):
@@ -520,6 +536,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             }
         case "open":
             selectedCardID=(body["card"] as? String).flatMap(UUID.init(uuidString:));cancelRequests();stopSpeech()
+            bridgeRegistry.officeVoiceNoteBridge.stopIfActive()
             pane=ChatNativePane(rawValue:body["pane"] as? String ?? "persona");return ["opened":true]
         case "beginFile":return try bridgeRegistry.beginFile(body, tempRoot: temp)
         case "fileChunk":return try bridgeRegistry.writeChunk(body)
@@ -530,6 +547,10 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             return try await bridgeRegistry.officeFilesBridge.handle(command, body: body, presenter: ChatModuleBridgeRegistry.topPresenter())
         case _ where OfficeInputBridge.handlesCommand(command):
             return try await bridgeRegistry.officeInputBridge.handle(command, body: body, suspended: suspended)
+        case _ where OfficeVoiceNoteBridge.handlesCommand(command):
+            return try await bridgeRegistry.officeVoiceNoteBridge.handle(command, body: body, suspended: suspended) { [weak self] script in
+                self?.webView?.evaluateJavaScript(script, completionHandler: nil)
+            }
         case _ where KbAudiobookRemoteController.handlesCommand(command):
             return bridgeRegistry.audiobookRemote.handle(command, body: body, speech: speech) { [weak self] action in
                 self?.dispatchAudiobookRemoteCommand(action)
@@ -546,7 +567,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         case "extractPdfText":return try await extractPdfText(body)
         case "setOrientation":
             let landscape = body["landscape"] as? Bool ?? false
-            GameOrientation.setGame(landscape)
+            GameOrientation.setChatLandscape(landscape)
             return ["landscape": landscape]
         case "startCall":
             let modeRaw = body["mode"] as? String ?? "full"
@@ -557,6 +578,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
             let conversationID = body["conversationID"] as? String ?? ""
             let animations = body["animations"] as? [String] ?? []
             stopSpeech()
+            bridgeRegistry.officeVoiceNoteBridge.stopIfActive()
             onStartCall?(mode, cardID, characterName, conversationID, inGal, animations)
             return ["started": true]
         case "recordInteraction":
@@ -632,7 +654,8 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         let isManagedHost = (host == "qiban.app" && scheme == "https")
         let rawHeaders=input["headers"] as? [String:String] ?? [:]
         guard rawHeaders.count <= 64 else{throw CompanionError.message("请求头数量过多。")}
-        let resolvedHeaders=try ChatModuleVault.headers(rawHeaders,url:url)
+        let preparedHeaders = try ChatModuleVault.splitManagedHeaders(rawHeaders, url: url, isManagedHost: isManagedHost)
+        let resolvedHeaders = preparedHeaders.headers
         var request=URLRequest(url:url);request.httpMethod=method;request.timeoutInterval=120
         for (key,value) in resolvedHeaders where !["host","cookie","connection","content-length","origin","referer"].contains(key.lowercased()) {
             if !isManagedHost && key.lowercased() == "x-qiban-api-key" { continue }
@@ -649,7 +672,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
                 let json=try JSONSerialization.data(withJSONObject:["results":results.map{["title":$0.title,"url":$0.url,"summary":$0.snippet]}]);try await sendData(json,id:id);return
             }
             guard url.path.hasSuffix("/chat/completions") else{throw CompanionError.message("该功能请配置远程 MCP 或对应独立接口。")}
-            request=try await managedRequest(request,session:session)
+            request=try await managedRequest(request,managedURL:url,rawOverrideKey:preparedHeaders.rawOverrideKey,session:session)
         }
         let (stream,response)=try await session.bytes(for:request)
         var completed = false
@@ -699,16 +722,17 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
         }
         return object
     }
-    private func managedRequest(_ original:URLRequest,session:URLSession) async throws -> URLRequest {
+    private func managedRequest(_ original:URLRequest,managedURL:URL,rawOverrideKey:String,session:URLSession) async throws -> URLRequest {
         var object=(try JSONSerialization.jsonObject(with:original.httpBody ?? Data())) as? [String:Any] ?? [:]
         let settings=store.archive.settings
         // Rebuild clean URLRequest so no extraneous/sensitive headers leak to the managed main endpoint.
-        var request=URLRequest(url:try APIClient.endpoint(settings.endpoint))
+        let targetURL = try APIClient.endpoint(settings.endpoint)
+        var request=URLRequest(url:targetURL)
         request.httpMethod=original.httpMethod ?? "POST"
         request.timeoutInterval=original.timeoutInterval
         request.setValue(original.value(forHTTPHeaderField:"Content-Type") ?? "application/json",forHTTPHeaderField:"Content-Type")
         if let accept=original.value(forHTTPHeaderField:"Accept") { request.setValue(accept,forHTTPHeaderField:"Accept") }
-        let overrideKey=(original.value(forHTTPHeaderField:"X-Qiban-Api-Key") ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        let overrideKey = try ChatModuleVault.resolveManagedOverrideKey(rawOverrideKey, managedURL: managedURL, targetURL: targetURL)
         let mainKey=overrideKey.isEmpty ? (try store.mainKey()) : overrideKey
         request.setValue(mainKey.isEmpty ? nil:"Bearer "+mainKey,forHTTPHeaderField:"Authorization")
         object = Self.resolveManagedPayload(object, defaultModel: settings.model, defaultTemperature: settings.temperature)
@@ -964,6 +988,7 @@ enum ChatNativePane:String,Identifiable {case persona,api,speech,portrait;var id
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard self.webView === webView else { return }
+        GameOrientation.setChatLandscape(false)
         CoreDiagnostics.shared.recordWebViewTerminated("chat")
         refreshID = nil
         cancelRequests()

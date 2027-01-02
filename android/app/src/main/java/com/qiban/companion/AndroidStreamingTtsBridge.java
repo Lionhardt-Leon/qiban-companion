@@ -1,6 +1,7 @@
 package com.qiban.companion;
 
 import java.io.IOException;
+import java.util.function.BooleanSupplier;
 import org.json.JSONObject;
 
 /**
@@ -54,19 +55,35 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
 
     boolean speakHomeTurn(
             String turnId, String speakerId, String text, String language,
-            float speed, String emotion, String actingIntensity, float volume
+            float speed, String emotion, String actingIntensity, float volume,
+            BooleanSupplier stillCurrent
     ) {
         if (closed) {
             return false;
         }
         JSONObject prefs = readSpeechPreferences();
-        StreamingTtsPipeline pipe = ensurePipeline(prefs);
+        StreamingTtsPipeline pipe;
+        try {
+            pipe = ensurePipeline(prefs);
+        } catch (IOException ignored) {
+            return false;
+        }
+        if (pipe == null || closed || (stillCurrent != null && !stillCurrent.getAsBoolean())) {
+            return false;
+        }
         pipe.updateVolume(volume);
         pipe.speakFullText(
                 turnId, speakerId, text, StreamingTtsContract.Priority.USER_REPLY,
                 language, speed, emotion, actingIntensity, true, null
         );
         return true;
+    }
+
+    void cancelHomeTurn(String turnId) {
+        StreamingTtsPipeline active = pipeline;
+        if (active != null && turnId != null && !turnId.isEmpty()) {
+            active.streamCancel(turnId, StreamingTtsContract.InterruptReason.EXPLICIT_STOP);
+        }
     }
 
     JSONObject handleCommand(String command, JSONObject body) throws Exception {
@@ -202,14 +219,17 @@ final class AndroidStreamingTtsBridge implements AutoCloseable {
         return MainActivity.json("ok", true, "turnId", turnId, "generationEpoch", epoch);
     }
 
-    private StreamingTtsPipeline ensurePipeline(JSONObject speechPrefs) {
+    private StreamingTtsPipeline ensurePipeline(JSONObject speechPrefs) throws IOException {
+        if (closed) {
+            throw new IOException("流式语音模块已关闭。");
+        }
         StreamingTtsPipeline existing = pipeline;
         if (existing != null) {
             return existing;
         }
         synchronized (initLock) {
             if (closed) {
-                return null;
+                throw new IOException("流式语音模块已关闭。");
             }
             if (pipeline != null) {
                 return pipeline;

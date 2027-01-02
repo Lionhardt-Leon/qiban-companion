@@ -160,6 +160,42 @@ public class UnifiedMemoryRuntimeAndWalTest {
             JSONObject pro2 = index.handleLocalApi("api/assistant/proactive",
                     new JSONObject().put("persona_id", "enya").toString());
             assertEquals(0, pro2.getJSONObject("body").getJSONArray("items").length());
+
+            // Truthful dispatch counts when remind/event are parsed but skipped on Android
+            JSONObject mixedDisp = index.handleLocalApi("api/assistant/dispatch", new JSONObject()
+                    .put("text", "晚安[act:remind|喝水|22:00][act:log|运动|慢跑三公里]")
+                    .put("persona_id", "enya").toString());
+            assertEquals(200, mixedDisp.getInt("status"));
+            assertEquals(1, mixedDisp.getJSONObject("body").getInt("action_count"));
+            assertEquals(2, mixedDisp.getJSONObject("body").getInt("parsed_action_count"));
+            assertEquals(1, mixedDisp.getJSONObject("body").getInt("skipped_count"));
+
+            // replace_chat accepts >200 items cleanly (up to 2000)
+            JSONArray bulk = new JSONArray();
+            for (int i = 0; i < 260; i++) {
+                bulk.put(new JSONObject().put("id", "chat:bulk_" + i).put("persona_id", "enya")
+                        .put("scope", "private").put("content", "大容量测试" + i));
+            }
+            JSONObject bulkResp = index.handleLocalApi("api/memory/replace_chat",
+                    new JSONObject().put("items", bulk).toString());
+            assertEquals(200, bulkResp.getInt("status"));
+            assertEquals(260, bulkResp.getJSONObject("body").getInt("replaced"));
+
+            // SQLite write failures MUST return HTTP 500 { ok: false } instead of fake 200 OK
+            fake.simulateWriteFailure.set(true);
+            JSONObject failUp = index.handleLocalApi("api/memory/upsert", new JSONObject().put("id", "x1").put("content", "fail").toString());
+            assertEquals(500, failUp.getInt("status"));
+            assertFalse(failUp.getJSONObject("body").getBoolean("ok"));
+            JSONObject failRep = index.handleLocalApi("api/memory/replace_chat", new JSONObject().put("items", new JSONArray()).toString());
+            assertEquals(500, failRep.getInt("status"));
+            assertFalse(failRep.getJSONObject("body").getBoolean("ok"));
+            JSONObject failDel = index.handleLocalApi("api/memory/delete", new JSONObject().put("ids", new JSONArray().put("x1")).toString());
+            assertEquals(500, failDel.getInt("status"));
+            assertFalse(failDel.getJSONObject("body").getBoolean("ok"));
+            JSONObject failScope = index.handleLocalApi("api/memory/delete_scope", new JSONObject().put("scope", "rpg:camp_a").toString());
+            assertEquals(500, failScope.getInt("status"));
+            assertFalse(failScope.getJSONObject("body").getBoolean("ok"));
+            fake.simulateWriteFailure.set(false);
         }
     }
 

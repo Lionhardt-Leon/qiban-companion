@@ -58,6 +58,9 @@ final class EdgeQuickRailView extends View {
     private float startX, startY, lastY;
     private long startMs, lastMs;
     private float anchorTopY = 240f;
+    private float activeSlotHeightPx;
+    private float activeFooterHeightPx;
+    private float activePadVPx;
     private int activeSlot = 0;
     private float breathePhase = 0.5f;
 
@@ -83,6 +86,9 @@ final class EdgeQuickRailView extends View {
         this.barWidthPx = 3f * density;
         this.barHeightPx = 44f * density;
         this.exclusionHeightPx = 180f * density;
+        this.activeSlotHeightPx = this.slotHeightPx;
+        this.activeFooterHeightPx = this.footerHeightPx;
+        this.activePadVPx = 8f * density;
 
         textPaint.setTextSize(14f * density);
         glyphPaint.setTextSize(15f * density);
@@ -184,11 +190,14 @@ final class EdgeQuickRailView extends View {
     }
 
     private float clampAnchorTop(float rawY, boolean includeFooter) {
-        float footer = (includeFooter && onCustomize != null) ? footerHeightPx : 0f;
-        float totalH = slots.size() * slotHeightPx + footer + 16f * density;
-        float minTop = 24f * density;
-        float maxTop = Math.max(minTop, getHeight() - totalH - 24f * density);
-        return Math.max(minTop, Math.min(maxTop, rawY - slotHeightPx * 0.5f));
+        boolean showFooter = includeFooter && onCustomize != null;
+        EdgeQuickRailLayoutSupport.LayoutSpec spec = EdgeQuickRailLayoutSupport.compute(
+                getHeight(), slots.size(), density, showFooter, rawY
+        );
+        activeSlotHeightPx = spec.slotHeightPx();
+        activeFooterHeightPx = spec.footerHeightPx();
+        activePadVPx = spec.padVPx();
+        return spec.anchorTopPx();
     }
 
     @Override public boolean performClick() {
@@ -204,11 +213,14 @@ final class EdgeQuickRailView extends View {
             if (action == MotionEvent.ACTION_UP) {
                 tapMenuOpen = false;
                 if (panelRect.contains(x, y)) {
-                    boolean hitCustomize = onCustomize != null && y >= anchorTopY + slots.size() * slotHeightPx;
-                    int idx = Math.max(0, Math.min(slots.size() - 1, (int) Math.floor((y - anchorTopY) / slotHeightPx)));
+                    boolean hitCustomize = onCustomize != null && y >= anchorTopY + slots.size() * activeSlotHeightPx;
+                    int idx = Math.max(0, Math.min(slots.size() - 1, (int) Math.floor((y - anchorTopY) / activeSlotHeightPx)));
                     taptic.play(hitCustomize ? TapticAudioEngine.Cue.TICK : TapticAudioEngine.Cue.CONFIRM, hitCustomize ? 1 : idx, 0f);
                     post(hitCustomize ? onCustomize : () -> onSelect.accept(slots.get(idx).id()));
                 }
+                invalidate();
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                tapMenuOpen = false;
                 invalidate();
             }
             return true;
@@ -275,7 +287,7 @@ final class EdgeQuickRailView extends View {
                 }
 
                 float relY = y - anchorTopY;
-                float totalH = slots.size() * slotHeightPx;
+                float totalH = slots.size() * activeSlotHeightPx;
                 if (relY < 0f || relY > totalH) {
                     if (!hitBoundary) {
                         hitBoundary = true;
@@ -293,9 +305,9 @@ final class EdgeQuickRailView extends View {
                     hitBoundary = false;
                 }
 
-                int next = Math.max(0, Math.min(slots.size() - 1, (int) Math.floor(relY / slotHeightPx)));
+                int next = Math.max(0, Math.min(slots.size() - 1, (int) Math.floor(relY / activeSlotHeightPx)));
                 if (next != activeSlot) {
-                    float boundary = (next > activeSlot ? activeSlot + 1 : activeSlot) * slotHeightPx;
+                    float boundary = (next > activeSlot ? activeSlot + 1 : activeSlot) * activeSlotHeightPx;
                     if (Math.abs(relY - boundary) < hysteresisPx) {
                         lastY = y;
                         lastMs = SystemClock.uptimeMillis();
@@ -385,10 +397,10 @@ final class EdgeQuickRailView extends View {
         boolean light = ThemeTokens.isLight(themeMode);
         boolean showFooter = tapMenuOpen && onCustomize != null;
         float panelW = 122f * density;
-        float padV = 8f * density;
-        float totalH = slots.size() * slotHeightPx + (showFooter ? footerHeightPx : 0f) + padV * 2f;
+        anchorTopY = clampAnchorTop(anchorTopY + activeSlotHeightPx * 0.5f, showFooter);
+        float totalH = slots.size() * activeSlotHeightPx + activeFooterHeightPx + activePadVPx * 2f;
         float left = touchOnLeft ? inwardOffsetPx : (w - inwardOffsetPx - panelW);
-        float top = Math.max(12f * density, anchorTopY - padV);
+        float top = anchorTopY - activePadVPx;
         panelRect.set(left, top, left + panelW, top + totalH);
 
         // Glass capsule background
@@ -418,11 +430,12 @@ final class EdgeQuickRailView extends View {
         }
 
         int primaryText = ThemeTokens.textPrimary(themeMode);
+        float slotScale = Math.min(1f, activeSlotHeightPx / slotHeightPx);
         for (int i = 0; i < slots.size(); i++) {
             EdgeQuickRailConfig.Slot slot = slots.get(i);
             boolean selected = !inCancelZone && i == activeSlot;
-            float slotCy = anchorTopY + i * slotHeightPx + slotHeightPx * 0.5f;
-            float iconRadius = (selected ? 21.5f : 18.2f) * density; // 1.18x scale on selected
+            float slotCy = anchorTopY + i * activeSlotHeightPx + activeSlotHeightPx * 0.5f;
+            float iconRadius = (selected ? 21.5f : 18.2f) * density * slotScale; // 1.18x scale on selected
             float iconCx = touchOnLeft ? (left + 28f * density) : (panelRect.right - 28f * density);
 
             if (selected) {
@@ -439,17 +452,20 @@ final class EdgeQuickRailView extends View {
             paint.setColor(selected ? withAlpha(accentColor, 220) : (light ? 0x1F262018 : 0x24FFFFFF));
             canvas.drawCircle(iconCx, slotCy, iconRadius, paint);
 
-            int iconTint = selected ? accentColor : withAlpha(primaryText, 190);
+            int iconTint = selected ? accentColor : withAlpha(primaryText, 210);
+            float iconSize = (selected ? 17.5f : 15f) * density * slotScale;
             if ("office".equals(slot.id())) {
-                EdgeQuickRailEditorDialog.drawOfficeBriefcase(canvas, iconCx, slotCy, (selected ? 17.5f : 15f) * density, iconTint, paint);
+                EdgeQuickRailDrawSupport.drawOfficeBriefcase(canvas, iconCx, slotCy, iconSize, iconTint, paint);
+            } else if ("table".equals(slot.id())) {
+                EdgeQuickRailDrawSupport.drawTableSpade(canvas, iconCx, slotCy, iconSize, iconTint, paint);
             } else {
                 glyphPaint.setColor(iconTint);
-                glyphPaint.setTextSize((selected ? 16.5f : 14f) * density);
-                canvas.drawText(slot.glyph(), iconCx, slotCy + 5.5f * density, glyphPaint);
+                glyphPaint.setTextSize((selected ? 16.5f : 14f) * density * slotScale);
+                canvas.drawText(slot.glyph(), iconCx, slotCy + 5.5f * density * slotScale, glyphPaint);
             }
 
             float bounce = selected ? (touchOnLeft ? 4f * density : -4f * density) : 0f;
-            textPaint.setTextSize(14f * density);
+            textPaint.setTextSize(14f * density * Math.max(0.88f, slotScale));
             textPaint.setFakeBoldText(selected);
             textPaint.setColor(selected ? accentColor : withAlpha(primaryText, 173));
             if (touchOnLeft) {
@@ -461,9 +477,9 @@ final class EdgeQuickRailView extends View {
             }
         }
         if (showFooter) {
-            float divY = anchorTopY + slots.size() * slotHeightPx + 2f * density;
-            EdgeQuickRailEditorDialog.drawCustomizeFooter(
-                    canvas, panelRect, divY, footerHeightPx, density, light, primaryText, paint, textPaint
+            float divY = anchorTopY + slots.size() * activeSlotHeightPx + 1f * density;
+            EdgeQuickRailDrawSupport.drawCustomizeFooter(
+                    canvas, panelRect, divY, activeFooterHeightPx, density, light, primaryText, paint, textPaint
             );
         }
     }

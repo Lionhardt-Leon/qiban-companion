@@ -10,6 +10,7 @@ const NON_OFFLINE_PREFIX_RE = /^(?:system\.|cloud:|remote:)/i;
 
 let nativeVoicesCache = null;
 let voicesInFlight = null;
+let voicesEpoch = 0;
 let boundApi = null;
 let unbindEvents = null;
 const eventHooks = new Set();
@@ -39,15 +40,18 @@ export function getCachedStreamingVoices() {
 }
 
 export async function refreshStreamingNativeVoices(api = globalThis.window?.QibanNative) {
+  const epoch = ++voicesEpoch;
   if (!api?.available || typeof api.call !== 'function') {
     nativeVoicesCache = null;
     return null;
   }
   try {
-    nativeVoicesCache = await api.call('listVoices');
-    if (nativeVoicesCache) api.cachedVoices = nativeVoicesCache;
+    const result = await api.call('listVoices');
+    if (epoch !== voicesEpoch) return nativeVoicesCache;
+    nativeVoicesCache = result;
+    if (result) api.cachedVoices = result;
   } catch {
-    nativeVoicesCache = null;
+    if (epoch === voicesEpoch) nativeVoicesCache = null;
   }
   return nativeVoicesCache;
 }
@@ -56,9 +60,10 @@ export function ensureStreamingNativeVoices(api = globalThis.window?.QibanNative
   if (nativeVoicesCache) return Promise.resolve(nativeVoicesCache);
   if (!api?.available || typeof api.call !== 'function') return Promise.resolve(null);
   if (!voicesInFlight) {
-    voicesInFlight = refreshStreamingNativeVoices(api).finally(() => {
-      voicesInFlight = null;
+    const promise = refreshStreamingNativeVoices(api).finally(() => {
+      if (voicesInFlight === promise) voicesInFlight = null;
     });
+    voicesInFlight = promise;
   }
   return voicesInFlight;
 }
@@ -156,10 +161,9 @@ function dispatchNativeStreamingEvent(ev) {
       detail: `streaming ${ev.speakerId || 'offline'} · 首块${ev.firstChunkChars ?? 0}字 · TTFA ${ev.ttfaMs ?? 0}ms`
     });
   } else if (kind === 'turnFinished') {
-    clearNativeTurns(ev.turnId);
+    if (ev.turnId) clearNativeTurns(ev.turnId);
   } else if (kind === 'interrupted') {
     if (ev.turnId) clearNativeTurns(ev.turnId);
-    else clearNativeTurns();
     const reason = String(ev.reason || 'interrupted');
     recordDiagEvent({
       kind: 'tts', ok: true, totalMs: ev.cancelMs,
@@ -169,7 +173,7 @@ function dispatchNativeStreamingEvent(ev) {
       boundApi?.notice?.('🎧 耳机/蓝牙已断开，已静音防外放。');
     }
   } else if (kind === 'error') {
-    clearNativeTurns(ev.turnId);
+    if (ev.turnId) clearNativeTurns(ev.turnId);
     recordDiagEvent({
       kind: 'tts', ok: false,
       detail: `streaming ${ev.turnId || ''}`,
@@ -205,6 +209,7 @@ export function attachStreamingTtsHooks(api = globalThis.window?.QibanNative, st
 }
 
 export function resetStreamingVoiceState() {
+  voicesEpoch++;
   nativeVoicesCache = null;
   voicesInFlight = null;
   activeNativeTurns.clear();
