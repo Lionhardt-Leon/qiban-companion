@@ -57,6 +57,21 @@ final class CameraVisionTests:XCTestCase {
         XCTAssertThrowsError(try CameraFrame(jpeg:Data(repeating:0,count:524_289)))
         XCTAssertThrowsError(try CameraFrame(jpeg:Data("not a JPEG".utf8)))
     }
+    func testMakeRequestRespectsExplicitFreshnessTimestamp() throws {
+        let capturedAt = Date().addingTimeInterval(-5)
+        let staleNowFrame = try frame(at: capturedAt)
+        let history = [Message(role: "user", content: "看看")]
+        XCTAssertThrowsError(try APIClient.makeRequest(settings: settings, key: "", history: history, memories: "", actions: [], image: staleNowFrame))
+        let accepted = try APIClient.makeRequest(
+            settings: settings, key: "", history: history, memories: "", actions: [],
+            image: staleNowFrame, now: capturedAt.addingTimeInterval(2)
+        )
+        XCTAssertNotNil(accepted.httpBody)
+        XCTAssertThrowsError(try APIClient.makeRequest(
+            settings: settings, key: "", history: history, memories: "", actions: [],
+            image: staleNowFrame, now: capturedAt.addingTimeInterval(4)
+        ))
+    }
     func testImageReplyUsesExistingMotionProtocol() async throws {
         let configuration = URLSessionConfiguration.ephemeral;configuration.protocolClasses = [VisionURLProtocol.self]
         let session = URLSession(configuration:configuration)

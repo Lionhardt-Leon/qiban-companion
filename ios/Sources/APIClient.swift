@@ -200,7 +200,7 @@ struct APIClient {
 
     static func makeRequest(settings: APISettings, key: String, history: [Message], memories: String,
                             actions: [String], image: CameraFrame? = nil, retrievedMemories: [MemoryRecord] = [], lifeLogs: [LifeLogRecord] = [],
-                            allowDepth0: Bool = true, depth0Override: String? = nil, stream: Bool = false) throws -> URLRequest {
+                            allowDepth0: Bool = true, depth0Override: String? = nil, stream: Bool = false, now: Date = Date()) throws -> URLRequest {
         guard !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CompanionError.message("请先在设置中填写模型名称。")
         }
@@ -211,7 +211,9 @@ struct APIClient {
         if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
         let images = (image.map{[$0]} ?? [])+settings.runtimeImages
-        guard images.count <= 3,images.allSatisfy({$0.isFresh()}) else {throw CompanionError.message("图片已过期或超过单次3张上限，请重新发送。")}
+        guard images.count <= 3, images.allSatisfy({ $0.isFresh(at: now) }) else {
+            throw CompanionError.message("图片已过期或超过单次3张上限，请重新发送。")
+        }
         var promptSettings = settings;var context = settings.runtimeContext ?? CompanionContext();if !context.externalVision {context.imageSources = images.map{$0.caption}};promptSettings.runtimeContext = context
         let system = try PersonaPrompt.compose(settings:promptSettings,memories:memories,actions:DialogueMotion.allowed(actions),hasImage:!images.isEmpty)
         // Block-aligned history window + character cap so prompt KV-Cache stays hot across turns.
@@ -227,7 +229,7 @@ struct APIClient {
         guard !turns.isEmpty else { throw CompanionError.message("消息过长，请缩短后重试。") }
         if let image = images.first {
             guard turns.last?.role == "user" else { throw CompanionError.message("相机画面只能附在当前用户消息上。") }
-            guard image.isFresh() else { throw CompanionError.message("镜头画面已过期，请重新发送。") }
+            guard image.isFresh(at: now) else { throw CompanionError.message("镜头画面已过期，请重新发送。") }
             turns[turns.count-1].image = image
             turns[turns.count-1].additionalImages = Array(images.dropFirst())
         }
@@ -432,8 +434,9 @@ struct APIClient {
         serviceKey: ServiceClient.KeyReader = ServiceClient.readKey,
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> (reply: DialogueReply, needsBody: Bool, needsJapanese: Bool) {
+        let freshnessNow = Date()
         let services = settings.services ?? ServiceRouting(), images = (image.map { [$0] } ?? []) + settings.runtimeImages
-        guard images.count <= 3, images.allSatisfy({ $0.isFresh() }) else {
+        guard images.count <= 3, images.allSatisfy({ $0.isFresh(at: freshnessNow) }) else {
             throw CompanionError.message("图片已过期或超过单次3张上限，请重新发送。")
         }
         let useVision = services.vision.enabled && !images.isEmpty
@@ -449,14 +452,14 @@ struct APIClient {
         let activePersonaID = settings.personas?.card(for: (settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
         let retrieved = question.isEmpty ? [] : await UnifiedMemoryIndex.shared.searchAsync(query: question, personaID: activePersonaID, scope: "private", limit: 5)
         let recentLogs = await UnifiedMemoryIndex.shared.recentLifeLogsAsync(personaID: activePersonaID, days: 7, limit: 3)
-        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image: useVision ? nil : image, retrievedMemories: retrieved, lifeLogs: recentLogs, stream: true)
+        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image: useVision ? nil : image, retrievedMemories: retrieved, lifeLogs: recentLogs, stream: true, now: freshnessNow)
         let session = suppliedSession ?? Self.makeSession(timeout: 120)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }
         let visionKey = useVision ? try serviceKey(.vision, services.vision) : ""
         let useSearch = settings.runtimeSearchRequested
         guard !useSearch || services.search.enabled else { throw CompanionError.message("请先配置并启用独立搜索接口。") }
         let searchKey = useSearch ? try serviceKey(.search, services.search) : ""
-        async let observation: String? = useVision ? ServiceClient.vision(services.vision, key: visionKey, question: question, images: images, session: session) : nil
+        async let observation: String? = useVision ? ServiceClient.vision(services.vision, key: visionKey, question: question, images: images, session: session, now: freshnessNow) : nil
         async let citations: [WebCitation] = useSearch ? ServiceClient.search(services.search, key: searchKey, query: question, session: session) : []
         let (observed, sources) = try await (observation, citations)
         try Task.checkCancellation()
@@ -481,8 +484,11 @@ struct APIClient {
 
     static func reply(settings: APISettings, key: String, history: [Message], memories: String,
                       actions: [String], image: CameraFrame? = nil, session suppliedSession: URLSession? = nil,serviceKey:ServiceClient.KeyReader = ServiceClient.readKey) async throws -> DialogueReply {
+        let freshnessNow = Date()
         let services=settings.services ?? ServiceRouting(),images=(image.map{[$0]} ?? [])+settings.runtimeImages
-        guard images.count<=3,images.allSatisfy({$0.isFresh()}) else {throw CompanionError.message("图片已过期或超过单次3张上限，请重新发送。")}
+        guard images.count<=3, images.allSatisfy({ $0.isFresh(at: freshnessNow) }) else {
+            throw CompanionError.message("图片已过期或超过单次3张上限，请重新发送。")
+        }
         let useVision=services.vision.enabled && !images.isEmpty
         var chatSettings=settings
         if useVision {chatSettings.runtimeImages=[];var context=settings.runtimeContext ?? CompanionContext();context.externalVision=true;context.imageSources=images.map(\.caption);chatSettings.runtimeContext=context}
@@ -491,14 +497,14 @@ struct APIClient {
         let activePersonaID=settings.personas?.card(for:(settings.runtimeContext ?? CompanionContext()).modelKey)?.id.uuidString ?? settings.personas?.defaultCardID?.uuidString ?? "default"
         let retrieved = question.isEmpty ? [] : await UnifiedMemoryIndex.shared.searchAsync(query: question, personaID: activePersonaID, scope: "private", limit: 5)
         let recentLogs = await UnifiedMemoryIndex.shared.recentLifeLogsAsync(personaID: activePersonaID, days: 7, limit: 3)
-        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved, lifeLogs: recentLogs)
+        var request = try makeRequest(settings: chatSettings, key: key, history: history, memories: memories, actions: actions, image:useVision ? nil:image, retrievedMemories: retrieved, lifeLogs: recentLogs, now: freshnessNow)
         let session = suppliedSession ?? Self.makeSession(timeout: 120)
         defer { if suppliedSession == nil { session.invalidateAndCancel() } }
         let visionKey=useVision ? try serviceKey(.vision,services.vision):""
         let useSearch=settings.runtimeSearchRequested
         guard !useSearch || services.search.enabled else {throw CompanionError.message("请先配置并启用独立搜索接口。")}
         let searchKey=useSearch ? try serviceKey(.search,services.search):""
-        async let observation:String? = useVision ? ServiceClient.vision(services.vision,key:visionKey,question:question,images:images,session:session):nil
+        async let observation:String? = useVision ? ServiceClient.vision(services.vision,key:visionKey,question:question,images:images,session:session,now:freshnessNow):nil
         async let citations:[WebCitation] = useSearch ? ServiceClient.search(services.search,key:searchKey,query:question,session:session):[]
         let (observed,sources)=try await (observation,citations);try Task.checkCancellation()
         if observed != nil || useSearch {

@@ -287,14 +287,30 @@ final class ChatMessageLoopbackTests: XCTestCase {
         XCTAssertEqual(largePatch.status, 200)
         XCTAssertEqual(ChatMessageStoreCodec.extractBool(largePatch.json["ok"]), true)
 
+        let allowedMem = try await postJSON(url: base.appendingPathComponent("api/memory/upsert"), body: [
+            "id": "mid-size", "persona_id": "enya", "scope": "private",
+            "source": "chat", "content": String(repeating: "m", count: 530 * 1024)
+        ])
+        XCTAssertEqual(allowedMem.status, 200)
+        XCTAssertEqual(ChatMessageStoreCodec.extractBool(allowedMem.json["ok"]), true)
+
         do {
             let oversizeMem = try await postJSON(url: base.appendingPathComponent("api/memory/upsert"), body: [
                 "id": "big", "persona_id": "enya", "scope": "private",
-                "source": "chat", "content": String(repeating: "m", count: 530 * 1024)
+                "source": "chat", "content": String(repeating: "m", count: 4 * 1024 * 1024 + 16 * 1024)
             ])
             XCTAssertEqual(oversizeMem.status, 413)
         } catch {
-            // Early connection close on >512 KiB body for non-chat-store routes is also acceptable.
+            // Early connection close on >4 MiB body for /api/memory/* routes is also acceptable.
+        }
+
+        do {
+            let oversizeDefault = try await postJSON(url: base.appendingPathComponent("api/default-cap-probe"), body: [
+                "payload": String(repeating: "x", count: 530 * 1024)
+            ])
+            XCTAssertEqual(oversizeDefault.status, 413)
+        } catch {
+            // Early connection close on >512 KiB body for non-exempt default routes is also acceptable.
         }
     }
 }
